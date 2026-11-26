@@ -1,0 +1,104 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
+import { v7 } from "uuid";
+
+const id = () =>
+  uuid("id")
+    .primaryKey()
+    .$defaultFn(() => v7());
+const ts = (name: string) => timestamp(name, { withTimezone: true });
+const userRef = () =>
+  uuid("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" });
+
+export const users = pgTable(
+  "users",
+  {
+    id: id(),
+    email: text("email").notNull(),
+    emailVerifiedAt: ts("email_verified_at"),
+    kdfParams: jsonb("kdf_params").notNull(),
+    kdfSalt: text("kdf_salt").notNull(),
+    authHash: text("auth_hash").notNull(),
+    wrappedAccountKey: text("wrapped_account_key").notNull(),
+    wrappedAccountKeyRecovery: text("wrapped_account_key_recovery").notNull(),
+    recoveryAuthHash: text("recovery_auth_hash"),
+    totpLoginSecretEnc: text("totp_login_secret_enc"),
+    totpLoginLastStep: bigint("totp_login_last_step", { mode: "number" }),
+    failedLogins: integer("failed_logins").notNull().default(0),
+    lockedUntil: ts("locked_until"),
+    revision: bigint("revision", { mode: "number" }).notNull().default(0),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
+);
+
+export const sessions = pgTable("sessions", {
+  id: id(),
+  userId: userRef(),
+  deviceName: text("device_name").notNull(),
+  deviceType: text("device_type").notNull(),
+  refreshTokenHash: text("refresh_token_hash").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+  revokedAt: ts("revoked_at"),
+});
+
+export const folders = pgTable(
+  "folders",
+  {
+    id: uuid("id").primaryKey(),
+    userId: userRef(),
+    parentId: uuid("parent_id"),
+    nameEnc: text("name_enc").notNull(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [index("folders_user_revision_idx").on(t.userId, t.revision)],
+);
+
+export const items = pgTable(
+  "items",
+  {
+    id: uuid("id").primaryKey(),
+    userId: userRef(),
+    folderId: uuid("folder_id"),
+    wrappedItemKey: text("wrapped_item_key").notNull(),
+    payloadEnc: text("payload_enc").notNull(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [index("items_user_revision_idx").on(t.userId, t.revision)],
+);
+
+export const auditLog = pgTable("audit_log", {
+  id: id(),
+  userId: userRef(),
+  event: text("event").notNull(),
+  ipHash: text("ip_hash"),
+  userAgent: text("user_agent"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const emailTokens = pgTable("email_tokens", {
+  id: id(),
+  userId: userRef(),
+  tokenHash: text("token_hash").notNull(),
+  purpose: text("purpose").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+  usedAt: ts("used_at"),
+});
