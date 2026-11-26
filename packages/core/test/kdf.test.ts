@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import vectors from "../test-vectors/kdf.json";
 import {
   DEFAULT_KDF,
@@ -6,9 +6,12 @@ import {
   deriveSubKeys,
   fromB64url,
   hkdf,
+  setArgon2id,
   toB64url,
+  type Argon2idFn,
   type KdfParams,
 } from "../src/index.js";
+import { defaultArgon2id } from "../src/crypto/kdf.js";
 
 const FAST: KdfParams = { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 };
 
@@ -51,5 +54,38 @@ describe("kdf", () => {
       expect(toB64url(sub.authKey)).toBe(v.authKey);
       expect(toB64url(sub.wrapKey)).toBe(v.wrapKey);
     }
+  });
+});
+
+describe("setArgon2id", () => {
+  afterEach(() => setArgon2id(defaultArgon2id));
+
+  it("routes deriveMasterKey through the injected function with NFC UTF-8 bytes", async () => {
+    const calls: Parameters<Argon2idFn>[0][] = [];
+    const out = new Uint8Array(32).fill(9);
+    setArgon2id(async (args) => {
+      calls.push(args);
+      return out;
+    });
+    const salt = new Uint8Array(16).fill(1);
+    const mk = await deriveMasterKey("café", salt, FAST);
+    expect(mk).toBe(out);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      password: new TextEncoder().encode("café"),
+      salt,
+      memoryKiB: 1024,
+      iterations: 1,
+      parallelism: 1,
+      hashLength: 32,
+    });
+  });
+
+  it("restoring the default reproduces kdf.json", async () => {
+    setArgon2id(async () => new Uint8Array(32));
+    setArgon2id(defaultArgon2id);
+    const v = vectors[0]!;
+    const mk = await deriveMasterKey(v.password, fromB64url(v.salt), v.kdf as KdfParams);
+    expect(toB64url(mk)).toBe(v.masterKey);
   });
 });

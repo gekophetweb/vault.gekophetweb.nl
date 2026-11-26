@@ -48,6 +48,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "reencryptItem",
   "rewrapForNewPassword",
   "secondsRemaining",
+  "setArgon2id",
   "toB64url",
   "toOtpauthUri",
   "unlockAccount",
