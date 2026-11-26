@@ -6,6 +6,7 @@ import {
   decrypt,
   encrypt,
   fromB64url,
+  VaultError,
   fromUtf8,
   generateKey,
   toB64url,
@@ -89,6 +90,9 @@ describe("aead", () => {
     const short = new Uint8Array(16);
     const iv = new Uint8Array(12);
     await expect(encrypt(short, utf8("x"))).rejects.toThrow("AES-256-GCM requires a 32-byte key");
+    const err = await encrypt(short, utf8("x")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe("key_length");
     await expect(encryptWithIv(short, iv, utf8("x"))).rejects.toThrow("AES-256-GCM requires a 32-byte key");
     const e = await encrypt(generateKey(), utf8("x"));
     await expect(decrypt(short, e)).rejects.toBeInstanceOf(DecryptError);

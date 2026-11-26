@@ -1,8 +1,9 @@
+import { VaultError } from "../errors.js";
 import { randomInt } from "./random.js";
 
-export class GeneratorOptionsError extends Error {
+export class GeneratorOptionsError extends VaultError {
   constructor(message: string) {
-    super(message);
+    super("generator_options", message);
     this.name = "GeneratorOptionsError";
   }
 }
@@ -17,7 +18,7 @@ export type PasswordOptions = {
   minPerSet: number;
 };
 
-export const DEFAULT_PASSWORD_OPTIONS: PasswordOptions = {
+export const DEFAULT_PASSWORD_OPTIONS: Readonly<PasswordOptions> = Object.freeze({
   length: 20,
   upper: true,
   lower: true,
@@ -25,7 +26,7 @@ export const DEFAULT_PASSWORD_OPTIONS: PasswordOptions = {
   symbols: true,
   avoidAmbiguous: false,
   minPerSet: 1,
-};
+});
 
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const LOWER = "abcdefghijklmnopqrstuvwxyz";

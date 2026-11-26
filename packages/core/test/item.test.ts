@@ -1,10 +1,10 @@
-import { ZodError } from "zod";
 import { describe, expect, it } from "vitest";
 import {
   DecryptError,
   ItemPayloadSchema,
   TotpConfigSchema,
   UnsupportedPayloadError,
+  VaultError,
   decryptFolderName,
   decryptItem,
   encrypt,
@@ -133,9 +133,13 @@ describe("item AAD and validation", () => {
   it("validates the payload on encrypt", async () => {
     const accountKey = generateKey();
     const bad = { name: 5 } as never;
-    await expect(encryptItem(accountKey, "a", bad)).rejects.toBeInstanceOf(ZodError);
+    const e1 = await encryptItem(accountKey, "a", bad).catch((e: unknown) => e);
+    expect(e1).toBeInstanceOf(VaultError);
+    expect((e1 as VaultError).code).toBe("invalid_payload");
     const { wrappedItemKey } = await encryptItem(accountKey, "a", newItemPayload({ name: "x" }));
-    await expect(reencryptItem(accountKey, "a", wrappedItemKey, bad)).rejects.toBeInstanceOf(ZodError);
+    const e2 = await reencryptItem(accountKey, "a", wrappedItemKey, bad).catch((e: unknown) => e);
+    expect(e2).toBeInstanceOf(VaultError);
+    expect((e2 as VaultError).code).toBe("invalid_payload");
   });
 });
 

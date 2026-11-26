@@ -1,10 +1,16 @@
 import { argon2id } from "hash-wasm";
+import { KdfParamsError } from "../errors.js";
 import { utf8 } from "./encoding.js";
 import { HKDF_INFO, hkdf } from "./hkdf.js";
 
 export type KdfParams = { alg: "argon2id"; memoryKiB: number; iterations: number; parallelism: number };
 
-export const DEFAULT_KDF: KdfParams = { alg: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 };
+export const DEFAULT_KDF: Readonly<KdfParams> = Object.freeze({
+  alg: "argon2id",
+  memoryKiB: 65536,
+  iterations: 3,
+  parallelism: 1,
+});
 
 export type Argon2idFn = (args: {
   password: Uint8Array;
@@ -19,6 +25,8 @@ export type Argon2idFn = (args: {
 export const defaultArgon2id: Argon2idFn = ({ password, salt, memoryKiB, iterations, parallelism, hashLength }) =>
   argon2id({ password, salt, parallelism, iterations, memorySize: memoryKiB, hashLength, outputType: "binary" });
 
+const MIN_SALT_BYTES = 16;
+
 let currentArgon2id: Argon2idFn = defaultArgon2id;
 
 /**
@@ -32,14 +40,20 @@ export function setArgon2id(fn: Argon2idFn): void {
 // TODO: Phase 2: enforce minimum KDF params from server
 /** Argon2id over the NFC-normalized, UTF-8 encoded password. Returns 32 bytes. */
 export async function deriveMasterKey(password: string, salt: Uint8Array, p: KdfParams): Promise<Uint8Array> {
-  return currentArgon2id({
-    password: utf8(password.normalize("NFC")),
-    salt,
-    memoryKiB: p.memoryKiB,
-    iterations: p.iterations,
-    parallelism: p.parallelism,
-    hashLength: 32,
-  });
+  if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
+  if (salt.length < MIN_SALT_BYTES) throw new KdfParamsError("KDF salt must be at least 16 bytes");
+  try {
+    return await currentArgon2id({
+      password: utf8(password.normalize("NFC")),
+      salt,
+      memoryKiB: p.memoryKiB,
+      iterations: p.iterations,
+      parallelism: p.parallelism,
+      hashLength: 32,
+    });
+  } catch {
+    throw new KdfParamsError("Argon2id failed");
+  }
 }
 
 export async function deriveSubKeys(masterKey: Uint8Array): Promise<{ authKey: Uint8Array; wrapKey: Uint8Array }> {

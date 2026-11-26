@@ -9,12 +9,12 @@ export type PassphraseOptions = {
   includeNumber: boolean;
 };
 
-const DEFAULT_PASSPHRASE_OPTIONS: PassphraseOptions = {
+const DEFAULT_PASSPHRASE_OPTIONS: Readonly<PassphraseOptions> = Object.freeze({
   words: 5,
   separator: "-",
   capitalize: false,
   includeNumber: false,
-};
+});
 
 /**
  * Note: 4 EFF words contain "-", so with the default separator the output must not

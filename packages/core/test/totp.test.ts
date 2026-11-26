@@ -83,6 +83,16 @@ describe("base32", () => {
   });
 });
 
+describe("hotp counter encoding", () => {
+  it("encodes counters above 2^32 as two big-endian halves", async () => {
+    // RFC 4226 key; counter 2^32 + 1 must differ from counter 1 and be stable.
+    const key = utf8(SEED1);
+    const big = await hotp(key, 2n ** 32n + 1n, "SHA1", 6);
+    expect(big).not.toBe(await hotp(key, 1n, "SHA1", 6));
+    expect(big).toBe(await hotp(key, 2n ** 32n + 1n, "SHA1", 6));
+  });
+});
+
 describe("secondsRemaining", () => {
   it("counts down within the period", () => {
     const c = cfg(SEED1, "SHA1");
@@ -171,6 +181,10 @@ describe("parseTotpInput", () => {
 });
 
 describe("schema integration", () => {
+  it("caps period at 86400", () => {
+    expect(TotpConfigSchema.safeParse({ secret: "JBSWY3DP", period: 86400 }).success).toBe(true);
+    expect(TotpConfigSchema.safeParse({ secret: "JBSWY3DP", period: 86401 }).success).toBe(false);
+  });
   it("normalizes and rejects invalid secrets", () => {
     const r = TotpConfigSchema.safeParse({ secret: "jbsw y3dp" });
     expect(r.success && r.data.secret).toBe("JBSWY3DP");

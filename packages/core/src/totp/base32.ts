@@ -1,6 +1,8 @@
-export class TotpSecretError extends Error {
+import { VaultError } from "../errors.js";
+
+export class TotpSecretError extends VaultError {
   constructor(message: string) {
-    super(message);
+    super("totp_secret", message);
     this.name = "TotpSecretError";
   }
 }

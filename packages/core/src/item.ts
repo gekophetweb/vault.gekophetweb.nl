@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { DecryptError } from "./crypto/errors.js";
-import { UnsupportedPayloadError } from "./errors.js";
+import { UnsupportedPayloadError, VaultError } from "./errors.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
 import { TotpConfigSchema } from "./totp/schema.js";
 
@@ -46,6 +46,12 @@ export function newItemPayload(input: z.input<typeof ItemPayloadSchema>): ItemPa
   return ItemPayloadSchema.parse(input);
 }
 
+function parsePayload(payload: ItemPayload): ItemPayload {
+  const r = ItemPayloadSchema.safeParse(payload);
+  if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
+  return r.data;
+}
+
 const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);
 const itemAad = (itemId: string) => utf8("item:" + itemId);
 
@@ -63,7 +69,7 @@ export async function encryptItem(
   const wrappedItemKey = await wrapKey(accountKey, itemKey, itemKeyAad(itemId));
   const payloadEnc = await encrypt(
     itemKey,
-    utf8(JSON.stringify(ItemPayloadSchema.parse(payload))),
+    utf8(JSON.stringify(parsePayload(payload))),
     itemAad(itemId),
   );
   return { wrappedItemKey, payloadEnc };
@@ -78,7 +84,7 @@ export async function reencryptItem(
   const itemKey = await unwrapKey(accountKey, wrappedItemKey, itemKeyAad(itemId));
   const payloadEnc = await encrypt(
     itemKey,
-    utf8(JSON.stringify(ItemPayloadSchema.parse(payload))),
+    utf8(JSON.stringify(parsePayload(payload))),
     itemAad(itemId),
   );
   return { wrappedItemKey: wrappedItemKey as EncString, payloadEnc };

@@ -6,6 +6,7 @@ import {
   deriveSubKeys,
   fromB64url,
   hkdf,
+  KdfParamsError,
   setArgon2id,
   toB64url,
   type Argon2idFn,
@@ -87,5 +88,32 @@ describe("setArgon2id", () => {
     const v = vectors[0]!;
     const mk = await deriveMasterKey(v.password, fromB64url(v.salt), v.kdf as KdfParams);
     expect(toB64url(mk)).toBe(v.masterKey);
+  });
+});
+
+describe("deriveMasterKey validation", () => {
+  afterEach(() => setArgon2id(defaultArgon2id));
+
+  it("rejects an unknown algorithm", async () => {
+    const bad = { ...FAST, alg: "pbkdf2" } as unknown as KdfParams;
+    await expect(deriveMasterKey("pw", new Uint8Array(16), bad)).rejects.toBeInstanceOf(KdfParamsError);
+  });
+
+  it("rejects salts under 16 bytes", async () => {
+    await expect(deriveMasterKey("pw", new Uint8Array(15), FAST)).rejects.toBeInstanceOf(KdfParamsError);
+    await expect(deriveMasterKey("pw", new Uint8Array(16), FAST)).resolves.toHaveLength(32);
+  });
+
+  it("wraps implementation failures", async () => {
+    setArgon2id(async () => {
+      throw new Error("wasm exploded");
+    });
+    const err = await deriveMasterKey("pw", new Uint8Array(16), FAST).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(KdfParamsError);
+    expect((err as KdfParamsError).code).toBe("kdf_params");
+  });
+
+  it("DEFAULT_KDF is frozen", () => {
+    expect(Object.isFrozen(DEFAULT_KDF)).toBe(true);
   });
 });

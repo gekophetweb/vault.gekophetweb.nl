@@ -1,4 +1,5 @@
 import { fromB64url, toB64url } from "./encoding.js";
+import { VaultError } from "../errors.js";
 import { DecryptError } from "./errors.js";
 
 export type EncString = `v1.${string}.${string}`;
@@ -29,7 +30,7 @@ function params(iv: Uint8Array, aad?: Uint8Array): AesGcmParams {
 }
 
 function assertKey(key: Uint8Array): void {
-  if (key.length !== KEY_BYTES) throw new Error("AES-256-GCM requires a 32-byte key");
+  if (key.length !== KEY_BYTES) throw new VaultError("key_length", "AES-256-GCM requires a 32-byte key");
 }
 
 /** Internal: deterministic encryption for test vectors only. Not exported from index. */

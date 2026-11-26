@@ -10,17 +10,19 @@ export async function hotp(
   digits: number,
 ): Promise<string> {
   const msg = new Uint8Array(8);
-  new DataView(msg.buffer).setBigUint64(0, counter, false);
+  const view = new DataView(msg.buffer);
+  view.setUint32(0, Number((counter >> 32n) & 0xffffffffn), false);
+  view.setUint32(4, Number(counter & 0xffffffffn), false);
   let h: Uint8Array;
   try {
-    const k = await crypto.subtle.importKey(
+    const k = await globalThis.crypto.subtle.importKey(
       "raw",
       key as BufferSource,
       { name: "HMAC", hash: algorithm.replace("SHA", "SHA-") },
       false,
       ["sign"],
     );
-    h = new Uint8Array(await crypto.subtle.sign("HMAC", k, msg));
+    h = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", k, msg));
   } catch {
     throw new TotpSecretError("Invalid TOTP key");
   }
