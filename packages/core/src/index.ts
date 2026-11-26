@@ -42,3 +42,13 @@ export {
   type EncryptedItem,
 } from "./item.js";
 export { encryptFolderName, decryptFolderName } from "./folder.js";
+export { randomInt } from "./generator/random.js";
+export {
+  GeneratorOptionsError,
+  DEFAULT_PASSWORD_OPTIONS,
+  generatePassword,
+  type PasswordOptions,
+} from "./generator/password.js";
+export { generatePassphrase, type PassphraseOptions } from "./generator/passphrase.js";
+export { estimateStrength } from "./generator/strength.js";
+export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";
