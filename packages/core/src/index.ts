@@ -50,5 +50,5 @@ export {
   type PasswordOptions,
 } from "./generator/password.js";
 export { generatePassphrase, type PassphraseOptions } from "./generator/passphrase.js";
-export { estimateStrength } from "./generator/strength.js";
+export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
 export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";

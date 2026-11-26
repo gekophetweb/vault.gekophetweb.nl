@@ -1,6 +1,8 @@
+import { SYMBOLS } from "./password.js";
+
 export type StrengthLabel = "weak" | "fair" | "strong" | "very strong";
 
-const SYMBOLS = new Set("!@#$%^&*()-_=+[]{};:,.?/~");
+const SYMBOL_SET = new Set(SYMBOLS);
 
 export function estimateStrength(pw: string): { bits: number; label: StrengthLabel } {
   const chars = [...pw];
@@ -14,7 +16,7 @@ export function estimateStrength(pw: string): { bits: number; label: StrengthLab
     if (c >= "a" && c <= "z") lower = true;
     else if (c >= "A" && c <= "Z") upper = true;
     else if (c >= "0" && c <= "9") digit = true;
-    else if (SYMBOLS.has(c)) symbol = true;
+    else if (SYMBOL_SET.has(c)) symbol = true;
     else other = true;
   }
   const pool = (lower ? 26 : 0) + (upper ? 26 : 0) + (digit ? 10 : 0) + (symbol ? 25 : 0) + (other ? 33 : 0);

@@ -8,6 +8,7 @@ import {
   generatePassword,
   randomInt,
 } from "../src/index.js";
+import { SYMBOLS } from "../src/generator/password.js";
 
 const UPPER = /[A-Z]/g;
 const LOWER = /[a-z]/g;
@@ -73,6 +74,15 @@ describe("generatePassword", () => {
     expect(() => generatePassword({ length: 12.5 })).toThrow(GeneratorOptionsError);
     expect(() => generatePassword({ minPerSet: -1 })).toThrow(GeneratorOptionsError);
   });
+  it("shuffles so the first character is not always from the first set", () => {
+    let nonUpper = 0;
+    for (let i = 0; i < 200; i++) if (!/^[A-Z]/.test(generatePassword({ length: 8 }))) nonUpper++;
+    expect(nonUpper).toBeGreaterThan(0);
+  });
+  it("shares one 25-character symbol set", () => {
+    expect(SYMBOLS).toBe("!@#$%^&*()-_=+[]{};:,.?/~");
+    expect(SYMBOLS).toHaveLength(25);
+  });
   it("accepts the boundary lengths", () => {
     expect(generatePassword({ length: 8 })).toHaveLength(8);
     expect(generatePassword({ length: 128 })).toHaveLength(128);
@@ -80,12 +90,16 @@ describe("generatePassword", () => {
 });
 
 describe("generatePassphrase", () => {
-  it("defaults to 5 wordlist words joined with '-'", () => {
-    // A few EFF words contain a hyphen themselves; redraw so the split is unambiguous.
-    let pp = generatePassphrase();
-    while (pp.split("-").length !== 5) pp = generatePassphrase();
-    const parts = pp.split("-");
+  it("generates 5 wordlist words (split on a space, which no EFF word contains)", () => {
+    const parts = generatePassphrase({ separator: " " }).split(" ");
+    expect(parts).toHaveLength(5);
     for (const p of parts) expect(EFF_LARGE_WORDLIST).toContain(p);
+  });
+  it("joins with '-' by default", () => {
+    const pp = generatePassphrase();
+    expect(pp).toContain("-");
+    expect(pp).toMatch(/^[a-z]/);
+    expect(pp).toMatch(/[a-z]$/);
   });
   it("supports separator, capitalize and includeNumber", () => {
     const pp = generatePassphrase({ words: 4, separator: " ", capitalize: true, includeNumber: true });
@@ -105,6 +119,7 @@ describe("wordlist", () => {
   it("has 7776 unique lowercase words", () => {
     expect(EFF_LARGE_WORDLIST.length).toBe(7776);
     expect(new Set(EFF_LARGE_WORDLIST).size).toBe(7776);
+    expect(EFF_LARGE_WORDLIST.every((w) => /^[a-z-]+$/.test(w))).toBe(true);
   });
 });
 

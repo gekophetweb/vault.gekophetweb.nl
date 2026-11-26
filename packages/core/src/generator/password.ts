@@ -30,7 +30,7 @@ export const DEFAULT_PASSWORD_OPTIONS: PasswordOptions = {
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const LOWER = "abcdefghijklmnopqrstuvwxyz";
 const DIGITS = "0123456789";
-const SYMBOLS = "!@#$%^&*()-_=+[]{};:,.?/~";
+export const SYMBOLS = "!@#$%^&*()-_=+[]{};:,.?/~";
 const AMBIGUOUS = new Set("0O1lI");
 
 export function generatePassword(opts: Partial<PasswordOptions> = {}): string {

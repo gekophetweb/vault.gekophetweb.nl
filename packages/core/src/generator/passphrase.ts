@@ -16,6 +16,10 @@ const DEFAULT_PASSPHRASE_OPTIONS: PassphraseOptions = {
   includeNumber: false,
 };
 
+/**
+ * Note: 4 EFF words contain "-", so with the default separator the output must not
+ * be re-split on the separator to recover the words.
+ */
 export function generatePassphrase(opts: Partial<PassphraseOptions> = {}): string {
   const o: PassphraseOptions = { ...DEFAULT_PASSPHRASE_OPTIONS, ...opts };
   if (!Number.isInteger(o.words) || o.words < 3 || o.words > 10) {
