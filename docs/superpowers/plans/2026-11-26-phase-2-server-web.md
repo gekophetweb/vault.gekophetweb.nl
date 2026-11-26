@@ -22,6 +22,12 @@
 - Env (`.env`, validated by Zod at boot): `DATABASE_URL`, `JWT_SECRET` (≥32 bytes), `SERVER_ENC_KEY` (32 bytes b64url, encrypts login-2FA secrets), `PRELOGIN_SECRET`, `SMTP_URL`, `MAIL_FROM`, `APP_ORIGIN`, `TUNNEL_TOKEN` (prod only).
 - Dev: `docker compose -f docker/compose.dev.yml up` runs `db`, `mailpit` (UI on :8025), `server` (:3000, `tsx watch`) and `web` (:5173, Vite proxy `/api` → server). `T` is still the tools container, on the same network.
 - Commit messages have no AI attribution lines.
+- **`@vault/core` API as built in Phase 1, after the final-review fixes. This takes priority over the older names used in the tasks below:**
+  - `createAccount()` returns `{ registration, secrets }`. Only `registration` (`kdf, salt, authKey, wrappedAccountKey, wrappedAccountKeyRecovery`) is ever sent to the server. `secrets` (`accountKey, recoveryKey`) stays on the client.
+  - Login runs Argon2 exactly once: `deriveLoginKeys(password, salt, kdf)` → send `authKey` → `openAccountKey(wrapKey, wrappedAccountKey)`. Use `unlockAccount` only where the wrapped key is already cached (offline unlock).
+  - Clients must enforce minimum KDF parameters from prelogin (`memoryKiB ≥ 65536`, `iterations ≥ 3`, salt ≥ 16 bytes) through a `@vault/core` `assertKdfParams` helper. This was carried over from Phase 1, and Task 3 adds it, so a hostile server can't downgrade the KDF.
+  - Errors extend `VaultError` with a stable `code`. A newer item version gives `UnsupportedPayloadError`, not `DecryptError`, so the UI shows "update the app".
+  - The generator UI shows `passwordEntropy` / `passphraseEntropy` for generated values. `estimateStrength` is only for typed input.
 
 ## Review Focus
 
@@ -81,7 +87,7 @@
 - Test: `apps/server/test/auth.test.ts`
 
 **Interfaces:**
-- Consumes: Task 2 schemas. In tests, `@vault/core` `createAccount` and `deriveAuthKey` build real client payloads.
+- Consumes: Task 2 schemas. In tests, `@vault/core` `createAccount().registration` and `deriveLoginKeys` build real client payloads. Add `assertKdfParams(p: KdfParams): void` to `@vault/core` (throws `KdfParamsError` below the minimums in Global Constraints), with a test.
 - Produces:
   - `deriveRecoveryAuth(recoveryKey: string): Promise<string>`, added to `@vault/core` (`b64url(hkdf(parseRecoveryKey(k), "vault-recovery-auth-v1"))`), with a unit test there. *(Claude's call: this lets the server check the recovery key without being able to decrypt anything.)*
   - `POST /api/auth/register {email, kdf, salt, authKey, wrappedAccountKey, wrappedAccountKeyRecovery, recoveryAuth}` → `201`. The server stores `Argon2id(recoveryAuth)` in `users.recovery_auth_hash`. Then it and sends a verification email with a link to `${APP_ORIGIN}/verify?token=…` that is valid for 24 h. A duplicate email still returns `201` and sends a "you already have an account" email instead (no enumeration).
