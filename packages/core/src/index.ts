@@ -22,3 +22,15 @@ export {
   rewrapForNewPassword,
   type AccountSetup,
 } from "./account.js";
+export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
+export {
+  ItemPayloadSchema,
+  newItemPayload,
+  encryptItem,
+  reencryptItem,
+  decryptItem,
+  withPasswordChange,
+  type ItemPayload,
+  type EncryptedItem,
+} from "./item.js";
+export { encryptFolderName, decryptFolderName } from "./folder.js";
