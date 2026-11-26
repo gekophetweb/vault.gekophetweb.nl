@@ -22,6 +22,8 @@ export default tseslint.config(
       "no-restricted-globals": [
         "error",
         { name: "Buffer", message: "Use Uint8Array; Buffer is Node-only." },
+        { name: "URL", message: "No WHATWG URL in core; parse by hand." },
+        { name: "URLSearchParams", message: "No WHATWG URL in core; parse by hand." },
       ],
     },
   },

@@ -125,6 +125,22 @@ describe("otpauth", () => {
     expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&algorithm=MD5")).toThrow(TotpSecretError);
     expect(() => parseOtpauthUri("not a uri")).toThrow(TotpSecretError);
   });
+  it("treats + in the issuer param as a space", () => {
+    expect(parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&issuer=ACME+Co").issuer).toBe("ACME Co");
+    expect(parseOtpauthUri("otpauth://totp/a+b?secret=JBSWY3DP").label).toBe("a+b");
+  });
+  it("handles a missing query and ignores a #fragment and unknown params", () => {
+    expect(() => parseOtpauthUri("otpauth://totp/x")).toThrow("no secret");
+    expect(() => parseOtpauthUri("otpauth://totp")).toThrow("no secret");
+    const c = parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&foo=bar#digits=8");
+    expect(c.digits).toBe(6);
+    expect(c.secret).toBe("JBSWY3DP");
+    expect(parseOtpauthUri("OtpAuth://TOTP/x?secret=JBSWY3DP").secret).toBe("JBSWY3DP");
+  });
+  it("maps bad percent-encoding to TotpSecretError", () => {
+    expect(() => parseOtpauthUri("otpauth://totp/%E0%A4%A?secret=JBSWY3DP")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&issuer=%E0%A4%A")).toThrow(TotpSecretError);
+  });
   it("round-trips", () => {
     const c: TotpConfig = {
       secret: "JBSWY3DPEHPK3PXP",

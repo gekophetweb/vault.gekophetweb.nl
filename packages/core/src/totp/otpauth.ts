@@ -31,26 +31,51 @@ function splitLabel(rawPath: string): { issuer?: string; label?: string } {
   return { ...(issuer ? { issuer } : {}), ...(label ? { label } : {}) };
 }
 
-export function parseOtpauthUri(uri: string): TotpConfig {
-  let url: URL;
+function decodeQueryPart(v: string): string {
   try {
-    url = new URL(uri.trim());
+    return decodeURIComponent(v.replaceAll("+", " "));
   } catch {
-    throw new TotpSecretError("Invalid otpauth URI");
+    throw new TotpSecretError("Invalid otpauth query encoding");
   }
-  if (url.protocol.toLowerCase() !== "otpauth:") throw new TotpSecretError("Not an otpauth URI");
-  const type = url.hostname.toLowerCase();
+}
+
+/** Hand parser (no WHATWG URL in core): the first occurrence of a parameter wins. */
+function parseQuery(query: string): Map<string, string> {
+  const params = new Map<string, string>();
+  for (const pair of query.split("&")) {
+    if (pair === "") continue;
+    const eq = pair.indexOf("=");
+    const name = decodeQueryPart(eq >= 0 ? pair.slice(0, eq) : pair);
+    const value = eq >= 0 ? decodeQueryPart(pair.slice(eq + 1)) : "";
+    if (!params.has(name)) params.set(name, value);
+  }
+  return params;
+}
+
+export function parseOtpauthUri(uri: string): TotpConfig {
+  const trimmed = uri.trim();
+  const scheme = /^otpauth:\/\//i.exec(trimmed);
+  if (!scheme) throw new TotpSecretError("Not an otpauth URI");
+  let rest = trimmed.slice(scheme[0].length);
+  const hash = rest.indexOf("#");
+  if (hash >= 0) rest = rest.slice(0, hash);
+  const qIdx = rest.indexOf("?");
+  const beforeQuery = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+  const query = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+  const slash = beforeQuery.indexOf("/");
+  const type = (slash >= 0 ? beforeQuery.slice(0, slash) : beforeQuery).toLowerCase();
+  const rawPath = slash >= 0 ? beforeQuery.slice(slash + 1) : "";
   if (type === "hotp") throw new TotpSecretError("HOTP not supported");
   if (type !== "totp") throw new TotpSecretError("Unsupported otpauth type");
 
-  const params = url.searchParams;
+  const params = parseQuery(query);
   const rawSecret = params.get("secret");
   if (!rawSecret) throw new TotpSecretError("otpauth URI has no secret");
   const secret = normalizeBase32(rawSecret);
 
   let algorithm: TotpConfig["algorithm"] = "SHA1";
   const algParam = params.get("algorithm");
-  if (algParam !== null) {
+  if (algParam !== undefined) {
     const a = algParam.toUpperCase();
     if (a !== "SHA1" && a !== "SHA256" && a !== "SHA512") {
       throw new TotpSecretError("Unsupported algorithm");
@@ -60,7 +85,7 @@ export function parseOtpauthUri(uri: string): TotpConfig {
 
   let digits: TotpConfig["digits"] = 6;
   const digitsParam = params.get("digits");
-  if (digitsParam !== null) {
+  if (digitsParam !== undefined) {
     if (digitsParam !== "6" && digitsParam !== "7" && digitsParam !== "8") {
       throw new TotpSecretError("Unsupported digits");
     }
@@ -69,7 +94,7 @@ export function parseOtpauthUri(uri: string): TotpConfig {
 
   let period = 30;
   const periodParam = params.get("period");
-  if (periodParam !== null) {
+  if (periodParam !== undefined) {
     const p = Number(periodParam);
     if (!/^\d+$/.test(periodParam) || !Number.isSafeInteger(p) || p <= 0 || p > 86400) {
       throw new TotpSecretError("Invalid period");
@@ -77,7 +102,7 @@ export function parseOtpauthUri(uri: string): TotpConfig {
     period = p;
   }
 
-  const { issuer: labelIssuer, label } = splitLabel(url.pathname.replace(/^\//, ""));
+  const { issuer: labelIssuer, label } = splitLabel(rawPath);
   const issuerParam = params.get("issuer")?.trim();
   const issuer = issuerParam ? issuerParam : labelIssuer;
 
