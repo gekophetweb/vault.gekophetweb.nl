@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import vectors from "../test-vectors/totp.json";
 import {
   ItemPayloadSchema,
   TotpConfigSchema,
@@ -16,39 +17,30 @@ import {
   type TotpConfig,
 } from "../src/index.js";
 
-const SEED1 = "12345678901234567890";
-const SEED256 = "12345678901234567890123456789012";
-const SEED512 = "1234567890".repeat(6) + "1234";
-
-const cases = [
-  [59, "94287082", "46119246", "90693936"],
-  [1111111109, "07081804", "68084774", "25091201"],
-  [1111111111, "14050471", "67062674", "99943326"],
-  [1234567890, "89005924", "91819424", "93441116"],
-  [2000000000, "69279037", "90698825", "38618901"],
-  [20000000000, "65353130", "77737706", "47863826"],
-] as const;
+const SEED1 = vectors.rfc6238.seedSha1;
+const SEED256 = vectors.rfc6238.seedSha256;
+const SEED512 = vectors.rfc6238.seedSha512;
 
 function cfg(seed: string, algorithm: TotpConfig["algorithm"]): TotpConfig {
   return { secret: base32Encode(utf8(seed)), algorithm, digits: 8, period: 30 };
 }
 
 describe("RFC 6238 vectors", () => {
-  for (const [t, s1, s256, s512] of cases) {
+  for (const { t, sha1, sha256, sha512 } of vectors.rfc6238.cases) {
     it(`t=${t}`, async () => {
-      expect(await generateTotp(cfg(SEED1, "SHA1"), t * 1000)).toBe(s1);
-      expect(await generateTotp(cfg(SEED256, "SHA256"), t * 1000)).toBe(s256);
-      expect(await generateTotp(cfg(SEED512, "SHA512"), t * 1000)).toBe(s512);
+      expect(await generateTotp(cfg(SEED1, "SHA1"), t * 1000)).toBe(sha1);
+      expect(await generateTotp(cfg(SEED256, "SHA256"), t * 1000)).toBe(sha256);
+      expect(await generateTotp(cfg(SEED512, "SHA512"), t * 1000)).toBe(sha512);
     });
   }
 });
 
 describe("hotp", () => {
   it("matches RFC 4226 counters 0-2", async () => {
-    const key = utf8(SEED1);
-    expect(await hotp(key, 0n, "SHA1", 6)).toBe("755224");
-    expect(await hotp(key, 1n, "SHA1", 6)).toBe("287082");
-    expect(await hotp(key, 2n, "SHA1", 6)).toBe("359152");
+    const key = utf8(vectors.rfc4226.seed);
+    for (const [counter, code] of vectors.rfc4226.codes.entries()) {
+      expect(await hotp(key, BigInt(counter), "SHA1", vectors.rfc4226.digits)).toBe(code);
+    }
   });
 });
 

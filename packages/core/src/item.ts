@@ -52,8 +52,9 @@ function parsePayload(payload: ItemPayload): ItemPayload {
   return r.data;
 }
 
-const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);
-const itemAad = (itemId: string) => utf8("item:" + itemId);
+/** Internal (vector generation only): not exported from index. Changing these locks users out. */
+export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);
+export const itemAad = (itemId: string) => utf8("item:" + itemId);
 
 export interface EncryptedItem {
   wrappedItemKey: EncString;

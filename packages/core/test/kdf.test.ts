@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import hkdfVector from "../test-vectors/hkdf.json";
 import vectors from "../test-vectors/kdf.json";
 import {
   DEFAULT_KDF,
@@ -34,9 +35,10 @@ describe("kdf", () => {
   });
 
   it("hkdf matches RFC 5869 test case 3", async () => {
-    const okm = await hkdf(new Uint8Array(22).fill(0x0b), "", 42);
+    const ikm = Uint8Array.from((hkdfVector.ikmHex.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+    const okm = await hkdf(ikm, hkdfVector.info, hkdfVector.length);
     const hex = [...okm].map((x) => x.toString(16).padStart(2, "0")).join("");
-    expect(hex).toBe("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    expect(hex).toBe(hkdfVector.okmHex);
   });
 
   it("hkdf honours length and info", async () => {

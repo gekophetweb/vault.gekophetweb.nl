@@ -4,7 +4,8 @@ import { HKDF_INFO, hkdf } from "./crypto/hkdf.js";
 import { DEFAULT_KDF, deriveMasterKey, deriveSubKeys, type KdfParams } from "./crypto/kdf.js";
 import { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 
-const ACCOUNT_KEY_AAD = utf8("account-key");
+/** Internal (vector generation only): not exported from index. Changing it locks users out. */
+export const ACCOUNT_KEY_AAD = utf8("account-key");
 const SALT_BYTES = 16;
 
 /** Safe to send to the server: contains no plaintext key material. */
