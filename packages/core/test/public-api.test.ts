@@ -1,0 +1,75 @@
+import { describe, expect, it } from "vitest";
+import * as api from "../src/index";
+
+// Explicit list on purpose (not a snapshot): adding or removing a public export
+// must be a deliberate edit to this array.
+const EXPECTED_RUNTIME_EXPORTS = [
+  "CORE_VERSION",
+  "DEFAULT_KDF",
+  "DEFAULT_PASSWORD_OPTIONS",
+  "DecryptError",
+  "EFF_LARGE_WORDLIST",
+  "EncodingError",
+  "GeneratorOptionsError",
+  "ItemPayloadSchema",
+  "KdfParamsError",
+  "TotpConfigSchema",
+  "TotpSecretError",
+  "UnsupportedPayloadError",
+  "VaultError",
+  "base32Decode",
+  "base32Encode",
+  "createAccount",
+  "decrypt",
+  "decryptFolderName",
+  "decryptItem",
+  "deriveAuthKey",
+  "deriveLoginKeys",
+  "deriveMasterKey",
+  "deriveSubKeys",
+  "encrypt",
+  "encryptFolderName",
+  "encryptItem",
+  "estimateStrength",
+  "formatRecoveryKey",
+  "fromB64url",
+  "fromUtf8",
+  "generateKey",
+  "generatePassphrase",
+  "generatePassword",
+  "generateTotp",
+  "hkdf",
+  "hotp",
+  "newItemPayload",
+  "normalizeBase32",
+  "openAccountKey",
+  "parseOtpauthUri",
+  "parseRecoveryKey",
+  "parseTotpInput",
+  "passphraseEntropy",
+  "passwordEntropy",
+  "randomBytes",
+  "randomInt",
+  "recoverAccount",
+  "reencryptItem",
+  "rewrapForNewPassword",
+  "secondsRemaining",
+  "setArgon2id",
+  "toB64url",
+  "toOtpauthUri",
+  "unlockAccount",
+  "unwrapKey",
+  "utf8",
+  "withPasswordChange",
+  "wrapKey",
+];
+
+describe("public API surface", () => {
+  it("exports exactly the documented runtime names", () => {
+    expect(Object.keys(api).sort()).toEqual(EXPECTED_RUNTIME_EXPORTS);
+  });
+
+  it.each(["encryptWithIv", "HKDF_INFO", "SYMBOLS"])("does not export internal %s", (name) => {
+    expect(name in api).toBe(false);
+  });
+});

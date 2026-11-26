@@ -1,0 +1,67 @@
+export const CORE_VERSION = "0.1.0";
+
+export { utf8, fromUtf8, toB64url, fromB64url } from "./crypto/encoding.js";
+export {
+  randomBytes,
+  generateKey,
+  encrypt,
+  decrypt,
+  wrapKey,
+  unwrapKey,
+  type EncString,
+} from "./crypto/aead.js";
+export { DecryptError, EncodingError } from "./crypto/errors.js";
+export { KdfParamsError, UnsupportedPayloadError, VaultError } from "./errors.js";
+export { hkdf } from "./crypto/hkdf.js";
+export {
+  DEFAULT_KDF,
+  deriveMasterKey,
+  deriveSubKeys,
+  setArgon2id,
+  type Argon2idFn,
+  type KdfParams,
+} from "./crypto/kdf.js";
+export { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
+export {
+  createAccount,
+  unlockAccount,
+  deriveAuthKey,
+  deriveLoginKeys,
+  openAccountKey,
+  recoverAccount,
+  rewrapForNewPassword,
+  type AccountRegistration,
+  type AccountSecrets,
+  type AccountSetup,
+} from "./account.js";
+export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
+export {
+  TotpSecretError,
+  normalizeBase32,
+  base32Decode,
+  base32Encode,
+} from "./totp/base32.js";
+export { hotp, generateTotp, secondsRemaining } from "./totp/totp.js";
+export { parseOtpauthUri, toOtpauthUri, parseTotpInput } from "./totp/otpauth.js";
+export {
+  ItemPayloadSchema,
+  newItemPayload,
+  encryptItem,
+  reencryptItem,
+  decryptItem,
+  withPasswordChange,
+  type ItemPayload,
+  type EncryptedItem,
+} from "./item.js";
+export { encryptFolderName, decryptFolderName } from "./folder.js";
+export { randomInt } from "./generator/random.js";
+export {
+  GeneratorOptionsError,
+  DEFAULT_PASSWORD_OPTIONS,
+  generatePassword,
+  passwordEntropy,
+  type PasswordOptions,
+} from "./generator/password.js";
+export { generatePassphrase, passphraseEntropy, type PassphraseOptions } from "./generator/passphrase.js";
+export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
+export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";

@@ -1,0 +1,13 @@
+services:
+  tools:
+    image: node:22-bookworm
+    working_dir: /repo
+    environment:
+      - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    volumes:
+      - ..:/repo
+      - node_modules:/repo/node_modules
+    entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
+
+volumes:
+  node_modules:

@@ -1,0 +1,131 @@
+import { z } from "zod";
+import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
+import { DecryptError } from "./crypto/errors.js";
+import { UnsupportedPayloadError, VaultError } from "./errors.js";
+import { fromUtf8, utf8 } from "./crypto/encoding.js";
+import { TotpConfigSchema } from "./totp/schema.js";
+
+export const MAX_PASSWORD_HISTORY = 10;
+
+/**
+ * Unknown keys are preserved (passthrough) so a decrypt -> edit -> encrypt round trip
+ * by an older client never drops data written by a newer one.
+ */
+export const ItemPayloadSchema = z
+  .object({
+    v: z.literal(1).default(1),
+    type: z.literal("login").default("login"),
+    name: z.string(),
+    username: z.string().optional(),
+    password: z.string().optional(),
+    urls: z
+      .array(
+        z
+          .object({
+            url: z.string().min(1),
+            match: z.enum(["domain", "host", "exact", "never"]).default("domain"),
+          })
+          .passthrough(),
+      )
+      .default([]),
+    totp: TotpConfigSchema.optional(),
+    notes: z.string().optional(),
+    fields: z
+      .array(z.object({ name: z.string(), value: z.string(), hidden: z.boolean() }).passthrough())
+      .default([]),
+    passwordHistory: z
+      .array(z.object({ password: z.string(), changedAt: z.string() }).passthrough())
+      .default([]),
+    favorite: z.boolean().default(false),
+  })
+  .passthrough();
+
+export type ItemPayload = z.infer<typeof ItemPayloadSchema>;
+
+export function newItemPayload(input: z.input<typeof ItemPayloadSchema>): ItemPayload {
+  return ItemPayloadSchema.parse(input);
+}
+
+function parsePayload(payload: ItemPayload): ItemPayload {
+  const r = ItemPayloadSchema.safeParse(payload);
+  if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
+  return r.data;
+}
+
+/** Internal (vector generation only): not exported from index. Changing these locks users out. */
+export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);
+export const itemAad = (itemId: string) => utf8("item:" + itemId);
+
+export interface EncryptedItem {
+  wrappedItemKey: EncString;
+  payloadEnc: EncString;
+}
+
+export async function encryptItem(
+  accountKey: Uint8Array,
+  itemId: string,
+  payload: ItemPayload,
+): Promise<EncryptedItem> {
+  const itemKey = generateKey();
+  const wrappedItemKey = await wrapKey(accountKey, itemKey, itemKeyAad(itemId));
+  const payloadEnc = await encrypt(
+    itemKey,
+    utf8(JSON.stringify(parsePayload(payload))),
+    itemAad(itemId),
+  );
+  return { wrappedItemKey, payloadEnc };
+}
+
+export async function reencryptItem(
+  accountKey: Uint8Array,
+  itemId: string,
+  wrappedItemKey: string,
+  payload: ItemPayload,
+): Promise<EncryptedItem> {
+  const itemKey = await unwrapKey(accountKey, wrappedItemKey, itemKeyAad(itemId));
+  const payloadEnc = await encrypt(
+    itemKey,
+    utf8(JSON.stringify(parsePayload(payload))),
+    itemAad(itemId),
+  );
+  return { wrappedItemKey: wrappedItemKey as EncString, payloadEnc };
+}
+
+export async function decryptItem(
+  accountKey: Uint8Array,
+  itemId: string,
+  wrappedItemKey: string,
+  payloadEnc: string,
+): Promise<ItemPayload> {
+  const itemKey = await unwrapKey(accountKey, wrappedItemKey, itemKeyAad(itemId));
+  const plaintext = await decrypt(itemKey, payloadEnc, itemAad(itemId));
+  let json: unknown;
+  try {
+    json = JSON.parse(fromUtf8(plaintext));
+  } catch {
+    throw new DecryptError("invalid payload");
+  }
+  if (typeof json === "object" && json !== null) {
+    const { v, type } = json as { v?: unknown; type?: unknown };
+    if (typeof v === "number" && v > 1) throw new UnsupportedPayloadError("item payload version is newer than this client supports");
+    if (type !== undefined && type !== "login") throw new UnsupportedPayloadError("unsupported item type");
+  }
+  const parsed = ItemPayloadSchema.safeParse(json);
+  if (!parsed.success) throw new DecryptError("invalid payload");
+  return parsed.data;
+}
+
+/**
+ * Returns `next`, with the previous password pushed onto the history (newest first, max 10)
+ * when the password changed. History is always carried over from `prev`.
+ */
+export function withPasswordChange(prev: ItemPayload, next: ItemPayload, now: Date): ItemPayload {
+  const changed = prev.password !== next.password && prev.password !== undefined;
+  const passwordHistory = changed
+    ? [{ password: prev.password!, changedAt: now.toISOString() }, ...prev.passwordHistory].slice(
+        0,
+        MAX_PASSWORD_HISTORY,
+      )
+    : prev.passwordHistory;
+  return { ...next, passwordHistory };
+}

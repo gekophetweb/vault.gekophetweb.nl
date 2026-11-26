@@ -1,0 +1,33 @@
+{
+  "_comment": "Changing any value here means existing user data no longer decrypts. Never regenerate.",
+  "accountKeyWrap": {
+    "wrapKeyHex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "accountKeyHex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "ivHex": "0102030405060708090a0b0c",
+    "wrappedAccountKey": "v1.AQIDBAUGBwgJCgsM.XRi1sRB3HpMdxY5-g2LBoEk531qSP91HL4khypFhYQmevAvpLe4Ilr5vrq4jVeJr"
+  },
+  "recoveryWrap": {
+    "recoveryBytesHex": "909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "recoveryKey": "J28S-54WM-JPB9-F64S-KADS-S7CY-KYGA-38N3-MJJT-D9X8-N6NA-QB5D-NTQG",
+    "accountKeyHex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "ivHex": "2122232425262728292a2b2c",
+    "wrappedAccountKeyRecovery": "v1.ISIjJCUmJygpKiss.ZDdSh6Fy2FpVtq5ZgrdyCOhfWEwNlO1yLTH9pXTmIRLuQT3cmlPeMqInwP34k-X0"
+  },
+  "item": {
+    "id": "item-0001",
+    "accountKeyHex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "itemKeyHex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef",
+    "wrapIvHex": "3132333435363738393a3b3c",
+    "payloadIvHex": "4142434445464748494a4b4c",
+    "payloadJson": "{\"v\":1,\"type\":\"login\",\"name\":\"Bank ✓\",\"username\":\"jane@example.com\",\"password\":\"pässwörd 😀\",\"urls\":[{\"url\":\"https://bank.example\",\"match\":\"host\"}],\"totp\":{\"secret\":\"JBSWY3DPEHPK3PXP\",\"algorithm\":\"SHA1\",\"digits\":6,\"period\":30},\"notes\":\"frozen vector\",\"fields\":[{\"name\":\"pin\",\"value\":\"1234\",\"hidden\":true}],\"passwordHistory\":[{\"password\":\"old\",\"changedAt\":\"2026-01-01T00:00:00.000Z\"}],\"favorite\":true}",
+    "wrappedItemKey": "v1.MTIzNDU2Nzg5Ojs8.07lnXUyO5UNW6hzC1dQCgtvnCKhyWY__MdxLWDcdcUf33eijL0Z4MTc0A3IW-N0E",
+    "payloadEnc": "v1.QUJDREVGR0hJSktM.Jkmlkquq1Y1-fwwjU1V4XgXX_zEwMzN4mGbLEBJfznjhntka66Xj0SdAPS_mPwKcFp54oH-5K5Jtu5GyRwTQz45q3kyFyV1cFsWzVL0tbD35_8o4kucHezghsPIako3ZZ3orIyeiuLh8sGPZ-6Svo1_Fhv_Egf6ihVlhK-vsK7USV8iP_tYDgQ_CxxZ8UXdJxlboeMXp8ORqwzzRvpq66fMZ1zuynBxC4K9flhfEcm_7K74cUM1Hi3Kw7aBKIkWw35ybBi90wSU73uePT8Qqyb_1KJaMXBzyTztGW3lR2H-c5M8XVy3dDJa35EW9Q_2qH9SIHSbWbwUuQiH0_xGE6NbpT8fwade5NVo6BqtmPFZfzAVsx2pGwTtroa6vih8GyqjqBDw_jI0o04c6L9C06q14lm81aG81fV_S4KzDD2LRvytcuXs38CFe8C1XB46f2Hux-LL1Z19daOibNdrDIbBLYbGfTD13imDjpcfuhPnhoyHLiquwDlAxG3bgljiXIGgpm9lxNtj4TsqsCpEh3IrFdl83g00PZkuvNjdi6mh6xvx4u-s"
+  },
+  "folder": {
+    "id": "folder-0001",
+    "name": "Persönlich ✓",
+    "accountKeyHex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "ivHex": "6162636465666768696a6b6c",
+    "nameEnc": "v1.YWJjZGVmZ2hpamts.9yQ6ka90qUtMxLo2RZs8sv-cJZMdu6YcLXjBIiOBZg"
+  }
+}

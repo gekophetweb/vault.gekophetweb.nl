@@ -1,0 +1,47 @@
+import { builtinModules } from "node:module";
+import js from "@eslint/js";
+import tseslint from "typescript-eslint";
+
+// Every Node builtin, both bare ("fs", "fs/promises") and prefixed ("node:fs").
+const NODE_BUILTIN_NAMES = [...new Set(builtinModules.flatMap((m) => [m, m.replace(/^node:/, "")]))];
+const nodeBuiltinPaths = NODE_BUILTIN_NAMES.flatMap((name) => [name, `node:${name}`]).map((name) => ({
+  name,
+  message: "@vault/core must not import Node built-ins.",
+}));
+
+// Runtime-specific globals that must never appear in core (use globalThis.crypto, TextEncoder, Uint8Array).
+const restrictedGlobals = {
+  Buffer: "Use Uint8Array; Buffer is Node-only.",
+  process: "Core must not depend on Node's process.",
+  window: "Core must run in workers and React Native: no window.",
+  document: "Core must run in workers and React Native: no document.",
+  atob: "Use fromB64url/toB64url from core.",
+  btoa: "Use fromB64url/toB64url from core.",
+  localStorage: "Core must not touch browser storage.",
+  navigator: "Core must not depend on navigator.",
+  URL: "No WHATWG URL in core; parse by hand.",
+  URLSearchParams: "No WHATWG URL in core; parse by hand.",
+};
+
+export default tseslint.config(
+  { ignores: ["**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**"] },
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+  {
+    // @vault/core runs in browsers, workers and React Native: no Node built-ins, no DOM/Node globals.
+    files: ["packages/core/src/**/*.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [{ group: ["node:*"], message: "@vault/core must not import Node built-ins." }],
+          paths: nodeBuiltinPaths,
+        },
+      ],
+      "no-restricted-globals": [
+        "error",
+        ...Object.entries(restrictedGlobals).map(([name, message]) => ({ name, message })),
+      ],
+    },
+  },
+);
