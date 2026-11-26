@@ -14,6 +14,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "ItemPayloadSchema",
   "TotpConfigSchema",
   "TotpSecretError",
+  "UnsupportedPayloadError",
   "base32Decode",
   "base32Encode",
   "createAccount",

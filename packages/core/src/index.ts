@@ -11,6 +11,7 @@ export {
   type EncString,
 } from "./crypto/aead.js";
 export { DecryptError, EncodingError } from "./crypto/errors.js";
+export { UnsupportedPayloadError } from "./errors.js";
 export { hkdf } from "./crypto/hkdf.js";
 export { DEFAULT_KDF, deriveMasterKey, deriveSubKeys, type KdfParams } from "./crypto/kdf.js";
 export { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";

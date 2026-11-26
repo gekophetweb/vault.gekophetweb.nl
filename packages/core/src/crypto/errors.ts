@@ -1,13 +1,15 @@
-export class DecryptError extends Error {
+import { VaultError } from "../errors.js";
+
+export class DecryptError extends VaultError {
   constructor(message = "Decryption failed") {
-    super(message);
+    super("decrypt", message);
     this.name = "DecryptError";
   }
 }
 
-export class EncodingError extends Error {
+export class EncodingError extends VaultError {
   constructor(message = "Invalid encoding") {
-    super(message);
+    super("encoding", message);
     this.name = "EncodingError";
   }
 }

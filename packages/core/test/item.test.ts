@@ -4,6 +4,7 @@ import {
   DecryptError,
   ItemPayloadSchema,
   TotpConfigSchema,
+  UnsupportedPayloadError,
   decryptFolderName,
   decryptItem,
   encrypt,
@@ -33,7 +34,7 @@ describe("ItemPayloadSchema", () => {
   });
 
   it("defaults url match to domain", () => {
-    const p = newItemPayload({ name: "x", urls: [{ url: "example.com" } as never] });
+    const p = newItemPayload({ name: "x", urls: [{ url: "example.com" }] });
     expect(p.urls[0]!.match).toBe("domain");
   });
 
@@ -135,6 +136,61 @@ describe("item AAD and validation", () => {
     await expect(encryptItem(accountKey, "a", bad)).rejects.toBeInstanceOf(ZodError);
     const { wrappedItemKey } = await encryptItem(accountKey, "a", newItemPayload({ name: "x" }));
     await expect(reencryptItem(accountKey, "a", wrappedItemKey, bad)).rejects.toBeInstanceOf(ZodError);
+  });
+});
+
+describe("forward compatibility", () => {
+  const future = {
+    name: "Future",
+    password: "old",
+    shinyNewKey: { deep: [1, 2, 3] },
+    urls: [{ url: "https://a.example", match: "host" as const, icon: "a.png" }],
+    totp: { secret: "JBSWY3DPEHPK3PXP", steamStyle: true },
+    fields: [{ name: "pin", value: "1234", hidden: true, group: "g1" }],
+  };
+
+  async function sealRaw(accountKey: Uint8Array, itemId: string, json: string) {
+    const itemKey = generateKey();
+    const wrapped = await wrapKey(accountKey, itemKey, utf8("item-key:" + itemId));
+    const enc = await encrypt(itemKey, utf8(json), utf8("item:" + itemId));
+    return { wrapped, enc };
+  }
+
+  it("keeps unknown keys through encrypt -> decrypt -> withPasswordChange -> reencrypt -> decrypt", async () => {
+    const accountKey = generateKey();
+    const p = newItemPayload(future);
+    const first = await encryptItem(accountKey, "a", p);
+    const d1 = await decryptItem(accountKey, "a", first.wrappedItemKey, first.payloadEnc);
+    const edited = withPasswordChange(d1, { ...d1, password: "new" }, new Date("2026-01-01T00:00:00.000Z"));
+    const second = await reencryptItem(accountKey, "a", first.wrappedItemKey, edited);
+    const d2 = await decryptItem(accountKey, "a", second.wrappedItemKey, second.payloadEnc);
+    expect(d2.password).toBe("new");
+    expect(d2.shinyNewKey).toEqual({ deep: [1, 2, 3] });
+    expect(d2.urls[0]!.icon).toBe("a.png");
+    expect(d2.totp!.steamStyle).toBe(true);
+    expect(d2.fields[0]!.group).toBe("g1");
+    expect(d2.passwordHistory).toHaveLength(1);
+  });
+
+  it("v: 2 throws UnsupportedPayloadError, not DecryptError", async () => {
+    const accountKey = generateKey();
+    const { wrapped, enc } = await sealRaw(accountKey, "a", JSON.stringify({ v: 2, name: "x" }));
+    const err = await decryptItem(accountKey, "a", wrapped, enc).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UnsupportedPayloadError);
+    expect(err).not.toBeInstanceOf(DecryptError);
+    expect((err as UnsupportedPayloadError).code).toBe("unsupported_payload");
+  });
+
+  it("type: card throws UnsupportedPayloadError", async () => {
+    const accountKey = generateKey();
+    const { wrapped, enc } = await sealRaw(accountKey, "a", JSON.stringify({ type: "card", name: "x" }));
+    await expect(decryptItem(accountKey, "a", wrapped, enc)).rejects.toBeInstanceOf(UnsupportedPayloadError);
+  });
+
+  it("corrupt JSON is still DecryptError", async () => {
+    const accountKey = generateKey();
+    const { wrapped, enc } = await sealRaw(accountKey, "a", "{oops");
+    await expect(decryptItem(accountKey, "a", wrapped, enc)).rejects.toBeInstanceOf(DecryptError);
   });
 });
 
