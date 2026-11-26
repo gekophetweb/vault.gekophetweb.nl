@@ -1,6 +1,36 @@
 import { normalizeBase32, TotpSecretError } from "./base32.js";
 import type { TotpConfig } from "./schema.js";
 
+function decodeLabelPart(v: string): string {
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    throw new TotpSecretError("Invalid otpauth label");
+  }
+}
+
+/**
+ * Splits a raw (still percent-encoded) otpauth path into issuer and label.
+ * Prefers a literal ":" (our own output encodes ":" inside parts as %3A);
+ * otherwise falls back to a decoded ":" (some apps emit Issuer%3Aaccount).
+ * An empty issuer prefix means no issuer.
+ */
+function splitLabel(rawPath: string): { issuer?: string; label?: string } {
+  let issuer: string;
+  let label: string;
+  const rawColon = rawPath.indexOf(":");
+  if (rawColon >= 0) {
+    issuer = decodeLabelPart(rawPath.slice(0, rawColon)).trim();
+    label = decodeLabelPart(rawPath.slice(rawColon + 1)).trim();
+  } else {
+    const path = decodeLabelPart(rawPath);
+    const colon = path.indexOf(":");
+    issuer = colon >= 0 ? path.slice(0, colon).trim() : "";
+    label = (colon >= 0 ? path.slice(colon + 1) : path).trim();
+  }
+  return { ...(issuer ? { issuer } : {}), ...(label ? { label } : {}) };
+}
+
 export function parseOtpauthUri(uri: string): TotpConfig {
   let url: URL;
   try {
@@ -40,40 +70,16 @@ export function parseOtpauthUri(uri: string): TotpConfig {
   let period = 30;
   const periodParam = params.get("period");
   if (periodParam !== null) {
-    if (!/^\d+$/.test(periodParam) || Number(periodParam) <= 0) {
+    const p = Number(periodParam);
+    if (!/^\d+$/.test(periodParam) || !Number.isSafeInteger(p) || p <= 0 || p > 86400) {
       throw new TotpSecretError("Invalid period");
     }
-    period = Number(periodParam);
+    period = p;
   }
 
-  const rawPath = url.pathname.replace(/^\//, "");
-  const dec = (v: string): string => {
-    try {
-      return decodeURIComponent(v);
-    } catch {
-      throw new TotpSecretError("Invalid otpauth label");
-    }
-  };
-  let issuer: string | undefined;
-  let label: string | undefined;
-  // Prefer a literal ":" (our own output encodes ":" inside the issuer as %3A);
-  // otherwise fall back to a decoded ":" (some apps emit Issuer%3Aaccount).
-  const rawColon = rawPath.indexOf(":");
-  if (rawColon >= 0) {
-    issuer = dec(rawPath.slice(0, rawColon)).trim();
-    label = dec(rawPath.slice(rawColon + 1)).trim();
-  } else {
-    const path = dec(rawPath);
-    const colon = path.indexOf(":");
-    if (colon >= 0) {
-      issuer = path.slice(0, colon).trim();
-      label = path.slice(colon + 1).trim();
-    } else {
-      label = path.trim();
-    }
-  }
-  const issuerParam = params.get("issuer");
-  if (issuerParam) issuer = issuerParam;
+  const { issuer: labelIssuer, label } = splitLabel(url.pathname.replace(/^\//, ""));
+  const issuerParam = params.get("issuer")?.trim();
+  const issuer = issuerParam ? issuerParam : labelIssuer;
 
   const cfg: TotpConfig = { secret, algorithm, digits, period };
   if (issuer) cfg.issuer = issuer;
@@ -83,7 +89,11 @@ export function parseOtpauthUri(uri: string): TotpConfig {
 
 export function toOtpauthUri(cfg: TotpConfig): string {
   const label = encodeURIComponent(cfg.label ?? "");
-  const path = cfg.issuer ? `${encodeURIComponent(cfg.issuer)}:${label}` : label;
+  const path = cfg.issuer
+    ? `${encodeURIComponent(cfg.issuer)}:${label}`
+    : (cfg.label ?? "").includes(":")
+      ? `:${label}`
+      : label;
   const q = [`secret=${cfg.secret}`];
   if (cfg.issuer) q.push(`issuer=${encodeURIComponent(cfg.issuer)}`);
   q.push(`algorithm=${cfg.algorithm}`, `digits=${cfg.digits}`, `period=${cfg.period}`);

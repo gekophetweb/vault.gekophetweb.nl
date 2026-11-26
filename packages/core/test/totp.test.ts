@@ -151,3 +151,31 @@ describe("schema integration", () => {
     expect(ItemPayloadSchema.safeParse({ name: "t", totp: { secret: "!!!" } }).success).toBe(false);
   });
 });
+
+describe("review fixes", () => {
+  it("round-trips a colon label without issuer", () => {
+    const c: TotpConfig = { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1", digits: 6, period: 30, label: "a:b" };
+    expect(toOtpauthUri(c)).toContain("otpauth://totp/:a%3Ab?");
+    expect(parseOtpauthUri(toOtpauthUri(c))).toEqual(c);
+  });
+  it("round-trips an issuer with empty label", () => {
+    const c: TotpConfig = { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1", digits: 6, period: 30, issuer: "ACME" };
+    expect(parseOtpauthUri(toOtpauthUri(c))).toEqual(c);
+  });
+  it("trims issuer param and treats empty as absent", () => {
+    expect(parseOtpauthUri("otpauth://totp/Old:bob?secret=JBSWY3DP&issuer=%20New%20").issuer).toBe("New");
+    expect(parseOtpauthUri("otpauth://totp/Old:bob?secret=JBSWY3DP&issuer=%20").issuer).toBe("Old");
+  });
+  it("validates period range", () => {
+    const base = "otpauth://totp/x?secret=JBSWY3DP&period=";
+    expect(parseOtpauthUri(base + "86400").period).toBe(86400);
+    expect(() => parseOtpauthUri(base + "86401")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri(base + "99999999999999999999")).toThrow(TotpSecretError);
+  });
+  it("supports period 60 and 7 digits", async () => {
+    const c: TotpConfig = { ...cfg(SEED1, "SHA1"), period: 60 };
+    const t = 1234567890;
+    expect(await generateTotp(c, t * 1000)).toBe(await hotp(utf8(SEED1), BigInt(Math.floor(t / 60)), "SHA1", 8));
+    expect(await hotp(utf8(SEED1), 0n, "SHA1", 7)).toBe("4755224");
+  });
+});
