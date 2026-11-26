@@ -1,3 +1,4 @@
+import { ZodError } from "zod";
 import { describe, expect, it } from "vitest";
 import {
   DecryptError,
@@ -8,7 +9,6 @@ import {
   encrypt,
   encryptFolderName,
   encryptItem,
-  fromUtf8,
   generateKey,
   newItemPayload,
   reencryptItem,
@@ -117,11 +117,35 @@ describe("item encryption", () => {
       expect(err).toBeInstanceOf(DecryptError);
       expect((err as Error).message).toBe("invalid payload");
     }
-    expect(fromUtf8(utf8("ok"))).toBe("ok");
+  });
+});
+
+describe("item AAD and validation", () => {
+  it("rejects a payload encrypted with a different item AAD", async () => {
+    const accountKey = generateKey();
+    const itemKey = generateKey();
+    const wrapped = await wrapKey(accountKey, itemKey, utf8("item-key:a"));
+    const enc = await encrypt(itemKey, utf8(JSON.stringify(newItemPayload({ name: "x" }))), utf8("item:b"));
+    await expect(decryptItem(accountKey, "a", wrapped, enc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("validates the payload on encrypt", async () => {
+    const accountKey = generateKey();
+    const bad = { name: 5 } as never;
+    await expect(encryptItem(accountKey, "a", bad)).rejects.toBeInstanceOf(ZodError);
+    const { wrappedItemKey } = await encryptItem(accountKey, "a", newItemPayload({ name: "x" }));
+    await expect(reencryptItem(accountKey, "a", wrappedItemKey, bad)).rejects.toBeInstanceOf(ZodError);
   });
 });
 
 describe("withPasswordChange", () => {
+  it("pushes the old password when the password is cleared", () => {
+    const now = new Date("2026-01-02T03:04:05.000Z");
+    const prev = newItemPayload({ name: "x", password: "old" });
+    const out = withPasswordChange(prev, { ...prev, password: undefined }, now);
+    expect(out.passwordHistory).toEqual([{ password: "old", changedAt: now.toISOString() }]);
+  });
+
   const now = new Date("2026-01-02T03:04:05.000Z");
 
   it("pushes the old password newest first with ISO timestamp", () => {

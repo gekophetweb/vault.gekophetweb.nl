@@ -52,7 +52,11 @@ export async function encryptItem(
 ): Promise<EncryptedItem> {
   const itemKey = generateKey();
   const wrappedItemKey = await wrapKey(accountKey, itemKey, itemKeyAad(itemId));
-  const payloadEnc = await encrypt(itemKey, utf8(JSON.stringify(payload)), itemAad(itemId));
+  const payloadEnc = await encrypt(
+    itemKey,
+    utf8(JSON.stringify(ItemPayloadSchema.parse(payload))),
+    itemAad(itemId),
+  );
   return { wrappedItemKey, payloadEnc };
 }
 
@@ -63,7 +67,11 @@ export async function reencryptItem(
   payload: ItemPayload,
 ): Promise<EncryptedItem> {
   const itemKey = await unwrapKey(accountKey, wrappedItemKey, itemKeyAad(itemId));
-  const payloadEnc = await encrypt(itemKey, utf8(JSON.stringify(payload)), itemAad(itemId));
+  const payloadEnc = await encrypt(
+    itemKey,
+    utf8(JSON.stringify(ItemPayloadSchema.parse(payload))),
+    itemAad(itemId),
+  );
   return { wrappedItemKey: wrappedItemKey as EncString, payloadEnc };
 }
 
