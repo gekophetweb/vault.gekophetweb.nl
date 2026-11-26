@@ -1,0 +1,73 @@
+import { generateKey, randomBytes, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
+import { fromB64url, toB64url, utf8 } from "./crypto/encoding.js";
+import { hkdf } from "./crypto/hkdf.js";
+import { DEFAULT_KDF, deriveMasterKey, deriveSubKeys, type KdfParams } from "./crypto/kdf.js";
+import { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
+
+const ACCOUNT_KEY_AAD = utf8("account-key");
+const SALT_BYTES = 16;
+
+export type AccountSetup = {
+  kdf: KdfParams;
+  salt: string;
+  authKey: string;
+  wrappedAccountKey: EncString;
+  wrappedAccountKeyRecovery: EncString;
+  recoveryKey: string;
+  accountKey: Uint8Array;
+};
+
+async function deriveFromPassword(password: string, salt: Uint8Array, kdf: KdfParams) {
+  return deriveSubKeys(await deriveMasterKey(password, salt, kdf));
+}
+
+export async function createAccount(password: string, kdf: KdfParams = DEFAULT_KDF): Promise<AccountSetup> {
+  const salt = randomBytes(SALT_BYTES);
+  const { authKey, wrapKey: wk } = await deriveFromPassword(password, salt, kdf);
+  const accountKey = generateKey();
+  const recoveryBytes = randomBytes(32);
+  const recoveryWrap = await hkdf(recoveryBytes, "vault-recovery-v1");
+  return {
+    kdf,
+    salt: toB64url(salt),
+    authKey: toB64url(authKey),
+    wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
+    wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+    recoveryKey: formatRecoveryKey(recoveryBytes),
+    accountKey,
+  };
+}
+
+export async function deriveAuthKey(password: string, saltB64: string, kdf: KdfParams): Promise<string> {
+  return toB64url((await deriveFromPassword(password, fromB64url(saltB64), kdf)).authKey);
+}
+
+export async function unlockAccount(
+  password: string,
+  saltB64: string,
+  kdf: KdfParams,
+  wrappedAccountKey: string,
+): Promise<{ accountKey: Uint8Array; authKey: string }> {
+  const { authKey, wrapKey: wk } = await deriveFromPassword(password, fromB64url(saltB64), kdf);
+  const accountKey = await unwrapKey(wk, wrappedAccountKey, ACCOUNT_KEY_AAD);
+  return { accountKey, authKey: toB64url(authKey) };
+}
+
+export async function recoverAccount(recoveryKey: string, wrappedAccountKeyRecovery: string): Promise<Uint8Array> {
+  const recoveryWrap = await hkdf(parseRecoveryKey(recoveryKey), "vault-recovery-v1");
+  return unwrapKey(recoveryWrap, wrappedAccountKeyRecovery, ACCOUNT_KEY_AAD);
+}
+
+export async function rewrapForNewPassword(
+  accountKey: Uint8Array,
+  newPassword: string,
+  kdf: KdfParams = DEFAULT_KDF,
+): Promise<{ salt: string; authKey: string; wrappedAccountKey: EncString }> {
+  const salt = randomBytes(SALT_BYTES);
+  const { authKey, wrapKey: wk } = await deriveFromPassword(newPassword, salt, kdf);
+  return {
+    salt: toB64url(salt),
+    authKey: toB64url(authKey),
+    wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
+  };
+}

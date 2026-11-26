@@ -1,0 +1,76 @@
+import { describe, expect, it } from "vitest";
+import {
+  DecryptError,
+  EncodingError,
+  createAccount,
+  deriveAuthKey,
+  formatRecoveryKey,
+  parseRecoveryKey,
+  randomBytes,
+  recoverAccount,
+  rewrapForNewPassword,
+  unlockAccount,
+  type KdfParams,
+} from "../src/index.js";
+
+const FAST: KdfParams = { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 };
+
+describe("account", () => {
+  it("create -> unlock returns same accountKey and authKey", async () => {
+    const a = await createAccount("hunter2", FAST);
+    const u = await unlockAccount("hunter2", a.salt, a.kdf, a.wrappedAccountKey);
+    expect(u.accountKey).toEqual(a.accountKey);
+    expect(u.authKey).toBe(a.authKey);
+    expect(await deriveAuthKey("hunter2", a.salt, a.kdf)).toBe(a.authKey);
+  });
+
+  it("unlock with wrong password rejects DecryptError", async () => {
+    const a = await createAccount("hunter2", FAST);
+    await expect(unlockAccount("wrong", a.salt, a.kdf, a.wrappedAccountKey)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("recover with recovery key returns accountKey; lowercase/spaced key also works", async () => {
+    const a = await createAccount("hunter2", FAST);
+    expect(await recoverAccount(a.recoveryKey, a.wrappedAccountKeyRecovery)).toEqual(a.accountKey);
+    const mangled = a.recoveryKey.toLowerCase().replace(/-/g, "  ");
+    expect(await recoverAccount(mangled, a.wrappedAccountKeyRecovery)).toEqual(a.accountKey);
+  });
+
+  it("rewrapForNewPassword: new password unlocks, old fails, accountKey unchanged, new salt", async () => {
+    const a = await createAccount("old-pw", FAST);
+    const r = await rewrapForNewPassword(a.accountKey, "new-pw", FAST);
+    expect(r.salt).not.toBe(a.salt);
+    const u = await unlockAccount("new-pw", r.salt, FAST, r.wrappedAccountKey);
+    expect(u.accountKey).toEqual(a.accountKey);
+    expect(u.authKey).toBe(r.authKey);
+    await expect(unlockAccount("old-pw", r.salt, FAST, r.wrappedAccountKey)).rejects.toBeInstanceOf(DecryptError);
+  });
+});
+
+describe("recovery key format", () => {
+  it("round-trips and is 13 groups of 4", () => {
+    const b = randomBytes(32);
+    const s = formatRecoveryKey(b);
+    expect(s).toMatch(/^([0-9A-HJKMNP-TV-Z]{4}-){12}[0-9A-HJKMNP-TV-Z]{4}$/);
+    expect(parseRecoveryKey(s)).toEqual(b);
+    expect(parseRecoveryKey(s.toLowerCase().replace(/-/g, " "))).toEqual(b);
+  });
+
+  it("maps O->0 and I/L->1", () => {
+    const b = new Uint8Array(32);
+    const s = formatRecoveryKey(b); // all zeros
+    expect(parseRecoveryKey(s.replace(/0/g, "O"))).toEqual(b);
+    const ones = formatRecoveryKey(Uint8Array.from({ length: 32 }, () => 0x08)); // 00001 000 ...
+    expect(parseRecoveryKey(ones.replace(/1/g, "l"))).toEqual(Uint8Array.from({ length: 32 }, () => 0x08));
+  });
+
+  it("rejects 51-char input, bad chars, nonzero padding", () => {
+    const s = formatRecoveryKey(randomBytes(32)).replace(/-/g, "");
+    expect(() => parseRecoveryKey(s.slice(0, 51))).toThrow(EncodingError);
+    expect(() => parseRecoveryKey(s + "0")).toThrow(EncodingError);
+    expect(() => parseRecoveryKey("U" + s.slice(1))).toThrow(EncodingError);
+    // last char carries 4 data bits + 1 padding bit; set padding bit
+    const z = formatRecoveryKey(new Uint8Array(32)).replace(/-/g, "");
+    expect(() => parseRecoveryKey(z.slice(0, 51) + "1")).toThrow(EncodingError);
+  });
+});
