@@ -7,15 +7,22 @@ import { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 const ACCOUNT_KEY_AAD = utf8("account-key");
 const SALT_BYTES = 16;
 
-export type AccountSetup = {
+/** Safe to send to the server: contains no plaintext key material. */
+export type AccountRegistration = {
   kdf: KdfParams;
   salt: string;
   authKey: string;
   wrappedAccountKey: EncString;
   wrappedAccountKeyRecovery: EncString;
-  recoveryKey: string;
-  accountKey: Uint8Array;
 };
+
+/** Client-only secrets. Never send these anywhere. */
+export type AccountSecrets = {
+  accountKey: Uint8Array;
+  recoveryKey: string;
+};
+
+export type AccountSetup = { registration: AccountRegistration; secrets: AccountSecrets };
 
 async function deriveFromPassword(password: string, salt: Uint8Array, kdf: KdfParams) {
   return deriveSubKeys(await deriveMasterKey(password, salt, kdf));
@@ -28,13 +35,14 @@ export async function createAccount(password: string, kdf: KdfParams = DEFAULT_K
   const recoveryBytes = randomBytes(32);
   const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
   return {
-    kdf,
-    salt: toB64url(salt),
-    authKey: toB64url(authKey),
-    wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
-    wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
-    recoveryKey: formatRecoveryKey(recoveryBytes),
-    accountKey,
+    registration: {
+      kdf: { ...kdf },
+      salt: toB64url(salt),
+      authKey: toB64url(authKey),
+      wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
+      wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+    },
+    secrets: { accountKey, recoveryKey: formatRecoveryKey(recoveryBytes) },
   };
 }
 
@@ -76,10 +84,11 @@ export async function rewrapForNewPassword(
   accountKey: Uint8Array,
   newPassword: string,
   kdf: KdfParams = DEFAULT_KDF,
-): Promise<{ salt: string; authKey: string; wrappedAccountKey: EncString }> {
+): Promise<{ kdf: KdfParams; salt: string; authKey: string; wrappedAccountKey: EncString }> {
   const salt = randomBytes(SALT_BYTES);
   const { authKey, wrapKey: wk } = await deriveFromPassword(newPassword, salt, kdf);
   return {
+    kdf: { ...kdf },
     salt: toB64url(salt),
     authKey: toB64url(authKey),
     wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),

@@ -30,6 +30,8 @@ export {
   openAccountKey,
   recoverAccount,
   rewrapForNewPassword,
+  type AccountRegistration,
+  type AccountSecrets,
   type AccountSetup,
 } from "./account.js";
 export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";

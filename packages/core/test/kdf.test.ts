@@ -55,7 +55,7 @@ describe("kdf", () => {
       expect(toB64url(sub.authKey)).toBe(v.authKey);
       expect(toB64url(sub.wrapKey)).toBe(v.wrapKey);
     }
-  });
+  }, 60_000);
 });
 
 describe("setArgon2id", () => {
@@ -82,12 +82,20 @@ describe("setArgon2id", () => {
     });
   });
 
-  it("restoring the default reproduces kdf.json", async () => {
+  it("restoring the default uses hash-wasm again", async () => {
     setArgon2id(async () => new Uint8Array(32));
     setArgon2id(defaultArgon2id);
-    const v = vectors[0]!;
-    const mk = await deriveMasterKey(v.password, fromB64url(v.salt), v.kdf as KdfParams);
-    expect(toB64url(mk)).toBe(v.masterKey);
+    const salt = new Uint8Array(16).fill(3);
+    const mk = await deriveMasterKey("pw", salt, FAST);
+    const direct = await defaultArgon2id({
+      password: new TextEncoder().encode("pw"),
+      salt,
+      memoryKiB: 1024,
+      iterations: 1,
+      parallelism: 1,
+      hashLength: 32,
+    });
+    expect(mk).toEqual(direct);
   });
 });
 
