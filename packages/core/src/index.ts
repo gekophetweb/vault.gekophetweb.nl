@@ -24,6 +24,14 @@ export {
 } from "./account.js";
 export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
 export {
+  TotpSecretError,
+  normalizeBase32,
+  base32Decode,
+  base32Encode,
+} from "./totp/base32.js";
+export { hotp, generateTotp, secondsRemaining } from "./totp/totp.js";
+export { parseOtpauthUri, toOtpauthUri, parseTotpInput } from "./totp/otpauth.js";
+export {
   ItemPayloadSchema,
   newItemPayload,
   encryptItem,

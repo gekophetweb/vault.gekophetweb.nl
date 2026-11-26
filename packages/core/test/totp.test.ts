@@ -1,0 +1,153 @@
+import { describe, expect, it } from "vitest";
+import {
+  ItemPayloadSchema,
+  TotpConfigSchema,
+  TotpSecretError,
+  base32Decode,
+  base32Encode,
+  generateTotp,
+  hotp,
+  normalizeBase32,
+  parseOtpauthUri,
+  parseTotpInput,
+  secondsRemaining,
+  toOtpauthUri,
+  utf8,
+  type TotpConfig,
+} from "../src/index.js";
+
+const SEED1 = "12345678901234567890";
+const SEED256 = "12345678901234567890123456789012";
+const SEED512 = "1234567890".repeat(6) + "1234";
+
+const cases = [
+  [59, "94287082", "46119246", "90693936"],
+  [1111111109, "07081804", "68084774", "25091201"],
+  [1111111111, "14050471", "67062674", "99943326"],
+  [1234567890, "89005924", "91819424", "93441116"],
+  [2000000000, "69279037", "90698825", "38618901"],
+  [20000000000, "65353130", "77737706", "47863826"],
+] as const;
+
+function cfg(seed: string, algorithm: TotpConfig["algorithm"]): TotpConfig {
+  return { secret: base32Encode(utf8(seed)), algorithm, digits: 8, period: 30 };
+}
+
+describe("RFC 6238 vectors", () => {
+  for (const [t, s1, s256, s512] of cases) {
+    it(`t=${t}`, async () => {
+      expect(await generateTotp(cfg(SEED1, "SHA1"), t * 1000)).toBe(s1);
+      expect(await generateTotp(cfg(SEED256, "SHA256"), t * 1000)).toBe(s256);
+      expect(await generateTotp(cfg(SEED512, "SHA512"), t * 1000)).toBe(s512);
+    });
+  }
+});
+
+describe("hotp", () => {
+  it("matches RFC 4226 counters 0-2", async () => {
+    const key = utf8(SEED1);
+    expect(await hotp(key, 0n, "SHA1", 6)).toBe("755224");
+    expect(await hotp(key, 1n, "SHA1", 6)).toBe("287082");
+    expect(await hotp(key, 2n, "SHA1", 6)).toBe("359152");
+  });
+});
+
+describe("base32", () => {
+  it("normalizes", () => {
+    expect(normalizeBase32("jbsw y3dp-ehpk 3pxp==")).toBe("JBSWY3DPEHPK3PXP");
+  });
+  it("rejects invalid characters and empty", () => {
+    expect(() => normalizeBase32("JBSW1")).toThrow(TotpSecretError);
+    expect(() => normalizeBase32(" = - ")).toThrow(TotpSecretError);
+  });
+  it("round-trips and matches RFC 4648", () => {
+    expect(base32Encode(utf8("foobar"))).toBe("MZXW6YTBOI");
+    expect(new TextDecoder().decode(base32Decode("MZXW6YTBOI"))).toBe("foobar");
+    const b = Uint8Array.from([0, 255, 1, 128, 7, 9, 200]);
+    expect(base32Decode(base32Encode(b))).toEqual(b);
+  });
+  it("ignores non-zero tail bits and rejects unnormalized input", () => {
+    expect(base32Decode("MZXW6YTBOJ")).toEqual(base32Decode("MZXW6YTBOI"));
+    expect(() => base32Decode("mzxw")).toThrow(TotpSecretError);
+  });
+});
+
+describe("secondsRemaining", () => {
+  it("counts down within the period", () => {
+    const c = cfg(SEED1, "SHA1");
+    expect(secondsRemaining(c, 59_000)).toBe(1);
+    expect(secondsRemaining(c, 60_000)).toBe(30);
+    expect(secondsRemaining(c, 0)).toBe(30);
+  });
+});
+
+describe("otpauth", () => {
+  it("parses a full URI", () => {
+    const c = parseOtpauthUri(
+      "otpauth://totp/ACME%20Co:jane@x.com?secret=JBSWY3DPEHPK3PXP&issuer=ACME%20Co&digits=8&algorithm=SHA256",
+    );
+    expect(c).toMatchObject({
+      secret: "JBSWY3DPEHPK3PXP",
+      issuer: "ACME Co",
+      label: "jane@x.com",
+      digits: 8,
+      algorithm: "SHA256",
+      period: 30,
+    });
+  });
+  it("issuer param wins over label prefix; label without prefix kept", () => {
+    expect(parseOtpauthUri("otpauth://totp/Old:bob?secret=JBSWY3DPEHPK3PXP&issuer=New")).toMatchObject({
+      issuer: "New",
+      label: "bob",
+    });
+    expect(parseOtpauthUri("otpauth://totp/bob?secret=JBSWY3DPEHPK3PXP")).toMatchObject({ label: "bob" });
+    expect(parseOtpauthUri("otpauth://TOTP/Acme:%20bob?secret=jbsw y3dp").label).toBe("bob");
+  });
+  it("rejects bad URIs", () => {
+    expect(() => parseOtpauthUri("otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1")).toThrow("HOTP not supported");
+    expect(() => parseOtpauthUri("otpauth://foo/x?secret=JBSWY3DPEHPK3PXP")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("https://totp/x?secret=JBSWY3DPEHPK3PXP")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSW1")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&digits=9")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&period=0")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=JBSWY3DP&algorithm=MD5")).toThrow(TotpSecretError);
+    expect(() => parseOtpauthUri("not a uri")).toThrow(TotpSecretError);
+  });
+  it("round-trips", () => {
+    const c: TotpConfig = {
+      secret: "JBSWY3DPEHPK3PXP",
+      algorithm: "SHA512",
+      digits: 7,
+      period: 60,
+      issuer: "A:B & Co",
+      label: "jane doe@x.com",
+    };
+    expect(parseOtpauthUri(toOtpauthUri(c))).toEqual(c);
+    const bare: TotpConfig = { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1", digits: 6, period: 30 };
+    expect(toOtpauthUri(bare)).not.toContain("issuer");
+    expect(parseOtpauthUri(toOtpauthUri(bare))).toEqual(bare);
+  });
+});
+
+describe("parseTotpInput", () => {
+  it("accepts raw secrets and URIs", () => {
+    expect(parseTotpInput("  jbsw y3dp ehpk 3pxp ")).toEqual({
+      secret: "JBSWY3DPEHPK3PXP",
+      algorithm: "SHA1",
+      digits: 6,
+      period: 30,
+    });
+    expect(parseTotpInput(" OTPAUTH://totp/x?secret=JBSWY3DP&digits=8").digits).toBe(8);
+    expect(() => parseTotpInput("nope!")).toThrow(TotpSecretError);
+  });
+});
+
+describe("schema integration", () => {
+  it("normalizes and rejects invalid secrets", () => {
+    const r = TotpConfigSchema.safeParse({ secret: "jbsw y3dp" });
+    expect(r.success && r.data.secret).toBe("JBSWY3DP");
+    expect(TotpConfigSchema.safeParse({ secret: "JBSW1" }).success).toBe(false);
+    expect(ItemPayloadSchema.safeParse({ name: "t", totp: { secret: "!!!" } }).success).toBe(false);
+  });
+});
