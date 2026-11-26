@@ -81,8 +81,10 @@ describe("generatePassword", () => {
 
 describe("generatePassphrase", () => {
   it("defaults to 5 wordlist words joined with '-'", () => {
-    const parts = generatePassphrase().split("-");
-    expect(parts).toHaveLength(5);
+    // A few EFF words contain a hyphen themselves; redraw so the split is unambiguous.
+    let pp = generatePassphrase();
+    while (pp.split("-").length !== 5) pp = generatePassphrase();
+    const parts = pp.split("-");
     for (const p of parts) expect(EFF_LARGE_WORDLIST).toContain(p);
   });
   it("supports separator, capitalize and includeNumber", () => {
