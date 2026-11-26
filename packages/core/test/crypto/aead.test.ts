@@ -32,6 +32,10 @@ describe("encoding", () => {
       expect(() => fromB64url(bad)).toThrow(EncodingError);
     }
   });
+  it("rejects non-canonical trailing bits", () => {
+    expect(() => fromB64url("AB")).toThrow(EncodingError);
+    expect(fromB64url("AA")).toEqual(new Uint8Array([0]));
+  });
   it("round-trips utf8", () => {
     expect(fromUtf8(utf8("héllo ✓ 😀"))).toBe("héllo ✓ 😀");
   });
@@ -80,6 +84,14 @@ describe("aead", () => {
     for (const b of bad) {
       await expect(decrypt(k, b)).rejects.toBeInstanceOf(DecryptError);
     }
+  });
+  it("requires 32-byte keys", async () => {
+    const short = new Uint8Array(16);
+    const iv = new Uint8Array(12);
+    await expect(encrypt(short, utf8("x"))).rejects.toThrow("AES-256-GCM requires a 32-byte key");
+    await expect(encryptWithIv(short, iv, utf8("x"))).rejects.toThrow("AES-256-GCM requires a 32-byte key");
+    const e = await encrypt(generateKey(), utf8("x"));
+    await expect(decrypt(short, e)).rejects.toBeInstanceOf(DecryptError);
   });
   it("two encryptions of same input differ (random IV)", async () => {
     const k = generateKey();

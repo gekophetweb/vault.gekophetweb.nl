@@ -28,6 +28,10 @@ function params(iv: Uint8Array, aad?: Uint8Array): AesGcmParams {
     : { name: "AES-GCM", iv: buf(iv) };
 }
 
+function assertKey(key: Uint8Array): void {
+  if (key.length !== KEY_BYTES) throw new Error("AES-256-GCM requires a 32-byte key");
+}
+
 /** Internal: deterministic encryption for test vectors only. Not exported from index. */
 export async function encryptWithIv(
   key: Uint8Array,
@@ -35,6 +39,7 @@ export async function encryptWithIv(
   plaintext: Uint8Array,
   aad?: Uint8Array,
 ): Promise<EncString> {
+  assertKey(key);
   const k = await globalThis.crypto.subtle.importKey("raw", buf(key), "AES-GCM", false, ["encrypt"]);
   const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt(params(iv, aad), k, buf(plaintext)));
   return `v1.${toB64url(iv)}.${toB64url(ct)}`;
@@ -46,6 +51,7 @@ export function encrypt(key: Uint8Array, plaintext: Uint8Array, aad?: Uint8Array
 
 export async function decrypt(key: Uint8Array, enc: string, aad?: Uint8Array): Promise<Uint8Array> {
   try {
+    if (key.length !== KEY_BYTES) throw new DecryptError("Invalid key length");
     const parts = enc.split(".");
     if (parts.length !== 3 || parts[0] !== "v1") throw new DecryptError("Malformed EncString");
     const iv = fromB64url(parts[1]!);

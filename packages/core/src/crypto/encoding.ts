@@ -56,5 +56,6 @@ export function fromB64url(s: string): Uint8Array {
       acc &= (1 << bits) - 1;
     }
   }
+  if (acc !== 0) throw new EncodingError("Non-canonical base64url");
   return out;
 }
