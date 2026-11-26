@@ -46,6 +46,8 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "parseOtpauthUri",
   "parseRecoveryKey",
   "parseTotpInput",
+  "passphraseEntropy",
+  "passwordEntropy",
   "randomBytes",
   "randomInt",
   "recoverAccount",

@@ -59,8 +59,9 @@ export {
   GeneratorOptionsError,
   DEFAULT_PASSWORD_OPTIONS,
   generatePassword,
+  passwordEntropy,
   type PasswordOptions,
 } from "./generator/password.js";
-export { generatePassphrase, type PassphraseOptions } from "./generator/passphrase.js";
+export { generatePassphrase, passphraseEntropy, type PassphraseOptions } from "./generator/passphrase.js";
 export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
 export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";

@@ -6,6 +6,8 @@ import {
   estimateStrength,
   generatePassphrase,
   generatePassword,
+  passphraseEntropy,
+  passwordEntropy,
   randomInt,
 } from "../src/index.js";
 import { SYMBOLS } from "../src/generator/password.js";
@@ -133,5 +135,28 @@ describe("estimateStrength", () => {
     expect(estimateStrength("abcd").bits).toBeCloseTo(4 * Math.log2(26), 6);
     expect(estimateStrength("aB1!").bits).toBeCloseTo(4 * Math.log2(26 + 26 + 10 + 25), 6);
     expect(estimateStrength("é").bits).toBeCloseTo(Math.log2(33), 6);
+  });
+});
+
+describe("entropy", () => {
+  it("default 5-word passphrase is about 64.6 bits", () => {
+    expect(passphraseEntropy()).toBeCloseTo(5 * Math.log2(7776), 6);
+    expect(passphraseEntropy()).toBeCloseTo(64.62, 1);
+  });
+  it("includeNumber adds log2(10 x words)", () => {
+    expect(passphraseEntropy({ words: 4, includeNumber: true })).toBeCloseTo(4 * Math.log2(7776) + Math.log2(40), 6);
+  });
+  it("default password is about 128.8 bits (pool of 87)", () => {
+    expect(passwordEntropy()).toBeCloseTo(20 * Math.log2(87), 6);
+    expect(passwordEntropy()).toBeCloseTo(128.86, 1);
+  });
+  it("honours avoidAmbiguous and enabled sets", () => {
+    // 87 - 5 ambiguous chars (0 O 1 l I) = 82
+    expect(passwordEntropy({ avoidAmbiguous: true })).toBeCloseTo(20 * Math.log2(82), 6);
+    expect(passwordEntropy({ length: 10, upper: false, symbols: false, digits: false })).toBeCloseTo(10 * Math.log2(26), 6);
+  });
+  it("validates options like the generators", () => {
+    expect(() => passwordEntropy({ length: 3 })).toThrow(GeneratorOptionsError);
+    expect(() => passphraseEntropy({ words: 2 })).toThrow(GeneratorOptionsError);
   });
 });

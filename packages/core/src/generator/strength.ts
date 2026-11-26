@@ -4,6 +4,10 @@ export type StrengthLabel = "weak" | "fair" | "strong" | "very strong";
 
 const SYMBOL_SET = new Set(SYMBOLS);
 
+/**
+ * Estimates the strength of a password a person typed (pool-size heuristic).
+ * For typed input; use passwordEntropy/passphraseEntropy for generated values.
+ */
 export function estimateStrength(pw: string): { bits: number; label: StrengthLabel } {
   const chars = [...pw];
   if (chars.length === 0) return { bits: 0, label: "weak" };

@@ -34,7 +34,7 @@ const DIGITS = "0123456789";
 export const SYMBOLS = "!@#$%^&*()-_=+[]{};:,.?/~";
 const AMBIGUOUS = new Set("0O1lI");
 
-export function generatePassword(opts: Partial<PasswordOptions> = {}): string {
+function resolve(opts: Partial<PasswordOptions>): { o: PasswordOptions; sets: string[][] } {
   const o: PasswordOptions = { ...DEFAULT_PASSWORD_OPTIONS, ...opts };
   if (!Number.isInteger(o.length) || o.length < 8 || o.length > 128) {
     throw new GeneratorOptionsError("length must be an integer between 8 and 128");
@@ -58,6 +58,20 @@ export function generatePassword(opts: Partial<PasswordOptions> = {}): string {
   if (o.minPerSet * sets.length > o.length) {
     throw new GeneratorOptionsError("minPerSet times the number of enabled sets exceeds length");
   }
+  return { o, sets };
+}
+
+/**
+ * Entropy in bits of a generated password: length x log2(pool size after avoidAmbiguous).
+ * A close upper bound (the minPerSet guarantee removes a little entropy).
+ */
+export function passwordEntropy(opts: Partial<PasswordOptions> = {}): number {
+  const { o, sets } = resolve(opts);
+  return o.length * Math.log2(sets.reduce((n, s) => n + s.length, 0));
+}
+
+export function generatePassword(opts: Partial<PasswordOptions> = {}): string {
+  const { o, sets } = resolve(opts);
 
   const pick = (set: readonly string[]): string => set[randomInt(set.length)]!;
   const out: string[] = [];
