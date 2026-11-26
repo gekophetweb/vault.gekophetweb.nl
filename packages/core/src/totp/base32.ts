@@ -12,6 +12,8 @@ export function normalizeBase32(input: string): string {
   const s = input.replace(/[\s\-=]/g, "").toUpperCase();
   if (s.length === 0) throw new TotpSecretError("TOTP secret is empty");
   if (!/^[A-Z2-7]+$/.test(s)) throw new TotpSecretError("TOTP secret is not valid Base32");
+  // A single Base32 character carries only 5 bits: it decodes to zero bytes.
+  if (s.length * 5 < 8) throw new TotpSecretError("TOTP secret is too short");
   return s;
 }
 

@@ -60,6 +60,17 @@ describe("base32", () => {
     expect(() => normalizeBase32("JBSW1")).toThrow(TotpSecretError);
     expect(() => normalizeBase32(" = - ")).toThrow(TotpSecretError);
   });
+  it("rejects a secret that decodes to zero bytes, accepts one byte", () => {
+    expect(() => normalizeBase32("A")).toThrow(TotpSecretError);
+    expect(normalizeBase32("AB")).toBe("AB");
+    expect(base32Decode("AB")).toHaveLength(1);
+    expect(TotpConfigSchema.safeParse({ secret: "A" }).success).toBe(false);
+    expect(TotpConfigSchema.safeParse({ secret: "AB" }).success).toBe(true);
+    expect(() => parseOtpauthUri("otpauth://totp/x?secret=A")).toThrow(TotpSecretError);
+  });
+  it("hotp wraps WebCrypto failures (empty key) in TotpSecretError", async () => {
+    await expect(hotp(new Uint8Array(0), 0n, "SHA1", 6)).rejects.toBeInstanceOf(TotpSecretError);
+  });
   it("round-trips and matches RFC 4648", () => {
     expect(base32Encode(utf8("foobar"))).toBe("MZXW6YTBOI");
     expect(new TextDecoder().decode(base32Decode("MZXW6YTBOI"))).toBe("foobar");

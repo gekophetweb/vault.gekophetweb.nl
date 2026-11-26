@@ -1,4 +1,4 @@
-import { base32Decode } from "./base32.js";
+import { base32Decode, TotpSecretError } from "./base32.js";
 import type { TotpConfig } from "./schema.js";
 
 type Algorithm = TotpConfig["algorithm"];
@@ -11,14 +11,19 @@ export async function hotp(
 ): Promise<string> {
   const msg = new Uint8Array(8);
   new DataView(msg.buffer).setBigUint64(0, counter, false);
-  const k = await crypto.subtle.importKey(
-    "raw",
-    key as BufferSource,
-    { name: "HMAC", hash: algorithm.replace("SHA", "SHA-") },
-    false,
-    ["sign"],
-  );
-  const h = new Uint8Array(await crypto.subtle.sign("HMAC", k, msg));
+  let h: Uint8Array;
+  try {
+    const k = await crypto.subtle.importKey(
+      "raw",
+      key as BufferSource,
+      { name: "HMAC", hash: algorithm.replace("SHA", "SHA-") },
+      false,
+      ["sign"],
+    );
+    h = new Uint8Array(await crypto.subtle.sign("HMAC", k, msg));
+  } catch {
+    throw new TotpSecretError("Invalid TOTP key");
+  }
   const off = h[h.length - 1]! & 0x0f;
   const bin =
     ((h[off]! & 0x7f) << 24) | (h[off + 1]! << 16) | (h[off + 2]! << 8) | h[off + 3]!;

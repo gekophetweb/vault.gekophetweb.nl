@@ -55,9 +55,9 @@ describe("ItemPayloadSchema", () => {
   it("rejects empty url strings and bad totp", () => {
     expect(ItemPayloadSchema.safeParse({ name: "x", urls: [{ url: "" }] }).success).toBe(false);
     expect(TotpConfigSchema.safeParse({ secret: "" }).success).toBe(false);
-    expect(TotpConfigSchema.safeParse({ secret: "A", digits: 9 }).success).toBe(false);
-    expect(TotpConfigSchema.safeParse({ secret: "A", period: 0 }).success).toBe(false);
-    expect(TotpConfigSchema.safeParse({ secret: "A", algorithm: "MD5" }).success).toBe(false);
+    expect(TotpConfigSchema.safeParse({ secret: "JBSWY3DPEHPK3PXP", digits: 9 }).success).toBe(false);
+    expect(TotpConfigSchema.safeParse({ secret: "JBSWY3DPEHPK3PXP", period: 0 }).success).toBe(false);
+    expect(TotpConfigSchema.safeParse({ secret: "JBSWY3DPEHPK3PXP", algorithm: "MD5" }).success).toBe(false);
   });
 });
 
