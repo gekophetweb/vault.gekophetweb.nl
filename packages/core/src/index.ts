@@ -26,6 +26,8 @@ export {
   createAccount,
   unlockAccount,
   deriveAuthKey,
+  deriveLoginKeys,
+  openAccountKey,
   recoverAccount,
   rewrapForNewPassword,
   type AccountSetup,

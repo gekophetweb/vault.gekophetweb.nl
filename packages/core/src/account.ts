@@ -38,8 +38,23 @@ export async function createAccount(password: string, kdf: KdfParams = DEFAULT_K
   };
 }
 
+/** One Argon2 run: the auth key (b64url, for the server) and the raw wrap key (for openAccountKey). */
+export async function deriveLoginKeys(
+  password: string,
+  saltB64: string,
+  kdf: KdfParams,
+): Promise<{ authKey: string; wrapKey: Uint8Array }> {
+  const { authKey, wrapKey: wk } = await deriveFromPassword(password, fromB64url(saltB64), kdf);
+  return { authKey: toB64url(authKey), wrapKey: wk };
+}
+
+/** Unwraps the account key. Throws DecryptError when the password (wrap key) is wrong. */
+export function openAccountKey(wrapKey: Uint8Array, wrappedAccountKey: string): Promise<Uint8Array> {
+  return unwrapKey(wrapKey, wrappedAccountKey, ACCOUNT_KEY_AAD);
+}
+
 export async function deriveAuthKey(password: string, saltB64: string, kdf: KdfParams): Promise<string> {
-  return toB64url((await deriveFromPassword(password, fromB64url(saltB64), kdf)).authKey);
+  return (await deriveLoginKeys(password, saltB64, kdf)).authKey;
 }
 
 export async function unlockAccount(
@@ -48,9 +63,8 @@ export async function unlockAccount(
   kdf: KdfParams,
   wrappedAccountKey: string,
 ): Promise<{ accountKey: Uint8Array; authKey: string }> {
-  const { authKey, wrapKey: wk } = await deriveFromPassword(password, fromB64url(saltB64), kdf);
-  const accountKey = await unwrapKey(wk, wrappedAccountKey, ACCOUNT_KEY_AAD);
-  return { accountKey, authKey: toB64url(authKey) };
+  const { authKey, wrapKey: wk } = await deriveLoginKeys(password, saltB64, kdf);
+  return { accountKey: await openAccountKey(wk, wrappedAccountKey), authKey };
 }
 
 export async function recoverAccount(recoveryKey: string, wrappedAccountKeyRecovery: string): Promise<Uint8Array> {

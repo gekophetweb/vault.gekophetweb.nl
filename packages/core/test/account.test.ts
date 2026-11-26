@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { defaultArgon2id } from "../src/crypto/kdf.js";
 import {
   DecryptError,
   EncodingError,
   createAccount,
   deriveAuthKey,
+  deriveLoginKeys,
+  openAccountKey,
+  setArgon2id,
   formatRecoveryKey,
   parseRecoveryKey,
   randomBytes,
@@ -44,6 +48,30 @@ describe("account", () => {
     expect(u.accountKey).toEqual(a.accountKey);
     expect(u.authKey).toBe(r.authKey);
     await expect(unlockAccount("old-pw", r.salt, FAST, r.wrappedAccountKey)).rejects.toBeInstanceOf(DecryptError);
+  });
+});
+
+describe("single-Argon2 login path", () => {
+  afterEach(() => setArgon2id(defaultArgon2id));
+
+  it("deriveLoginKeys + openAccountKey runs Argon2 exactly once", async () => {
+    const a = await createAccount("hunter2", FAST);
+    let calls = 0;
+    setArgon2id((args) => {
+      calls++;
+      return defaultArgon2id(args);
+    });
+    const { authKey, wrapKey } = await deriveLoginKeys("hunter2", a.salt, a.kdf);
+    const accountKey = await openAccountKey(wrapKey, a.wrappedAccountKey);
+    expect(calls).toBe(1);
+    expect(authKey).toBe(a.authKey);
+    expect(accountKey).toEqual(a.accountKey);
+  });
+
+  it("openAccountKey with a wrong password rejects DecryptError", async () => {
+    const a = await createAccount("hunter2", FAST);
+    const { wrapKey } = await deriveLoginKeys("wrong", a.salt, a.kdf);
+    await expect(openAccountKey(wrapKey, a.wrappedAccountKey)).rejects.toBeInstanceOf(DecryptError);
   });
 });
 
