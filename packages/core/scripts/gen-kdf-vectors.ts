@@ -8,13 +8,13 @@ const seq = (n: number, start: number): Uint8Array => Uint8Array.from({ length: 
 
 const cases = [
   { password: "correct horse battery staple", salt: seq(16, 0x00) },
-  { password: "café", salt: seq(16, 0x10) }, // NFC
+  { password: "café", salt: seq(16, 0x10) }, // decomposed input; masterKey is the NFC derivation
   { password: "päss 😀 wörd", salt: seq(16, 0x20) }, // emoji
 ];
 
 const out = [];
 for (const c of cases) {
-  const mk = await deriveMasterKey(c.password, c.salt, DEFAULT_KDF);
+  const mk = await deriveMasterKey(c.password.normalize("NFC"), c.salt, DEFAULT_KDF);
   const sub = await deriveSubKeys(mk);
   out.push({
     password: c.password,

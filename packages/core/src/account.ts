@@ -1,6 +1,6 @@
 import { generateKey, randomBytes, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { fromB64url, toB64url, utf8 } from "./crypto/encoding.js";
-import { hkdf } from "./crypto/hkdf.js";
+import { HKDF_INFO, hkdf } from "./crypto/hkdf.js";
 import { DEFAULT_KDF, deriveMasterKey, deriveSubKeys, type KdfParams } from "./crypto/kdf.js";
 import { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 
@@ -26,7 +26,7 @@ export async function createAccount(password: string, kdf: KdfParams = DEFAULT_K
   const { authKey, wrapKey: wk } = await deriveFromPassword(password, salt, kdf);
   const accountKey = generateKey();
   const recoveryBytes = randomBytes(32);
-  const recoveryWrap = await hkdf(recoveryBytes, "vault-recovery-v1");
+  const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
   return {
     kdf,
     salt: toB64url(salt),
@@ -54,7 +54,7 @@ export async function unlockAccount(
 }
 
 export async function recoverAccount(recoveryKey: string, wrappedAccountKeyRecovery: string): Promise<Uint8Array> {
-  const recoveryWrap = await hkdf(parseRecoveryKey(recoveryKey), "vault-recovery-v1");
+  const recoveryWrap = await hkdf(parseRecoveryKey(recoveryKey), HKDF_INFO.recovery);
   return unwrapKey(recoveryWrap, wrappedAccountKeyRecovery, ACCOUNT_KEY_AAD);
 }
 

@@ -47,6 +47,19 @@ describe("account", () => {
   });
 });
 
+describe("recoverAccount errors", () => {
+  it("wrong but well-formed recovery key rejects DecryptError", async () => {
+    const a = await createAccount("hunter2", FAST);
+    const other = formatRecoveryKey(randomBytes(32));
+    await expect(recoverAccount(other, a.wrappedAccountKeyRecovery)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("malformed recovery key rejects EncodingError", async () => {
+    const a = await createAccount("hunter2", FAST);
+    await expect(recoverAccount("not-a-key", a.wrappedAccountKeyRecovery)).rejects.toBeInstanceOf(EncodingError);
+  });
+});
+
 describe("recovery key format", () => {
   it("round-trips and is 13 groups of 4", () => {
     const b = randomBytes(32);
@@ -69,8 +82,21 @@ describe("recovery key format", () => {
     expect(() => parseRecoveryKey(s.slice(0, 51))).toThrow(EncodingError);
     expect(() => parseRecoveryKey(s + "0")).toThrow(EncodingError);
     expect(() => parseRecoveryKey("U" + s.slice(1))).toThrow(EncodingError);
-    // last char carries 4 data bits + 1 padding bit; set padding bit
+    // last char carries 1 data bit + 4 padding bits; a set padding bit is rejected
     const z = formatRecoveryKey(new Uint8Array(32)).replace(/-/g, "");
     expect(() => parseRecoveryKey(z.slice(0, 51) + "1")).toThrow(EncodingError);
+  });
+
+  it("accepts last char with the data bit set and zero padding", () => {
+    const b = new Uint8Array(32);
+    b[31] = 1; // final bit set
+    const s = formatRecoveryKey(b).replace(/-/g, "");
+    expect(s.endsWith("G")).toBe(true); // 0b10000 = 16 = G
+    expect(parseRecoveryKey(s)).toEqual(b);
+  });
+
+  it("formatRecoveryKey rejects non-32-byte input", () => {
+    expect(() => formatRecoveryKey(new Uint8Array(31))).toThrow(EncodingError);
+    expect(() => formatRecoveryKey(new Uint8Array(33))).toThrow(EncodingError);
   });
 });

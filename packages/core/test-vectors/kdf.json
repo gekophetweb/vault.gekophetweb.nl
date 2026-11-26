@@ -13,7 +13,7 @@
     "wrapKey": "lqqiXn9wq6RB-cmhn4de1P9olmlCs-fPaIcQ55xdcNE"
   },
   {
-    "password": "café",
+    "password": "café",
     "salt": "EBESExQVFhcYGRobHB0eHw",
     "kdf": {
       "alg": "argon2id",
