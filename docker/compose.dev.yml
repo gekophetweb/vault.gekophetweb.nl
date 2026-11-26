@@ -21,7 +21,7 @@ services:
       - pgdata-dev:/var/lib/postgresql/data
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vault -d vault"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -29,22 +29,23 @@ services:
   mailpit:
     image: axllent/mailpit
     ports:
-      - "8025:8025"
-      - "1025:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
 
   server:
     image: node:22-bookworm
     working_dir: /repo
     command: ["pnpm", "--filter", "@vault/server", "dev"]
     entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
-    env_file: ../.env
+    env_file:
+      - path: ../.env
+        required: false
     environment:
       - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
     volumes:
       - ..:/repo
       - node_modules:/repo/node_modules
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       db:
         condition: service_healthy
@@ -62,7 +63,7 @@ services:
       - ..:/repo
       - node_modules:/repo/node_modules
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     depends_on:
       - server
 
