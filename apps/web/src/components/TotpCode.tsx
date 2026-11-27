@@ -60,7 +60,7 @@ export function TotpCode({ config }: { config: TotpConfig }) {
       <span className="totp-seconds" aria-label={`${remaining} seconds left`}>
         {remaining}
       </span>
-      <span className="totp-code" aria-live="off">
+      <span className="totp-code" aria-live="off" data-testid="totp-code">
         {current ?? "•".repeat(digits)}
       </span>
       <CopyButton label="Copy code" value={() => current ?? ""} />

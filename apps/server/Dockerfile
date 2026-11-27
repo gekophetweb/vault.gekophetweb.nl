@@ -13,6 +13,7 @@ WORKDIR /repo
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
+COPY e2e/package.json e2e/
 COPY packages/core/package.json packages/core/
 COPY packages/api-client/package.json packages/api-client/
 COPY packages/vault-client/package.json packages/vault-client/

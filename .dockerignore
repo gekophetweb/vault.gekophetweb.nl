@@ -12,3 +12,5 @@ docker/.smoke-*
 .pnpm-store
 .turbo
 **/*.log
+docker/.e2e-*
+e2e/out
