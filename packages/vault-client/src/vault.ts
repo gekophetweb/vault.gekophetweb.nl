@@ -193,6 +193,10 @@ export class Vault {
   /** Keys dropped by lock(), wiped once no operation holds them (see usingKey). */
   private retired: Uint8Array[] = [];
   private keyUsers = 0;
+  /** Operations running under usingKey (saves, decrypts, conflict copies): idle() waits for them. */
+  private readonly inFlight = new Set<Promise<unknown>>();
+  /** Set by close(): nothing is queued or saved any more. */
+  private closed = false;
 
   private revision: number;
   /** The server's copies, as last seen. */
@@ -333,10 +337,32 @@ export class Vault {
     return this.snapUnsupported;
   }
 
-  /** Resolves once a running sync and every queued cache save have finished (never rejects). */
+  /**
+   * Resolves once a running sync, every operation in flight (a save still encrypting included) and
+   * every queued cache save have finished (never rejects).
+   */
   async idle(): Promise<void> {
-    await this.running?.catch(() => undefined);
-    await this.saving;
+    for (;;) {
+      await Promise.allSettled([...this.inFlight]);
+      await this.running?.catch(() => undefined);
+      await this.saving;
+      if (this.inFlight.size === 0 && !this.running) return;
+    }
+  }
+
+  /**
+   * Ends this vault for good (sign-out, account wipe, another tab taking over): locks it, and from
+   * now on nothing is queued or written to storage. A save still in flight rejects with
+   * VaultLockedError and its write is dropped. Await `idle()` afterwards before clearing storage.
+   */
+  close(): void {
+    this.closed = true;
+    this.lock();
+  }
+
+  /** True after `close()`. */
+  isClosed(): boolean {
+    return this.closed;
   }
 
   /** Works while locked (holds no secrets). */
@@ -380,6 +406,7 @@ export class Vault {
 
   /** Takes the account key back (after `lock()`) and decrypts the cache again. */
   async unlock(accountKey: Uint8Array): Promise<void> {
+    if (this.closed) throw new VaultLockedError();
     if (this.key) this.retired.push(this.key);
     this.key = accountKey.slice();
     await this.decryptAll();
@@ -430,7 +457,7 @@ export class Vault {
     if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
     const srv = this.srvItems.get(itemId);
     const baseRevision = this.builtOnBase(itemId, seen, srv && itemVersion(srv) === seenVersion ? srv : undefined);
-    this.clearRejected(itemId);
+    if (this.clearRejected(itemId)) this.rebuildView();
     await this.enqueue({
       op: "putItem",
       id: itemId,
@@ -485,7 +512,7 @@ export class Vault {
     const srv = this.srvFolders.get(folderId);
     const unchanged = srv && folderVersion(srv) === seenVersion;
     const baseRevision = this.builtOnBase(folderId, seen, unchanged ? srv : undefined);
-    this.clearRejected(folderId);
+    if (this.clearRejected(folderId)) this.rebuildView();
     await this.enqueue({
       op: "putFolder",
       id: folderId,
@@ -530,6 +557,7 @@ export class Vault {
    * but still pulls. `unauthorized` keeps the queue and is rethrown.
    */
   sync(): Promise<void> {
+    if (this.closed && !this.running) return Promise.resolve();
     if (!this.running) {
       this.running = (async () => {
         try {
@@ -706,6 +734,8 @@ export class Vault {
     } else if (lostTo) {
       this.setSrvItem(lostTo);
     }
+    // Inside a batch enqueue only applies the new write: the original must show the server's copy now.
+    this.rebuildView();
     const folderId = body.folderId !== null && this.liveFolder(body.folderId) ? body.folderId : null;
     this.plainItems.set(newId, { enc: enc.payloadEnc, payload: deepFreeze(payload) });
     await this.enqueue({
@@ -964,6 +994,7 @@ export class Vault {
    * id replaces it, keeping the earlier base revision, unless that one is being pushed right now.
    */
   private async enqueue(w: PendingWrite): Promise<void> {
+    if (this.closed) return;
     if (w.op === "putItem" || w.op === "putFolder") {
       let last = -1;
       for (let i = this.pending.length - 1; i >= 0; i--) {
@@ -1037,6 +1068,8 @@ export class Vault {
   private async flushBatch(): Promise<void> {
     if (!this.batchDirty) return;
     this.batchDirty = false;
+    // The incremental view is only an approximation of the overlay: settle it with a full rebuild.
+    this.rebuildView();
     this.changed();
     await this.persist();
   }
@@ -1260,6 +1293,7 @@ export class Vault {
    * A failing storage adapter surfaces as VaultStorageError (`storage_error`).
    */
   private persist(): Promise<void> {
+    if (this.closed) return Promise.resolve();
     const snapshot: CachedVault = {
       userId: this.userId,
       revision: this.revision,
@@ -1296,14 +1330,22 @@ export class Vault {
    * Runs an operation that may hold the key across awaits. A key retired by lock() is wiped only
    * once no such operation is running, so an in-flight encrypt never sees zeroed key bytes.
    */
-  private async usingKey<T>(fn: () => Promise<T>): Promise<T> {
+  private usingKey<T>(fn: () => Promise<T>): Promise<T> {
     this.keyUsers++;
-    try {
-      return await fn();
-    } finally {
-      this.keyUsers--;
-      this.wipeRetired();
-    }
+    const op = (async () => {
+      try {
+        return await fn();
+      } finally {
+        this.keyUsers--;
+        this.wipeRetired();
+      }
+    })();
+    this.inFlight.add(op);
+    const done = () => {
+      this.inFlight.delete(op);
+    };
+    void op.then(done, done);
+    return op;
   }
 
   private wipeRetired(): void {

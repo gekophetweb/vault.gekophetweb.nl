@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "@vault/api-client";
 import {
   encrypt,
   generateKey,
@@ -1224,5 +1225,77 @@ describe("batch keeps the view current", () => {
       }),
     ).rejects.toThrow("boom");
     expect(v.status().lastError).toMatchObject({ code: "storage_error" });
+  });
+});
+
+describe("final review F1: the view inside a batch matches a full rebuild", () => {
+  it("a refused restore and then an edit inside a batch: the row's deletedAt matches a full rebuild", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    const id = await v.saveItem(null, login("R"), null);
+    await v.deleteItem(id);
+    await v.sync();
+    await v.restoreItem(id);
+    api.writeGate = async (call) => {
+      if (call === "restoreItem " + id)
+        throw new ApiError("validation", "Refused", 400, { code: "validation", message: "Refused" }, true);
+    };
+    await v.sync();
+    api.writeGate = null;
+    expect(v.rejected().map((r) => r.op)).toEqual(["restoreItem"]);
+    expect(byName(v, "R")?.deletedAt).toBeNull(); // the refused restore is still applied locally
+    api.offline = true;
+    let inside: string | null | undefined;
+    await v.batch(async () => {
+      await v.saveItem(id, login("R2"), null);
+      inside = byName(v, "R2")?.deletedAt;
+    });
+    const rebuilt = await open(api, reloaded(storage));
+    const full = byName(rebuilt, "R2")?.deletedAt;
+    expect(full).not.toBeNull();
+    expect(inside).toBe(full);
+    expect(byName(v, "R2")?.deletedAt).toBe(full);
+  });
+
+  it("a conflict fork during a batch: the original shows the server's winning version", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("L", { password: "base" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    api.offline = true;
+    await a.saveItem(id, login("L", { password: "mine" }), null);
+    api.offline = false;
+    await b.saveItem(id, login("L", { password: "theirs" }), null);
+    await b.sync();
+    api.failAfter = 1; // the 409 arrives, then the network drops before the copy is pushed or a pull runs
+    await a.batch(async () => {
+      await a.sync();
+      expect(a.items().find((i) => i.id === id)?.payload.password).toBe("theirs");
+      expect(conflictCopies(a).map((c) => c.payload.password)).toEqual(["mine"]);
+    });
+    expect(a.items().find((i) => i.id === id)?.payload.password).toBe("theirs");
+  });
+});
+
+describe("close()", () => {
+  it("drops a save in flight, writes nothing more, and idle() waits for the save to settle", async () => {
+    const storage = new MemoryStorage();
+    const v = await open(new FakeApi(), storage);
+    const before = storage.snapshot(USER);
+    const saving = v.saveItem(null, login("Dropped"), null).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    v.close();
+    await v.idle();
+    expect(await saving).toBeInstanceOf(VaultLockedError);
+    expect(storage.snapshot(USER)).toEqual(before);
+    expect(v.isClosed()).toBe(true);
+    await expect(v.unlock(accountKey)).rejects.toBeInstanceOf(VaultLockedError);
+    await v.sync();
+    expect(storage.snapshot(USER)).toEqual(before);
   });
 });

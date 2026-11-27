@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { newItemPayload } from "@vault/core";
 import { VaultLockedError } from "@vault/vault-client";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -31,6 +31,36 @@ describe("wipeLocal", () => {
     expect(await saved).toBeInstanceOf(VaultLockedError);
     expect(await storage.load(USER_ID)).toBeNull();
     expect(await storage.getAccount(USER_ID)).toBeNull();
+    session.dispose();
+  });
+
+  it("a save still encrypting when the wipe starts does not recreate the slot", async () => {
+    const server = await fakeServer();
+    const { session, storage } = await signedIn(server);
+    const userId = session.pauseBackground();
+    await session.vault!.idle();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const subtle = globalThis.crypto.subtle;
+    const realEncrypt = subtle.encrypt.bind(subtle);
+    const spy = vi
+      .spyOn(subtle, "encrypt")
+      .mockImplementation(async (...a: Parameters<SubtleCrypto["encrypt"]>) => {
+        await gate; // the save sits in its encrypt step while the wipe runs
+        return realEncrypt(...a);
+      });
+    const saved = session.vault!.saveItem(null, newItemPayload({ name: "Mid-encrypt" }), null).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(spy).toHaveBeenCalled();
+    const wipe = session.wipeLocal(userId);
+    setTimeout(release, 30);
+    expect(await wipe).toBe(true);
+    expect(await saved).toBeInstanceOf(VaultLockedError);
+    await new Promise((r) => setTimeout(r, 30)); // a late save would have landed by now
+    expect(await storage.load(USER_ID)).toBeNull();
     session.dispose();
   });
 });

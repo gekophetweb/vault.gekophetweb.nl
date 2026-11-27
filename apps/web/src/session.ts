@@ -414,8 +414,9 @@ export class Session {
     this.vaultUser = null;
     if (vault) {
       await attempt(async () => {
-        vault.lock();
-        // A sync or save still running would write this user's slot again after we clear it.
+        // Closed, the vault queues and saves nothing more; idle() also waits for a save still
+        // encrypting, so nothing can write this user's slot again after we clear it.
+        vault.close();
         await vault.idle();
       });
     }
