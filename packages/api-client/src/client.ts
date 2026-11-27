@@ -213,6 +213,8 @@ export function createApiClient(opts: ApiClientOptions) {
       call("PUT", `/api/folders/${enc(id)}`, b, S.PutFolderResponse, true),
     deleteFolder: (id: string): Promise<Out<typeof S.DeleteFolderResponse>> =>
       call("DELETE", `/api/folders/${enc(id)}`, undefined, S.DeleteFolderResponse, true),
+    restoreFolder: (id: string): Promise<Out<typeof S.RestoreFolderResponse>> =>
+      call("POST", `/api/folders/${enc(id)}/restore`, {}, S.RestoreFolderResponse, true),
     putItem: (id: string, b: In<typeof S.PutItemRequest>): Promise<Out<typeof S.PutItemResponse>> =>
       call("PUT", `/api/items/${enc(id)}`, b, S.PutItemResponse, true),
     deleteItem: (id: string): Promise<Out<typeof S.DeleteItemResponse>> =>

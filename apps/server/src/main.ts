@@ -3,6 +3,7 @@ import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDb } from "./db/client.js";
 import { SmtpMailer } from "./mail/smtp.js";
+import { startMaintenance } from "./maintenance.js";
 
 const config = loadConfig(process.env);
 const db = createDb(config.databaseUrl);
@@ -10,4 +11,5 @@ const mailer = new SmtpMailer(config.smtpUrl, config.mailFrom);
 
 const app = createApp({ config, db, mailer, clock: () => new Date() });
 serve({ fetch: app.fetch, port: config.port });
+startMaintenance({ db, clock: () => new Date() });
 console.log(`vault server listening on :${config.port}`);

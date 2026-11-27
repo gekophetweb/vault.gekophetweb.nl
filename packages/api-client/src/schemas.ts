@@ -179,6 +179,8 @@ export const RevokeSessionResponse = Empty;
 export const SyncRequest = z.object({ since: z.number().int().nonnegative().optional() });
 export const SyncResponse = z.object({
   revision: z.number().int(),
+  /** True when the client must replace its whole cache (a full sync after a purge or a server rollback). */
+  reset: z.boolean(),
   folders: z.array(FolderDto),
   items: z.array(ItemDto),
 });
@@ -192,6 +194,9 @@ export const PutFolderResponse = FolderDto;
 
 export const DeleteFolderRequest = Empty;
 export const DeleteFolderResponse = FolderDto;
+
+export const RestoreFolderRequest = Empty;
+export const RestoreFolderResponse = FolderDto;
 
 export const PutItemRequest = z.object({
   folderId: Uuid.nullable(),
@@ -212,6 +217,13 @@ export const ItemConflictBody = z.object({
   code: z.literal("conflict"),
   message: z.string(),
   current: ItemDto.optional(),
+});
+
+/** Body of a `409 conflict` on a folder PUT: the server's current copy. */
+export const FolderConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: FolderDto.optional(),
 });
 
 // ---- audit / health ----

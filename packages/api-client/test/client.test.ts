@@ -77,7 +77,7 @@ describe("schemas", () => {
         baseRevision: null,
       }).success,
     ).toBe(true);
-    expect(SyncResponse.safeParse({ revision: 3, folders: [], items: [item] }).success).toBe(true);
+    expect(SyncResponse.safeParse({ revision: 3, reset: false, folders: [], items: [item] }).success).toBe(true);
     expect(LoginResponse.safeParse({}).success).toBe(false);
   });
 });
@@ -86,7 +86,7 @@ describe("createApiClient", () => {
   it("sends JSON and a bearer token on authed routes only", async () => {
     const { client, fetchMock } = setup((url) =>
       url.endsWith("/api/sync")
-        ? json(200, { revision: 0, folders: [], items: [] })
+        ? json(200, { revision: 0, reset: false, folders: [], items: [] })
         : json(200, { status: "ok", db: "ok" }),
     );
     await client.sync();
@@ -121,10 +121,10 @@ describe("createApiClient", () => {
       if (url.endsWith("/api/auth/refresh"))
         return json(200, { accessToken: "new-access", refreshToken: "new-refresh" });
       return auth(init) === "Bearer new-access"
-        ? json(200, { revision: 1, folders: [], items: [] })
+        ? json(200, { revision: 1, reset: false, folders: [], items: [] })
         : json(401, { code: "unauthorized", message: "expired" });
     });
-    await expect(client.sync()).resolves.toEqual({ revision: 1, folders: [], items: [] });
+    await expect(client.sync()).resolves.toEqual({ revision: 1, reset: false, folders: [], items: [] });
     expect(setTokens).toHaveBeenCalledTimes(1);
     expect(setTokens).toHaveBeenCalledWith({
       accessToken: "new-access",
@@ -156,7 +156,7 @@ describe("createApiClient", () => {
         return json(200, { accessToken: "new-access", refreshToken: "new-refresh" });
       }
       return auth(init) === "Bearer new-access"
-        ? json(200, { revision: 1, folders: [], items: [] })
+        ? json(200, { revision: 1, reset: false, folders: [], items: [] })
         : json(401, { code: "unauthorized", message: "expired" });
     });
     await Promise.all([client.sync(), client.sync()]);

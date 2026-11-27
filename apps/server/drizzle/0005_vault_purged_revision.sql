@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "purged_revision" bigint DEFAULT 0 NOT NULL;

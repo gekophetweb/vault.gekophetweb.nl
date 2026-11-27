@@ -4,6 +4,7 @@ import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
 import { twoFactorRoutes } from "./account/two-factor.js";
+import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import type { Mailer } from "./mail/mailer.js";
 
@@ -33,6 +34,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.route("/api/account", twoFactorRoutes(deps));
   app.route("/api/account", accountRoutes(deps));
+
+  app.route("/api", vaultRoutes(deps));
 
   return app;
 }

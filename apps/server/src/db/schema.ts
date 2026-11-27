@@ -39,6 +39,8 @@ export const users = pgTable(
     totpLoginPendingEnc: text("totp_login_pending_enc"),
     totpLoginLastStep: bigint("totp_login_last_step", { mode: "number" }),
     revision: bigint("revision", { mode: "number" }).notNull().default(0),
+    /** Highest revision among rows hard-deleted by the purge; clients synced before it must reset. */
+    purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },

@@ -36,6 +36,13 @@
       "when": 1795740106307,
       "tag": "0004_login_attempts_last_failed",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795741334867,
+      "tag": "0005_vault_purged_revision",
+      "breakpoints": true
     }
   ]
 }
