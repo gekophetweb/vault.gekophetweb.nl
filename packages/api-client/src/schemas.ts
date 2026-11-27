@@ -185,10 +185,22 @@ export const RevokeSessionResponse = Empty;
 
 // ---- sync / vault ----
 
-export const SyncRequest = z.object({ since: z.number().int().nonnegative().optional() });
+/** Sync epoch: changes when the server's data is restored from a backup. Opaque to clients. */
+const Epoch = z.string().min(1).max(64);
+
+export const SyncRequest = z.object({
+  since: z.number().int().nonnegative().optional(),
+  /** The epoch of the client's last sync; a different current epoch forces a full sync with reset. */
+  epoch: Epoch.optional(),
+});
 export const SyncResponse = z.object({
   revision: z.number().int(),
-  /** True when the client must replace its whole cache (a full sync after a purge or a server rollback). */
+  /** The user's current sync epoch: send it back with the next `since`. */
+  epoch: Epoch,
+  /**
+   * True when the client must replace its whole cache: a full sync after a purge, a server
+   * rollback, or a restore from a backup (the epoch the client sent is not the current one).
+   */
   reset: z.boolean(),
   folders: z.array(FolderDto),
   items: z.array(ItemDto),

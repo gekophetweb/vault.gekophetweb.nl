@@ -43,6 +43,13 @@
       "when": 1795741334867,
       "tag": "0005_vault_purged_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795792409531,
+      "tag": "0006_sync_epoch",
+      "breakpoints": true
     }
   ]
 }

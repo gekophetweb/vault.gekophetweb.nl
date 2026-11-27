@@ -246,14 +246,14 @@ export function createApiClient(opts: ApiClientOptions) {
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
 
-    sync: (since?: number): Promise<Out<typeof S.SyncResponse>> =>
-      call(
-        "GET",
-        since === undefined ? "/api/sync" : `/api/sync?since=${since}`,
-        undefined,
-        S.SyncResponse,
-        true,
-      ),
+    /** Full sync without `since`; a delta from `since` otherwise, under `epoch` (see SyncRequest). */
+    sync: (since?: number, epoch?: string): Promise<Out<typeof S.SyncResponse>> => {
+      const q = [
+        ...(since === undefined ? [] : [`since=${since}`]),
+        ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`]),
+      ];
+      return call("GET", q.length ? `/api/sync?${q.join("&")}` : "/api/sync", undefined, S.SyncResponse, true);
+    },
     /**
      * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
      * baseRevision null; never drop the edit. 409 carries the server's `current` copy.

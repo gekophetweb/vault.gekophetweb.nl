@@ -41,6 +41,12 @@ export const users = pgTable(
     revision: bigint("revision", { mode: "number" }).notNull().default(0),
     /** Highest revision among rows hard-deleted by the purge; clients synced before it must reset. */
     purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
+    /**
+     * Changes whenever the vault data is restored from a backup (deploy.md: UPDATE after pg_restore).
+     * A client that synced under another epoch gets a full sync with reset: its revision may be
+     * meaningless against the restored data.
+     */
+    syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },

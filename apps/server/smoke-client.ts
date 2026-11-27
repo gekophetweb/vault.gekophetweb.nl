@@ -3,6 +3,9 @@
 //   register        create an account (kdf, wrapped keys and authKey are made client-side)
 //   login-and-item  prelogin, derive keys, log in, unlock, create an encrypted item, read it back
 //   headers         check the security headers on / and on the API
+//   sync-state      log in and print "<epoch> <revision>" from a full sync
+//   expect-reset E R  log in; a delta sync from revision R under epoch E must answer reset:true
+//                   (after a restore), and one under the new epoch must not
 import {
   DEFAULT_KDF,
   createAccount,
@@ -63,6 +66,40 @@ async function register(): Promise<void> {
   console.log("registered", EMAIL);
 }
 
+async function login(): Promise<{ token: string; accountKey: Uint8Array }> {
+  const pre = await call("POST", "/api/auth/prelogin", { email: EMAIL });
+  if (pre.status !== 200) die(`prelogin answered ${pre.status}`);
+  const keys = await deriveLoginKeys(PASSWORD, pre.json.salt, pre.json.kdf);
+  const res = await call("POST", "/api/auth/login", {
+    email: EMAIL,
+    authKey: keys.authKey,
+    deviceName: "smoke test",
+    deviceType: "web",
+  });
+  if (res.status !== 200) die(`login answered ${res.status} ${JSON.stringify(res.json)}`);
+  return { token: res.json.accessToken as string, accountKey: await openAccountKey(keys.wrapKey, res.json.wrappedAccountKey) };
+}
+
+async function syncState(): Promise<void> {
+  const { token } = await login();
+  const sync = await call("GET", "/api/sync", undefined, token);
+  if (sync.status !== 200 || typeof sync.json.epoch !== "string") die(`sync answered ${sync.status}`);
+  console.log(`${sync.json.epoch} ${sync.json.revision}`);
+}
+
+async function expectReset(epoch: string | undefined, revision: string | undefined): Promise<void> {
+  if (!epoch || !revision || !/^\d+$/.test(revision)) die("usage: expect-reset <epoch> <revision>");
+  const { token } = await login();
+  const q = (e: string) => `/api/sync?since=${revision}&epoch=${encodeURIComponent(e)}`;
+  const stale = await call("GET", q(epoch), undefined, token);
+  if (stale.status !== 200) die(`sync answered ${stale.status}`);
+  if (stale.json.reset !== true) die("a client with the pre-restore epoch was not told to reset");
+  if (stale.json.epoch === epoch) die("the restore did not start a new sync epoch");
+  const fresh = await call("GET", q(stale.json.epoch as string), undefined, token);
+  if (fresh.status !== 200 || fresh.json.reset !== false) die("a client with the current epoch was reset");
+  console.log("old epoch reset, new epoch kept");
+}
+
 async function loginAndItem(): Promise<void> {
   const pre = await call("POST", "/api/auth/prelogin", { email: EMAIL });
   if (pre.status !== 200) die(`prelogin answered ${pre.status}`);
@@ -120,4 +157,6 @@ const cmd = process.argv[2];
 if (cmd === "register") await register();
 else if (cmd === "login-and-item") await loginAndItem();
 else if (cmd === "headers") await headers();
+else if (cmd === "sync-state") await syncState();
+else if (cmd === "expect-reset") await expectReset(process.argv[3], process.argv[4]);
 else die(`unknown command ${cmd}`);

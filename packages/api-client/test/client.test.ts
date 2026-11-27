@@ -89,7 +89,7 @@ describe("schemas", () => {
         baseRevision: null,
       }).success,
     ).toBe(false);
-    expect(SyncResponse.safeParse({ revision: 3, reset: false, folders: [], items: [item] }).success).toBe(true);
+    expect(SyncResponse.safeParse({ revision: 3, epoch: "e1", reset: false, folders: [], items: [item] }).success).toBe(true);
     expect(LoginResponse.safeParse({}).success).toBe(false);
   });
 });
@@ -98,7 +98,7 @@ describe("createApiClient", () => {
   it("sends JSON and a bearer token on authed routes only", async () => {
     const { client, fetchMock } = setup((url) =>
       url.endsWith("/api/sync")
-        ? json(200, { revision: 0, reset: false, folders: [], items: [] })
+        ? json(200, { revision: 0, epoch: "e1", reset: false, folders: [], items: [] })
         : json(200, { status: "ok", db: "ok" }),
     );
     await client.sync();
@@ -133,10 +133,10 @@ describe("createApiClient", () => {
       if (url.endsWith("/api/auth/refresh"))
         return json(200, { accessToken: "new-access", refreshToken: "new-refresh" });
       return auth(init) === "Bearer new-access"
-        ? json(200, { revision: 1, reset: false, folders: [], items: [] })
+        ? json(200, { revision: 1, epoch: "e1", reset: false, folders: [], items: [] })
         : json(401, { code: "unauthorized", message: "expired" });
     });
-    await expect(client.sync()).resolves.toEqual({ revision: 1, reset: false, folders: [], items: [] });
+    await expect(client.sync()).resolves.toEqual({ revision: 1, epoch: "e1", reset: false, folders: [], items: [] });
     expect(setTokens).toHaveBeenCalledTimes(1);
     expect(setTokens).toHaveBeenCalledWith({
       accessToken: "new-access",
@@ -168,7 +168,7 @@ describe("createApiClient", () => {
         return json(200, { accessToken: "new-access", refreshToken: "new-refresh" });
       }
       return auth(init) === "Bearer new-access"
-        ? json(200, { revision: 1, reset: false, folders: [], items: [] })
+        ? json(200, { revision: 1, epoch: "e1", reset: false, folders: [], items: [] })
         : json(401, { code: "unauthorized", message: "expired" });
     });
     await Promise.all([client.sync(), client.sync()]);
@@ -376,7 +376,7 @@ describe("refresh failure policy", () => {
 describe("refresh superseded by another tab (final review F3)", () => {
   const expired = () => json(401, { code: "unauthorized", message: "expired" });
   const superseded = () => json(409, { code: "refresh_superseded", message: "rotated" });
-  const ok = { revision: 1, reset: false, folders: [], items: [] };
+  const ok = { revision: 1, epoch: "e1", reset: false, folders: [], items: [] };
 
   it("re-reads the tokens another tab stored and retries with them, without logging out", async () => {
     const { client, setTokens, onLoggedOut, storeElsewhere } = setup((url, init) => {
@@ -436,5 +436,19 @@ describe("refresh superseded by another tab (final review F3)", () => {
     );
     await expect(client.sync()).rejects.toMatchObject({ code: "unauthorized" });
     expect(onLoggedOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sync epoch (final review F4)", () => {
+  it("sends since and epoch, and requires the epoch in the response", async () => {
+    const urls: string[] = [];
+    const { client } = setup((url) => {
+      urls.push(url);
+      return json(200, { revision: 2, epoch: "e2", reset: true, folders: [], items: [] });
+    });
+    await expect(client.sync(5, "e1")).resolves.toMatchObject({ epoch: "e2", reset: true });
+    await client.sync();
+    expect(urls).toEqual(["https://vault.test/api/sync?since=5&epoch=e1", "https://vault.test/api/sync"]);
+    expect(SyncResponse.safeParse({ revision: 1, reset: false, folders: [], items: [] }).success).toBe(false);
   });
 });

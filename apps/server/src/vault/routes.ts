@@ -140,18 +140,22 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!/^\d{1,15}$/.test(raw)) return fail(c, 400, "validation", "Invalid request: since");
       since = Number(raw);
     }
+    const epoch = c.req.query("epoch");
+    if (epoch !== undefined && !/^[A-Za-z0-9-]{1,64}$/.test(epoch)) return fail(c, 400, "validation", "Invalid request: epoch");
     const out = await db.orm.transaction(
       async (tx) => {
         const [u] = await tx
-          .select({ revision: users.revision, purged: users.purgedRevision })
+          .select({ revision: users.revision, purged: users.purgedRevision, epoch: users.syncEpoch })
           .from(users)
           .where(eq(users.id, userId))
           .limit(1);
         if (!u) return null;
         // Tombstones (soft-deleted, not yet purged rows) are always included so the client sees the trash.
         // A delta can't be trusted when rows it would have shown were purged, or when the client is
-        // ahead of the server (restored backup): hand over everything and tell it to replace its cache.
-        const base = since !== undefined && since >= u.purged && since <= u.revision ? since : null;
+        // ahead of the server (restored backup), or synced under another epoch (a restore, which may
+        // since have caught up with its revision): hand over everything and tell it to replace its cache.
+        const sameEpoch = epoch === undefined || epoch === u.epoch;
+        const base = since !== undefined && sameEpoch && since >= u.purged && since <= u.revision ? since : null;
         const fo = await tx
           .select()
           .from(folders)
@@ -172,6 +176,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           .orderBy(asc(items.revision));
         return {
           revision: u.revision,
+          epoch: u.epoch,
           reset: since !== undefined && base === null,
           folders: fo.map(folderDto),
           items: it.map(itemDto),

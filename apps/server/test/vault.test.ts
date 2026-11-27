@@ -419,6 +419,29 @@ describe("sync", () => {
     expect(body.reset).toBe(true);
     expect(body.items).toHaveLength(1);
   });
+
+  it("returns the epoch; a different epoch (restored backup) gets a full sync with reset, whatever since says", async () => {
+    const { A } = await world();
+    const [i1, i2] = [uuid(), uuid()];
+    await A.putItem(i1);
+    await A.putItem(i2);
+    type Body = SyncBody & { epoch: string };
+    const first = await json<Body>(await A.raw("/api/sync"));
+    expect(first.epoch).toMatch(/^[0-9a-f-]{36}$/);
+    const same = await json<Body>(await A.raw(`/api/sync?since=1&epoch=${first.epoch}`));
+    expect(same).toMatchObject({ reset: false, epoch: first.epoch });
+    expect(same.items).toHaveLength(1);
+
+    // deploy.md, after pg_restore:
+    await db.sql`update users set sync_epoch = gen_random_uuid()::text`;
+    const stale = await json<Body>(await A.raw(`/api/sync?since=2&epoch=${first.epoch}`));
+    expect(stale.reset).toBe(true);
+    expect(stale.epoch).not.toBe(first.epoch);
+    expect(stale.items.map((i) => i.id).sort()).toEqual([i1, i2].sort());
+    const again = await json<Body>(await A.raw(`/api/sync?since=2&epoch=${stale.epoch}`));
+    expect(again.reset).toBe(false);
+    expect((await A.raw("/api/sync?since=1&epoch=bad%20epoch")).status).toBe(400);
+  });
 });
 
 describe("purge", () => {

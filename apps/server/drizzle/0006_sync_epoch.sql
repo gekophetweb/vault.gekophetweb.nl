@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "sync_epoch" text DEFAULT gen_random_uuid()::text NOT NULL;
