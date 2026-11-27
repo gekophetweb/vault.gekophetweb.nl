@@ -1,0 +1,448 @@
+import { createApiClient, type ApiClient, type Tokens } from "@vault/api-client";
+import {
+  DecryptError,
+  KDF_MIN,
+  VaultError,
+  assertKdfParams,
+  createAccount,
+  deriveLoginKeys,
+  deriveRecoveryAuth,
+  openAccountKey,
+  recoverAccount,
+  rewrapForNewPassword,
+} from "@vault/core";
+import { Vault, type VaultStorage } from "@vault/vault-client";
+import { deviceName as defaultDeviceName } from "./device";
+import type { AccountCache } from "./idb-storage";
+
+// ---- auto-lock ----
+
+export const AUTO_LOCK_KEY = "vault.autoLockMinutes";
+/** Minutes; 0 means never. */
+export const AUTO_LOCK_CHOICES = [1, 5, 15, 60, 0] as const;
+export const DEFAULT_AUTO_LOCK_MINUTES = 15;
+
+export function getAutoLockMinutes(local: Storage): number {
+  let raw: string | null = null;
+  try {
+    raw = local.getItem(AUTO_LOCK_KEY);
+  } catch {
+    raw = null;
+  }
+  const n = raw === null ? NaN : Number(raw);
+  return (AUTO_LOCK_CHOICES as readonly number[]).includes(n) ? n : DEFAULT_AUTO_LOCK_MINUTES;
+}
+
+/** Fired on window when the auto-lock setting changes, so a running idle timer can restart. */
+export const AUTO_LOCK_EVENT = "vault:autolock";
+
+export function setAutoLockMinutes(local: Storage, minutes: number): void {
+  local.setItem(AUTO_LOCK_KEY, String(minutes));
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTO_LOCK_EVENT));
+}
+
+/** What counts as activity: pointer, keyboard, scrolling and the tab becoming visible. */
+const ACTIVITY_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart", "visibilitychange"];
+
+/**
+ * Calls `onIdle` once after `timeoutMs` without activity on `target`. 0 disables it.
+ * Returns a function that stops the timer and the listeners.
+ */
+export function createIdleLock(o: { timeoutMs: number; onIdle: () => void; target: EventTarget }): () => void {
+  if (o.timeoutMs <= 0) return () => {};
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      stop();
+      o.onIdle();
+    }, o.timeoutMs);
+  };
+  const stop = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    for (const e of ACTIVITY_EVENTS) o.target.removeEventListener(e, arm);
+  };
+  for (const e of ACTIVITY_EVENTS) o.target.addEventListener(e, arm, { passive: true });
+  arm();
+  return stop;
+}
+
+// ---- session ----
+
+export const LAST_USER_KEY = "vault.lastUser";
+export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
+export const SYNC_INTERVAL_MS = 60_000;
+export const WRITE_SYNC_DEBOUNCE_MS = 1_000;
+
+export type Phase = "loading" | "anon" | "locked" | "unlocked";
+export type SessionState = { phase: Phase; userId: string | null; email: string | null };
+
+/** The result of prelogin + one Argon2 run. Re-used as is when the server asks for a TOTP code. */
+export type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
+
+/** Recovery after the recovery key checked out; `rewrap` is computed once and re-sent with a TOTP code. */
+export type RecoveryState = {
+  readonly email: string;
+  readonly recoveryAuth: string;
+  readonly accountKey: Uint8Array;
+  rewrap: Awaited<ReturnType<typeof rewrapForNewPassword>> | null;
+};
+
+export class WrongPasswordError extends VaultError {
+  constructor() {
+    super("wrong_password", "Wrong master password");
+    this.name = "WrongPasswordError";
+  }
+}
+
+export class WrongRecoveryKeyError extends VaultError {
+  constructor() {
+    super("wrong_recovery_key", "That recovery key does not match this account");
+    this.name = "WrongRecoveryKeyError";
+  }
+}
+
+export type SessionDeps = {
+  storage: VaultStorage & AccountCache;
+  local: Storage;
+  fetch?: typeof fetch;
+  baseUrl?: string;
+  /** Minimum KDF cost accepted from the server (tests may lower it). */
+  kdfMin?: { memoryKiB: number; iterations: number };
+  deviceName?: string;
+  /** Where `online` and `focus` fire (defaults to window). */
+  events?: EventTarget;
+};
+
+type LastUser = { userId: string; email: string };
+
+/**
+ * The signed-in user, the open vault and the tokens.
+ *
+ * - The access token lives in memory only.
+ * - The refresh token is kept in localStorage under `vault.refresh.<userId>` so a reload doesn't
+ *   need a full login. It is a bearer credential: anyone who can read this origin's storage (an XSS
+ *   bug, a malicious extension) can use it until it is rotated or revoked. It can't decrypt anything.
+ * - The account key lives in memory only (inside the Vault), never in any storage.
+ */
+export class Session {
+  readonly api: ApiClient;
+  /** The open vault (locked or unlocked), or null when signed out. */
+  vault: Vault | null = null;
+  /** Resolves once the stored session (if any) has been checked. */
+  readonly ready: Promise<void>;
+
+  private st: SessionState = { phase: "loading", userId: null, email: null };
+  private accessToken: string | null = null;
+  private readonly listeners = new Set<() => void>();
+  private vaultUser: string | null = null;
+  private stopTriggers: (() => void) | null = null;
+  private writeTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly kdfMin: { memoryKiB: number; iterations: number };
+
+  constructor(private readonly deps: SessionDeps) {
+    this.kdfMin = deps.kdfMin ?? KDF_MIN;
+    this.api = createApiClient({
+      baseUrl: deps.baseUrl ?? "",
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      getTokens: () => this.tokens(),
+      setTokens: (t) => this.storeTokens(t),
+      onLoggedOut: () => this.signedOutByServer(),
+    });
+    this.ready = this.restore();
+  }
+
+  state(): SessionState {
+    return this.st;
+  }
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  };
+
+  /** The last signed-in user on this device (for the login form). */
+  lastUser(): LastUser | null {
+    try {
+      const raw = this.deps.local.getItem(LAST_USER_KEY);
+      const v = raw ? (JSON.parse(raw) as LastUser) : null;
+      return v && typeof v.userId === "string" && typeof v.email === "string" ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- register / verify ----
+
+  /**
+   * Creates the account. Only the registration (public params and ciphertext) and recoveryAuth go
+   * to the server. The recovery key is returned to be shown once; the account key is wiped.
+   */
+  async register(email: string, password: string): Promise<{ recoveryKey: string }> {
+    const { registration, secrets } = await createAccount(password);
+    try {
+      const recoveryAuth = await deriveRecoveryAuth(secrets.recoveryKey);
+      await this.api.register({ email, ...registration, recoveryAuth });
+      return { recoveryKey: secrets.recoveryKey };
+    } finally {
+      secrets.accountKey.fill(0);
+    }
+  }
+
+  // ---- login / unlock ----
+
+  /** prelogin, refuse weak KDF params (a hostile server could downgrade them), one Argon2 run. */
+  async prepareLogin(email: string, password: string): Promise<LoginAttempt> {
+    const pre = await this.api.prelogin({ email });
+    assertKdfParams(pre.kdf, this.kdfMin);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
+    return { email, authKey, wrapKey };
+  }
+
+  /** Sends the attempt (again, with `totpCode` after `totp_required`) and opens the vault. */
+  async completeLogin(a: LoginAttempt, totpCode?: string): Promise<void> {
+    const res = await this.api.login({
+      email: a.email,
+      authKey: a.authKey,
+      deviceName: this.deps.deviceName ?? defaultDeviceName(),
+      deviceType: "web",
+      ...(totpCode ? { totpCode } : {}),
+    });
+    assertKdfParams(res.kdf, this.kdfMin);
+    let accountKey: Uint8Array;
+    try {
+      accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    }
+    // One signed-in user per browser profile: drop other users' refresh tokens.
+    this.removeRefreshTokens();
+    this.accessToken = res.accessToken;
+    this.deps.local.setItem(refreshKey(res.userId), res.refreshToken);
+    this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
+    await this.deps.storage.putAccount({
+      userId: res.userId,
+      email: a.email,
+      kdf: res.kdf,
+      salt: res.salt,
+      wrappedAccountKey: res.wrappedAccountKey,
+    });
+    // Not announced yet: listeners hear "unlocked" once the vault is open.
+    this.st = { phase: this.st.phase, userId: res.userId, email: a.email };
+    await this.openVault(accountKey);
+  }
+
+  /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
+  async unlock(password: string): Promise<void> {
+    const userId = this.st.userId;
+    const rec = userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, this.kdfMin);
+    const { wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    let accountKey: Uint8Array;
+    try {
+      accountKey = await openAccountKey(wrapKey, rec.wrappedAccountKey);
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    }
+    await this.openVault(accountKey);
+  }
+
+  /** Drops the account key; the vault (and its queue) stays for `unlock`. */
+  lock(): void {
+    if (this.st.phase !== "unlocked") return;
+    this.stopBackground();
+    this.vault?.lock();
+    this.set({ ...this.st, phase: "locked" });
+  }
+
+  /** Writes waiting to sync, for the lock screen (needs no key). */
+  async pendingCount(): Promise<number> {
+    const userId = this.st.userId;
+    if (!userId) return 0;
+    return this.vault ? this.vault.status().pending : (await Vault.peekStatus(this.deps.storage, userId)).pending;
+  }
+
+  /**
+   * Signs out. With unsynced changes `confirm(pending)` decides first; false keeps everything
+   * (still signed in) so the changes can sync later. Returns whether the user was signed out.
+   */
+  async logout(confirm: (pending: number) => boolean | Promise<boolean>): Promise<boolean> {
+    const userId = this.st.userId;
+    if (!userId) return true;
+    const { pending } = this.vault ? this.vault.status() : await Vault.peekStatus(this.deps.storage, userId);
+    if (pending > 0 && !(await confirm(pending))) return false;
+    try {
+      await this.api.logout();
+    } catch {
+      // Offline or already revoked: the local sign-out below still happens.
+    }
+    this.stopBackground();
+    this.vault?.lock();
+    this.vault = null;
+    this.vaultUser = null;
+    await this.deps.storage.clear(userId);
+    this.accessToken = null;
+    this.removeRefreshTokens();
+    this.deps.local.removeItem(LAST_USER_KEY);
+    this.set({ phase: "anon", userId: null, email: null });
+    return true;
+  }
+
+  // ---- recovery ----
+
+  async startRecovery(email: string, recoveryKey: string): Promise<RecoveryState> {
+    const recoveryAuth = await deriveRecoveryAuth(recoveryKey);
+    const { wrappedAccountKeyRecovery } = await this.api.recoverChallenge({ email, recoveryAuth });
+    try {
+      const accountKey = await recoverAccount(recoveryKey, wrappedAccountKeyRecovery);
+      return { email, recoveryAuth, accountKey, rewrap: null };
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongRecoveryKeyError();
+      throw e;
+    }
+  }
+
+  /** Sets the new master password. Re-sending with `totpCode` re-uses the keys computed first. */
+  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<void> {
+    r.rewrap ??= await rewrapForNewPassword(r.accountKey, newPassword);
+    await this.api.recover({
+      email: r.email,
+      recoveryAuth: r.recoveryAuth,
+      ...r.rewrap,
+      ...(totpCode ? { totpCode } : {}),
+    });
+    r.accountKey.fill(0);
+    // The old master password must not keep unlocking this device's cache offline.
+    const last = this.lastUser();
+    const cached = last && last.email.toLowerCase() === r.email.toLowerCase() ? await this.deps.storage.getAccount(last.userId) : null;
+    if (cached) {
+      const { kdf, salt, wrappedAccountKey } = r.rewrap;
+      await this.deps.storage.putAccount({ ...cached, kdf, salt, wrappedAccountKey });
+    }
+  }
+
+  // ---- sync ----
+
+  /** Runs a sync now. Failures are recorded in `vault.status()`; never rejects. */
+  syncNow(): void {
+    this.vault?.sync().catch(() => {
+      // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
+    });
+  }
+
+  /** Call after each local write: syncs once writes have paused for a second. */
+  noteWrite(): void {
+    if (this.writeTimer !== null) clearTimeout(this.writeTimer);
+    this.writeTimer = setTimeout(() => {
+      this.writeTimer = null;
+      this.syncNow();
+    }, WRITE_SYNC_DEBOUNCE_MS);
+  }
+
+  /** Stops timers and listeners (tests, hot reload). */
+  dispose(): void {
+    this.stopBackground();
+  }
+
+  // ---- internals ----
+
+  private async restore(): Promise<void> {
+    const last = this.lastUser();
+    let refresh: string | null = null;
+    try {
+      refresh = last ? this.deps.local.getItem(refreshKey(last.userId)) : null;
+    } catch {
+      refresh = null;
+    }
+    const rec = last && refresh ? await this.deps.storage.getAccount(last.userId).catch(() => null) : null;
+    if (last && refresh && rec) this.set({ phase: "locked", userId: last.userId, email: last.email });
+    else this.set({ phase: "anon", userId: null, email: null });
+  }
+
+  private async openVault(accountKey: Uint8Array): Promise<void> {
+    const userId = this.st.userId!;
+    if (this.vault && this.vaultUser === userId) {
+      await this.vault.unlock(accountKey);
+    } else {
+      this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
+      this.vaultUser = userId;
+    }
+    this.set({ ...this.st, phase: "unlocked" });
+    this.startBackground();
+    this.syncNow();
+  }
+
+  /** Sync on `online` and `focus`, and every 60 s, while unlocked. */
+  private startBackground(): void {
+    this.stopBackground();
+    const target = this.deps.events ?? (typeof window !== "undefined" ? window : null);
+    const onEvent = () => this.syncNow();
+    target?.addEventListener("online", onEvent);
+    target?.addEventListener("focus", onEvent);
+    const interval = setInterval(onEvent, SYNC_INTERVAL_MS);
+    this.stopTriggers = () => {
+      target?.removeEventListener("online", onEvent);
+      target?.removeEventListener("focus", onEvent);
+      clearInterval(interval);
+    };
+  }
+
+  private stopBackground(): void {
+    this.stopTriggers?.();
+    this.stopTriggers = null;
+    if (this.writeTimer !== null) clearTimeout(this.writeTimer);
+    this.writeTimer = null;
+  }
+
+  private tokens(): Tokens | null {
+    const userId = this.st.userId;
+    const refreshToken = userId ? this.deps.local.getItem(refreshKey(userId)) : null;
+    if (!refreshToken) return null;
+    // No access token yet after a reload: send none, the 401 triggers a refresh.
+    return { accessToken: this.accessToken ?? "", refreshToken };
+  }
+
+  private storeTokens(t: Tokens): void {
+    const userId = this.st.userId;
+    if (!userId) return;
+    this.accessToken = t.accessToken;
+    this.deps.local.setItem(refreshKey(userId), t.refreshToken);
+  }
+
+  /**
+   * The server ended the session (refresh token revoked or expired). The offline cache, with any
+   * queued changes, stays: they are pushed after the next login as the same user.
+   */
+  private signedOutByServer(): void {
+    if (!this.st.userId) return;
+    this.stopBackground();
+    this.vault?.lock();
+    this.vault = null;
+    this.vaultUser = null;
+    this.accessToken = null;
+    this.removeRefreshTokens();
+    this.set({ phase: "anon", userId: null, email: null });
+  }
+
+  private removeRefreshTokens(): void {
+    const local = this.deps.local;
+    const keys: string[] = [];
+    for (let i = 0; i < local.length; i++) {
+      const k = local.key(i);
+      if (k?.startsWith("vault.refresh.")) keys.push(k);
+    }
+    for (const k of keys) local.removeItem(k);
+  }
+
+  private set(st: SessionState): void {
+    this.st = st;
+    for (const fn of this.listeners) fn();
+  }
+}

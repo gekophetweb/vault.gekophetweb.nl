@@ -50,20 +50,22 @@ services:
       db:
         condition: service_healthy
 
-  # Placeholder until apps/web exists (Task 8). Start with: --profile web
+  # Vite dev server for apps/web; /api is proxied to the server container.
   web:
-    profiles: ["web"]
     image: node:22-bookworm
     working_dir: /repo
     command: ["pnpm", "--filter", "@vault/web", "dev"]
     entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
     environment:
       - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+      - VITE_API_PROXY=http://server:3000
+      # The repo is a bind mount from Windows/macOS: file events do not arrive, so poll.
+      - CHOKIDAR_USEPOLLING=1
     volumes:
       - ..:/repo
       - node_modules:/repo/node_modules
     ports:
-      - "127.0.0.1:5173:5173"
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
     depends_on:
       - server
 
