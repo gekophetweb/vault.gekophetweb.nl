@@ -10,11 +10,11 @@ import { folders, items, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { nextRevision, type Tx } from "./revision.js";
 
-export const MAX_PAYLOAD_CHARS = 65_536;
-export const MAX_NAME_CHARS = 4_096;
-export const MAX_ITEMS_PER_USER = 10_000;
-export const MAX_FOLDERS_PER_USER = 2_000;
-/** Cap on sum(length(payload_enc) + length(wrapped_item_key)) over a user's non-purged items. */
+const { MAX_PAYLOAD_CHARS, MAX_NAME_CHARS, MAX_ITEMS_PER_USER, MAX_FOLDERS_PER_USER } = S;
+/**
+ * Cap on sum(octet_length(payload_enc) + octet_length(wrapped_item_key)) over a user's non-purged
+ * items. The columns are ASCII (EncStrings), so bytes and the JS string lengths below agree.
+ */
 export const QUOTA_CHARS = 64 * 1024 * 1024;
 export const MAX_BODY_BYTES = 256 * 1024;
 
@@ -210,7 +210,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         if ((n?.n ?? 0) >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
       }
       const [used] = await tx
-        .select({ n: sql<string>`coalesce(sum(length(${items.payloadEnc}) + length(${items.wrappedItemKey})), 0)` })
+        .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
         .from(items)
         .where(eq(items.userId, userId));
       const after =

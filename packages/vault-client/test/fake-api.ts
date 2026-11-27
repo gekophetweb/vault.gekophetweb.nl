@@ -14,6 +14,8 @@
  */
 import {
   ApiError,
+  MAX_NAME_CHARS,
+  MAX_PAYLOAD_CHARS,
   PutFolderRequest,
   PutItemRequest,
   type FolderDto,
@@ -25,8 +27,6 @@ type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
 type SyncResult = Awaited<ReturnType<VaultApi["sync"]>>;
 
-export const MAX_PAYLOAD_CHARS = 65_536;
-export const MAX_NAME_CHARS = 4_096;
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
