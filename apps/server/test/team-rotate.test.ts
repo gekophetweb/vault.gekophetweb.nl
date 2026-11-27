@@ -247,6 +247,35 @@ describe("team key rotation", () => {
     expect((await w.rotate(w.admin, body)).status).toBe(200);
   });
 
+  it("a non-admin's large body is never read: the unknown-team 404, while an admin's is parsed (400) or limited (413)", async () => {
+    const w = await world();
+    // Invalid JSON, past every normal limit: if it were read, the answer would be a 400 or a 413.
+    const junk = "{" + "x".repeat(300_000);
+    const raw = (u: U, method: string, path: string) =>
+      w.s.app.request(path, { method, headers: { "content-type": "application/json", ...u.auth }, body: junk });
+    for (const [method, route] of [
+      ["POST", "rotate"],
+      ["PUT", "notes"],
+    ] as const) {
+      for (const [who, u] of [
+        ["outsider", w.outsider],
+        ["member", w.member],
+        ["accepted", w.accepted],
+        ["removed", w.removed],
+      ] as const) {
+        const real = await raw(u, method, `/api/teams/${w.team.id}/${route}`);
+        const unknown = await raw(u, method, `/api/teams/${uuid()}/${route}`);
+        const [a, b] = [await real.text(), await unknown.text()];
+        expect({ route, who, status: real.status, body: a }).toEqual({ route, who, status: 404, body: b });
+        expect(unknown.status).toBe(404);
+        expect(JSON.parse(a)).toEqual(NOT_FOUND);
+      }
+    }
+    // Positive controls: the admin's body is read, under each route's own limit.
+    expect((await raw(w.admin, "POST", `/api/teams/${w.team.id}/rotate`)).status).toBe(400);
+    expect((await raw(w.admin, "PUT", `/api/teams/${w.team.id}/notes`)).status).toBe(413);
+  });
+
   it("other team routes keep the small body limit", async () => {
     const w = await world();
     const r = await call(w.s, "PATCH", `/api/teams/${w.team.id}`, w.admin.auth, {

@@ -32,6 +32,8 @@ type Row = {
   memberStatus?: number;
   /** Only admins may make this call: a plain confirmed member gets the same 404. */
   adminOnly: boolean;
+  /** What the admin gets on an admin-only row (positive control). */
+  adminStatus?: number;
   /**
    * The call names existing rows of the team by id: with `teamId` set to another team the caller
    * belongs to, those ids are simply not in that space (the same 404).
@@ -144,35 +146,40 @@ const ROWS: Row[] = [
   {
     name: "public-key",
     adminOnly: true,
+    adminStatus: 200,
     run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/members/${w.accepted.userId}/public-key`, u.auth),
   },
   {
     name: "confirm",
     adminOnly: true,
+    adminStatus: 204,
     run: async (w, u, t) =>
       call(w.s, "POST", `/api/teams/${t}/members/${w.accepted.userId}/confirm`, u.auth, {
         wrappedTeamKey: await sealTeamKey(w.team.key, w.accepted.keys.publicKey, w.team.ref, w.accepted.userId),
         keyVersion: 1,
       }),
   },
-  { name: "role", adminOnly: true, run: (w, u, t) => call(w.s, "PATCH", `/api/teams/${t}/members/${w.admin.userId}`, u.auth, { role: "member" }) },
-  { name: "remove", adminOnly: true, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}/members/${w.admin.userId}`, u.auth) },
-  { name: "invite", adminOnly: true, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/invites`, u.auth, { email: "new@example.com" }) },
+  { name: "role", adminOnly: true, adminStatus: 409, run: (w, u, t) => call(w.s, "PATCH", `/api/teams/${t}/members/${w.admin.userId}`, u.auth, { role: "member" }) },
+  { name: "remove", adminOnly: true, adminStatus: 409, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}/members/${w.admin.userId}`, u.auth) },
+  { name: "invite", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/invites`, u.auth, { email: "new@example.com" }) },
   {
     name: "revoke invite",
     adminOnly: true,
+    adminStatus: 204,
     run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}/invites/${w.rows.inviteId}`, u.auth),
   },
-  { name: "team audit", adminOnly: true, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/audit`, u.auth) },
+  { name: "team audit", adminOnly: true, adminStatus: 200, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/audit`, u.auth) },
   {
     name: "rename",
     adminOnly: true,
+    adminStatus: 200,
     run: async (w, u, t) =>
       call(w.s, "PATCH", `/api/teams/${t}`, u.auth, { nameEnc: await encryptTeamName(w.team.key, w.team.ref, "New"), keyVersion: 1 }),
   },
   {
     name: "rotate",
     adminOnly: true,
+    adminStatus: 200,
     run: async (w, u, t) => {
       // A complete, well-formed rotation of the team's real rows, aimed at `t`.
       const [team] = await db.sql`select revision from teams where id = ${w.team.id}`;
@@ -191,13 +198,14 @@ const ROWS: Row[] = [
   {
     name: "notes",
     adminOnly: true,
+    adminStatus: 204,
     run: async (w, u, t) =>
       call(w.s, "PUT", `/api/teams/${t}/notes`, u.auth, {
         notesEnc: await encryptTeamNotes(w.team.key, fakeTeam(w.team, t).ref, { removals: [] }),
         keyVersion: 1,
       }),
   },
-  { name: "delete team", adminOnly: true, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}`, u.auth, { authKey: u.authKey }) },
+  { name: "delete team", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}`, u.auth, { authKey: u.authKey }) },
 ];
 
 async function world(opts: Parameters<typeof setup>[1] = {}): Promise<World> {
@@ -257,12 +265,12 @@ describe("team access matrix", () => {
       // Nothing they tried changed anything in the team.
       expect(await snapshot()).toEqual(before);
       // Positive control, so the 404s above mean something: a confirmed member gets through on a
-      // member row, the admin on an admin-only row (any answer but 404: some, such as removing the
-      // last admin, are refused for a reason of their own).
+      // member row, the admin on an admin-only row with that row's own answer (role and remove aim
+      // at the only admin, so they get their 409 last_admin rather than a 404).
       if (row.adminOnly) {
+        expect(row.adminStatus).toBeDefined();
         const status = (await row.run(w, w.admin, w.team.id)).status;
-        expect({ row: row.name, status }).not.toEqual({ row: row.name, status: 404 });
-        expect(status).toBeLessThan(500);
+        expect({ row: row.name, status }).toEqual({ row: row.name, status: row.adminStatus });
       } else {
         const status = (await row.run(w, w.member, w.team.id)).status;
         if (row.memberStatus) expect(status).toBe(row.memberStatus);
