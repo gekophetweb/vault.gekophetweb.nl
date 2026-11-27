@@ -83,7 +83,7 @@ export function rateLimit(opts: {
     if (limited) {
       const retryAfter = Math.max(1, Math.ceil((recent[0]! + opts.windowMs - t) / 1000));
       c.header("Retry-After", String(retryAfter));
-      return c.json({ code: "rate_limited", message: "Too many requests" }, 429);
+      return c.json({ code: "rate_limited", message: "Too many requests", retryAfter }, 429);
     }
     await next();
   };

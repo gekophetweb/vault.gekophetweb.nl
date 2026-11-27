@@ -7,6 +7,7 @@ import { twoFactorRoutes } from "./account/two-factor.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import type { Mailer } from "./mail/mailer.js";
+import { securityHeaders, webApp } from "./web.js";
 
 export type AppDeps = {
   config: Config;
@@ -15,10 +16,14 @@ export type AppDeps = {
   clock: () => Date;
   /** Overrides for the per-IP rate limits (tests); defaults live in security/rate-limit.ts. */
   rateLimits?: Partial<RateLimits> | undefined;
+  /** The built web app (apps/web/dist). When set it is served at `/` with an SPA fallback. */
+  webDistDir?: string | undefined;
 };
 
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
+
+  app.use("*", securityHeaders());
 
   app.get("/api/health", async (c) => {
     try {
@@ -36,6 +41,13 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/account", accountRoutes(deps));
 
   app.route("/api", vaultRoutes(deps));
+
+  const web = deps.webDistDir ? webApp(deps.webDistDir) : null;
+  app.notFound(async (c) => {
+    const page = web ? await web(c) : null;
+    if (page) return page;
+    return c.json({ code: "not_found", message: "Not found" }, 404);
+  });
 
   return app;
 }

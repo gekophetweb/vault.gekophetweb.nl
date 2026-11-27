@@ -9,7 +9,7 @@ const config = loadConfig(process.env);
 const db = createDb(config.databaseUrl);
 const mailer = new SmtpMailer(config.smtpUrl, config.mailFrom);
 
-const app = createApp({ config, db, mailer, clock: () => new Date() });
+const app = createApp({ config, db, mailer, clock: () => new Date(), webDistDir: config.webDistDir });
 serve({ fetch: app.fetch, port: config.port });
 startMaintenance({ db, clock: () => new Date() });
 console.log(`vault server listening on :${config.port}`);
