@@ -367,6 +367,63 @@ describe("conflicts", () => {
     expect(other.items().map((i) => i.payload.name)).toEqual(["E3"]);
   });
 
+  it("an edit saved while an earlier edit is pushed builds on what the user saw, not a hidden remote revision", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const y = await a.saveItem(null, login("Y"), null);
+    const x = await a.saveItem(null, login("X", { password: "base" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+
+    api.offline = true;
+    await a.saveItem(y, login("Y edited"), null);
+    await a.saveItem(x, login("X", { password: "W1" }), null);
+    api.offline = false;
+    await b.saveItem(x, login("X", { password: "theirs" }), null);
+    await b.sync();
+
+    // Sync 1: the Y write fails with a 500; the pull still loads B's X (hidden under W1).
+    api.writesFail = true;
+    await a.sync();
+    expect(a.items().find((i) => i.id === x)?.payload.password).toBe("W1");
+    api.writesFail = false;
+
+    // Sync 2: while W1 is being pushed, the user saves X again.
+    let saved = false;
+    api.writeGate = async (call) => {
+      if (call === "putItem " + x && !saved) {
+        saved = true;
+        await a.saveItem(x, login("X", { password: "W2" }), null);
+      }
+    };
+    await a.sync();
+    expect(saved).toBe(true);
+    expect(a.status().pending).toBe(0);
+
+    const fresh = await open(api, new MemoryStorage());
+    await fresh.sync();
+    const passwords = fresh.items().map((i) => i.payload.password);
+    expect(passwords).toContain("theirs");
+    expect(passwords).toContain("W1");
+    expect(passwords).toContain("W2");
+  });
+
+  it("an edit whose push is acked during the next save's encryption doesn't fork a copy of itself", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const x = await v.saveItem(null, login("X1"), null);
+    await v.sync();
+    await v.saveItem(x, login("X2"), null);
+    const syncing = v.sync(); // pushes X2 while X3 is being encrypted
+    await v.saveItem(x, login("X3"), null);
+    await syncing;
+    await v.sync();
+    expect(v.status().pending).toBe(0);
+    expect(conflictCopies(v)).toHaveLength(0);
+    expect(v.items().map((i) => i.payload.name)).toEqual(["X3"]);
+  });
+
   it("a delete followed by a put of the same id keeps the edit", async () => {
     const api = new FakeApi();
     const v = await open(api);
@@ -517,7 +574,71 @@ describe("server purges, resets and rollbacks", () => {
   });
 });
 
+describe("rollback and refused writes", () => {
+  it("a rollback does not re-queue refused writes; they can still be discarded", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const x = await a.saveItem(null, login("X"), null);
+    await a.sync();
+    const backup = api.backup();
+    const y = await a.saveItem(null, login("Y"), null);
+    await a.sync();
+    api.quotaChars = 1_500;
+    const big = await a.saveItem(null, login("Big", { notes: "b".repeat(3_000) }), null);
+    await a.saveItem(x, login("X too big", { notes: "c".repeat(3_000) }), null);
+    await a.sync();
+    expect(a.rejected().map((r) => r.id)).toEqual([big, x]);
+    api.quotaChars = Number.POSITIVE_INFINITY;
+
+    api.restore(backup);
+    const callsBefore = api.calls.length;
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 2 });
+    expect(api.itemRows.has(y)).toBe(true);
+    expect(api.itemRows.has(big)).toBe(false);
+    const after = api.calls.slice(callsBefore);
+    expect(after).toContain("putItem " + y);
+    expect(after.filter((c) => c === "putItem " + x || c === "putItem " + big)).toEqual([]);
+    await a.discardRejected(big);
+    await a.discardRejected(x);
+    expect(a.items().map((i) => i.payload.name).sort()).toEqual(["X", "Y"]);
+  });
+
+  it("discardRejected works while locked", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    api.quotaChars = 0;
+    await v.saveItem(null, login("Refused"), null);
+    await v.sync();
+    v.lock();
+    await v.discardRejected(v.rejected()[0]!.id);
+    expect(v.status().rejected).toBe(0);
+    await v.unlock(accountKey);
+    expect(v.items()).toEqual([]);
+  });
+});
+
 describe("push failures", () => {
+  it("a failure that persists for 5 runs is reported as stuck (network excepted), queue kept", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    await v.saveItem(null, login("A"), null);
+    api.badGateway = true;
+    for (let i = 0; i < 4; i++) await v.sync();
+    expect(v.status().lastError?.code).toBe("validation");
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 1, consecutiveFailures: 5 });
+    expect(v.status().lastError).toMatchObject({ code: "stuck", message: expect.stringContaining("Bad Gateway") });
+
+    api.badGateway = false;
+    api.offline = true;
+    for (let i = 0; i < 6; i++) await v.sync();
+    expect(v.status().lastError?.code).toBe("network");
+    api.offline = false;
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, consecutiveFailures: 0, lastError: null });
+  });
+
   it("a network failure mid-queue keeps the remaining writes, in order, and skips the pull", async () => {
     const api = new FakeApi();
     const v = await open(api);

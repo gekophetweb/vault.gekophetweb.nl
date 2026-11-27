@@ -108,6 +108,13 @@ export const FOLDER_DELETED_MESSAGE = "folder was deleted on another device";
 /** Sync runs started back to back by one `sync()` call while edits keep arriving. */
 const MAX_RUNS = 3;
 
+/**
+ * After this many failed runs in a row on anything but a plain network error (a proxy answering
+ * garbage, a server bug ...) `lastError.code` becomes "stuck", so the UI can say "sync is stuck,
+ * contact support". The queue is still kept.
+ */
+const STUCK_AFTER = 5;
+
 type PlainItem = { enc: string; payload: ItemPayload } | { enc: string; error: string };
 type PlainFolder = { enc: string; name: string } | { enc: string; error: string };
 type PutItemWrite = Extract<PendingWrite, { op: "putItem" }>;
@@ -352,6 +359,9 @@ export class Vault {
     const now = this.clock();
     const itemId = id ?? uuidv7();
     const existing = this.viewItems.get(itemId);
+    // What the user is editing (captured before any await).
+    const seen = this.seenBase(itemId, existing);
+    const seenEnc = existing?.payloadEnc;
     let next = newItemPayload(payload);
     let enc;
     if (existing) {
@@ -361,18 +371,16 @@ export class Vault {
     } else {
       enc = await encryptItem(key, itemId, next);
     }
-    // Re-read after the await: a push may have moved the server row on meanwhile.
     const locked = this.key !== key;
     if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
-    // Re-saving a refused row builds on what that write was based on, so a remote change the
-    // overlay hid becomes a conflict copy instead of being overwritten.
-    const refusedBase = this.refusedBase(itemId);
+    const srv = this.srvItems.get(itemId);
+    const baseRevision = this.builtOnBase(itemId, seen, srv && srv.payloadEnc === seenEnc ? srv : undefined);
     this.clearRejected(itemId);
     await this.enqueue({
       op: "putItem",
       id: itemId,
       body: { folderId, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc },
-      baseRevision: refusedBase !== undefined ? refusedBase : (this.srvItems.get(itemId)?.revision ?? null),
+      baseRevision,
       queuedAt: now.toISOString(),
     });
     if (locked) throw new VaultLockedError();
@@ -397,16 +405,21 @@ export class Vault {
     for (let p = parentId; p !== null; p = this.viewFolders.get(p)?.parentId ?? null) {
       if (p === folderId) throw new VaultError("invalid_parent", "A folder can't be moved into itself");
     }
+    const existing = this.viewFolders.get(folderId);
+    const seen = this.seenBase(folderId, existing);
+    const seenRow = existing ? { nameEnc: existing.nameEnc, parentId: existing.parentId } : undefined;
     const nameEnc = await encryptFolderName(key, folderId, name);
     const locked = this.key !== key;
     if (!locked) this.plainFolders.set(folderId, { enc: nameEnc, name });
-    const refusedBase = this.refusedBase(folderId);
+    const srv = this.srvFolders.get(folderId);
+    const unchanged = srv && seenRow && srv.nameEnc === seenRow.nameEnc && srv.parentId === seenRow.parentId;
+    const baseRevision = this.builtOnBase(folderId, seen, unchanged ? srv : undefined);
     this.clearRejected(folderId);
     await this.enqueue({
       op: "putFolder",
       id: folderId,
       body: { parentId, nameEnc },
-      baseRevision: refusedBase !== undefined ? refusedBase : (this.srvFolders.get(folderId)?.revision ?? null),
+      baseRevision,
       queuedAt: now.toISOString(),
     });
     if (locked) throw new VaultLockedError();
@@ -424,7 +437,7 @@ export class Vault {
 
   /**
    * Forgets the refused writes of a row: it goes back to the last server copy, or disappears if
-   * it was never synced.
+   * it was never synced. Needs no key, so it also works while locked.
    */
   async discardRejected(id: string): Promise<void> {
     if (!this.clearRejected(id)) return;
@@ -485,8 +498,12 @@ export class Vault {
       if (this.key) await this.decryptAll().catch(() => undefined);
     }
     if (stop) {
-      this.lastError = stop.error;
       if (stop.failure) this.consecutiveFailures++;
+      const stuck =
+        stop.failure && this.consecutiveFailures >= STUCK_AFTER && stop.error.code !== "network";
+      this.lastError = stuck
+        ? { code: "stuck", message: `${stop.error.code}: ${stop.error.message}`, at: stop.error.at }
+        : stop.error;
       return false;
     }
     this.consecutiveFailures = 0;
@@ -760,7 +777,9 @@ export class Vault {
     const res = await this.api.sync(this.forceFull ? 0 : this.revision);
     // The server went back in time (a restored backup): it may have lost rows we hold.
     const rolledBack = res.reset && res.revision < this.revision;
-    const before = rolledBack ? { items: [...this.viewItems.values()], folders: [...this.viewFolders.values()] } : null;
+    // Compare server rows + pending only: refused writes stay refused (and discardable).
+    const seen = rolledBack ? this.computeView(false) : null;
+    const before = seen ? { items: [...seen.items.values()], folders: [...seen.folders.values()] } : null;
     if (res.reset) {
       this.srvItems.clear();
       this.srvFolders.clear();
@@ -828,7 +847,41 @@ export class Vault {
   ): Promise<void> {
     this.requireKey();
     if (!exists) throw new VaultError("not_found", "No such " + (op.endsWith("Item") ? "item" : "folder"));
-    await this.enqueue({ op, id, baseRevision: srv?.revision ?? null, queuedAt: this.clock().toISOString() });
+    const overlay = this.overlayBase(id);
+    const baseRevision = overlay !== undefined ? overlay : (srv?.revision ?? null);
+    await this.enqueue({ op, id, baseRevision, queuedAt: this.clock().toISOString() });
+  }
+
+  /**
+   * The base of a queued or refused write of `id` (the first one: what the visible row was built
+   * on), or undefined when the row shows the server copy as is.
+   */
+  private overlayBase(id: string): number | null | undefined {
+    const p = this.pending.find((w) => w.id === id);
+    if (p) return p.baseRevision;
+    return this.refusedBase(id);
+  }
+
+  /** The revision the visible row was built on, captured before an edit's await. */
+  private seenBase(id: string, row: { revision: number } | undefined): number | null {
+    const overlay = this.overlayBase(id);
+    if (overlay !== undefined) return overlay;
+    return row && row.revision > 0 ? row.revision : null;
+  }
+
+  /**
+   * The base for an edit made on top of what the user saw (`seen`), decided after the encrypt
+   * await. A server revision the user never saw (hidden under the overlay, or pulled during the
+   * await) must never become the base, or that remote edit would be overwritten without a copy:
+   * - a write of this id is still queued or refused: build on its base (an ack rebases us);
+   * - else the server row still holds exactly what the user saw (`sameSrv`): its revision;
+   * - else the revision the user saw, so the push 409s and forks a conflict copy.
+   */
+  private builtOnBase(id: string, seen: number | null, sameSrv: { revision: number } | undefined): number | null {
+    const overlay = this.overlayBase(id);
+    if (overlay !== undefined) return overlay;
+    if (sameSrv) return sameSrv.revision;
+    return seen;
   }
 
   /**
@@ -858,19 +911,29 @@ export class Vault {
 
   /** view = server rows + refused writes + pending writes, in that order. */
   private rebuildView(): void {
-    this.viewItems = new Map(this.srvItems);
-    this.viewFolders = new Map(this.srvFolders);
-    for (const r of this.rejectedEntries) this.applyLocal(r.write);
-    for (const w of this.pending) this.applyLocal(w);
+    const v = this.computeView(true);
+    this.viewItems = v.items;
+    this.viewFolders = v.folders;
     this.snapItems = null;
     this.snapFolders = null;
     this.snapUnsupported = null;
   }
 
+  /** Server rows with the overlay applied; `withRejected` false leaves refused writes out. */
+  private computeView(withRejected: boolean): { items: Map<string, ItemDto>; folders: Map<string, FolderDto> } {
+    const items = new Map(this.srvItems);
+    const folders = new Map(this.srvFolders);
+    if (withRejected) for (const r of this.rejectedEntries) this.applyLocal(r.write, items, folders);
+    for (const w of this.pending) this.applyLocal(w, items, folders);
+    return { items, folders };
+  }
+
   /** Applies a write to the view rows, mirroring what the server will do. */
-  private applyLocal(w: PendingWrite): void {
-    const items = this.viewItems;
-    const folders = this.viewFolders;
+  private applyLocal(w: PendingWrite, items: Map<string, ItemDto>, folders: Map<string, FolderDto>): void {
+    const live = (id: string) => {
+      const f = folders.get(id);
+      return !!f && f.deletedAt === null;
+    };
     switch (w.op) {
       case "putItem": {
         const cur = items.get(w.id);
@@ -892,7 +955,7 @@ export class Vault {
         if (w.op === "deleteItem") {
           if (cur.deletedAt === null) items.set(w.id, { ...cur, deletedAt: w.queuedAt, updatedAt: w.queuedAt });
         } else if (cur.deletedAt !== null) {
-          const folderId = cur.folderId !== null && this.liveFolder(cur.folderId) ? cur.folderId : null;
+          const folderId = cur.folderId !== null && live(cur.folderId) ? cur.folderId : null;
           items.set(w.id, { ...cur, deletedAt: null, folderId, updatedAt: w.queuedAt });
         }
         return;
@@ -924,7 +987,7 @@ export class Vault {
       case "restoreFolder": {
         const cur = folders.get(w.id);
         if (!cur || cur.deletedAt === null) return;
-        const parentId = cur.parentId !== null && this.liveFolder(cur.parentId) ? cur.parentId : null;
+        const parentId = cur.parentId !== null && live(cur.parentId) ? cur.parentId : null;
         folders.set(w.id, { ...cur, deletedAt: null, parentId, updatedAt: w.queuedAt });
         return;
       }
