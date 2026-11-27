@@ -301,7 +301,8 @@ describe("auth: refresh, logout, requireAuth", () => {
   type Pair = { accessToken: string; refreshToken: string };
   const refresh = async (s: ReturnType<typeof setup>, refreshToken: string) => {
     const res = await s.post("/api/auth/refresh", { refreshToken });
-    return { status: res.status, pair: res.status === 200 ? ((await res.json()) as Pair) : undefined };
+    const body = (await res.json()) as Pair & { code?: string };
+    return { status: res.status, pair: res.status === 200 ? body : undefined, code: body.code };
   };
   const revokedAt = async () => (await db.sql`select revoked_at from sessions`)[0]!.revoked_at;
 
@@ -317,11 +318,13 @@ describe("auth: refresh, logout, requireAuth", () => {
     expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(1);
   });
 
-  it("the previous token within 10s is refused without revoking the session", async () => {
+  it("the previous token within 10s is answered 409 refresh_superseded without revoking the session", async () => {
     const { s, refreshToken: t1 } = await loggedIn();
     const t2 = (await refresh(s, t1)).pair!;
     s.now.t += 9_000;
-    expect((await refresh(s, t1)).status).toBe(401);
+    const again = await refresh(s, t1);
+    expect(again.status).toBe(409);
+    expect(again.code).toBe("refresh_superseded");
     expect(await revokedAt()).toBeNull();
     expect((await refresh(s, t2.refreshToken)).status).toBe(200);
   });
@@ -338,7 +341,9 @@ describe("auth: refresh, logout, requireAuth", () => {
   it("two concurrent refreshes with the same token: exactly one wins and the session survives", async () => {
     const { s, refreshToken } = await loggedIn();
     const [a, b] = await Promise.all([refresh(s, refreshToken), refresh(s, refreshToken)]);
-    expect([a.status, b.status].sort()).toEqual([200, 401]);
+    // The loser either lost the rotation race or presented the just-replaced token: superseded either way.
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect((a.pair ? b : a).code).toBe("refresh_superseded");
     expect(await revokedAt()).toBeNull();
     const winner = (a.pair ?? b.pair)!;
     expect((await refresh(s, winner.refreshToken)).status).toBe(200);

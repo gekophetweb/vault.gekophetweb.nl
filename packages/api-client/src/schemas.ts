@@ -13,6 +13,8 @@ export const API_ERROR_CODES = [
   "rate_limited",
   "validation",
   "unauthorized",
+  /** 409 on refresh: the presented token was rotated moments ago by a concurrent request (another tab). */
+  "refresh_superseded",
   "network",
   "internal",
 ] as const;

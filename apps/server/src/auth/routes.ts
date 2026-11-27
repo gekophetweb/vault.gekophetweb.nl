@@ -244,6 +244,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const { refreshToken } = await parseBody(c, S.RefreshRequest);
     const now = deps.clock();
     const denied = () => fail(c, 401, "unauthorized", "Session expired");
+    // Another request (another tab) rotated this token a moment ago: not a logout, re-read the tokens.
+    const superseded = () => fail(c, 409, "refresh_superseded", "This refresh token was just rotated by another request");
     const parsed = parseRefreshToken(refreshToken);
     if (!parsed) return denied();
     const { sessionId, hash: h } = parsed;
@@ -259,7 +261,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         .where(and(eq(sessions.id, sessionId), eq(sessions.refreshTokenHash, h), isNull(sessions.revokedAt)))
         .returning({ id: sessions.id });
       // Lost a concurrent rotation of the same token: the other request won, nothing to revoke.
-      if (rotated.length === 0) return denied();
+      if (rotated.length === 0) return superseded();
       return c.json({
         accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId }),
         refreshToken: next.token,
@@ -268,7 +270,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
     // The token just replaced, presented again within the grace window: a benign concurrent refresh.
     if (cur.prevRefreshTokenHash === h && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) {
-      return denied();
+      return superseded();
     }
 
     // Anything else (an older token, the previous one after the window, a wrong secret): assume theft.
