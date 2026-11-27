@@ -68,8 +68,17 @@ export type AccountOptions = {
   accountKey: Uint8Array;
   /** The keypair upload from the login response; null when the account has none yet (it is created). */
   userKeys: UserKeysDto | null;
+  /**
+   * When the keypair upload answers 409 (another device uploaded one first): fetches the keys the
+   * server now holds (e.g. from a fresh login response). Without it, or when it gives none, open
+   * throws USER_KEYS_CHANGED.
+   */
+  reloadUserKeys?: () => Promise<UserKeysDto | null>;
   now?: () => Date;
 };
+
+/** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
+export const USER_KEYS_CHANGED = "user_keys_changed";
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -121,6 +130,8 @@ export class VaultAccount {
   private closed = false;
   /** Bumped by lock(): work that started before a lock must not hand out keys after it. */
   private lockGen = 0;
+  /** The rotation running per team: a second trigger joins it instead of rotating twice. */
+  private readonly rotating = new Map<string, Promise<void>>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
@@ -143,9 +154,21 @@ export class VaultAccount {
       keys = await openUserKeys(o.accountKey, dto);
     } else {
       const created = await createUserKeys(o.accountKey);
-      await o.api.putUserKeys(created.upload);
-      dto = created.upload;
-      keys = created.keys;
+      try {
+        await o.api.putUserKeys(created.upload);
+        dto = created.upload;
+        keys = created.keys;
+      } catch (err) {
+        created.keys.privateKey.fill(0);
+        if (!(err instanceof ApiError && err.code === "conflict")) throw err;
+        // Another device uploaded a keypair first: use that one.
+        const theirs = o.reloadUserKeys ? await o.reloadUserKeys() : null;
+        if (!theirs) {
+          throw new VaultError(USER_KEYS_CHANGED, "Your account keys changed on another device. Sign in again.");
+        }
+        dto = theirs;
+        keys = await openUserKeys(o.accountKey, theirs);
+      }
     }
     const self: { account?: VaultAccount } = {};
     const api: VaultApi = {
@@ -307,8 +330,16 @@ export class VaultAccount {
    * all; then it records a SyncError (`lastError`) and leaves the team pending for the next sync.
    * Other failures are recorded the same way; `unauthorized` is rethrown. Needs the account unlocked.
    */
-  async rotate(teamId: string): Promise<void> {
+  rotate(teamId: string): Promise<void> {
     this.requireUnlocked();
+    const running = this.rotating.get(teamId);
+    if (running) return running;
+    const run = this.rotateNow(teamId).finally(() => this.rotating.delete(teamId));
+    this.rotating.set(teamId, run);
+    return run;
+  }
+
+  private async rotateNow(teamId: string): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       const s = this.spaces.get(teamId);
       if (!isRotator(s)) return;
@@ -579,12 +610,22 @@ export class VaultAccount {
   /** Opens the keypair again and hands every space its key. `userKeys` null: the one opened before. */
   async unlock(accountKey: Uint8Array, userKeys: UserKeysDto | null): Promise<void> {
     if (this.closed) throw new VaultLockedError();
+    const gen = this.lockGen;
     const dto = userKeys ?? this.keysDto;
     const keys = await openUserKeys(accountKey, dto);
+    if (this.lockGen !== gen || this.closed) {
+      // Locked again while the keys were opening: that lock wins.
+      keys.privateKey.fill(0);
+      throw new VaultLockedError();
+    }
     this.userKeys?.privateKey.fill(0);
     this.keysDto = dto;
     this.userKeys = keys;
     await this.personal.unlock(personalCrypto(accountKey));
+    if (this.lockGen !== gen) {
+      this.personal.lock();
+      throw new VaultLockedError();
+    }
     await this.exclusive(async () => {
       for (const s of this.spaces.values()) await this.activate(s);
       this.emit();

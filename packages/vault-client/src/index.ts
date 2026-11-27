@@ -31,4 +31,4 @@ export {
   type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";
-export { VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";
+export { USER_KEYS_CHANGED, VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";

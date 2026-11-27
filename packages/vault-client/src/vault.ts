@@ -930,8 +930,11 @@ export class Vault {
             base = null;
             continue;
           }
-          // The id belongs to someone else: keep the item under a new id.
-          return this.moveItem(w, body, null);
+          // The id is not ours (any more). In the personal vault, an update of a row we had means it
+          // moved into a team: the edit lost to that move, so it becomes a conflict copy. A create
+          // over someone else's id just keeps the item under a new id.
+          const moved = this.spaceId === PERSONAL_SPACE && w.baseRevision !== null && w.baseRevision > 0;
+          return this.moveItem(w, body, moved ? "moved" : null);
         }
         if (e.code === "validation" && e.field === "folderId" && body.folderId !== null && !unfoldered) {
           // Its folder is gone on the server: keep the item, in no folder.

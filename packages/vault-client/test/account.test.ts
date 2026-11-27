@@ -8,7 +8,7 @@ import {
   openUserKeys,
   type ItemPayload,
 } from "@vault/core";
-import { CONFLICT_FIELD, MemoryStorage, VaultAccount, VaultLockedError } from "../src/index.js";
+import { CONFLICT_FIELD, MemoryStorage, USER_KEYS_CHANGED, VaultAccount, VaultLockedError } from "../src/index.js";
 import { FakeServer } from "./fake-api.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
@@ -71,6 +71,21 @@ describe("VaultAccount", () => {
       expect(w.server.calls.filter((c) => c === `${A} putUserKeys`)).toHaveLength(1);
       expect(await again.myFingerprint()).toBe(await a.myFingerprint());
     });
+  });
+
+  it("a keypair upload that loses to another device uses that device's keys when it can get them", async () => {
+    const w = world();
+    const first = await open(w, A);
+    const theirs = w.server.user(A).keys!;
+    // A second device that still thinks the account has no keys.
+    const base = { api: w.server.client(A), storage: new MemoryStorage(), userId: A, accountKey: w.keys[A]!, userKeys: null };
+    const second = await VaultAccount.open({ ...base, reloadUserKeys: async () => theirs });
+    expect(await second.myFingerprint()).toBe(await first.myFingerprint());
+    await expect(VaultAccount.open(base)).rejects.toMatchObject({ code: USER_KEYS_CHANGED });
+    await expect(VaultAccount.open({ ...base, reloadUserKeys: async () => null })).rejects.toMatchObject({
+      code: USER_KEYS_CHANGED,
+    });
+    expect(w.server.user(A).keys).toEqual(theirs);
   });
 
   describe("joining", () => {
@@ -281,6 +296,33 @@ describe("VaultAccount", () => {
       expect(a.team(teamId)!.lastError).toBeNull();
     });
 
+    it("two triggers at once rotate a team only once", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.removeMember(teamId, B);
+      await a.personal.sync(); // sees rotationPending
+      await Promise.all([a.rotate(teamId), a.rotate(teamId), a.sync()]);
+      expect(rotateCalls(w, A)).toBe(1);
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      expect(a.team(teamId)!.lastError).toBeNull();
+    });
+
+    it("a ticked-off item in the notes survives the next rotation's merge", async () => {
+      const { w, a, teamId, one } = await team3();
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      const first = await a.notes(teamId);
+      await a.saveNotes(teamId, { removals: first.removals.map((r) => ({ ...r, done: [one] })) });
+
+      w.server.removeMember(teamId, C);
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(3);
+      const notes = await a.notes(teamId);
+      expect(notes.removals).toEqual([
+        { email: EMAIL[B], at: expect.any(String), itemIds: [one], done: [one] },
+        { email: EMAIL[C], at: expect.any(String), itemIds: [one], done: [] },
+      ]);
+    });
+
     it("an edit queued under the old key survives a lock and a reload across the rotation (cached sealed keys)", async () => {
       const { w, a, c, storageC, teamId, one } = await team3();
       const cv = c.team(teamId)!.vault;
@@ -349,7 +391,7 @@ describe("VaultAccount", () => {
       expect(names(a2.team(teamId)!.vault.items())).toEqual(["Mine"]);
     });
 
-    it("an edit of a moved item pushed before the move is seen is kept under a new id", async () => {
+    it("an edit of a moved item pushed before the move is seen becomes a conflict copy", async () => {
       const w = world();
       const a1 = await open(w, A);
       const teamId = await a1.createTeam("Ops");
@@ -358,11 +400,23 @@ describe("VaultAccount", () => {
       const a2 = await open(w, A);
       await a2.sync();
       await a1.moveToTeam(id, teamId, null);
+      const teamRow = { ...w.server.team(teamId).space.itemRows.get(id)! };
       await a2.personal.saveItem(id, login("Edited"), null);
       await a2.sync();
-      expect(names(a2.personal.items())).toEqual(["Edited"]);
-      expect(a2.personal.items().some((i) => i.id === id)).toBe(false);
+      const items = a2.personal.items();
+      expect(items.some((i) => i.id === id)).toBe(false);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.conflictOf).toBe(id);
+      expect(items[0]!.payload.name).toMatch(/^Edited \(conflict /);
+      expect(items[0]!.payload.fields.find((f) => f.name === CONFLICT_FIELD)?.value).toBe(id);
       expect(a2.personal.pendingWrites()).toEqual([]);
+      expect(w.server.user(A).personal.itemRows.has(items[0]!.id)).toBe(true);
+      // The team copy is untouched.
+      expect(w.server.team(teamId).space.itemRows.get(id)).toEqual(teamRow);
+      expect(names(a2.team(teamId)!.vault.items())).toEqual(["Mine"]);
+      // Later syncs (the move listed in `moved`, or not) keep it that way.
+      await a2.sync();
+      expect(a2.personal.items().map((i) => i.id)).toEqual([items[0]!.id]);
     });
 
     it("a refused edit of a moved item is kept as a conflict copy too", async () => {
@@ -419,6 +473,19 @@ describe("VaultAccount", () => {
       expect(names(a.personal.items())).toEqual(["Mine"]);
       expect(names(a.team(teamId)!.vault.items())).toEqual(["Shared"]);
       expect(a.team(teamId)!.name).toBe("Ops");
+    });
+
+    it("a lock that lands while unlock opens the keys wins", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      a.lock();
+      const unlocking = a.unlock(w.keys[A]!, w.server.user(A).keys);
+      a.lock();
+      await expect(unlocking).rejects.toThrow(VaultLockedError);
+      expect(() => a.personal.items()).toThrow(VaultLockedError);
+      expect(() => a.team(teamId)!.vault.items()).toThrow(VaultLockedError);
+      await expect(a.createTeam("Other")).rejects.toThrow(VaultLockedError);
     });
   });
 });
