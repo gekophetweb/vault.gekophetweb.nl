@@ -245,32 +245,63 @@ export const SyncResponse = z.object({
   items: z.array(ItemDto),
 });
 
-export const PutFolderRequest = z.object({
-  parentId: Uuid.nullable(),
-  nameEnc: EncStringIn,
-  baseRevision: z.number().int().nullable(),
-});
+/**
+ * A write into a team's space: the team and the key version the body was encrypted under (both or
+ * neither; without them the write goes to the personal vault). A keyVersion that is not the team's
+ * current one answers `409 conflict`.
+ */
+const TeamTarget = { teamId: Uuid.optional(), keyVersion: z.number().int().positive().optional() };
+const bothOrNeither = (b: { teamId?: string; keyVersion?: number }) => (b.teamId === undefined) === (b.keyVersion === undefined);
+/** Delete and restore name only the space (no key material is written). */
+const SpaceOnly = z.object({ teamId: Uuid.optional() });
+
+export const PutFolderRequest = z
+  .object({
+    parentId: Uuid.nullable(),
+    nameEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutFolderResponse = FolderDto;
 
-export const DeleteFolderRequest = Empty;
+export const DeleteFolderRequest = SpaceOnly;
 export const DeleteFolderResponse = FolderDto;
 
-export const RestoreFolderRequest = Empty;
+export const RestoreFolderRequest = SpaceOnly;
 export const RestoreFolderResponse = FolderDto;
 
-export const PutItemRequest = z.object({
+export const PutItemRequest = z
+  .object({
+    folderId: Uuid.nullable(),
+    wrappedItemKey: WrappedKeyIn,
+    payloadEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
+export const PutItemResponse = ItemDto;
+
+export const DeleteItemRequest = SpaceOnly;
+export const DeleteItemResponse = ItemDto;
+
+export const RestoreItemRequest = SpaceOnly;
+export const RestoreItemResponse = ItemDto;
+
+/**
+ * Moves a personal item into a team: the client decrypted it and re-encrypted it with a fresh item
+ * key wrapped by the team key. The row keeps its id and leaves the personal space.
+ */
+export const MoveItemToTeamRequest = z.object({
+  teamId: Uuid,
+  keyVersion: z.number().int().positive(),
   folderId: Uuid.nullable(),
   wrappedItemKey: WrappedKeyIn,
   payloadEnc: EncStringIn,
-  baseRevision: z.number().int().nullable(),
+  /** The personal row's revision; anything else answers 409 with the personal `current`. */
+  baseRevision: z.number().int(),
 });
-export const PutItemResponse = ItemDto;
-
-export const DeleteItemRequest = Empty;
-export const DeleteItemResponse = ItemDto;
-
-export const RestoreItemRequest = Empty;
-export const RestoreItemResponse = ItemDto;
+export const MoveItemToTeamResponse = ItemDto;
 
 /** Body of a `409 conflict` on a PUT: the server's current copy. */
 export const ItemConflictBody = z.object({
@@ -338,6 +369,20 @@ export const CreateTeamResponse = TeamDto;
 
 export const ListTeamsRequest = Empty;
 export const ListTeamsResponse = z.object({ teams: z.array(TeamDto), invites: z.array(InviteForMeDto) });
+
+/**
+ * `GET /api/sync`: the personal space, plus my teams (metadata only, as in ListTeamsResponse) and
+ * `moved`, the ids of personal items that moved into a team since `since` (drop the personal copy;
+ * always empty on a full sync). Optional for older servers.
+ */
+export const PersonalSyncResponse = SyncResponse.extend({
+  teams: z.array(TeamDto).optional(),
+  moved: z.array(Uuid).optional(),
+});
+export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
+
+/** `GET /api/teams/:id/sync`: one team's space, with the team's revision, epoch and reset rules. */
+export const TeamSyncResponse = SyncResponse;
 
 export const RenameTeamRequest = z.object({
   nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),

@@ -1,49 +1,67 @@
 import { and, eq, isNotNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { folders, items, users } from "../db/schema.js";
+import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
+import type { Tx } from "./revision.js";
 
 export const TRASH_DAYS = 30;
 const DAY_MS = 86_400_000;
 
+type Owner = { col: "userId" | "teamId"; id: string };
+
 /**
- * Hard-deletes items and folders soft-deleted more than 30 days ago and returns how many went.
- * Per user, under the same user-row lock the write path takes (so a restore can't race the
- * purge, and lock order is the same), it records the highest revision it removed in
- * `users.purged_revision`; a client synced before that point can no longer learn about the
- * deletion from a delta and must reset. Returns the number of rows removed.
+ * Hard-deletes items and folders soft-deleted more than 30 days ago, per space (each user's
+ * personal vault and each team). Per space, under the same row lock the write path takes (so a
+ * restore can't race the purge, and lock order is the same), it records the highest revision it
+ * removed in that space's `purged_revision`; a client synced before that point can no longer learn
+ * about the deletion from a delta and must reset. Then it drops the `space_moves` rows a delta can
+ * no longer ask for (at or below their user's `purged_revision`). Returns the number of items and
+ * folders removed.
  */
 export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   const cutoff = new Date(now.getTime() - TRASH_DAYS * DAY_MS);
   const expired = (t: typeof items | typeof folders) => and(isNotNull(t.deletedAt), lt(t.deletedAt, cutoff));
-  const owners = await db.orm
-    .selectDistinct({ userId: items.userId })
-    .from(items)
-    .where(and(isNotNull(items.userId), expired(items)))
-    .union(db.orm.selectDistinct({ userId: folders.userId }).from(folders).where(and(isNotNull(folders.userId), expired(folders))));
+  const owners = (col: "userId" | "teamId") =>
+    db.orm
+      .selectDistinct({ id: items[col] })
+      .from(items)
+      .where(and(isNotNull(items[col]), expired(items)))
+      .union(db.orm.selectDistinct({ id: folders[col] }).from(folders).where(and(isNotNull(folders[col]), expired(folders))));
+  const spaces: Owner[] = [
+    ...(await owners("userId")).flatMap((r) => (r.id ? [{ col: "userId" as const, id: r.id }] : [])),
+    ...(await owners("teamId")).flatMap((r) => (r.id ? [{ col: "teamId" as const, id: r.id }] : [])),
+  ];
   let total = 0;
-  for (const { userId } of owners) {
-    // Personal rows only (the filters above); team trash is purged by the team purge.
-    if (userId === null) continue;
-    total += await db.orm.transaction(async (tx) => {
-      await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
-      const gone = [
-        ...(await tx
-          .delete(items)
-          .where(and(eq(items.userId, userId), expired(items)))
-          .returning({ revision: items.revision })),
-        ...(await tx
-          .delete(folders)
-          .where(and(eq(folders.userId, userId), expired(folders)))
-          .returning({ revision: folders.revision })),
-      ];
-      if (gone.length === 0) return 0;
-      const max = gone.reduce((m, r) => Math.max(m, r.revision), 0);
-      await tx
-        .update(users)
-        .set({ purgedRevision: sql`greatest(${users.purgedRevision}, ${max})` })
-        .where(eq(users.id, userId));
-      return gone.length;
-    });
-  }
+  for (const o of spaces) total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired));
+  // A delta from below purged_revision resets anyway, so these moves can never be asked for again.
+  await db.orm
+    .delete(spaceMoves)
+    .where(sql`${spaceMoves.revision} <= (select ${users.purgedRevision} from ${users} where ${users.id} = ${spaceMoves.userId})`);
   return total;
+}
+
+async function purgeSpace(
+  tx: Tx,
+  o: Owner,
+  expired: (t: typeof items | typeof folders) => ReturnType<typeof and>,
+): Promise<number> {
+  const head = o.col === "userId" ? users : teams;
+  await tx.select({ id: head.id }).from(head).where(eq(head.id, o.id)).for("update");
+  const gone = [
+    ...(await tx
+      .delete(items)
+      .where(and(eq(items[o.col], o.id), expired(items)))
+      .returning({ revision: items.revision })),
+    ...(await tx
+      .delete(folders)
+      .where(and(eq(folders[o.col], o.id), expired(folders)))
+      .returning({ revision: folders.revision })),
+  ];
+  if (gone.length === 0) return 0;
+  const max = gone.reduce((m, r) => Math.max(m, r.revision), 0);
+  if (o.col === "userId") {
+    await tx.update(users).set({ purgedRevision: sql`greatest(${users.purgedRevision}, ${max})` }).where(eq(users.id, o.id));
+  } else {
+    await tx.update(teams).set({ purgedRevision: sql`greatest(${teams.purgedRevision}, ${max})` }).where(eq(teams.id, o.id));
+  }
+  return gone.length;
 }

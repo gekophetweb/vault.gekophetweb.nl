@@ -12,6 +12,8 @@ import { teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.j
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { folderDto, itemDto } from "../vault/dto.js";
+import { syncQuery, syncSpace } from "../vault/space.js";
 import { teamAccess } from "./access.js";
 import { Stop, UUID, mountMemberRoutes } from "./members.js";
 
@@ -61,6 +63,17 @@ function toDto(r: DtoRow): S.TeamDto {
     // Filled for admins once team notes exist (a later task).
     notesEnc: null,
   };
+}
+
+/** My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. */
+export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.TeamDto[]> {
+  const rows = await q
+    .select(dtoColumns)
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(eq(teamMembers.userId, userId))
+    .orderBy(teams.createdAt);
+  return rows.map(toDto);
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
@@ -143,12 +156,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.get("/", async (c) => {
     const userId = c.get("userId");
-    const rows = await db.orm
-      .select(dtoColumns)
-      .from(teamMembers)
-      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
-      .where(eq(teamMembers.userId, userId))
-      .orderBy(teams.createdAt);
+    const mine = await myTeams(db.orm, userId);
     const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
     const invites = me
       ? await db.orm
@@ -163,9 +171,34 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(and(eq(teamInvites.email, me.email.trim().toLowerCase()), gt(teamInvites.expiresAt, deps.clock())))
       : [];
     return c.json({
-      teams: rows.map(toDto),
+      teams: mine,
       invites: invites.map((i) => ({ ...i, expiresAt: i.expiresAt.toISOString() })),
     });
+  });
+
+  /** One team's rows, with the personal sync's delta and reset rules on the team's own cursor. */
+  app.get("/:id/sync", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const q = syncQuery((n) => c.req.query(n));
+    if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
+    const userId = c.get("userId");
+    const out = await db.orm.transaction(
+      async (tx) => {
+        const access = await teamAccess(tx, userId, teamId);
+        if (!access) return null;
+        const [t] = await tx
+          .select({ revision: teams.revision, purged: teams.purgedRevision, epoch: teams.syncEpoch })
+          .from(teams)
+          .where(eq(teams.id, teamId));
+        if (!t) return null;
+        const d = await syncSpace(tx, { kind: "team", teamId, keyVersion: access.keyVersion }, t, q.since, q.epoch);
+        return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return notFound(c);
+    return c.json(out);
   });
 
   app.patch("/:id", async (c) => {

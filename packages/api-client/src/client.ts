@@ -196,6 +196,10 @@ export function createApiClient(opts: ApiClientOptions) {
   }
 
   const enc = encodeURIComponent;
+  const syncPath = (path: string, since?: number, epoch?: string): string => {
+    const q = [...(since === undefined ? [] : [`since=${since}`]), ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`])];
+    return q.length ? `${path}?${q.join("&")}` : path;
+  };
   type In<T extends z.ZodTypeAny> = z.input<T>;
   type Out<T extends z.ZodTypeAny> = z.infer<T>;
 
@@ -249,13 +253,11 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
 
     /** Full sync without `since`; a delta from `since` otherwise, under `epoch` (see SyncRequest). */
-    sync: (since?: number, epoch?: string): Promise<Out<typeof S.SyncResponse>> => {
-      const q = [
-        ...(since === undefined ? [] : [`since=${since}`]),
-        ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`]),
-      ];
-      return call("GET", q.length ? `/api/sync?${q.join("&")}` : "/api/sync", undefined, S.SyncResponse, true);
-    },
+    sync: (since?: number, epoch?: string): Promise<Out<typeof S.PersonalSyncResponse>> =>
+      call("GET", syncPath("/api/sync", since, epoch), undefined, S.PersonalSyncResponse, true),
+    /** One team's space, same cursor rules as `sync`; 404 when I am not a confirmed member. */
+    teamSync: (teamId: string, since?: number, epoch?: string): Promise<Out<typeof S.TeamSyncResponse>> =>
+      call("GET", syncPath(`/api/teams/${enc(teamId)}/sync`, since, epoch), undefined, S.TeamSyncResponse, true),
     /**
      * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
      * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
@@ -265,20 +267,23 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.PutFolderRequest>,
     ): Promise<Out<typeof S.PutFolderResponse>> =>
       call("PUT", `/api/folders/${enc(id)}`, b, S.PutFolderResponse, true),
-    deleteFolder: (id: string): Promise<Out<typeof S.DeleteFolderResponse>> =>
-      call("DELETE", `/api/folders/${enc(id)}`, undefined, S.DeleteFolderResponse, true),
-    restoreFolder: (id: string): Promise<Out<typeof S.RestoreFolderResponse>> =>
-      call("POST", `/api/folders/${enc(id)}/restore`, {}, S.RestoreFolderResponse, true),
+    deleteFolder: (id: string, b?: In<typeof S.DeleteFolderRequest>): Promise<Out<typeof S.DeleteFolderResponse>> =>
+      call("DELETE", `/api/folders/${enc(id)}`, b?.teamId ? b : undefined, S.DeleteFolderResponse, true),
+    restoreFolder: (id: string, b: In<typeof S.RestoreFolderRequest> = {}): Promise<Out<typeof S.RestoreFolderResponse>> =>
+      call("POST", `/api/folders/${enc(id)}/restore`, b, S.RestoreFolderResponse, true),
     /**
      * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
      * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
      */
     putItem: (id: string, b: In<typeof S.PutItemRequest>): Promise<Out<typeof S.PutItemResponse>> =>
       call("PUT", `/api/items/${enc(id)}`, b, S.PutItemResponse, true),
-    deleteItem: (id: string): Promise<Out<typeof S.DeleteItemResponse>> =>
-      call("DELETE", `/api/items/${enc(id)}`, undefined, S.DeleteItemResponse, true),
-    restoreItem: (id: string): Promise<Out<typeof S.RestoreItemResponse>> =>
-      call("POST", `/api/items/${enc(id)}/restore`, {}, S.RestoreItemResponse, true),
+    deleteItem: (id: string, b?: In<typeof S.DeleteItemRequest>): Promise<Out<typeof S.DeleteItemResponse>> =>
+      call("DELETE", `/api/items/${enc(id)}`, b?.teamId ? b : undefined, S.DeleteItemResponse, true),
+    restoreItem: (id: string, b: In<typeof S.RestoreItemRequest> = {}): Promise<Out<typeof S.RestoreItemResponse>> =>
+      call("POST", `/api/items/${enc(id)}/restore`, b, S.RestoreItemResponse, true),
+    /** 409 with the personal `current` on a stale baseRevision; 409 without it on a stale keyVersion or an item already moved. */
+    moveItemToTeam: (id: string, b: In<typeof S.MoveItemToTeamRequest>): Promise<Out<typeof S.MoveItemToTeamResponse>> =>
+      call("POST", `/api/items/${enc(id)}/move-to-team`, b, S.MoveItemToTeamResponse, true),
 
     createTeam: (b: In<typeof S.CreateTeamRequest>): Promise<Out<typeof S.CreateTeamResponse>> =>
       call("POST", "/api/teams", b, S.CreateTeamResponse, true),

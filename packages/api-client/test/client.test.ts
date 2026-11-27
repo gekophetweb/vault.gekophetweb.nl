@@ -495,3 +495,46 @@ describe("SealedIn", () => {
     expect(SealedIn.safeParse("v1.AAAAAAAAAAAAAAAA.xx").success).toBe(false);
   });
 });
+
+describe("team vault calls", () => {
+  const TEAM = "0190a0a0-0000-7000-8000-0000000000aa";
+  const sync = { revision: 4, epoch: "t1", reset: false, folders: [], items: [] };
+
+  it("teamSync hits the team's sync path with since and epoch", async () => {
+    const urls: string[] = [];
+    const { client } = setup((url) => {
+      urls.push(url);
+      return json(200, sync);
+    });
+    await expect(client.teamSync(TEAM, 3, "t1")).resolves.toEqual(sync);
+    await client.teamSync(TEAM);
+    expect(urls).toEqual([`https://vault.test/api/teams/${TEAM}/sync?since=3&epoch=t1`, `https://vault.test/api/teams/${TEAM}/sync`]);
+  });
+
+  it("the personal sync carries teams and moved", async () => {
+    const { client } = setup(() => json(200, { ...sync, teams: [], moved: [ID] }));
+    await expect(client.sync(1, "t1")).resolves.toMatchObject({ teams: [], moved: [ID] });
+  });
+
+  it("passes teamId and keyVersion through put, delete and restore; a personal delete sends no body", async () => {
+    const { client, fetchMock } = setup(() => json(200, item));
+    const put = { folderId: null, wrappedItemKey: ENC, payloadEnc: ENC, baseRevision: null, teamId: TEAM, keyVersion: 2 };
+    await client.putItem(ID, put);
+    await client.deleteItem(ID, { teamId: TEAM });
+    await client.restoreItem(ID, { teamId: TEAM });
+    await client.deleteItem(ID);
+    const bodies = fetchMock.mock.calls.map(([, init]) => (init?.body === undefined ? undefined : JSON.parse(String(init.body))));
+    expect(bodies).toEqual([put, { teamId: TEAM }, { teamId: TEAM }, undefined]);
+    expect(PutItemRequest.safeParse({ ...put, keyVersion: undefined }).success).toBe(false);
+  });
+
+  it("moveItemToTeam posts to move-to-team", async () => {
+    const { client, fetchMock } = setup(() => json(200, item));
+    const body = { teamId: TEAM, keyVersion: 1, folderId: null, wrappedItemKey: ENC, payloadEnc: ENC, baseRevision: 3 };
+    await expect(client.moveItemToTeam(ID, body)).resolves.toEqual(item);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe(`https://vault.test/api/items/${ID}/move-to-team`);
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual(body);
+  });
+});

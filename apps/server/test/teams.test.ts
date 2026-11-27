@@ -262,7 +262,7 @@ describe("teams", () => {
     expect((await del({ authKey: u.authKey, totpCode: await generateTotp(cfg, s.now.t) })).status).toBe(204);
   });
 
-  it("purgeDeleted leaves team rows alone", async () => {
+  it("purgeDeleted purges team tombstones into the team's purged_revision, not the user's", async () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");
     const t = await makeTeam(s, u);
@@ -271,8 +271,10 @@ describe("teams", () => {
       values (${v7()}, ${t.id}, 'v1.x.y', 'v1.x.y', 1, ${old}::timestamptz)`;
     await db.sql`insert into folders (id, team_id, name_enc, revision, deleted_at)
       values (${v7()}, ${t.id}, 'v1.x.y', 1, ${old}::timestamptz)`;
-    expect(await purgeDeleted(db, new Date(s.now.t))).toBe(0);
-    expect(await db.sql`select 1 from items where team_id = ${t.id}`).toHaveLength(1);
-    expect(await db.sql`select 1 from folders where team_id = ${t.id}`).toHaveLength(1);
+    expect(await purgeDeleted(db, new Date(s.now.t))).toBe(2);
+    expect(await db.sql`select 1 from items where team_id = ${t.id}`).toHaveLength(0);
+    expect(await db.sql`select 1 from folders where team_id = ${t.id}`).toHaveLength(0);
+    expect(Number((await db.sql`select purged_revision from teams where id = ${t.id}`)[0]!.purged_revision)).toBe(1);
+    expect(Number((await db.sql`select purged_revision from users where id = ${u.userId}`)[0]!.purged_revision)).toBe(0);
   });
 });
