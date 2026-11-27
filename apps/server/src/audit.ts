@@ -21,7 +21,10 @@ export type AuditEvent =
   | "team_confirmed"
   | "team_role_changed"
   | "team_removed"
-  | "team_left";
+  | "team_left"
+  | "team_rotated"
+  | "team_export_plain"
+  | "team_export_encrypted";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 

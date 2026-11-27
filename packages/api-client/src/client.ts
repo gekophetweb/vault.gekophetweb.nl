@@ -293,6 +293,11 @@ export function createApiClient(opts: ApiClientOptions) {
       call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true),
     deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
+    /** Re-keys the team in one request; `409 conflict` when the team changed since `baseRevision`. */
+    rotateTeam: (id: string, b: In<typeof S.RotateTeamRequest>): Promise<Out<typeof S.RotateTeamResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/rotate`, b, S.RotateTeamResponse, true),
+    putTeamNotes: (id: string, b: In<typeof S.PutTeamNotesRequest>): Promise<Out<typeof S.PutTeamNotesResponse>> =>
+      call("PUT", `/api/teams/${enc(id)}/notes`, b, S.PutTeamNotesResponse, true),
 
     inviteMember: (id: string, b: In<typeof S.InviteMemberRequest>): Promise<Out<typeof S.InviteMemberResponse>> =>
       call("POST", `/api/teams/${enc(id)}/invites`, b, S.InviteMemberResponse, true),

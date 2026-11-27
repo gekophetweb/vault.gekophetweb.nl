@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
-import { encryptTeamFolderName, encryptTeamItem, encryptTeamName, newItemPayload, sealTeamKey } from "@vault/core";
-import { setup, type Setup } from "./helpers/auth.js";
+import {
+  encryptTeamFolderName,
+  encryptTeamItem,
+  encryptTeamName,
+  encryptTeamNotes,
+  newItemPayload,
+  rotateTeam,
+  sealTeamKey,
+} from "@vault/core";
+import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
-import { call, teamWorld, type Team, type U } from "./helpers/team.js";
+import { call, fullMember, makeTeam, teamWorld, type Team, type U } from "./helpers/team.js";
 
 const { db } = withTestDb();
 const enc = (n = 8) => "v1.AAAAAAAAAAAAAAAA." + "x".repeat(n);
@@ -24,6 +32,11 @@ type Row = {
   memberStatus?: number;
   /** Only admins may make this call: a plain confirmed member gets the same 404. */
   adminOnly: boolean;
+  /**
+   * The call names existing rows of the team by id: with `teamId` set to another team the caller
+   * belongs to, those ids are simply not in that space (the same 404).
+   */
+  namesRows?: true;
   run: (w: World, actor: U, teamId: string) => Response | Promise<Response>;
 };
 
@@ -48,12 +61,14 @@ const ROWS: Row[] = [
   { name: "team sync (delta)", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/sync?since=0`, u.auth) },
   {
     name: "put item (update)",
+    namesRows: true,
     adminOnly: false,
     run: async (w, u, t) =>
       call(w.s, "PUT", `/api/items/${w.rows.itemId}`, u.auth, await itemBody(fakeTeam(w.team, t), w.rows.itemId, w.rows.item)),
   },
   {
     name: "put item (create over an existing id)",
+    namesRows: true,
     memberStatus: 409,
     adminOnly: false,
     run: async (w, u, t) => call(w.s, "PUT", `/api/items/${w.rows.itemId}`, u.auth, await itemBody(fakeTeam(w.team, t), w.rows.itemId, null)),
@@ -66,14 +81,16 @@ const ROWS: Row[] = [
       return call(w.s, "PUT", `/api/items/${id}`, u.auth, await itemBody(fakeTeam(w.team, t), id, null));
     },
   },
-  { name: "delete item", adminOnly: false, run: (w, u, t) => call(w.s, "DELETE", `/api/items/${w.rows.itemId}`, u.auth, { teamId: t }) },
+  { name: "delete item", adminOnly: false, namesRows: true, run: (w, u, t) => call(w.s, "DELETE", `/api/items/${w.rows.itemId}`, u.auth, { teamId: t }) },
   {
     name: "restore item",
     adminOnly: false,
+    namesRows: true,
     run: (w, u, t) => call(w.s, "POST", `/api/items/${w.rows.trashedItem}/restore`, u.auth, { teamId: t }),
   },
   {
     name: "put folder (update)",
+    namesRows: true,
     adminOnly: false,
     run: async (w, u, t) =>
       call(w.s, "PUT", `/api/folders/${w.rows.folderId}`, u.auth, await folderBody(fakeTeam(w.team, t), w.rows.folderId, w.rows.folder)),
@@ -86,10 +103,11 @@ const ROWS: Row[] = [
       return call(w.s, "PUT", `/api/folders/${id}`, u.auth, await folderBody(fakeTeam(w.team, t), id, null));
     },
   },
-  { name: "delete folder", adminOnly: false, run: (w, u, t) => call(w.s, "DELETE", `/api/folders/${w.rows.folderId}`, u.auth, { teamId: t }) },
+  { name: "delete folder", adminOnly: false, namesRows: true, run: (w, u, t) => call(w.s, "DELETE", `/api/folders/${w.rows.folderId}`, u.auth, { teamId: t }) },
   {
     name: "restore folder",
     adminOnly: false,
+    namesRows: true,
     run: (w, u, t) => call(w.s, "POST", `/api/folders/${w.rows.trashedFolder}/restore`, u.auth, { teamId: t }),
   },
   {
@@ -152,12 +170,38 @@ const ROWS: Row[] = [
     run: async (w, u, t) =>
       call(w.s, "PATCH", `/api/teams/${t}`, u.auth, { nameEnc: await encryptTeamName(w.team.key, w.team.ref, "New"), keyVersion: 1 }),
   },
+  {
+    name: "rotate",
+    adminOnly: true,
+    run: async (w, u, t) => {
+      // A complete, well-formed rotation of the team's real rows, aimed at `t`.
+      const [team] = await db.sql`select revision from teams where id = ${w.team.id}`;
+      const { body } = await rotateTeam({
+        teamId: t,
+        fromVersion: 1,
+        name: "Team",
+        notes: { removals: [] },
+        members: [w.admin, w.member].map((m) => ({ userId: m.userId, publicKey: m.keys.publicKey })),
+        items: [w.rows.itemId, w.rows.trashedItem].map((id) => ({ id, payload: newItemPayload({ name: "x" }) })),
+        folders: [w.rows.folderId, w.rows.trashedFolder].map((id) => ({ id, name: "f" })),
+      });
+      return call(w.s, "POST", `/api/teams/${t}/rotate`, u.auth, { ...body, baseRevision: Number(team!.revision) });
+    },
+  },
+  {
+    name: "notes",
+    adminOnly: true,
+    run: async (w, u, t) =>
+      call(w.s, "PUT", `/api/teams/${t}/notes`, u.auth, {
+        notesEnc: await encryptTeamNotes(w.team.key, fakeTeam(w.team, t).ref, { removals: [] }),
+        keyVersion: 1,
+      }),
+  },
   { name: "delete team", adminOnly: true, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}`, u.auth, { authKey: u.authKey }) },
 ];
-const TODO = ["rotate", "notes"];
 
-async function world(): Promise<World> {
-  const s = setup(db);
+async function world(opts: Parameters<typeof setup>[1] = {}): Promise<World> {
+  const s = setup(db, opts);
   const w = await teamWorld(s);
   const a = w.admin.auth;
   const put = async (path: string, body: unknown) => {
@@ -184,38 +228,92 @@ const actors = (w: World, adminOnly: boolean): [string, U][] => [
   ...(adminOnly ? ([["member", w.member]] as [string, U][]) : []),
 ];
 
+/** Every team-held row and setting a refused call could have touched. */
+const snapshot = async () => ({
+  items: await db.sql`select id, user_id, team_id, revision, deleted_at, folder_id, wrapped_item_key, payload_enc, key_version from items where team_id is not null order by id`,
+  folders: await db.sql`select id, revision, deleted_at, parent_id, name_enc, key_version from folders order by id`,
+  team: await db.sql`select id, revision, key_version, name_enc, notes_enc, rotation_pending, pending_removals from teams order by id`,
+  members: await db.sql`select team_id, user_id, role, status, wrapped_team_key, key_version from team_members order by team_id, user_id`,
+  invites: await db.sql`select id from team_invites order by id`,
+});
+
+/** `real` and `unknown` are both the 404, byte for byte. */
+async function sameNotFound(label: string, real: Response, unknown: Response): Promise<void> {
+  const [a, b] = [await real.text(), await unknown.text()];
+  expect({ label, status: real.status }).toEqual({ label, status: 404 });
+  expect({ label, status: unknown.status }).toEqual({ label, status: 404 });
+  expect({ label, body: a }).toEqual({ label, body: b });
+  expect(JSON.parse(a)).toEqual({ code: "not_found", message: "Not found" });
+}
+
 describe("team access matrix", () => {
   for (const row of ROWS) {
     it(`${row.name}: ${row.adminOnly ? "outsider, accepted, removed and member" : "outsider, accepted and removed"} get the unknown-team 404`, async () => {
       const w = await world();
-      const snapshot = async () => ({
-        items: await db.sql`select id, user_id, team_id, revision, deleted_at, folder_id from items where team_id is not null order by id`,
-        folders: await db.sql`select id, revision, deleted_at, parent_id from folders order by id`,
-        team: await db.sql`select revision, key_version, name_enc from teams`,
-        members: await db.sql`select user_id, role, status from team_members order by user_id`,
-        invites: await db.sql`select id from team_invites order by id`,
-      });
       const before = await snapshot();
       for (const [who, u] of actors(w, row.adminOnly)) {
-        const real = await row.run(w, u, w.team.id);
-        const unknown = await row.run(w, u, uuid());
-        const [a, b] = [await real.text(), await unknown.text()];
-        expect({ who, status: real.status }).toEqual({ who, status: 404 });
-        expect({ who, status: unknown.status }).toEqual({ who, status: 404 });
-        expect({ who, body: a }).toEqual({ who, body: b });
-        expect(JSON.parse(a)).toEqual({ code: "not_found", message: "Not found" });
+        await sameNotFound(who, await row.run(w, u, w.team.id), await row.run(w, u, uuid()));
       }
       // Nothing they tried changed anything in the team.
       expect(await snapshot()).toEqual(before);
-      // Positive control: the row is real, a confirmed member (or the admin, for admin-only rows) gets through.
-      if (!row.adminOnly) {
+      // Positive control, so the 404s above mean something: a confirmed member gets through on a
+      // member row, the admin on an admin-only row (any answer but 404: some, such as removing the
+      // last admin, are refused for a reason of their own).
+      if (row.adminOnly) {
+        const status = (await row.run(w, w.admin, w.team.id)).status;
+        expect({ row: row.name, status }).not.toEqual({ row: row.name, status: 404 });
+        expect(status).toBeLessThan(500);
+      } else {
         const status = (await row.run(w, w.member, w.team.id)).status;
         if (row.memberStatus) expect(status).toBe(row.memberStatus);
         else expect(status).toBeLessThan(300);
       }
     });
   }
-  for (const name of TODO) it.todo(`${name}: outsider, accepted, removed and member get the unknown-team 404`);
+
+  it("a confirmed member of another team: team A's endpoints and rows answer the unknown-team 404, also through their own team", async () => {
+    // Two more accounts than one IP may register per hour.
+    const w = await world({ rateLimits: { register: { limit: 100, windowMs: 3_600_000 } } });
+    const bAdmin = await newUser(w.s, "b-admin@example.com");
+    const teamB = await makeTeam(w.s, bAdmin);
+    const b = await fullMember(w.s, bAdmin, teamB, "b-member@example.com");
+    const before = await snapshot();
+    for (const row of ROWS) {
+      await sameNotFound(`${row.name} (teamId A)`, await row.run(w, b, w.team.id), await row.run(w, b, uuid()));
+      // Team A's row ids, written through team B (which b can reach): they are not in that space.
+      if (row.namesRows) await sameNotFound(`${row.name} (teamId B)`, await row.run(w, b, teamB.id), await row.run(w, b, uuid()));
+    }
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("a team-scoped call on another user's personal item id is the same 404", async () => {
+    const w = await world();
+    const id = uuid();
+    const put = await call(w.s, "PUT", `/api/items/${id}`, w.outsider.auth, {
+      folderId: null,
+      wrappedItemKey: enc(),
+      payloadEnc: enc(),
+      baseRevision: null,
+    });
+    expect(put.status).toBe(201);
+    const { revision } = (await put.json()) as { revision: number };
+    const personal = () => db.sql`select user_id, team_id, revision, deleted_at, wrapped_item_key, payload_enc from items where id = ${id}`;
+    const before = { team: await snapshot(), personal: await personal() };
+    const t = w.team;
+    const update = async (target: string) => call(w.s, "PUT", `/api/items/${target}`, w.member.auth, await itemBody(t, target, revision));
+    const del = (target: string) => call(w.s, "DELETE", `/api/items/${target}`, w.member.auth, { teamId: t.id });
+    const restore = (target: string) => call(w.s, "POST", `/api/items/${target}/restore`, w.member.auth, { teamId: t.id });
+    type Run = (target: string) => Response | Promise<Response>;
+    const calls: [string, Run, Run][] = [
+      ["put (update)", update, update],
+      // A create on an unused id would succeed, so its unknown control is an update of one.
+      ["put (create over the id)", async (target) => call(w.s, "PUT", `/api/items/${target}`, w.member.auth, await itemBody(t, target, null)), update],
+      ["delete", del, del],
+      ["restore", restore, restore],
+    ];
+    for (const [what, run, control] of calls) await sameNotFound(what, await run(id), await control(uuid()));
+    expect({ team: await snapshot(), personal: await personal() }).toEqual(before);
+  });
 
   it("a plain member's members list is the restricted view (no ids, no invites)", async () => {
     const w = await world();

@@ -16,6 +16,7 @@ import { folderDto, itemDto } from "../vault/dto.js";
 import { syncQuery, syncSpace } from "../vault/space.js";
 import { teamAccess } from "./access.js";
 import { Stop, UUID, mountMemberRoutes } from "./members.js";
+import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -34,6 +35,7 @@ type DtoRow = {
   role: string;
   status: string;
   wrappedTeamKey: string | null;
+  notesEnc: string | null;
   memberCount: number;
 };
 
@@ -46,11 +48,13 @@ const dtoColumns = {
   role: teamMembers.role,
   status: teamMembers.status,
   wrappedTeamKey: teamMembers.wrappedTeamKey,
+  notesEnc: teams.notesEnc,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
 function toDto(r: DtoRow): S.TeamDto {
   const confirmed = r.status === "confirmed";
+  const admin = confirmed && r.role === "admin";
   return {
     id: r.id,
     nameEnc: confirmed ? r.nameEnc : null,
@@ -60,8 +64,8 @@ function toDto(r: DtoRow): S.TeamDto {
     wrappedTeamKey: confirmed ? r.wrappedTeamKey : null,
     rotationPending: r.rotationPending,
     memberCount: r.memberCount,
-    // Filled for admins once team notes exist (a later task).
-    notesEnc: null,
+    // The "passwords to change" list is for admins only.
+    notesEnc: admin ? r.notesEnc : null,
   };
 }
 
@@ -90,14 +94,12 @@ async function teamDto(tx: Tx, userId: string, teamId: string): Promise<S.TeamDt
 export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db } = deps;
   const app = new Hono<AuthEnv>();
-  app.use(
-    "*",
-    requireAuth(deps),
-    bodyLimit({
-      maxSize: MAX_BODY_BYTES,
-      onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
-    }),
-  );
+  const tooLarge = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
+  const small = bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge });
+  // A rotation carries the whole team, so its limit is the team's storage quota (plus overhead).
+  const large = bodyLimit({ maxSize: rotateBodyLimit(), onError: tooLarge });
+  const isRotate = (c: Context) => c.req.method === "POST" && /^\/api\/teams\/[^/]+\/rotate$/.test(c.req.path);
+  app.use("*", requireAuth(deps), (c, next) => (isRotate(c) ? large : small)(c, next));
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
     console.error("team route error:", e instanceof Error ? e.name : "unknown");
@@ -220,6 +222,43 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
     await audit(db, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
+    return c.json(out);
+  });
+
+  app.put("/:id/notes", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const b = await parseBody(c, S.PutTeamNotesRequest);
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      // The bump serializes with a rotation, which carries the notes too: one of the two gets a 409.
+      if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
+      const access = await teamAccess(t, userId, teamId);
+      if (access?.role !== "admin") throw new Stop(notFound(c));
+      if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.body(null, 204);
+  });
+
+  app.post("/:id/rotate", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const b = await parseBody(c, S.RotateTeamRequest);
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      const r = await rotateTeamIn(t, userId, teamId, b, deps.clock());
+      if (r === "not_found") throw new Stop(notFound(c));
+      if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
+      if (r === "quota") throw new Stop(fail(c, 400, "validation", "Invalid request: quota exceeded"));
+      await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
+      return teamDto(t, userId, teamId);
+    });
+    if (out instanceof Response) return out;
+    if (!out) return notFound(c);
     return c.json(out);
   });
 

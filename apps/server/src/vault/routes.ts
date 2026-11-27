@@ -9,6 +9,7 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
+import { teamAccess } from "../teams/access.js";
 import { myTeams } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
@@ -147,10 +148,22 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   // ---- audit ----
 
-  /** The client reports an export; the kind is part of the event name (audit_log.event is free text). */
+  /**
+   * The client reports an export; the kind is part of the event name (audit_log.event is free text).
+   * A team export is an admin's, recorded on the team; anyone else gets the unknown-team 404.
+   */
   app.post("/audit/export", async (c) => {
-    const { kind } = await parseBody(c, S.RecordExportRequest);
-    await audit(db, c.get("userId"), kind === "plain" ? "export_plain" : "export_encrypted", auditReq(c, deps.config.preloginSecret));
+    const { kind, teamId } = await parseBody(c, S.RecordExportRequest);
+    const userId = c.get("userId");
+    const req = auditReq(c, deps.config.preloginSecret);
+    if (teamId === undefined) {
+      await audit(db, userId, kind === "plain" ? "export_plain" : "export_encrypted", req);
+      return c.body(null, 204);
+    }
+    const team = teamId.toLowerCase();
+    const access = await db.orm.transaction((tx) => teamAccess(tx, userId, team));
+    if (access?.role !== "admin") return fail(c, 404, "not_found", "Not found");
+    await audit(db, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
     return c.body(null, 204);
   });
 

@@ -319,7 +319,8 @@ export const FolderConflictBody = z.object({
 
 // ---- audit / health ----
 
-export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]) });
+/** With `teamId` it is a team export (admins only; anyone else gets 404), recorded on the team's log. */
+export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]), teamId: Uuid.optional() });
 export const RecordExportResponse = Empty;
 
 export const AccountInfoRequest = Empty;
@@ -389,6 +390,34 @@ export const RenameTeamRequest = z.object({
   keyVersion: z.number().int().positive(),
 });
 export const RenameTeamResponse = TeamDto;
+
+/**
+ * `POST /api/teams/:id/rotate` (admin): the team re-keyed at `keyVersion` (current + 1). It must
+ * cover exactly the confirmed members and every item and folder of the team, trash included, as of
+ * `baseRevision` (the team revision it was built from); anything else answers `409 conflict`.
+ */
+export const RotateTeamRequest = z.object({
+  baseRevision: z.number().int().nonnegative(),
+  keyVersion: z.number().int().positive(),
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  notesEnc: EncStringIn,
+  members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
+  items: z
+    .array(
+      z.object({
+        id: Uuid,
+        wrappedItemKey: WrappedKeyIn,
+        payloadEnc: EncStringIn.refine((s) => s.length <= MAX_PAYLOAD_CHARS),
+      }),
+    )
+    .max(MAX_ITEMS_PER_USER),
+  folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(MAX_FOLDERS_PER_USER),
+});
+export const RotateTeamResponse = TeamDto;
+
+/** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
+export const PutTeamNotesRequest = z.object({ notesEnc: EncStringIn, keyVersion: z.number().int().positive() });
+export const PutTeamNotesResponse = Empty;
 
 export const DeleteTeamRequest = DeleteAccountRequest;
 export const DeleteTeamResponse = Empty;
