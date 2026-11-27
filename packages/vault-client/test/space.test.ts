@@ -12,6 +12,7 @@ import {
 import {
   CONFLICT_FIELD,
   MemoryStorage,
+  STALE_KEY_MESSAGE,
   Vault,
   personalCrypto,
   spaceApi,
@@ -198,7 +199,33 @@ describe("stale key version", () => {
     expect(conflictCopies(a).map((c) => c.payload.password)).toEqual(["mine"]);
   });
 
-  it("stale writes that the old key can no longer open (locked in between) are refused, not dropped", async () => {
+  it("locked in between: the older key passed as previous re-encrypts the edit, and it is pushed", async () => {
+    const api = teamApi();
+    const key1 = createTeamKey();
+    const key2 = createTeamKey();
+    const a = await openTeam(api, teamCrypto(key1, ref(1)));
+    const x = await a.saveItem(null, login("X"), null);
+    await a.sync();
+    await a.saveItem(x, login("X", { password: "offline edit" }), null);
+    const y = await a.saveItem(null, login("Y"), null);
+    await rotate(api, key1, key2);
+    a.lock();
+    const v1 = teamCrypto(key1, ref(1));
+    await a.unlock(teamCrypto(key2, ref(2)), { previous: [v1] });
+    expect(a.pendingWrites().map((w) => (w.op === "putItem" ? w.body.keyVersion : null))).toEqual([2, 2]);
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect((await serverPayload(api, key2, 2, x)).password).toBe("offline edit");
+    expect((await serverPayload(api, key2, 2, y)).name).toBe("Y");
+    expect(conflictCopies(a)).toEqual([]);
+    a.lock();
+    await a.idle();
+    // The kept older crypto is wiped by lock() like the current one.
+    const probe = await teamCrypto(key1, ref(1)).encryptItem(x, login("P"));
+    await expect(v1.decryptItem(x, probe.wrappedItemKey, probe.payloadEnc)).rejects.toThrow();
+  });
+
+  it("an edit no kept crypto can open (old key not passed) is refused with STALE_KEY_MESSAGE, not dropped", async () => {
     const api = teamApi();
     const key1 = createTeamKey();
     const key2 = createTeamKey();
@@ -208,7 +235,60 @@ describe("stale key version", () => {
     a.lock();
     await a.unlock(teamCrypto(key2, ref(2)));
     expect(a.status()).toMatchObject({ pending: 0, rejected: 1 });
-    expect(a.rejected()[0]).toMatchObject({ id: y, op: "putItem" });
+    expect(a.rejected()).toEqual([{ id: y, op: "putItem", message: STALE_KEY_MESSAGE, at: expect.any(String) }]);
+    // Its row stays in the cache as it was (localOnly overlay), listed as unreadable rather than hidden.
+    expect(a.unsupported()).toEqual([{ id: y, reason: "decrypt" }]);
+    await a.sync();
+    expect(api.itemRows.has(y)).toBe(false);
+    expect(a.rejected()).toHaveLength(1);
+  });
+
+  it("a save racing unlock(newer key) is not lost: queued under v1, brought to v2 before its push", async () => {
+    const api = teamApi();
+    const key1 = createTeamKey();
+    const key2 = createTeamKey();
+    const a = await openTeam(api, teamCrypto(key1, ref(1)));
+    const x = await a.saveItem(null, login("X"), null);
+    await a.sync();
+    await rotate(api, key1, key2);
+
+    const creating = a.saveItem(null, login("Racing new"), null);
+    const editing = a.saveItem(x, login("X", { password: "racing edit" }), null);
+    await a.unlock(teamCrypto(key2, ref(2)));
+    const created = await creating; // resolves: swapping the crypto is not a lock
+    await editing;
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect((await serverPayload(api, key2, 2, created)).name).toBe("Racing new");
+    expect((await serverPayload(api, key2, 2, x)).password).toBe("racing edit");
+    expect(conflictCopies(a)).toEqual([]);
+    // Only the first put (before the rotation) is under v1; every racing write went out under v2.
+    const versions = api.writeSpaces.filter((w) => w.call.startsWith("putItem")).map((w) => w.keyVersion);
+    expect(versions[0]).toBe(1);
+    expect(versions.slice(1).every((v) => v === 2)).toBe(true);
+  });
+
+  it("re-putting cached ciphertext (restore of a purged item) after unlock(v2) re-encrypts it under v2", async () => {
+    const api = teamApi();
+    const key1 = createTeamKey();
+    const key2 = createTeamKey();
+    const a = await openTeam(api, teamCrypto(key1, ref(1)));
+    const x = await a.saveItem(null, login("Trashed", { password: "keep me" }), null);
+    await a.sync();
+    await a.deleteItem(x);
+    await a.sync();
+    await a.restoreItem(x);
+    api.purge(x);
+    await rotate(api, key1, key2);
+
+    await a.unlock(teamCrypto(key2, ref(2)), { previous: [teamCrypto(key1, ref(1))] });
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(api.writeSpaces.at(-1)).toMatchObject({ call: "putItem " + x, keyVersion: 2 });
+    expect((await serverPayload(api, key2, 2, x)).password).toBe("keep me");
+    const b = await openTeam(api, teamCrypto(key2, ref(2)));
+    await b.sync();
+    expect(byName(b, "Trashed")?.payload.password).toBe("keep me");
   });
 });
 
@@ -234,6 +314,34 @@ describe("locking a team vault", () => {
     await v.idle();
     await expect(read(c2)).rejects.toThrow();
     await expect(read(c3)).resolves.toMatchObject({ name: "Probe" });
+  });
+});
+
+describe("space checks", () => {
+  it("a crypto of another space is refused by open and unlock (and wiped)", async () => {
+    const OTHER = "0190a0a0-0000-7000-8000-0000000000ef";
+    const key = createTeamKey();
+    const storage = new MemoryStorage();
+    const api = teamApi();
+    await expect(
+      Vault.open({ api: spaceApi(api, TEAM), storage, crypto: personalCrypto(generateKey()), spaceId: TEAM, userId: USER }),
+    ).rejects.toMatchObject({ code: "invalid_argument" });
+    await expect(
+      Vault.open({ api: spaceApi(api, TEAM), storage, crypto: teamCrypto(key, { teamId: OTHER, keyVersion: 1 }), spaceId: TEAM, userId: USER }),
+    ).rejects.toMatchObject({ code: "invalid_argument" });
+    await expect(
+      Vault.open({ api: new FakeApi(), storage, crypto: teamCrypto(key, ref(1)), spaceId: "personal", userId: USER }),
+    ).rejects.toMatchObject({ code: "invalid_argument" });
+
+    const v = await openTeam(api, teamCrypto(key, ref(1)), storage);
+    const wrong = teamCrypto(key, { teamId: OTHER, keyVersion: 2 });
+    const probe = await wrong.encryptFolderName("0190a0a0-0000-7000-8000-0000000000f2", "n");
+    await expect(v.unlock(wrong)).rejects.toMatchObject({ code: "invalid_argument" });
+    await expect(wrong.decryptFolderName("0190a0a0-0000-7000-8000-0000000000f2", probe)).rejects.toThrow();
+    await expect(v.unlock(teamCrypto(key, ref(2)), { previous: [personalCrypto(generateKey())] })).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    await v.saveItem(null, login("Still works"), null); // the vault kept its own crypto
   });
 });
 

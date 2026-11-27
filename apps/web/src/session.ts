@@ -588,15 +588,15 @@ export class Session {
       this.otherTab = false;
       try {
         if (this.vault && this.vaultUser === userId && !this.vault.isClosed()) {
-          await this.vault.unlock(personalCrypto(accountKey));
+          await this.vault.unlock(personalCrypto(accountKey)); // a refused crypto is wiped by unlock
         } else {
-          this.vault = await Vault.open({
-            api: this.api,
-            storage: this.deps.storage,
-            crypto: personalCrypto(accountKey),
-            spaceId: PERSONAL_SPACE,
-            userId,
-          });
+          const crypto = personalCrypto(accountKey);
+          try {
+            this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, crypto, spaceId: PERSONAL_SPACE, userId });
+          } catch (e) {
+            crypto.wipe(); // no vault took it
+            throw e;
+          }
           this.lastVault = this.vault;
           this.vaultUser = userId;
         }
