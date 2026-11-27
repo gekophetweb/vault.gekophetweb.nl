@@ -1,7 +1,7 @@
 # Vault — Teams (Company Sharing) — Design
 
 Date: 2026-11-27
-Status: Draft, awaiting approval
+Status: Approved, implemented on `feature/teams`
 Builds on: `docs/superpowers/specs/2026-11-26-password-vault-design.md` (the "main spec"). This design
 lifts the "sharing" non-goal in main spec §3. Everything not mentioned here stays as the main spec says.
 
@@ -125,7 +125,8 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
 
 **Joining, in three steps:**
 
-1. **Invite.** An admin enters an email. The server stores the invite and emails a link. The reply is
+1. **Invite.** An admin enters an email. The server stores the invite and emails a notice (no token in it:
+   the invitee accepts from the Teams page, by invite id). The reply is
    the same whether or not the email has an account. Someone without an account signs up first, then the
    invite is waiting for them.
 2. **Accept.** The invitee accepts while logged in, with a verified email that matches the invite, and the
@@ -159,7 +160,13 @@ own at this step. With it, it can't. The UI says this in one plain line.
    Admins see it after a removal and can tick items off. *(my call: the list of item ids, with who was removed
    and when, is stored in `teams.notes_enc`, encrypted with the team key, so the server doesn't learn which
    items are ticked off. Being exact about "could have seen" isn't possible, so it's every item the person had
-   access to.)*
+   access to.)* The server keeps who was removed and when (email and time) as `teams.pending_removals`;
+   the rotating admin's client builds the notes from it (adding the item ids) in the same `rotate` request, and the list is
+   cleared once the rotation is applied.
+5. **Cached keys across a lock.** The client keeps the sealed team keys of every version it has seen, so a lock
+   in the middle of a rotation doesn't strand cached rows that are still under an older key.
+6. **Offline edits of moved items.** An edit made offline to an item that has meanwhile moved into a team
+   becomes a personal conflict copy; the team's copy is untouched.
 
 The UI says plainly that rotation stops future access, but whatever the person already saw or copied can only
 be fixed by changing those passwords.
@@ -170,12 +177,12 @@ New tables:
 
 ```
 teams          id, name_enc, key_version, rotation_pending (bool), revision, purged_revision,
-               sync_epoch, notes_enc NULL, created_at, deleted_at
+               sync_epoch, notes_enc NULL, pending_removals, created_at, deleted_at
 team_members   team_id, user_id, role ('admin'|'member'), status ('accepted'|'confirmed'),
                wrapped_team_key NULL, key_version NULL, confirmed_at NULL, created_at
                PRIMARY KEY (team_id, user_id)
-team_invites   id, team_id, email (lowercased), invited_by, token_hash, expires_at,
-               accepted_by NULL, created_at
+team_invites   id, team_id, email (lowercased), invited_by, expires_at,
+               accepted_by NULL, created_at      (accepted by id: no token)
 user_keys      user_id PK, public_key, private_key_enc, created_at
 ```
 
@@ -188,8 +195,10 @@ items        user_id becomes NULL-able (still ON DELETE CASCADE, for personal ro
              + created_by NULL REFERENCES users ON DELETE SET NULL   (team items only)
              CHECK exactly one of user_id / team_id is set
 folders      the same four changes
-audit_log    + team_id NULL         (team events: invited, accepted, confirmed, removed, left,
+audit_log    + team_id NULL         (no foreign key, so team events outlive a deleted team; team events: invited, accepted, confirmed, removed, left,
                                      role_changed, rotated, renamed, exported, deleted)
+             user_id is SET NULL when the account is deleted. On account delete the user's personal rows are
+             deleted and the team rows are kept but scrubbed of ip_hash and user_agent.
 space_moves  item_id, user_id, revision, created_at
              (an item that left a personal space; personal sync reports it as gone, §8)
 ```
@@ -201,7 +210,8 @@ space_moves  item_id, user_id, revision, created_at
 - **Revisions per space.** A team has its own `revision`, `purged_revision` and `sync_epoch`, exactly like
   `users` today. A write to a team row bumps the team's revision (and so serializes that team's writes),
   not the user's.
-- `notes_enc` holds the "passwords to change" list (§6.5), encrypted with the team key.
+- `notes_enc` holds the "passwords to change" list (§6.5), encrypted with the team key. `pending_removals`
+  holds what the server knows until the notes are rewritten: who was removed and when.
 - **Limits** *(my call)*: 50 confirmed members per team, 20 teams per user, the per-user item limit and
   storage quota apply per team as well, and 20 open invites per team.
 
@@ -218,7 +228,12 @@ DELETE /api/teams/:id                     delete the team and all its items, aft
                                           master password; gone for everyone at once (admin)
 POST   /api/teams/:id/invites             invite by email (admin)
 DELETE /api/teams/:id/invites/:inviteId   cancel an invite (admin)
-POST   /api/invites/:token/accept         accept (logged in)
+POST   /api/team-invites/:id/accept       accept, by invite id (logged in; email must match)
+DELETE /api/team-invites/:id              decline an invite (the invitee)
+GET    /api/teams/:id/sync                one team's space (members only)
+GET    /api/teams/:id/members             members with role and status; for admins also the confirmed
+                                          members' public keys (needed to re-seal the key on rotation)
+                                          and the pending removals
 POST   /api/teams/:id/members/:userId/confirm   sealed team key (admin)
 PATCH  /api/teams/:id/members/:userId     change role (admin)
 DELETE /api/teams/:id/members/:userId     remove (admin) or leave (self)
@@ -241,11 +256,13 @@ POST   /api/items/:id/move-to-team        teamId, new wrappedItemKey, payloadEnc
 - **Writes after a rotation:** a team write whose `wrappedItemKey` is for an older `key_version` than the team's
   current one answers `409` with the current row, so the client syncs, gets the new team key and redoes the
   write.
-- **Sync:** `GET /api/sync` keeps `since` and `epoch` for the personal space and adds one cursor per team,
-  `team=<teamId>:<revision>:<epoch>` (repeatable). The answer adds a `teams` array: per confirmed team its id,
+- **Sync:** each space syncs on its own. `GET /api/sync` stays the personal sync (`since`, `epoch`) and adds a
+  `teams` array (per team: id, role, status and key version, enough to know which teams to fetch, with
+  `removed` for teams the user is no longer in) and `moved` (ids that left the personal space for a team). The
+  client then calls `GET /api/teams/:id/sync?since&epoch` per confirmed team. That answer carries the team's
   `name_enc`, role, `key_version`, the member's `wrapped_team_key`, `rotation_pending`, revision, epoch,
-  `reset`, and that team's changed folders and items. A team the user is no longer in is listed in `removed`,
-  and the client deletes everything it cached for it.
+  `reset`, and its changed folders and items. A team the user is no longer in is listed in `removed`, and the
+  client deletes everything it cached for it.
 - Request and response shapes are Zod schemas in `packages/api-client`, as today.
 
 ## 9. Clients
@@ -319,7 +336,7 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 ## 13. Left to the builder
 
 - Exact UI layout, wording and email templates.
-- Invite link lifetime (suggested: 7 days) and the token format (reuse `email_tokens` style hashing).
+- Invite lifetime (suggested: 7 days).
 - How sync cursors are encoded on the wire, as long as each space keeps its own revision and epoch.
 - Index choices for the new `team_id` columns.
 
