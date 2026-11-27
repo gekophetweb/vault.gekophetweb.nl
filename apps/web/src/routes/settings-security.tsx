@@ -146,6 +146,7 @@ export function TwoFactorSection({ info, loadError, onChanged }: { info: Account
   const [stage, setStage] = useState<TwoFactorStage>({ s: "idle" });
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");
+  const [keySaved, setKeySaved] = useState(false);
   const { busy, error, setError, run } = useAction();
   const id = useId();
 
@@ -153,6 +154,7 @@ export function TwoFactorSection({ info, loadError, onChanged }: { info: Account
     setStage({ s: "idle" });
     setPw("");
     setCode("");
+    setKeySaved(false);
     setError(null);
   };
 
@@ -209,8 +211,9 @@ export function TwoFactorSection({ info, loadError, onChanged }: { info: Account
             needs a code from an authenticator app as well as your master password.
           </p>
           <p className="notice notice-warn">
-            If you lose your authenticator and your master password, recovering your account also needs a code from the
-            authenticator. Keep your recovery key safe, and keep a way to get codes.
+            With two-step verification on, losing the authenticator alone blocks new sign-ins and recovery on this
+            account: both need a code from it. Keep the manual key somewhere safe, so you can set up the authenticator
+            again.
           </p>
         </>
       )}
@@ -261,9 +264,15 @@ export function TwoFactorSection({ info, loadError, onChanged }: { info: Account
               onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
             />
           </div>
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={keySaved} onChange={(e) => setKeySaved(e.target.checked)} />
+              I saved the manual key in a safe place
+            </label>
+          </div>
           <Alert error={error} />
           <div className="actions">
-            <button type="submit" className="btn btn-primary" disabled={code === "" || busy}>
+            <button type="submit" className="btn btn-primary" disabled={code === "" || !keySaved || busy}>
               {busy ? "Working…" : "Turn on"}
             </button>
             <button type="button" className="btn btn-quiet" onClick={reset}>

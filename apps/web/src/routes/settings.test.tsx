@@ -119,7 +119,7 @@ describe("settings: two-step verification", () => {
     const { server, session, region, user } = await setup();
     const r = region("Two-step verification");
     expect(r.getByText(/verification is off/i)).toBeTruthy();
-    expect(r.getByText(/recovering your account also needs a code/i)).toBeTruthy();
+    expect(r.getByText(/losing the authenticator alone blocks new sign-ins and recovery/i)).toBeTruthy();
     await user.click(r.getByRole("button", { name: "Set up two-step verification" }));
     await user.type(r.getByLabelText("Master password"), server.password);
     await user.click(r.getByRole("button", { name: "Continue" }));
@@ -131,7 +131,12 @@ describe("settings: two-step verification", () => {
     expect(setupReq!.body).toEqual({ authKey: server.state.acct.registration.authKey });
 
     await user.type(r.getByLabelText("Code from your authenticator app"), "000000");
-    await user.click(r.getByRole("button", { name: "Turn on" }));
+    // Enable needs the confirmation that the manual key is kept somewhere safe.
+    const turnOn = r.getByRole("button", { name: "Turn on" }) as HTMLButtonElement;
+    expect(turnOn.disabled).toBe(true);
+    await user.click(r.getByRole("checkbox", { name: "I saved the manual key in a safe place" }));
+    expect(turnOn.disabled).toBe(false);
+    await user.click(turnOn);
     expect((await r.findByRole("alert")).textContent).toMatch(/code didn't work/i);
     const code = r.getByLabelText("Code from your authenticator app");
     await user.clear(code);

@@ -246,6 +246,8 @@ The request and response shapes are Zod schemas in `packages/api-client`, shared
 3. **Browser extension:** popup, autofill, saving logins, TOTP fill. Chrome Web Store, then Firefox Add-ons.
 4. **Phone app:** the vault, TOTP, QR scanning, biometrics, then OS autofill. TestFlight and Play internal testing, then the stores.
 5. **Hardening before public launch:** an outside security review, a privacy policy and terms, and abuse protection.
+   Login 2FA backup codes (one-time codes shown at enrolment, usable instead of an authenticator code for sign-in and
+   recovery) must exist before public launch: until then, losing the authenticator alone locks a user out.
 
 Each phase gets its own implementation plan in `docs/superpowers/plans/`.
 
