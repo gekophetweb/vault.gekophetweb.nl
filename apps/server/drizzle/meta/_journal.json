@@ -57,6 +57,13 @@
       "when": 1795800982275,
       "tag": "0007_user_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795801580303,
+      "tag": "0008_teams",
+      "breakpoints": true
     }
   ]
 }

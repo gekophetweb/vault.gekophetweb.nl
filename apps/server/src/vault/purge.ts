@@ -18,10 +18,12 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   const owners = await db.orm
     .selectDistinct({ userId: items.userId })
     .from(items)
-    .where(expired(items))
-    .union(db.orm.selectDistinct({ userId: folders.userId }).from(folders).where(expired(folders)));
+    .where(and(isNotNull(items.userId), expired(items)))
+    .union(db.orm.selectDistinct({ userId: folders.userId }).from(folders).where(and(isNotNull(folders.userId), expired(folders))));
   let total = 0;
   for (const { userId } of owners) {
+    // Personal rows only (the filters above); team trash is purged by the team purge.
+    if (userId === null) continue;
     total += await db.orm.transaction(async (tx) => {
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
       const gone = [

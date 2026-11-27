@@ -11,6 +11,13 @@ export const MAX_ITEMS_PER_USER = 10_000;
 /** Folders per user, deleted ones included (rows not purged yet). */
 export const MAX_FOLDERS_PER_USER = 2_000;
 
+/** Members of a team, accepted and confirmed. */
+export const MAX_TEAM_MEMBERS = 50;
+/** Teams per user, memberships of any status. */
+export const MAX_TEAMS_PER_USER = 20;
+/** Open (unaccepted) invites per team. */
+export const MAX_OPEN_INVITES = 20;
+
 // ---- shared pieces ----
 
 export const API_ERROR_CODES = [
@@ -28,6 +35,12 @@ export const API_ERROR_CODES = [
   "refresh_superseded",
   "network",
   "internal",
+  /** 409: the action would leave a team without an admin. */
+  "last_admin",
+  /** 409: the user has no keypair yet (an account created before keypairs existed). */
+  "no_keys",
+  /** 400: a count limit (teams per user, members per team, open invites) is reached. */
+  "limit",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -64,6 +77,11 @@ export const WrappedKeyIn = z
   .string()
   .max(512)
   .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A sealed-box string (s1.<ephemeral pub>.<iv>.<ct||tag>), such as a team key sealed to a member's public key. */
+export const SealedIn = z
+  .string()
+  .max(512)
+  .regex(/^s1.[A-Za-z0-9_-]{43}.[A-Za-z0-9_-]{16}.[A-Za-z0-9_-]+$/);
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
@@ -282,3 +300,49 @@ export const AccountInfoResponse = z.object({
 
 export const HealthRequest = Empty;
 export const HealthResponse = z.object({ status: z.string(), db: z.string() });
+
+// ---- teams ----
+
+export const TeamRole = z.enum(["admin", "member"]);
+export type TeamRole = z.infer<typeof TeamRole>;
+export const TeamMemberStatus = z.enum(["accepted", "confirmed"]);
+export type TeamMemberStatus = z.infer<typeof TeamMemberStatus>;
+
+export const TeamDto = z.object({
+  id: Uuid,
+  /** Null until the member is confirmed. */
+  nameEnc: EncString.nullable(),
+  role: TeamRole,
+  status: TeamMemberStatus,
+  keyVersion: z.number().int(),
+  /** The team key sealed to me; null until confirmed. */
+  wrappedTeamKey: z.string().nullable(),
+  rotationPending: z.boolean(),
+  /** Accepted and confirmed members. */
+  memberCount: z.number().int(),
+  /** Admin-only encrypted notes; null for everyone else. */
+  notesEnc: EncString.nullable(),
+});
+export type TeamDto = z.infer<typeof TeamDto>;
+
+export const InviteForMeDto = z.object({ id: Uuid, teamId: Uuid, expiresAt: Iso });
+export type InviteForMeDto = z.infer<typeof InviteForMeDto>;
+
+export const CreateTeamRequest = z.object({
+  id: Uuid,
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  wrappedTeamKey: SealedIn,
+});
+export const CreateTeamResponse = TeamDto;
+
+export const ListTeamsRequest = Empty;
+export const ListTeamsResponse = z.object({ teams: z.array(TeamDto), invites: z.array(InviteForMeDto) });
+
+export const RenameTeamRequest = z.object({
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  keyVersion: z.number().int().positive(),
+});
+export const RenameTeamResponse = TeamDto;
+
+export const DeleteTeamRequest = DeleteAccountRequest;
+export const DeleteTeamResponse = Empty;

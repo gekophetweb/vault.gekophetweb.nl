@@ -1,10 +1,13 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  boolean,
+  check,
   index,
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -85,25 +88,82 @@ export const sessions = pgTable(
   ],
 );
 
+/** Team (shared space). The server only ever holds sealed key copies and encrypted names. */
+export const teams = pgTable("teams", {
+  id: uuid("id").primaryKey(),
+  nameEnc: text("name_enc"),
+  keyVersion: integer("key_version").notNull().default(1),
+  rotationPending: boolean("rotation_pending").notNull().default(false),
+  pendingRemovals: jsonb("pending_removals").notNull().default(sql`'[]'::jsonb`),
+  revision: bigint("revision", { mode: "number" }).notNull().default(0),
+  purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
+  syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
+  notesEnc: text("notes_enc"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const teamMembers = pgTable(
+  "team_members",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    userId: userRef(),
+    role: text("role").notNull(),
+    status: text("status").notNull(),
+    wrappedTeamKey: text("wrapped_team_key"),
+    keyVersion: integer("key_version"),
+    confirmedAt: ts("confirmed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.teamId, t.userId] })],
+);
+
+export const teamInvites = pgTable(
+  "team_invites",
+  {
+    id: id(),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: ts("expires_at").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("team_invites_team_email_idx").on(t.teamId, t.email)],
+);
+
+const spaceCols = () => ({
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+  teamId: uuid("team_id").references(() => teams.id, { onDelete: "cascade" }),
+  keyVersion: integer("key_version"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+});
+
 export const folders = pgTable(
   "folders",
   {
     id: uuid("id").primaryKey(),
-    userId: userRef(),
+    ...spaceCols(),
     parentId: uuid("parent_id"),
     nameEnc: text("name_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },
-  (t) => [index("folders_user_revision_idx").on(t.userId, t.revision)],
+  (t) => [
+    index("folders_user_revision_idx").on(t.userId, t.revision),
+    index("folders_team_revision_idx").on(t.teamId, t.revision),
+    check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+  ],
 );
 
 export const items = pgTable(
   "items",
   {
     id: uuid("id").primaryKey(),
-    userId: userRef(),
+    ...spaceCols(),
     folderId: uuid("folder_id"),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
@@ -111,12 +171,29 @@ export const items = pgTable(
     updatedAt: ts("updated_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },
-  (t) => [index("items_user_revision_idx").on(t.userId, t.revision)],
+  (t) => [
+    index("items_user_revision_idx").on(t.userId, t.revision),
+    index("items_team_revision_idx").on(t.teamId, t.revision),
+    check("items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+  ],
+);
+
+/** Tombstones for items that moved between spaces, so a client's delta sync drops the stale copy. */
+export const spaceMoves = pgTable(
+  "space_moves",
+  {
+    itemId: uuid("item_id").notNull(),
+    userId: userRef(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
 );
 
 export const auditLog = pgTable("audit_log", {
   id: id(),
   userId: userRef(),
+  teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
   event: text("event").notNull(),
   ipHash: text("ip_hash"),
   userAgent: text("user_agent"),

@@ -12,7 +12,10 @@ export type AuditEvent =
   | "2fa_disabled"
   | "export_plain"
   | "export_encrypted"
-  | "session_revoked";
+  | "session_revoked"
+  | "team_created"
+  | "team_renamed"
+  | "team_deleted";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
@@ -39,7 +42,13 @@ export const auditReq = (c: Context, secret: string): AuditReq => ({
 });
 
 /** Stores an IP hash (SHA-256 of the IP with the server secret), never the raw IP. */
-export async function audit(db: Db, userId: string, event: AuditEvent, req: AuditReq): Promise<void> {
+export async function audit(
+  db: Db,
+  userId: string,
+  event: AuditEvent,
+  req: AuditReq,
+  teamId?: string,
+): Promise<void> {
   const ipHash = req.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
-  await db.orm.insert(auditLog).values({ userId, event, ipHash, userAgent: req.userAgent ?? null });
+  await db.orm.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req.userAgent ?? null });
 }

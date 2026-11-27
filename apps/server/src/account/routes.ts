@@ -234,7 +234,7 @@ type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: 
  * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
  * (counted). Returns null when the action may proceed.
  */
-async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
   const enc = u.totpLoginSecretEnc;
   if (!enc) return null;
   if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };

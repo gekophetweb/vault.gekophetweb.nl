@@ -1,0 +1,213 @@
+import { and, count, eq, gt, sql } from "drizzle-orm";
+import { bodyLimit } from "hono/body-limit";
+import { Hono } from "hono";
+import type { Context } from "hono";
+import * as S from "@vault/api-client";
+import { totpGate } from "../account/routes.js";
+import type { AppDeps } from "../app.js";
+import { audit, auditReq } from "../audit.js";
+import { verifySecret } from "../auth/password.js";
+import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { guardedByEmail } from "../security/guard.js";
+import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { teamAccess } from "./access.js";
+
+const MAX_BODY_BYTES = 64 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Thrown inside a transaction to roll it back and answer with `res`. */
+class Stop {
+  constructor(readonly res: Response) {}
+}
+
+const isUniqueViolation = (e: unknown): boolean => {
+  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
+    if ((x as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
+};
+
+type DtoRow = {
+  id: string;
+  nameEnc: string | null;
+  keyVersion: number;
+  rotationPending: boolean;
+  role: string;
+  status: string;
+  wrappedTeamKey: string | null;
+  memberCount: number;
+};
+
+/** Columns of one membership row joined with its team; accepted and confirmed members both count. */
+const dtoColumns = {
+  id: teams.id,
+  nameEnc: teams.nameEnc,
+  keyVersion: teams.keyVersion,
+  rotationPending: teams.rotationPending,
+  role: teamMembers.role,
+  status: teamMembers.status,
+  wrappedTeamKey: teamMembers.wrappedTeamKey,
+  memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
+};
+
+function toDto(r: DtoRow): S.TeamDto {
+  const confirmed = r.status === "confirmed";
+  return {
+    id: r.id,
+    nameEnc: confirmed ? r.nameEnc : null,
+    role: r.role === "admin" ? "admin" : "member",
+    status: confirmed ? "confirmed" : "accepted",
+    keyVersion: r.keyVersion,
+    wrappedTeamKey: confirmed ? r.wrappedTeamKey : null,
+    rotationPending: r.rotationPending,
+    memberCount: r.memberCount,
+    // Filled for admins once team notes exist (a later task).
+    notesEnc: null,
+  };
+}
+
+/** The caller's view of one team they belong to (any status); null if they do not. */
+async function teamDto(tx: Tx, userId: string, teamId: string): Promise<S.TeamDto | null> {
+  const [r] = await tx
+    .select(dtoColumns)
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)))
+    .limit(1);
+  return r ? toDto(r) : null;
+}
+
+export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
+  const { db } = deps;
+  const app = new Hono<AuthEnv>();
+  app.use(
+    "*",
+    requireAuth(deps),
+    bodyLimit({
+      maxSize: MAX_BODY_BYTES,
+      onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
+    }),
+  );
+  app.onError((e, c) => {
+    if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    console.error("team route error:", e instanceof Error ? e.name : "unknown");
+    return c.json({ code: "internal", message: "Internal error" }, 500);
+  });
+
+  const notFound = (c: Context) => fail(c, 404, "not_found", "Not found");
+  const idParam = (c: Context): string | null => {
+    const id = c.req.param("id") ?? "";
+    return UUID.test(id) ? id.toLowerCase() : null;
+  };
+
+  /** Runs `fn` in a transaction; a thrown Stop rolls back and becomes the response. */
+  const inTx = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T | Response> => {
+    try {
+      return await db.orm.transaction(fn);
+    } catch (e) {
+      if (e instanceof Stop) return e.res;
+      throw e;
+    }
+  };
+
+  app.post("/", async (c) => {
+    const b = await parseBody(c, S.CreateTeamRequest);
+    const userId = c.get("userId");
+    let out: S.TeamDto | null | Response;
+    try {
+      out = await inTx(async (t) => {
+        // Locking the user row serializes their team creations, so the membership limit cannot be raced.
+        const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+        if (locked.length === 0) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
+        const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
+        if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
+        const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
+        await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc });
+        await t.insert(teamMembers).values({
+          teamId: b.id,
+          userId,
+          role: "admin",
+          status: "confirmed",
+          wrappedTeamKey: b.wrappedTeamKey,
+          keyVersion: 1,
+          confirmedAt: deps.clock(),
+        });
+        return teamDto(t, userId, b.id);
+      });
+    } catch (e) {
+      if (isUniqueViolation(e)) return fail(c, 409, "conflict", "Team id already exists");
+      throw e;
+    }
+    if (out instanceof Response) return out;
+    await audit(db, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
+    return c.json(out, 201);
+  });
+
+  app.get("/", async (c) => {
+    const userId = c.get("userId");
+    const rows = await db.orm
+      .select(dtoColumns)
+      .from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+      .where(eq(teamMembers.userId, userId))
+      .orderBy(teams.createdAt);
+    const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
+    const invites = me
+      ? await db.orm
+          .select({ id: teamInvites.id, teamId: teamInvites.teamId, expiresAt: teamInvites.expiresAt })
+          .from(teamInvites)
+          .where(and(eq(teamInvites.email, me.email.trim().toLowerCase()), gt(teamInvites.expiresAt, deps.clock())))
+      : [];
+    return c.json({
+      teams: rows.map(toDto),
+      invites: invites.map((i) => ({ ...i, expiresAt: i.expiresAt.toISOString() })),
+    });
+  });
+
+  app.patch("/:id", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const b = await parseBody(c, S.RenameTeamRequest);
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      // Admin-only; a member or an outsider is answered exactly like a missing team.
+      const access = await teamAccess(t, userId, teamId);
+      if (access?.role !== "admin") throw new Stop(notFound(c));
+      if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
+      if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
+      return teamDto(t, userId, teamId);
+    });
+    if (out instanceof Response) return out;
+    if (!out) return notFound(c);
+    await audit(db, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
+    return c.json(out);
+  });
+
+  app.delete("/:id", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const { authKey, totpCode } = await parseBody(c, S.DeleteTeamRequest);
+    const userId = c.get("userId");
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    if (access?.role !== "admin") return notFound(c);
+    const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await totpGate(deps, c, u, totpCode);
+      if (gate) return gate;
+      // Audited first: audit_log.team_id is SET NULL by the delete, so the id is cleared afterwards.
+      await audit(db, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
+      await db.orm.delete(teams).where(eq(teams.id, teamId));
+      return { res: c.body(null, 204), failed: false };
+    });
+  });
+
+  return app;
+}

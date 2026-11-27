@@ -40,7 +40,7 @@ export type ApiClientOptions = {
   fetch?: typeof fetch;
 };
 
-type Method = "GET" | "POST" | "PUT" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /** After a `refresh_superseded`, how long to wait for the other tab to store its new tokens. */
 const SUPERSEDED_WAIT_MS = 500;
@@ -279,6 +279,15 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/items/${enc(id)}`, undefined, S.DeleteItemResponse, true),
     restoreItem: (id: string): Promise<Out<typeof S.RestoreItemResponse>> =>
       call("POST", `/api/items/${enc(id)}/restore`, {}, S.RestoreItemResponse, true),
+
+    createTeam: (b: In<typeof S.CreateTeamRequest>): Promise<Out<typeof S.CreateTeamResponse>> =>
+      call("POST", "/api/teams", b, S.CreateTeamResponse, true),
+    listTeams: (): Promise<Out<typeof S.ListTeamsResponse>> =>
+      call("GET", "/api/teams", undefined, S.ListTeamsResponse, true),
+    renameTeam: (id: string, b: In<typeof S.RenameTeamRequest>): Promise<Out<typeof S.RenameTeamResponse>> =>
+      call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true),
+    deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
 
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>

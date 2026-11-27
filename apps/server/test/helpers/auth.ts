@@ -58,5 +58,5 @@ export async function newUser(s: Setup, email: string) {
   const res = await s.post("/api/auth/login", loginBody(reg.authKey, email));
   expect(res.status).toBe(200);
   const body = (await res.json()) as { accessToken: string; userId: string };
-  return { auth: bearer(body.accessToken), userId: body.userId, keys: reg.keys };
+  return { auth: bearer(body.accessToken), userId: body.userId, keys: reg.keys, authKey: reg.authKey };
 }
