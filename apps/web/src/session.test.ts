@@ -330,3 +330,50 @@ describe("auto-lock", () => {
     expect(getAutoLockMinutes(localStorage)).toBe(15);
   });
 });
+
+describe("signed out by the server (final review F3)", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /** The server refuses the access token and the refresh; `onRefresh` runs before the refusal. */
+  async function revoked(onRefresh: () => void) {
+    const server = await fakeServer();
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (!armed) return server.fetch(input, init);
+      const no = () =>
+        new Response(JSON.stringify({ code: "unauthorized", message: "no" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      if (path === "/api/auth/refresh") {
+        onRefresh();
+        return no();
+      }
+      if (path === "/api/sync") return no();
+      return server.fetch(input, init);
+    });
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.pauseBackground();
+    await s.vault!.idle();
+    armed = true;
+    return s;
+  }
+
+  it("keeps a refresh token another tab stored after the one this tab presented", async () => {
+    const s = await revoked(() => localStorage.setItem(`vault.refresh.${USER_ID}`, "tab2-refresh"));
+    await s.syncAndWait();
+    expect(s.state().phase).toBe("anon");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBe("tab2-refresh");
+  });
+
+  it("removes the presented refresh token when it is still the stored one", async () => {
+    const s = await revoked(() => undefined);
+    await s.syncAndWait();
+    expect(s.state().phase).toBe("anon");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+  });
+});

@@ -214,7 +214,7 @@ export class Session {
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
       getTokens: () => this.tokens(),
       setTokens: (t) => this.storeTokens(t),
-      onLoggedOut: () => this.signedOutByServer(),
+      onLoggedOut: (presented) => this.signedOutByServer(presented),
     });
     this.ready = this.restore();
   }
@@ -699,9 +699,12 @@ export class Session {
   /**
    * The server ended the session (refresh token revoked or expired). The offline cache, with any
    * queued changes, stays: they are pushed after the next login as the same user.
+   * Only the refresh token the server refused is removed, and only while it is still the stored
+   * one: another tab may already have stored a newer one.
    */
-  private signedOutByServer(): void {
-    if (!this.st.userId) return;
+  private signedOutByServer(presented?: string): void {
+    const userId = this.st.userId;
+    if (!userId) return;
     this.stopBackground();
     const vault = this.vault;
     vault?.lock();
@@ -710,7 +713,12 @@ export class Session {
     this.vaultUser = null;
     this.accessToken = null;
     void this.deps.clipboard?.clearNow();
-    this.removeRefreshTokens();
+    try {
+      const key = refreshKey(userId);
+      if (presented !== undefined && this.deps.local.getItem(key) === presented) this.deps.local.removeItem(key);
+    } catch {
+      // Storage unavailable: nothing more to remove.
+    }
     this.set({ phase: "anon", userId: null, email: null });
   }
 
