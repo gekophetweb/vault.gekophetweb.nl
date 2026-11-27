@@ -80,3 +80,4 @@ export {
   type ExportData,
 } from "./export/vault-export.js";
 export { exportCsv } from "./export/csv-export.js";
+export { generateKeyPair, seal, openSealed, fingerprint, type SealedString, type KeyPair } from "./crypto/seal.js";
