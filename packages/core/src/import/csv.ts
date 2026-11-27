@@ -5,7 +5,7 @@ export type CsvTable = { headers: string[]; rows: Record<string, string>[] };
 
 /**
  * Parses CSV text: BOM stripped, CRLF or LF, quoted commas and newlines kept exactly, blank lines skipped.
- * Header names are trimmed; a duplicate header keeps its first column.
+ * Header names are trimmed; a repeated header keeps its name for the first column and becomes "name (2)", "name (3)" ... for the others, so every column has a unique key.
  */
 export function parseCsv(text: string, opts: { delimiter?: string; maxItems?: number } = {}): CsvTable {
   const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -19,7 +19,14 @@ export function parseCsv(text: string, opts: { delimiter?: string; maxItems?: nu
   if (res.errors.some((e) => e.type === "Quotes")) throw new ImportError("The file is not valid CSV (unbalanced quotes)");
   const [head, ...body] = res.data;
   if (!head) throw new ImportError("The CSV file is empty");
-  const headers = head.map((h) => h.trim());
+  const seen = new Map<string, number>();
+  const headers = head.map((raw) => {
+    const h = raw.trim();
+    if (h === "") return h;
+    const n = (seen.get(h) ?? 0) + 1;
+    seen.set(h, n);
+    return n === 1 ? h : `${h} (${n})`;
+  });
   const rows = body.map((cells) => {
     const row: Record<string, string> = {};
     headers.forEach((h, i) => {
@@ -54,4 +61,9 @@ export function pick(row: Record<string, string>, ...names: string[]): string | 
     if (k !== undefined) return row[k];
   }
   return undefined;
+}
+
+/** The non-empty, unique column names of a CSV text (for a column-mapping screen); reads only the first rows. */
+export function csvHeaderNames(text: string): string[] {
+  return parseCsv(text, { delimiter: sniffDelimiter(text), maxItems: 1 }).headers.filter((h) => h !== "");
 }

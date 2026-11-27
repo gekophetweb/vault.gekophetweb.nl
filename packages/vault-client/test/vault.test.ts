@@ -1119,3 +1119,42 @@ describe("filterItems", () => {
     expect(ids("")).toEqual(["1", "2", "4", "5"]);
   });
 });
+
+describe("batch", () => {
+  it("500 saves in one batch persist and notify only a handful of times, and queue everything", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    let saves = 0;
+    const realSave = storage.save.bind(storage);
+    storage.save = async (...a) => {
+      saves++;
+      return realSave(...a);
+    };
+    let notified = 0;
+    v.subscribe(() => notified++);
+    await v.batch(async () => {
+      for (let i = 0; i < 500; i++) await v.saveItem(null, login(`Item ${i}`), null);
+    });
+    expect(saves).toBeLessThanOrEqual(4);
+    expect(notified).toBeLessThanOrEqual(4);
+    expect(v.status().pending).toBe(500);
+    expect(v.items()).toHaveLength(500);
+    expect((await storage.load(USER))!.pending).toHaveLength(500);
+    await v.sync();
+    expect(api.itemRows.size).toBe(500);
+  });
+
+  it("persists the queued writes even when the batch body throws", async () => {
+    const storage = new MemoryStorage();
+    const v = await open(new FakeApi(), storage);
+    await expect(
+      v.batch(async () => {
+        await v.saveItem(null, login("One"), null);
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect((await storage.load(USER))!.pending).toHaveLength(1);
+    expect(v.items()).toHaveLength(1);
+  });
+});

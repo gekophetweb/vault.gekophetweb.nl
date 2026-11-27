@@ -125,6 +125,8 @@ export const FOLDER_DELETED_MESSAGE = "folder was deleted on another device";
 
 /** Sync runs started back to back by one `sync()` call while edits keep arriving. */
 const MAX_RUNS = 3;
+/** Queued writes between saves inside Vault.batch. */
+const BATCH_CHECKPOINT = 200;
 
 /**
  * After this many failed runs in a row on anything but a plain network error (a proxy answering
@@ -185,6 +187,9 @@ export class Vault {
   private readonly userId: string;
   private readonly clock: () => Date;
   private key: Uint8Array | null;
+  private batchDepth = 0;
+  private batchDirty = false;
+  private batchQueued = 0;
   /** Keys dropped by lock(), wiped once no operation holds them (see usingKey). */
   private retired: Uint8Array[] = [];
   private keyUsers = 0;
@@ -968,6 +973,38 @@ export class Vault {
       }
     }
     this.pending.push(w);
+    if (this.batchDepth > 0) {
+      // Deferred: one rebuild, notification and save per checkpoint instead of per write.
+      this.batchDirty = true;
+      if (++this.batchQueued % BATCH_CHECKPOINT === 0) await this.flushBatch();
+      return;
+    }
+    this.rebuildView();
+    this.changed();
+    await this.persist();
+  }
+
+  /**
+   * Runs `fn` with the view rebuild, change notification and cache save deferred: they run once
+   * when it ends (also when it throws) and once every 200 queued writes, so a crash
+   * loses at most one chunk of optimistic state. Queued writes themselves are never dropped.
+   */
+  async batch<T>(fn: () => Promise<T>): Promise<T> {
+    this.batchDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.batchDepth--;
+      if (this.batchDepth === 0) {
+        this.batchQueued = 0;
+        await this.flushBatch();
+      }
+    }
+  }
+
+  private async flushBatch(): Promise<void> {
+    if (!this.batchDirty) return;
+    this.batchDirty = false;
     this.rebuildView();
     this.changed();
     await this.persist();

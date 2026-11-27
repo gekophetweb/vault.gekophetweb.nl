@@ -511,3 +511,11 @@ describe("round 1 hardening", () => {
     await expect(parse("google-authenticator", uriFromBytes([(7 << 3) | 3, 0x01]))).rejects.toBeInstanceOf(ImportError);
   });
 });
+
+describe("csv headers", () => {
+  it("parseCsvHeaders reads a quoted multi-line first record and uniquifies repeated names", async () => {
+    const { parseCsvHeaders } = await import("../src/index.js");
+    expect(await parseCsvHeaders('﻿"Na,me";Pass;Pass;Pass\n1;2;3;4')).toEqual(["Na,me", "Pass", "Pass (2)", "Pass (3)"]);
+    expect(await parseCsvHeaders('"multi\nline",b\n1,2')).toEqual(["multi\nline", "b"]);
+  });
+});

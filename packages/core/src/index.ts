@@ -68,7 +68,7 @@ export {
 export { generatePassphrase, passphraseEntropy, type PassphraseOptions } from "./generator/passphrase.js";
 export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
 export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";
-export { IMPORTERS } from "./import/index.js";
+export { IMPORTERS, parseCsvHeaders } from "./import/index.js";
 export type { GenericColumns, ImportFormatId, ImportResult, Importer, ParseOptions } from "./import/index.js";
 export {
   EXPORT_KDF_MAX,

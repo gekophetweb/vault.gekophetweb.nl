@@ -55,6 +55,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "newItemPayload",
   "normalizeBase32",
   "openAccountKey",
+  "parseCsvHeaders",
   "parseOtpauthUri",
   "parseRecoveryKey",
   "parseTotpInput",

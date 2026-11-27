@@ -76,3 +76,8 @@ export const IMPORTERS: Record<ImportFormatId, Importer> = {
     parse: lazy(async () => (await import("./formats/twofas.js")).parseTwoFas),
   },
 };
+
+/** Column names of a CSV file, read with the same parser the importers use (papaparse loads on first call). */
+export async function parseCsvHeaders(text: string): Promise<string[]> {
+  return (await import("./csv.js")).csvHeaderNames(text);
+}
