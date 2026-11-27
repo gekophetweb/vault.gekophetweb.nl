@@ -395,4 +395,93 @@ describe("team members", () => {
     expect(res.status).toBe(400);
     expect(await code(res)).toBe("limit");
   });
+
+it("the team audit survives the actor's account deletion; personal audit rows do not", async () => {
+    const s = setup(db);
+    const a1 = await newUser(s, "a1@example.com");
+    const t = await makeTeam(s, a1);
+    const a2 = await fullMember(s, a1, t, "a2@example.com");
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${a2.userId}`, a1.auth, { role: "admin" })).status).toBe(204);
+    const bob = await fullMember(s, a2, t, "bob@example.com");
+    await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, a2.auth);
+    await invite(s, a2, t.id, "zed@example.com");
+    expect((await call(s, "DELETE", "/api/account", a2.auth, { authKey: a2.authKey })).status).toBe(204);
+    expect(await db.sql`select 1 from audit_log where user_id = ${a2.userId}`).toHaveLength(0);
+    const events = await audit(s, a1, t.id);
+    const mine = events.filter((e) => e.actorEmail === null).map((e) => e.event);
+    for (const e of ["team_invited", "team_confirmed", "team_removed", "team_left"]) expect(mine).toContain(e);
+    expect(await db.sql`select 1 from audit_log where user_id is null and team_id is null`).toHaveLength(0);
+  });
+
+  it("deleting the account of a sole member keeps the team_deleted row", async () => {
+    const s = setup(db);
+    const solo = await newUser(s, "solo@example.com");
+    const t = await makeTeam(s, solo);
+    await call(s, "DELETE", "/api/account", solo.auth, { authKey: solo.authKey });
+    const rows = await db.sql`select event, user_id from audit_log where team_id = ${t.id}`;
+    expect(rows.map((r) => r.event)).toContain("team_deleted");
+    expect(rows.every((r) => r.user_id === null)).toBe(true);
+  });
+
+  it("inviting an address that already belongs to a member answers like a normal invite and adds nothing", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    void bob;
+    const normal = await invite(s, admin, t.id, "new@example.com");
+    const n = s.mailer.sent.length;
+    const dup = await invite(s, admin, t.id, "Bob@example.com");
+    expect(dup.status).toBe(normal.status);
+    expect(await dup.text()).toBe(await normal.text());
+    expect(s.mailer.sent.length).toBe(n);
+    expect(await db.orm.select().from(teamInvites)).toHaveLength(1);
+  });
+
+  it("accept with an unverified email answers 404", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await invite(s, admin, t.id, "bob@example.com");
+    const inv = (await listTeams(s, bob)).invites[0]!;
+    await db.sql`update users set email_verified_at = null where id = ${bob.userId}`;
+    expect((await call(s, "POST", `/api/team-invites/${inv.id}/accept`, bob.auth)).status).toBe(404);
+    expect(await db.orm.select().from(teamInvites)).toHaveLength(1);
+  });
+
+  it("accepting into a full team answers 400 limit", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await invite(s, admin, t.id, "bob@example.com");
+    const inv = (await listTeams(s, bob)).invites[0]!;
+    const { users } = await import("../src/db/schema.js");
+    for (let i = 0; i < 49; i++) {
+      const id = v7();
+      await db.orm.insert(users).values({
+        id,
+        email: `f${id}@example.com`,
+        kdfParams: FAST,
+        kdfSalt: "x",
+        authHash: "x",
+        wrappedAccountKey: "x",
+        wrappedAccountKeyRecovery: "x",
+        recoveryAuthHash: "x",
+      } as never);
+      await db.orm.insert(teamMembers).values({ teamId: t.id, userId: id, role: "member", status: "accepted" });
+    }
+    const res = await call(s, "POST", `/api/team-invites/${inv.id}/accept`, bob.auth);
+    expect(res.status).toBe(400);
+    expect(await code(res)).toBe("limit");
+  });
+
+  it("a current plain member gets 404 on the team audit", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "GET", `/api/teams/${t.id}/audit`, bob.auth)).status).toBe(404);
+  });
 });

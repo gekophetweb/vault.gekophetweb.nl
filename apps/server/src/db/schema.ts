@@ -192,7 +192,8 @@ export const spaceMoves = pgTable(
 
 export const auditLog = pgTable("audit_log", {
   id: id(),
-  userId: userRef(),
+  /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
   /** No foreign key: the id must survive the team (team_deleted rows). */
   teamId: uuid("team_id"),
   event: text("event").notNull(),

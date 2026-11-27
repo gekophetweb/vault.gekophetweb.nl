@@ -84,6 +84,7 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
       continue;
     }
     if ((await removeMemberIn(tx, teamId, userId, email, now)).outcome === "last_admin") return false;
+    await auditIn(tx, userId, "team_left", req, teamId);
   }
   return true;
 }

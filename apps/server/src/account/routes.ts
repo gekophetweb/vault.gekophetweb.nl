@@ -7,7 +7,7 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
-import { sessions, userKeys, users } from "../db/schema.js";
+import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
@@ -221,6 +221,8 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
           throw new LastAdmin();
         }
+        // Personal audit rows go with the account; team rows stay (user_id becomes null).
+        await tx.delete(auditLog).where(and(eq(auditLog.userId, u.id), isNull(auditLog.teamId)));
         await tx.delete(users).where(eq(users.id, u.id));
         return true;
       }).catch((e: unknown) => {

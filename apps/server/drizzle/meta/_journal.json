@@ -71,6 +71,13 @@
       "when": 1795802106903,
       "tag": "0009_audit_team_no_fk",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1795809727762,
+      "tag": "0010_audit_user_set_null",
+      "breakpoints": true
     }
   ]
 }
