@@ -13,6 +13,7 @@ export const API_ERROR_CODES = [
   "rate_limited",
   "validation",
   "unauthorized",
+  "network",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -23,8 +24,8 @@ export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
 
 export const KdfParamsDto = z.object({
   alg: z.literal("argon2id"),
-  memoryKiB: z.number().int().positive(),
-  iterations: z.number().int().positive(),
+  memoryKiB: z.number().int().positive().max(1_048_576),
+  iterations: z.number().int().positive().max(20),
   parallelism: z.number().int().positive(),
 });
 export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
@@ -32,7 +33,15 @@ export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
 export const DeviceType = z.enum(["web", "extension", "ios", "android"]);
 export type DeviceType = z.infer<typeof DeviceType>;
 
-const EncString = z.string().min(1);
+/** Request-side: strict v1 shape (12-byte IV = 16 b64url chars), bounded size. */
+export const EncStringIn = z
+  .string()
+  .max(90_000)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** Response-side: any versioned EncString. */
+const EncString = z.string().regex(/^v\d+\./);
+const AuthKey = z.string().min(1).max(64);
+const Salt = z.string().min(1).max(64);
 const Uuid = z.string().uuid();
 const Iso = z.string();
 
@@ -76,17 +85,17 @@ export type SessionDto = z.infer<typeof SessionDto>;
 // ---- auth ----
 
 export const PreloginRequest = z.object({ email: z.string().email() });
-export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: z.string() });
+export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 
 export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
-  salt: z.string(),
-  authKey: z.string(),
-  wrappedAccountKey: EncString,
-  wrappedAccountKeyRecovery: EncString,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+  wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
-  recoveryAuthKey: z.string().optional(),
+  recoveryAuth: AuthKey,
 });
 export const RegisterResponse = Empty;
 
@@ -95,16 +104,16 @@ export const VerifyEmailResponse = Empty;
 
 export const LoginRequest = z.object({
   email: z.string().email(),
-  authKey: z.string(),
+  authKey: AuthKey,
   totpCode: z.string().optional(),
-  deviceName: z.string().min(1),
+  deviceName: z.string().min(1).max(100),
   deviceType: DeviceType,
 });
 export const LoginResponse = z.object({
   accessToken: z.string(),
   refreshToken: z.string(),
   kdf: KdfParamsDto,
-  salt: z.string(),
+  salt: Salt,
   wrappedAccountKey: EncString,
   userId: Uuid,
 });
@@ -115,24 +124,30 @@ export const RefreshResponse = TokenPair;
 export const LogoutRequest = Empty;
 export const LogoutResponse = Empty;
 
+export const RecoverChallengeRequest = z.object({
+  email: z.string().email(),
+  recoveryAuth: AuthKey,
+});
+export const RecoverChallengeResponse = z.object({ wrappedAccountKeyRecovery: EncString });
+
 export const RecoverRequest = z.object({
   email: z.string().email(),
-  recoveryAuthKey: z.string(),
+  recoveryAuth: AuthKey,
   kdf: KdfParamsDto,
-  salt: z.string(),
-  authKey: z.string(),
-  wrappedAccountKey: EncString,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
 });
 export const RecoverResponse = Empty;
 
 // ---- account ----
 
 export const ChangePasswordRequest = z.object({
-  currentAuthKey: z.string(),
+  currentAuthKey: AuthKey,
   kdf: KdfParamsDto,
-  salt: z.string(),
-  authKey: z.string(),
-  wrappedAccountKey: EncString,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
 });
 export const ChangePasswordResponse = Empty;
 
@@ -148,7 +163,7 @@ export const TwoFactorResponse = z.object({
   otpauthUri: z.string().optional(),
 });
 
-export const DeleteAccountRequest = z.object({ authKey: z.string() });
+export const DeleteAccountRequest = z.object({ authKey: AuthKey });
 export const DeleteAccountResponse = Empty;
 
 export const ListSessionsRequest = Empty;
@@ -168,7 +183,7 @@ export const SyncResponse = z.object({
 
 export const PutFolderRequest = z.object({
   parentId: Uuid.nullable(),
-  nameEnc: EncString,
+  nameEnc: EncStringIn,
   baseRevision: z.number().int().nullable(),
 });
 export const PutFolderResponse = FolderDto;
@@ -178,8 +193,8 @@ export const DeleteFolderResponse = FolderDto;
 
 export const PutItemRequest = z.object({
   folderId: Uuid.nullable(),
-  wrappedItemKey: EncString,
-  payloadEnc: EncString,
+  wrappedItemKey: EncStringIn,
+  payloadEnc: EncStringIn,
   baseRevision: z.number().int().nullable(),
 });
 export const PutItemResponse = ItemDto;

@@ -57,7 +57,7 @@ CREATE TABLE "users" (
 	"auth_hash" text NOT NULL,
 	"wrapped_account_key" text NOT NULL,
 	"wrapped_account_key_recovery" text NOT NULL,
-	"recovery_auth_hash" text,
+	"recovery_auth_hash" text NOT NULL,
 	"totp_login_secret_enc" text,
 	"totp_login_last_step" bigint,
 	"failed_logins" integer DEFAULT 0 NOT NULL,

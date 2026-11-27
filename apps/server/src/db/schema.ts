@@ -33,7 +33,7 @@ export const users = pgTable(
     authHash: text("auth_hash").notNull(),
     wrappedAccountKey: text("wrapped_account_key").notNull(),
     wrappedAccountKeyRecovery: text("wrapped_account_key_recovery").notNull(),
-    recoveryAuthHash: text("recovery_auth_hash"),
+    recoveryAuthHash: text("recovery_auth_hash").notNull(),
     totpLoginSecretEnc: text("totp_login_secret_enc"),
     totpLoginLastStep: bigint("totp_login_last_step", { mode: "number" }),
     failedLogins: integer("failed_logins").notNull().default(0),

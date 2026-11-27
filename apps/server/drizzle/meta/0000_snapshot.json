@@ -1,5 +1,5 @@
 {
-  "id": "d952939a-1a4d-4b8d-bf04-93eeba717623",
+  "id": "df58955c-d38d-4af5-b5d1-0167287fff2a",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -454,7 +454,7 @@
           "name": "recovery_auth_hash",
           "type": "text",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "totp_login_secret_enc": {
           "name": "totp_login_secret_enc",

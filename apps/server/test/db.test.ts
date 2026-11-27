@@ -11,6 +11,7 @@ const userRow = (email: string) => ({
   authHash: "hash",
   wrappedAccountKey: "wak",
   wrappedAccountKeyRecovery: "wakr",
+  recoveryAuthHash: "rhash",
 });
 
 describe("database schema", () => {

@@ -4,6 +4,7 @@ import {
   LoginRequest,
   LoginResponse,
   PutItemRequest,
+  RegisterRequest,
   SyncResponse,
   createApiClient,
   type Tokens,
@@ -12,12 +13,13 @@ import {
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+const ENC = "v1.AAAAAAAAAAAAAAAA.c29tZS1jaXBoZXJ0ZXh0";
 const ID = "0190a0a0-0000-7000-8000-000000000001";
 const item = {
   id: ID,
   folderId: null,
-  wrappedItemKey: "k",
-  payloadEnc: "p",
+  wrappedItemKey: ENC,
+  payloadEnc: ENC,
   revision: 3,
   updatedAt: "2026-01-01T00:00:00.000Z",
   deletedAt: null,
@@ -65,8 +67,8 @@ describe("schemas", () => {
     expect(
       PutItemRequest.safeParse({
         folderId: null,
-        wrappedItemKey: "k",
-        payloadEnc: "p",
+        wrappedItemKey: ENC,
+        payloadEnc: ENC,
         baseRevision: null,
       }).success,
     ).toBe(true);
@@ -94,8 +96,8 @@ describe("createApiClient", () => {
     const { client, fetchMock } = setup(() => json(200, item));
     await client.putItem(ID, {
       folderId: null,
-      wrappedItemKey: "k",
-      payloadEnc: "p",
+      wrappedItemKey: ENC,
+      payloadEnc: ENC,
       baseRevision: null,
     });
     const init = fetchMock.mock.calls[0]![1]!;
@@ -103,8 +105,8 @@ describe("createApiClient", () => {
     expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
     expect(JSON.parse(init.body as string)).toEqual({
       folderId: null,
-      wrappedItemKey: "k",
-      payloadEnc: "p",
+      wrappedItemKey: ENC,
+      payloadEnc: ENC,
       baseRevision: null,
     });
   });
@@ -170,7 +172,7 @@ describe("createApiClient", () => {
   it("throws a typed ApiError from the error body", async () => {
     const { client } = setup(() => json(409, { code: "conflict", message: "newer copy" }));
     const err = await client
-      .putItem(ID, { folderId: null, wrappedItemKey: "k", payloadEnc: "p", baseRevision: 1 })
+      .putItem(ID, { folderId: null, wrappedItemKey: ENC, payloadEnc: ENC, baseRevision: 1 })
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ code: "conflict", message: "newer copy", status: 409 });
@@ -189,5 +191,117 @@ describe("createApiClient", () => {
   it("falls back to code validation for an unparseable error body", async () => {
     const { client } = setup(() => new Response("<html>bad gateway</html>", { status: 502 }));
     await expect(client.health()).rejects.toMatchObject({ code: "validation", status: 502 });
+  });
+});
+
+describe("request validation", () => {
+  const base = { folderId: null, wrappedItemKey: ENC, payloadEnc: ENC, baseRevision: null };
+  const kdf = { alg: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } as const;
+
+  it("rejects malformed or oversized EncStrings in requests", () => {
+    expect(PutItemRequest.safeParse(base).success).toBe(true);
+    expect(PutItemRequest.safeParse({ ...base, payloadEnc: "plain" }).success).toBe(false);
+    expect(PutItemRequest.safeParse({ ...base, payloadEnc: "v1.short.abc" }).success).toBe(false);
+    const huge = "v1.AAAAAAAAAAAAAAAA." + "A".repeat(90_000);
+    expect(PutItemRequest.safeParse({ ...base, payloadEnc: huge }).success).toBe(false);
+  });
+
+  it("bounds kdf params, authKey, salt and deviceName; recoveryAuth is required", () => {
+    const reg = {
+      email: "a@b.test",
+      kdf,
+      salt: "s".repeat(22),
+      authKey: "a".repeat(43),
+      wrappedAccountKey: ENC,
+      wrappedAccountKeyRecovery: ENC,
+      recoveryAuth: "r".repeat(43),
+    };
+    expect(RegisterRequest.safeParse(reg).success).toBe(true);
+    expect(RegisterRequest.safeParse({ ...reg, recoveryAuth: undefined }).success).toBe(false);
+    expect(RegisterRequest.safeParse({ ...reg, authKey: "a".repeat(65) }).success).toBe(false);
+    expect(RegisterRequest.safeParse({ ...reg, salt: "s".repeat(65) }).success).toBe(false);
+    const bigMem = { ...kdf, memoryKiB: 2_000_000 };
+    expect(RegisterRequest.safeParse({ ...reg, kdf: bigMem }).success).toBe(false);
+    const manyIter = { ...kdf, iterations: 21 };
+    expect(RegisterRequest.safeParse({ ...reg, kdf: manyIter }).success).toBe(false);
+    const longName = {
+      email: "a@b.test",
+      authKey: "x",
+      deviceName: "d".repeat(101),
+      deviceType: "web",
+    };
+    expect(LoginRequest.safeParse(longName).success).toBe(false);
+  });
+});
+
+describe("recovery challenge", () => {
+  it("posts to /api/auth/recover/challenge unauthenticated", async () => {
+    const { client, fetchMock } = setup(() => json(200, { wrappedAccountKeyRecovery: ENC }));
+    await expect(
+      client.recoverChallenge({ email: "a@b.test", recoveryAuth: "r" }),
+    ).resolves.toEqual({
+      wrappedAccountKeyRecovery: ENC,
+    });
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      "https://vault.test/api/auth/recover/challenge",
+    );
+    expect(auth(fetchMock.mock.calls[0]![1]!)).toBeUndefined();
+  });
+});
+
+describe("refresh failure policy", () => {
+  const expired = json(401, { code: "unauthorized", message: "expired" });
+
+  it("a 503 on refresh is a network error and does not log out", async () => {
+    const { client, setTokens, onLoggedOut } = setup((url) =>
+      url.endsWith("/api/auth/refresh")
+        ? json(503, { code: "validation", message: "down" })
+        : expired.clone(),
+    );
+    await expect(client.sync()).rejects.toMatchObject({ code: "network" });
+    expect(onLoggedOut).not.toHaveBeenCalled();
+    expect(setTokens).not.toHaveBeenCalled();
+  });
+
+  it("a network failure on refresh does not log out", async () => {
+    const { client, onLoggedOut } = setup((url) => {
+      if (url.endsWith("/api/auth/refresh")) throw new TypeError("fetch failed");
+      return expired.clone();
+    });
+    await expect(client.sync()).rejects.toMatchObject({ code: "network" });
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+
+  it("calls onLoggedOut once for 3 concurrent 401s with a failed refresh", async () => {
+    const { client, onLoggedOut } = setup(async (url) => {
+      if (url.endsWith("/api/auth/refresh")) {
+        await new Promise((r) => setTimeout(r, 20));
+        return json(401, { code: "unauthorized", message: "revoked" });
+      }
+      return expired.clone();
+    });
+    const results = await Promise.allSettled([client.sync(), client.sync(), client.sync()]);
+    for (const r of results) {
+      expect(r).toMatchObject({ status: "rejected", reason: { code: "unauthorized" } });
+    }
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not refresh on a 401 invalid_credentials", async () => {
+    const { client, fetchMock, onLoggedOut } = setup(() =>
+      json(401, { code: "invalid_credentials", message: "wrong password" }),
+    );
+    const kdf = { alg: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } as const;
+    await expect(
+      client.changePassword({
+        currentAuthKey: "x",
+        kdf,
+        salt: "s",
+        authKey: "y",
+        wrappedAccountKey: ENC,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_credentials" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onLoggedOut).not.toHaveBeenCalled();
   });
 });

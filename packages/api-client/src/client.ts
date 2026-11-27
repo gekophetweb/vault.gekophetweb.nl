@@ -30,7 +30,7 @@ type Method = "GET" | "POST" | "PUT" | "DELETE";
 export function createApiClient(opts: ApiClientOptions) {
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
   const base = opts.baseUrl.replace(/\/+$/, "");
-  let refreshing: Promise<boolean> | null = null;
+  let refreshing: Promise<void> | null = null;
 
   async function send(
     method: Method,
@@ -41,11 +41,15 @@ export function createApiClient(opts: ApiClientOptions) {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (access) headers.Authorization = `Bearer ${access}`;
-    return doFetch(base + path, {
-      method,
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
+    try {
+      return await doFetch(base + path, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch {
+      throw new ApiError("network", "Network error");
+    }
   }
 
   async function toError(res: Response): Promise<ApiError> {
@@ -61,30 +65,51 @@ export function createApiClient(opts: ApiClientOptions) {
     return new ApiError("validation", res.statusText || `HTTP ${res.status}`, res.status, json);
   }
 
-  /** One refresh at a time: concurrent 401s share the same in-flight request. */
-  function refreshOnce(staleAccess: string | null): Promise<boolean> {
+  /**
+   * One refresh at a time: concurrent 401s share the same in-flight request.
+   * Resolves when fresh tokens are stored. A 401/403 from the refresh endpoint logs the
+   * user out (once, here); network errors, 5xx and 429 throw "network" and keep the tokens.
+   */
+  function refreshOnce(staleAccess: string | null): Promise<void> {
     if (refreshing) return refreshing;
     const run = (async () => {
       const current = await opts.getTokens();
-      if (!current) return false;
-      // Another call already rotated the tokens since this request was signed.
-      if (staleAccess !== null && current.accessToken !== staleAccess) return true;
-      let res: Response;
-      try {
-        res = await send("POST", "/api/auth/refresh", { refreshToken: current.refreshToken }, null);
-      } catch {
-        return false;
+      if (!current) {
+        opts.onLoggedOut();
+        throw new ApiError("unauthorized", "Not signed in", 401);
       }
-      if (!res.ok) return false;
+      // Another call already rotated the tokens since this request was signed.
+      if (staleAccess !== null && current.accessToken !== staleAccess) return;
+      const res = await send(
+        "POST",
+        "/api/auth/refresh",
+        { refreshToken: current.refreshToken },
+        null,
+      );
+      if (res.status === 401 || res.status === 403) {
+        opts.onLoggedOut();
+        throw new ApiError("unauthorized", "Session expired", res.status);
+      }
+      if (!res.ok) throw new ApiError("network", `Refresh failed (HTTP ${res.status})`, res.status);
       const parsed = S.RefreshResponse.safeParse(await res.json().catch(() => undefined));
-      if (!parsed.success) return false;
+      if (!parsed.success) throw new ApiError("network", "Invalid refresh response", res.status);
       await opts.setTokens(parsed.data);
-      return true;
     })().finally(() => {
       refreshing = null;
     });
     refreshing = run;
     return run;
+  }
+
+  async function isUnauthorized(response: Response): Promise<boolean> {
+    if (response.status !== 401) return false;
+    const body = S.ApiErrorBody.safeParse(
+      await response
+        .clone()
+        .json()
+        .catch(() => undefined),
+    );
+    return body.success && body.data.code === "unauthorized";
   }
 
   async function call<Res extends z.ZodTypeAny>(
@@ -102,11 +127,8 @@ export function createApiClient(opts: ApiClientOptions) {
     let access = tokens?.accessToken ?? null;
     let response = await send(method, path, body, access);
 
-    if (authed && response.status === 401) {
-      if (!(await refreshOnce(access))) {
-        opts.onLoggedOut();
-        throw new ApiError("unauthorized", "Session expired", 401);
-      }
+    if (authed && (await isUnauthorized(response))) {
+      await refreshOnce(access);
       access = (await opts.getTokens())?.accessToken ?? null;
       response = await send(method, path, body, access);
     }
@@ -144,6 +166,10 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", "/api/auth/refresh", b, S.RefreshResponse, false),
     logout: (): Promise<Out<typeof S.LogoutResponse>> =>
       call("POST", "/api/auth/logout", {}, S.LogoutResponse, true),
+    recoverChallenge: (
+      b: In<typeof S.RecoverChallengeRequest>,
+    ): Promise<Out<typeof S.RecoverChallengeResponse>> =>
+      call("POST", "/api/auth/recover/challenge", b, S.RecoverChallengeResponse, false),
     recover: (b: In<typeof S.RecoverRequest>): Promise<Out<typeof S.RecoverResponse>> =>
       call("POST", "/api/auth/recover", b, S.RecoverResponse, false),
 
