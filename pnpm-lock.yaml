@@ -92,6 +92,18 @@ importers:
         specifier: '22'
         version: 22.20.7
 
+  packages/vault-client:
+    dependencies:
+      '@vault/api-client':
+        specifier: workspace:^
+        version: link:../api-client
+      '@vault/core':
+        specifier: workspace:*
+        version: link:../core
+      uuid:
+        specifier: ^14.0.3
+        version: 14.0.3
+
 packages:
 
   '@drizzle-team/brocli@0.10.2':

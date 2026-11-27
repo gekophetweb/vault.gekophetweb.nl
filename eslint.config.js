@@ -27,15 +27,19 @@ export default tseslint.config(
   { ignores: ["**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
-  {
-    // @vault/core runs in browsers, workers and React Native: no Node built-ins, no DOM/Node globals.
-    files: ["packages/core/src/**/*.ts"],
+  // @vault/core and @vault/vault-client run in browsers, workers, the extension and React Native:
+  // no Node built-ins, no DOM/Node globals.
+  ...[
+    ["packages/core/src/**/*.ts", "@vault/core"],
+    ["packages/vault-client/src/**/*.ts", "@vault/vault-client"],
+  ].map(([files, pkg]) => ({
+    files: [files],
     rules: {
       "no-restricted-imports": [
         "error",
         {
-          patterns: [{ group: ["node:*"], message: "@vault/core must not import Node built-ins." }],
-          paths: nodeBuiltinPaths,
+          patterns: [{ group: ["node:*"], message: `${pkg} must not import Node built-ins.` }],
+          paths: nodeBuiltinPaths.map((p) => ({ ...p, message: `${pkg} must not import Node built-ins.` })),
         },
       ],
       "no-restricted-globals": [
@@ -43,5 +47,5 @@ export default tseslint.config(
         ...Object.entries(restrictedGlobals).map(([name, message]) => ({ name, message })),
       ],
     },
-  },
+  })),
 );
