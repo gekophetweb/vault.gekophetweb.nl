@@ -9,6 +9,7 @@ export {
   type DecryptedFolder,
   type DecryptedItem,
   type RejectedWrite,
+  type SaveOptions,
   type SyncError,
   type UnsupportedItem,
   type VaultApi,

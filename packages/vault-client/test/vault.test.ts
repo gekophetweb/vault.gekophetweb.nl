@@ -203,6 +203,67 @@ describe("conflicts", () => {
     expect(byName(v, "Mine")?.conflictOf).toBeUndefined();
   });
 
+  it("a remote change pulled while a draft was open: saving with builtOn keeps both versions", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Bank", { password: "base" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+
+    // A's editor opens the item, then B's edit arrives and A pulls it before A saves.
+    const draftStart = byName(a, "Bank")!;
+    await b.saveItem(id, login("Bank", { password: "from-b" }), null);
+    await b.sync();
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)!.version).not.toBe(draftStart.version);
+
+    await a.saveItem(id, login("Bank", { password: "draft-a" }), null, { builtOn: draftStart });
+    await a.sync();
+    await a.sync();
+
+    const original = a.items().find((i) => i.id === id)!;
+    expect(original.payload.password).toBe("from-b");
+    const copies = conflictCopies(a);
+    expect(copies.map((c) => c.payload.password)).toEqual(["draft-a"]);
+    expect(api.itemRows.size).toBe(2);
+  });
+
+  it("without a remote change, saving with builtOn is a plain update", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Mail", { password: "one" }), null);
+    await a.sync();
+    const start = byName(a, "Mail")!;
+    await a.saveItem(id, login("Mail", { password: "two" }), null, { builtOn: start });
+    await a.sync();
+    expect(conflictCopies(a)).toHaveLength(0);
+    expect(byName(a, "Mail")!.payload.password).toBe("two");
+    // A server acknowledgement alone does not change the version.
+    const afterAck = byName(a, "Mail")!;
+    await a.sync();
+    expect(byName(a, "Mail")!.version).toBe(afterAck.version);
+  });
+
+  it("saveFolder accepts builtOn; folder names stay last-writer-wins after the 409", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const fid = await a.saveFolder(null, "Work", null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    const start = a.folders().find((f) => f.id === fid)!;
+    await b.saveFolder(fid, "Job", null);
+    await b.sync();
+    await a.sync();
+    await a.saveFolder(fid, "Office", null, { builtOn: start });
+    await a.sync();
+    await a.sync();
+    expect(a.status().pending).toBe(0);
+    expect(a.folders().find((f) => f.id === fid)!.name).toBe("Office");
+    await expect(a.saveFolder(null, "X", null, { builtOn: start })).rejects.toThrow(/different folder/);
+  });
+
   it("a coalesced put that conflicts yields one copy holding the latest local edit", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -912,6 +973,31 @@ describe("sync()", () => {
 });
 
 describe("lock()", () => {
+  it("keeps its own copy of the key, so the caller can wipe theirs right after open/unlock", async () => {
+    const mine = accountKey.slice();
+    const v = await Vault.open({ api: new FakeApi(), storage: new MemoryStorage(), accountKey: mine, userId: USER });
+    mine.fill(0);
+    await v.saveItem(null, login("Kept"), null);
+    v.lock();
+    const again = accountKey.slice();
+    await v.unlock(again);
+    again.fill(0);
+    expect(byName(v, "Kept")).toBeDefined();
+  });
+
+  it("an encrypt in flight when lock() runs still queues readable ciphertext (key wiped only after)", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    const saving = v.saveItem(null, login("InFlight", { password: "p" }), null);
+    v.lock();
+    await expect(saving).rejects.toBeInstanceOf(VaultLockedError);
+    await v.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "InFlight")?.payload.password).toBe("p");
+  });
+
   it("wipes the decrypted state: plaintext accessors and writes throw VaultLockedError", async () => {
     const v = await open(new FakeApi());
     const id = await v.saveItem(null, login("A"), null);
@@ -1004,6 +1090,7 @@ describe("filterItems", () => {
     id,
     folderId: null,
     revision: 1,
+    version: id,
     updatedAt: "2026-01-01T00:00:00.000Z",
     deletedAt,
     payload,

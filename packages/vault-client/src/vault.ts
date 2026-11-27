@@ -41,6 +41,12 @@ export type DecryptedItem = {
   updatedAt: string;
   deletedAt: string | null;
   payload: ItemPayload;
+  /**
+   * Opaque identity of this exact version of the row (no plaintext). It changes whenever the
+   * item's content changes (every save re-encrypts), locally or remotely, but not when the server merely
+   * acknowledges a local write. Compare two snapshots' `version` to see whether a row changed.
+   */
+  version: string;
   /** Set on a conflict copy: the id of the item whose server version won. From the CONFLICT_FIELD field. */
   conflictOf?: string;
   /** True while a write to this row was refused by the server (see `rejected()`). */
@@ -54,8 +60,20 @@ export type DecryptedFolder = {
   updatedAt: string;
   deletedAt: string | null;
   name: string;
+  /** Opaque identity of this exact version of the row (see DecryptedItem.version). */
+  version: string;
   localOnly?: true;
 };
+
+/**
+ * The snapshot an edit was made from (`saveItem`/`saveFolder` `builtOn`). When the row changed
+ * since, on another device included, the save becomes a conflict copy instead of an overwrite.
+ */
+export type SaveOptions<T> = { builtOn?: T };
+
+/** Ciphertext changes on every encryption, so it identifies a version without revealing content. */
+const itemVersion = (dto: ItemDto) => dto.payloadEnc;
+const folderVersion = (dto: FolderDto) => `${dto.parentId ?? ""}~${dto.nameEnc}`;
 
 export type SyncError = { code: string; message: string; at: string };
 
@@ -167,6 +185,9 @@ export class Vault {
   private readonly userId: string;
   private readonly clock: () => Date;
   private key: Uint8Array | null;
+  /** Keys dropped by lock(), wiped once no operation holds them (see usingKey). */
+  private retired: Uint8Array[] = [];
+  private keyUsers = 0;
 
   private revision: number;
   /** The server's copies, as last seen. */
@@ -202,7 +223,8 @@ export class Vault {
     this.storage = o.storage;
     this.userId = o.userId;
     this.clock = o.now ?? (() => new Date());
-    this.key = o.accountKey;
+    // Our own copy: lock() wipes it, so the caller may wipe theirs as soon as open() returns.
+    this.key = o.accountKey.slice();
     this.revision = cache.revision;
     for (const f of cache.folders) this.srvFolders.set(f.id, f);
     for (const i of cache.items) this.srvItems.set(i.id, i);
@@ -251,6 +273,7 @@ export class Vault {
             updatedAt: dto.updatedAt,
             deletedAt: dto.deletedAt,
             payload: p.payload,
+            version: itemVersion(dto),
             ...(conflictOf !== undefined ? { conflictOf } : {}),
             ...(local.has(dto.id) ? { localOnly: true as const } : {}),
           }),
@@ -278,6 +301,7 @@ export class Vault {
             updatedAt: dto.updatedAt,
             deletedAt: dto.deletedAt,
             name: p.name,
+            version: folderVersion(dto),
             ...(local.has(dto.id) ? { localOnly: true as const } : {}),
           }),
         );
@@ -335,7 +359,9 @@ export class Vault {
 
   /** Drops the account key and every decrypted value. Plaintext accessors and writes then throw. */
   lock(): void {
+    if (this.key) this.retired.push(this.key);
     this.key = null;
+    this.wipeRetired();
     this.plainItems.clear();
     this.plainFolders.clear();
     this.changed();
@@ -343,7 +369,8 @@ export class Vault {
 
   /** Takes the account key back (after `lock()`) and decrypts the cache again. */
   async unlock(accountKey: Uint8Array): Promise<void> {
-    this.key = accountKey;
+    if (this.key) this.retired.push(this.key);
+    this.key = accountKey.slice();
     await this.decryptAll();
     this.changed();
   }
@@ -354,14 +381,31 @@ export class Vault {
    * Creates (`id` null) or replaces an item. Returns its id. Clears a refused write of this item.
    * If the vault is locked while encrypting, the ciphertext is still queued, then VaultLockedError.
    */
-  async saveItem(id: string | null, payload: ItemPayload, folderId: string | null): Promise<string> {
+  saveItem(
+    id: string | null,
+    payload: ItemPayload,
+    folderId: string | null,
+    opts: SaveOptions<DecryptedItem> = {},
+  ): Promise<string> {
+    return this.usingKey(() => this.saveItemNow(id, payload, folderId, opts));
+  }
+
+  private async saveItemNow(
+    id: string | null,
+    payload: ItemPayload,
+    folderId: string | null,
+    opts: SaveOptions<DecryptedItem>,
+  ): Promise<string> {
     const key = this.requireKey();
     const now = this.clock();
     const itemId = id ?? uuidv7();
     const existing = this.viewItems.get(itemId);
-    // What the user is editing (captured before any await).
-    const seen = this.seenBase(itemId, existing);
-    const seenEnc = existing?.payloadEnc;
+    const b = opts.builtOn;
+    if (b && b.id !== itemId) throw new VaultError("invalid_argument", "builtOn is a different item");
+    // What the user is editing: the snapshot the edit started from (`builtOn`, e.g. an editor
+    // opened minutes ago), else the row as it is now (captured before any await).
+    const seen = b ? (b.revision > 0 ? b.revision : null) : this.seenBase(itemId, existing);
+    const seenVersion = b ? b.version : existing ? itemVersion(existing) : undefined;
     let next = newItemPayload(payload);
     let enc;
     if (existing) {
@@ -374,7 +418,7 @@ export class Vault {
     const locked = this.key !== key;
     if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
     const srv = this.srvItems.get(itemId);
-    const baseRevision = this.builtOnBase(itemId, seen, srv && srv.payloadEnc === seenEnc ? srv : undefined);
+    const baseRevision = this.builtOnBase(itemId, seen, srv && itemVersion(srv) === seenVersion ? srv : undefined);
     this.clearRejected(itemId);
     await this.enqueue({
       op: "putItem",
@@ -398,7 +442,21 @@ export class Vault {
   }
 
   /** Creates (`id` null) or renames/moves a folder. Returns its id. Clears a refused write of it. */
-  async saveFolder(id: string | null, name: string, parentId: string | null): Promise<string> {
+  saveFolder(
+    id: string | null,
+    name: string,
+    parentId: string | null,
+    opts: SaveOptions<DecryptedFolder> = {},
+  ): Promise<string> {
+    return this.usingKey(() => this.saveFolderNow(id, name, parentId, opts));
+  }
+
+  private async saveFolderNow(
+    id: string | null,
+    name: string,
+    parentId: string | null,
+    opts: SaveOptions<DecryptedFolder>,
+  ): Promise<string> {
     const key = this.requireKey();
     const now = this.clock();
     const folderId = id ?? uuidv7();
@@ -406,13 +464,15 @@ export class Vault {
       if (p === folderId) throw new VaultError("invalid_parent", "A folder can't be moved into itself");
     }
     const existing = this.viewFolders.get(folderId);
-    const seen = this.seenBase(folderId, existing);
-    const seenRow = existing ? { nameEnc: existing.nameEnc, parentId: existing.parentId } : undefined;
+    const b = opts.builtOn;
+    if (b && b.id !== folderId) throw new VaultError("invalid_argument", "builtOn is a different folder");
+    const seen = b ? (b.revision > 0 ? b.revision : null) : this.seenBase(folderId, existing);
+    const seenVersion = b ? b.version : existing ? folderVersion(existing) : undefined;
     const nameEnc = await encryptFolderName(key, folderId, name);
     const locked = this.key !== key;
     if (!locked) this.plainFolders.set(folderId, { enc: nameEnc, name });
     const srv = this.srvFolders.get(folderId);
-    const unchanged = srv && seenRow && srv.nameEnc === seenRow.nameEnc && srv.parentId === seenRow.parentId;
+    const unchanged = srv && folderVersion(srv) === seenVersion;
     const baseRevision = this.builtOnBase(folderId, seen, unchanged ? srv : undefined);
     this.clearRejected(folderId);
     await this.enqueue({
@@ -603,7 +663,11 @@ export class Vault {
    * when the 409 didn't carry it) it is a conflict copy; with null it is a plain move (the id was
    * not ours). Needs the key: while locked this throws VaultLockedError and the write waits.
    */
-  private async moveItem(w: PutItemWrite, body: PutItemBody, lostTo: ItemDto | "unknown" | null): Promise<void> {
+  private moveItem(w: PutItemWrite, body: PutItemBody, lostTo: ItemDto | "unknown" | null): Promise<void> {
+    return this.usingKey(() => this.moveItemNow(w, body, lostTo));
+  }
+
+  private async moveItemNow(w: PutItemWrite, body: PutItemBody, lostTo: ItemDto | "unknown" | null): Promise<void> {
     const key = this.key;
     if (!key) throw new VaultLockedError();
     const edit = await decryptItem(key, w.id, body.wrappedItemKey, body.payloadEnc);
@@ -1074,7 +1138,11 @@ export class Vault {
   }
 
   /** Decrypts every visible row whose ciphertext changed since it was last decrypted. */
-  private async decryptAll(): Promise<void> {
+  private decryptAll(): Promise<void> {
+    return this.usingKey(() => this.decryptAllNow());
+  }
+
+  private async decryptAllNow(): Promise<void> {
     const key = this.key;
     if (!key) return;
     let changed = false;
@@ -1147,6 +1215,26 @@ export class Vault {
         // A listener's failure must not break the vault.
       }
     }
+  }
+
+  /**
+   * Runs an operation that may hold the key across awaits. A key retired by lock() is wiped only
+   * once no such operation is running, so an in-flight encrypt never sees zeroed key bytes.
+   */
+  private async usingKey<T>(fn: () => Promise<T>): Promise<T> {
+    this.keyUsers++;
+    try {
+      return await fn();
+    } finally {
+      this.keyUsers--;
+      this.wipeRetired();
+    }
+  }
+
+  private wipeRetired(): void {
+    if (this.keyUsers > 0) return;
+    for (const k of this.retired) if (k !== this.key) k.fill(0);
+    this.retired = [];
   }
 
   private requireKey(): Uint8Array {
