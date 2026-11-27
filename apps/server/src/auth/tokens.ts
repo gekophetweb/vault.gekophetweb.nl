@@ -13,6 +13,23 @@ export const newToken = (): string => randomBytes(32).toString("base64url");
 export const hashToken = (token: string): string =>
   createHash("sha256").update(Buffer.from(token, "base64url")).digest("hex");
 
+export const REFRESH_GRACE_MS = 10_000;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Refresh tokens are `<sessionId>.<secret>`; the session id lets us tell reuse from garbage. */
+export const makeRefreshToken = (sessionId: string): { token: string; hash: string } => {
+  const secret = newToken();
+  return { token: `${sessionId}.${secret}`, hash: hashToken(secret) };
+};
+export function parseRefreshToken(token: string): { sessionId: string; hash: string } | null {
+  const i = token.indexOf(".");
+  if (i < 0) return null;
+  const sessionId = token.slice(0, i);
+  const secret = token.slice(i + 1);
+  if (!UUID.test(sessionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(secret)) return null;
+  return { sessionId, hash: hashToken(secret) };
+}
+
 export type AccessClaims = { userId: string; sessionId: string };
 
 export function signAccessToken(config: Config, now: Date, c: AccessClaims): Promise<string> {

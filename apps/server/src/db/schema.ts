@@ -55,6 +55,8 @@ export const sessions = pgTable(
     refreshTokenHash: text("refresh_token_hash").notNull(),
     /** Hash of the token before the last rotation; presenting it again means the token leaked. */
     prevRefreshTokenHash: text("prev_refresh_token_hash"),
+    /** When the refresh token was last rotated; bounds the grace window for the previous token. */
+    rotatedAt: ts("rotated_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
     lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
     revokedAt: ts("revoked_at"),

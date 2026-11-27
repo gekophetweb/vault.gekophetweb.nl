@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog } from "./db/schema.js";
 import type { Db } from "./db/client.js";
@@ -15,13 +16,19 @@ export type AuditEvent =
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
-/** Client IP behind the Cloudflare tunnel; undefined when unknown. */
+/**
+ * Client IP. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
+ * client-controlled and never used. Outside production we may fall back to the socket address.
+ */
 export function clientIp(c: Context): string | undefined {
-  const cf = c.req.header("cf-connecting-ip");
-  if (cf) return cf.trim();
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) return xff.split(",")[0]?.trim() || undefined;
-  return undefined;
+  const cf = c.req.header("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  if (process.env.NODE_ENV === "production") return undefined;
+  try {
+    return getConnInfo(c).remote.address;
+  } catch {
+    return undefined;
+  }
 }
 
 export const auditReq = (c: Context, secret: string): AuditReq => ({

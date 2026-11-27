@@ -15,6 +15,13 @@
       "when": 1795738320322,
       "tag": "0001_auth_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795739069597,
+      "tag": "0002_refresh_rotated_at",
+      "breakpoints": true
     }
   ]
 }

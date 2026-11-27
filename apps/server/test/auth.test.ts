@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { decode } from "hono/jwt";
+import { decode, sign } from "hono/jwt";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_KDF,
@@ -114,7 +114,10 @@ describe("auth: register, verify, prelogin, login", () => {
     const { refreshToken } = (await login.json()) as { refreshToken: string };
     const [sess] = await db.sql`select * from sessions`;
     expect(sess!.refresh_token_hash).not.toBe(refreshToken);
-    expect(sess!.refresh_token_hash).toBe(createHash("sha256").update(fromB64url(refreshToken)).digest("hex"));
+    expect(sess!.refresh_token_hash).toBe(
+      createHash("sha256").update(fromB64url(refreshToken.split(".")[1]!)).digest("hex"),
+    );
+    expect(refreshToken.split(".")[0]).toBe(sess!.id);
   });
 
   it("wrong authKey -> 401 invalid_credentials and login_failed is audited", async () => {
@@ -186,6 +189,58 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(last.text).not.toMatch(/verify\?token=/);
   });
 
+  it("re-registering an unverified email replaces the credentials and invalidates the old link", async () => {
+    const s = setup();
+    const first = await makeAccount();
+    expect((await s.post("/api/auth/register", first.body)).status).toBe(201);
+    const oldToken = tokenFrom(s.mailer.sent.at(-1)!.text);
+    const second = await makeAccount(EMAIL, "another password entirely");
+    const res = await s.post("/api/auth/register", second.body);
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({});
+    expect(await db.sql`select 1 from users`).toHaveLength(1);
+    const newToken = tokenFrom(s.mailer.sent.at(-1)!.text);
+    expect(newToken).not.toBe(oldToken);
+    expect((await s.post("/api/auth/verify-email", { token: oldToken })).status).toBe(400);
+    expect((await s.post("/api/auth/verify-email", { token: newToken })).status).toBe(204);
+    expect((await s.post("/api/auth/login", loginBody(first.acct.registration.authKey))).status).toBe(401);
+    const ok = await s.post("/api/auth/login", loginBody(second.acct.registration.authKey));
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as { wrappedAccountKey: string }).wrappedAccountKey).toBe(
+      second.acct.registration.wrappedAccountKey,
+    );
+  });
+
+  it("register still returns 201 when the mailer throws, and can be repeated to get a new link", async () => {
+    const s = setup();
+    const failing = { send: async () => { throw new Error("smtp down"); } };
+    const app = createApp({
+      config: testConfig({ kdfMin: { memoryKiB: 1024, iterations: 1 } }),
+      db,
+      mailer: failing,
+      clock: () => new Date(s.now.t),
+    });
+    const { body } = await makeAccount();
+    const post = () =>
+      app.request("/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    expect((await post()).status).toBe(201);
+    expect((await post()).status).toBe(201);
+    expect(await db.sql`select 1 from users`).toHaveLength(1);
+  });
+
+  it("verify-email for an already-verified account is refused with 400 and changes nothing", async () => {
+    const s = setup();
+    const { token } = await registerAndVerify(s);
+    const [before] = await db.sql`select email_verified_at from users`;
+    expect((await s.post("/api/auth/verify-email", { token })).status).toBe(400);
+    const [after] = await db.sql`select email_verified_at from users`;
+    expect(after!.email_verified_at).toEqual(before!.email_verified_at);
+  });
+
   it("rejects KDF params below the configured minimum", async () => {
     const s = setup();
     const { body } = await makeAccount();
@@ -243,19 +298,82 @@ describe("auth: refresh, logout, requireAuth", () => {
     expect(old.status).toBe(401);
   });
 
-  it("reusing a rotated token revokes the session: the newest token and access token die too", async () => {
-    const { s, accessToken, refreshToken } = await loggedIn();
-    const pair = (await (await s.post("/api/auth/refresh", { refreshToken })).json()) as {
-      accessToken: string;
-      refreshToken: string;
-    };
-    expect((await s.post("/api/auth/refresh", { refreshToken })).status).toBe(401);
-    expect((await s.post("/api/auth/refresh", { refreshToken: pair.refreshToken })).status).toBe(401);
-    expect((await s.post("/api/auth/logout", {}, bearer(pair.accessToken))).status).toBe(401);
+  type Pair = { accessToken: string; refreshToken: string };
+  const refresh = async (s: ReturnType<typeof setup>, refreshToken: string) => {
+    const res = await s.post("/api/auth/refresh", { refreshToken });
+    return { status: res.status, pair: res.status === 200 ? ((await res.json()) as Pair) : undefined };
+  };
+  const revokedAt = async () => (await db.sql`select revoked_at from sessions`)[0]!.revoked_at;
+
+  it("rotating twice and then presenting the first token revokes the session", async () => {
+    const { s, accessToken, refreshToken: t1 } = await loggedIn();
+    const t2 = (await refresh(s, t1)).pair!;
+    const t3 = (await refresh(s, t2.refreshToken)).pair!;
+    s.now.t += 60_000;
+    expect((await refresh(s, t1)).status).toBe(401);
+    expect(await revokedAt()).not.toBeNull();
+    expect((await refresh(s, t3.refreshToken)).status).toBe(401);
     expect((await s.post("/api/auth/logout", {}, bearer(accessToken))).status).toBe(401);
-    const rows = await db.sql`select revoked_at from sessions`;
-    expect(rows[0]!.revoked_at).not.toBeNull();
     expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(1);
+  });
+
+  it("the previous token within 10s is refused without revoking the session", async () => {
+    const { s, refreshToken: t1 } = await loggedIn();
+    const t2 = (await refresh(s, t1)).pair!;
+    s.now.t += 9_000;
+    expect((await refresh(s, t1)).status).toBe(401);
+    expect(await revokedAt()).toBeNull();
+    expect((await refresh(s, t2.refreshToken)).status).toBe(200);
+  });
+
+  it("the previous token after the grace window revokes the session", async () => {
+    const { s, refreshToken: t1 } = await loggedIn();
+    const t2 = (await refresh(s, t1)).pair!;
+    s.now.t += 11_000;
+    expect((await refresh(s, t1)).status).toBe(401);
+    expect(await revokedAt()).not.toBeNull();
+    expect((await refresh(s, t2.refreshToken)).status).toBe(401);
+  });
+
+  it("two concurrent refreshes with the same token: exactly one wins and the session survives", async () => {
+    const { s, refreshToken } = await loggedIn();
+    const [a, b] = await Promise.all([refresh(s, refreshToken), refresh(s, refreshToken)]);
+    expect([a.status, b.status].sort()).toEqual([200, 401]);
+    expect(await revokedAt()).toBeNull();
+    const winner = (a.pair ?? b.pair)!;
+    expect((await refresh(s, winner.refreshToken)).status).toBe(200);
+  });
+
+  it("malformed tokens and unknown session ids -> 401", async () => {
+    const { s, refreshToken } = await loggedIn();
+    const secret = refreshToken.split(".")[1]!;
+    for (const t of [secret, ".", "x." + secret, "00000000-0000-7000-8000-000000000000." + secret]) {
+      expect((await refresh(s, t)).status).toBe(401);
+    }
+    expect(await revokedAt()).toBeNull();
+  });
+
+  it("a wrong secret for an existing session revokes it", async () => {
+    const { s, refreshToken } = await loggedIn();
+    const id = refreshToken.split(".")[0]!;
+    expect((await refresh(s, id + ".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).status).toBe(401);
+    expect(await revokedAt()).not.toBeNull();
+  });
+
+  it("rejects access tokens signed with another algorithm or alg none", async () => {
+    const { s, accessToken } = await loggedIn();
+    const payload = decode(accessToken).payload as Record<string, unknown>;
+    const hs512 = await sign(payload as never, "j".repeat(40), "HS512");
+    expect((await s.post("/api/auth/logout", {}, bearer(hs512))).status).toBe(401);
+    const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    const none = `${b64({ alg: "none", typ: "JWT" })}.${b64(payload)}.`;
+    expect((await s.post("/api/auth/logout", {}, bearer(none))).status).toBe(401);
+  });
+
+  it("requireAuth rejects a session older than 30 days even with a fresh JWT", async () => {
+    const { s, accessToken } = await loggedIn();
+    await db.sql`update sessions set created_at = created_at - interval '31 days'`;
+    expect((await s.post("/api/auth/logout", {}, bearer(accessToken))).status).toBe(401);
   });
 
   it("garbage refresh tokens -> 401; sessions expire 30 days after creation", async () => {

@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { Hono, type Context } from "hono";
+import { v7 as uuidv7 } from "uuid";
 import type { z } from "zod";
 import * as S from "@vault/api-client";
 import { DEFAULT_KDF, KdfParamsError, assertKdfParams, type KdfParams } from "@vault/core";
@@ -9,7 +10,16 @@ import { audit, auditReq } from "../audit.js";
 import { emailTokens, sessions, users } from "../db/schema.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
-import { EMAIL_TOKEN_TTL_MS, SESSION_TTL_MS, hashToken, newToken, signAccessToken } from "./tokens.js";
+import {
+  EMAIL_TOKEN_TTL_MS,
+  REFRESH_GRACE_MS,
+  SESSION_TTL_MS,
+  hashToken,
+  makeRefreshToken,
+  newToken,
+  parseRefreshToken,
+  signAccessToken,
+} from "./tokens.js";
 
 type ErrCode = (typeof S.API_ERROR_CODES)[number];
 const fail = (c: Context, status: 400 | 401 | 403, code: ErrCode, message: string) =>
@@ -45,10 +55,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.onError((err, c) => {
     if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
     console.error("auth route error:", err instanceof Error ? err.name : "unknown");
-    return c.json({ code: "network", message: "Internal error" }, 500);
+    return c.json({ code: "internal", message: "Internal error" }, 500);
   });
 
-  /** Creates and mails a 24 h single-use verification link. */
+  /** Mail failures must not change the response (that would reveal state); log the error name only. */
+  async function sendMail(to: string, subject: string, text: string): Promise<void> {
+    try {
+      await deps.mailer.send(to, subject, text);
+    } catch (err) {
+      console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+    }
+  }
+
+  /** Creates a 24 h single-use verification token and mails the link. */
   async function sendVerification(userId: string, email: string): Promise<void> {
     const token = newToken();
     await db.orm.insert(emailTokens).values({
@@ -57,7 +76,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       purpose: "verify",
       expiresAt: new Date(deps.clock().getTime() + EMAIL_TOKEN_TTL_MS),
     });
-    await deps.mailer.send(
+    await sendMail(
       email,
       "Verify your email address",
       `Welcome to your vault. Confirm your email address within 24 hours:\n\n${config.appOrigin}/verify?token=${token}\n\nIf you did not create an account, ignore this message.`,
@@ -78,33 +97,55 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
     const email = normEmail(b.email);
 
-    // Hash up front so a duplicate takes as long as a fresh registration.
+    // Hash up front so every branch takes about as long as a fresh registration.
     const [authHash, recoveryAuthHash] = await Promise.all([hashSecret(b.authKey), hashSecret(b.recoveryAuth)]);
+    const creds = {
+      kdfParams: b.kdf,
+      kdfSalt: b.salt,
+      authHash,
+      wrappedAccountKey: b.wrappedAccountKey,
+      wrappedAccountKeyRecovery: b.wrappedAccountKeyRecovery,
+      recoveryAuthHash,
+    };
 
-    const [existing] = await db.orm.select({ id: users.id }).from(users).where(emailEq(email)).limit(1);
-    let created: { id: string } | undefined;
+    const [existing] = await db.orm
+      .select({ id: users.id, verified: users.emailVerifiedAt })
+      .from(users)
+      .where(emailEq(email))
+      .limit(1);
+    let userId: string | undefined;
     if (!existing) {
       try {
-        [created] = await db.orm
+        const [row] = await db.orm
           .insert(users)
-          .values({
-            email,
-            kdfParams: b.kdf,
-            kdfSalt: b.salt,
-            authHash,
-            wrappedAccountKey: b.wrappedAccountKey,
-            wrappedAccountKeyRecovery: b.wrappedAccountKeyRecovery,
-            recoveryAuthHash,
-          })
+          .values({ email, ...creds })
           .returning({ id: users.id });
+        userId = row?.id;
       } catch (e) {
         if (!isUniqueViolation(e)) throw e;
       }
+    } else if (!existing.verified) {
+      // Whoever registered first could be a squatter, so a new attempt takes the account over and
+      // voids the old links. Nothing can be logged in yet (login needs a verified email).
+      const now = deps.clock();
+      await db.orm.transaction(async (tx) => {
+        await tx
+          .update(users)
+          .set(creds)
+          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)));
+        await tx
+          .update(emailTokens)
+          .set({ usedAt: now })
+          .where(
+            and(eq(emailTokens.userId, existing.id), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)),
+          );
+      });
+      userId = existing.id;
     }
-    if (created) {
-      await sendVerification(created.id, email);
+    if (userId) {
+      await sendVerification(userId, email);
     } else {
-      await deps.mailer.send(
+      await sendMail(
         email,
         "You already have an account",
         `Someone tried to register ${email}, but you already have an account. Sign in instead, or use your recovery key if you forgot your password.\n\nIf this was not you, you can ignore this message.`,
@@ -113,6 +154,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({}, 201);
   });
 
+  // An unknown, expired, used or already-verified-account token all give 400: tokens are single-use
+  // and a verified account never needs another one.
   app.post("/verify-email", async (c) => {
     const { token } = await parseBody(c, S.VerifyEmailRequest);
     const now = deps.clock();
@@ -172,22 +215,21 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!u.emailVerifiedAt) return fail(c, 403, "email_unverified", "Verify your email address first");
 
     const now = deps.clock();
-    const refreshToken = newToken();
-    const [session] = await db.orm
-      .insert(sessions)
-      .values({
-        userId: u.id,
-        deviceName: b.deviceName,
-        deviceType: b.deviceType,
-        refreshTokenHash: hashToken(refreshToken),
-        createdAt: now,
-        lastSeenAt: now,
-      })
-      .returning({ id: sessions.id });
+    const sessionId = uuidv7();
+    const refresh = makeRefreshToken(sessionId);
+    await db.orm.insert(sessions).values({
+      id: sessionId,
+      userId: u.id,
+      deviceName: b.deviceName,
+      deviceType: b.deviceType,
+      refreshTokenHash: refresh.hash,
+      createdAt: now,
+      lastSeenAt: now,
+    });
     await audit(db, u.id, "login", req);
     return c.json({
-      accessToken: await signAccessToken(config, now, { userId: u.id, sessionId: session!.id }),
-      refreshToken,
+      accessToken: await signAccessToken(config, now, { userId: u.id, sessionId }),
+      refreshToken: refresh.token,
       kdf: u.kdfParams as KdfParams,
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
@@ -198,35 +240,44 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/refresh", async (c) => {
     const { refreshToken } = await parseBody(c, S.RefreshRequest);
     const now = deps.clock();
-    const h = hashToken(refreshToken);
     const denied = () => fail(c, 401, "unauthorized", "Session expired");
+    const parsed = parseRefreshToken(refreshToken);
+    if (!parsed) return denied();
+    const { sessionId, hash: h } = parsed;
 
-    const [cur] = await db.orm.select().from(sessions).where(eq(sessions.refreshTokenHash, h)).limit(1);
-    if (cur) {
-      if (cur.revokedAt || cur.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return denied();
-      const next = newToken();
+    const [cur] = await db.orm.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+    if (!cur || cur.revokedAt || cur.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return denied();
+
+    if (h === cur.refreshTokenHash) {
+      const next = makeRefreshToken(sessionId);
       const rotated = await db.orm
         .update(sessions)
-        .set({ refreshTokenHash: hashToken(next), prevRefreshTokenHash: h, lastSeenAt: now })
-        .where(and(eq(sessions.id, cur.id), eq(sessions.refreshTokenHash, h), isNull(sessions.revokedAt)))
+        .set({ refreshTokenHash: next.hash, prevRefreshTokenHash: h, rotatedAt: now, lastSeenAt: now })
+        .where(and(eq(sessions.id, sessionId), eq(sessions.refreshTokenHash, h), isNull(sessions.revokedAt)))
         .returning({ id: sessions.id });
+      // Lost a concurrent rotation of the same token: the other request won, nothing to revoke.
       if (rotated.length === 0) return denied();
       return c.json({
-        accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId: cur.id }),
-        refreshToken: next,
+        accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId }),
+        refreshToken: next.token,
       });
     }
 
-    // A previously rotated token: someone holds a stale copy, so kill the whole session.
-    const [reused] = await db.orm
-      .select({ id: sessions.id, userId: sessions.userId, revokedAt: sessions.revokedAt })
-      .from(sessions)
-      .where(eq(sessions.prevRefreshTokenHash, h))
-      .limit(1);
-    if (reused && !reused.revokedAt) {
-      await db.orm.update(sessions).set({ revokedAt: now }).where(eq(sessions.id, reused.id));
-      await audit(db, reused.userId, "session_revoked", auditReq(c, config.preloginSecret));
+    // The token just replaced, presented again within the grace window: a benign concurrent refresh.
+    if (
+      cur.prevRefreshTokenHash === h &&
+      cur.rotatedAt &&
+      now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS
+    ) {
+      return denied();
     }
+
+    // Anything else (an older token, the previous one after the window, a wrong secret): assume theft.
+    await db.orm
+      .update(sessions)
+      .set({ revokedAt: now })
+      .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)));
+    await audit(db, cur.userId, "session_revoked", auditReq(c, config.preloginSecret));
     return denied();
   });
 

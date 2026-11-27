@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { hash, verify } from "@node-rs/argon2";
 
 /**
@@ -14,9 +15,8 @@ export async function verifySecret(storedHash: string, secret: string): Promise<
   }
 }
 
-let dummy: Promise<string> | undefined;
+// Computed at startup so the first unknown-email login is not measurably slower.
+const dummy = hash(`dummy-${randomBytes(16).toString("hex")}`);
+dummy.catch(() => undefined);
 /** A valid hash nobody knows the preimage of: lets login do the same work for unknown emails. */
-export function dummyHash(): Promise<string> {
-  dummy ??= hash(`dummy-${Math.random()}-${Date.now()}`);
-  return dummy;
-}
+export const dummyHash = (): Promise<string> => dummy;

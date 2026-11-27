@@ -14,6 +14,7 @@ export const API_ERROR_CODES = [
   "validation",
   "unauthorized",
   "network",
+  "internal",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
