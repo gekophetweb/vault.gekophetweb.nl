@@ -1,4 +1,4 @@
-import type { FolderDto, ItemDto } from "@vault/api-client";
+import type { FolderDto, ItemDto, TeamDto } from "@vault/api-client";
 
 export type PendingOp =
   | "putItem"
@@ -62,6 +62,18 @@ export type CachedVault = {
   rejected: RejectedEntry[];
 };
 
+/**
+ * What a VaultAccount remembers of its teams between sessions: the team list as last seen (metadata
+ * and ciphertext only) and every sealed team key it has received, per key version. Sealed keys open
+ * only with the user's private key, so they are safe to store; the older ones open writes queued
+ * and rows cached before a rotation.
+ */
+export type CachedTeams = {
+  userId: string;
+  teams: TeamDto[];
+  sealedKeys: { teamId: string; keyVersion: number; wrappedTeamKey: string }[];
+};
+
 /** The space a cache belongs to (a cache from before spaces is the personal one). */
 export const spaceOf = (v: CachedVault): string => v.spaceId ?? PERSONAL_SPACE;
 
@@ -74,7 +86,8 @@ export const spaceOf = (v: CachedVault): string => v.spaceId ?? PERSONAL_SPACE;
  * given storage at a time; two writers would overwrite each other's queue. Apps with several
  * windows or tabs over one storage must guard this themselves (the web app holds a Web Lock per
  * user for the open vaults' lifetime). `save` replaces the whole slot; `load` returns what the last
- * `save` stored (or null); `removeSpace` removes one slot; `clear` removes every slot of the user.
+ * `save` stored (or null); `removeSpace` removes one slot; `clear` removes every slot of the user,
+ * and the user's CachedTeams. `loadTeams` / `saveTeams` keep the CachedTeams (one per user).
  */
 export interface VaultStorage {
   load(userId: string, spaceId: string): Promise<CachedVault | null>;
@@ -84,6 +97,8 @@ export interface VaultStorage {
   listUsers(): Promise<string[]>;
   /** The spaces that have a slot for this user. */
   listSpaces(userId: string): Promise<string[]>;
+  loadTeams(userId: string): Promise<CachedTeams | null>;
+  saveTeams(userId: string, v: CachedTeams): Promise<void>;
 }
 
 const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -94,6 +109,7 @@ const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
  */
 export class MemoryStorage implements VaultStorage {
   private readonly slots = new Map<string, Map<string, CachedVault>>();
+  private readonly teamCaches = new Map<string, CachedTeams>();
 
   constructor(initial: CachedVault[] = []) {
     for (const v of initial) this.put(v.userId, spaceOf(v), v);
@@ -121,6 +137,21 @@ export class MemoryStorage implements VaultStorage {
 
   async clear(userId: string): Promise<void> {
     this.slots.delete(userId);
+    this.teamCaches.delete(userId);
+  }
+
+  async loadTeams(userId: string): Promise<CachedTeams | null> {
+    return this.teamsSnapshot(userId);
+  }
+
+  async saveTeams(userId: string, v: CachedTeams): Promise<void> {
+    this.teamCaches.set(userId, copy(v));
+  }
+
+  /** A copy of the CachedTeams stored for `userId`. */
+  teamsSnapshot(userId: string): CachedTeams | null {
+    const v = this.teamCaches.get(userId);
+    return v ? copy(v) : null;
   }
 
   async listUsers(): Promise<string[]> {

@@ -84,4 +84,32 @@ describe("IdbStorage", () => {
     await s.clear("A");
     expect(await s.getAccount("A")).toBeNull();
   });
+
+  it("keeps the team list and sealed team keys per user; clear drops them", async () => {
+    const s = new IdbStorage("idb-test-6");
+    const teams = {
+      userId: "A",
+      teams: [],
+      sealedKeys: [{ teamId: "0190a0a0-0000-7000-8000-0000000000ee", keyVersion: 1, wrappedTeamKey: "s1.a.b.c" }],
+    };
+    await s.saveTeams("A", teams);
+    expect(await s.loadTeams("A")).toEqual(teams);
+    expect(await s.loadTeams("B")).toBeNull();
+    await s.clear("A");
+    expect(await s.loadTeams("A")).toBeNull();
+  });
+
+  it("upgrades a version 2 database with a teams store, keeping its slots", async () => {
+    const v2 = await openDB("idb-test-7", 2, {
+      upgrade(db) {
+        db.createObjectStore("vaults");
+        db.createObjectStore("accounts");
+      },
+    });
+    await v2.put("vaults", slot("A", 4), ["A", "personal"]);
+    v2.close();
+    const s = new IdbStorage("idb-test-7");
+    expect(await s.load("A", "personal")).toEqual(slot("A", 4));
+    expect(await s.loadTeams("A")).toBeNull();
+  });
 });

@@ -1,6 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from "idb";
 import type { KdfParams } from "@vault/core";
-import { PERSONAL_SPACE, type CachedVault, type VaultStorage } from "@vault/vault-client";
+import { PERSONAL_SPACE, type CachedTeams, type CachedVault, type VaultStorage } from "@vault/vault-client";
 
 /**
  * What this device remembers about a signed-in user so the vault can be unlocked offline:
@@ -25,6 +25,7 @@ type SlotKey = [userId: string, spaceId: string];
 interface VaultDb extends DBSchema {
   vaults: { key: SlotKey; value: CachedVault };
   accounts: { key: string; value: AccountRecord };
+  teams: { key: string; value: CachedTeams };
 }
 
 /** Every slot of one user: array keys sort after `[userId]` and before `[userId, []]`. */
@@ -34,7 +35,7 @@ const userSlots = (userId: string) => IDBKeyRange.bound([userId], [userId, []]);
  * Version 1 kept one `vaults` slot per user, keyed by the user id alone: each becomes that user's
  * personal space. Runs inside the upgrade transaction (any failure aborts the upgrade).
  */
-async function migrateV1Slots(tx: IDBPTransaction<VaultDb, ("vaults" | "accounts")[], "versionchange">) {
+async function migrateV1Slots(tx: IDBPTransaction<VaultDb, ("vaults" | "accounts" | "teams")[], "versionchange">) {
   const store = tx.objectStore("vaults");
   for (const k of (await store.getAllKeys()) as unknown[]) {
     if (typeof k !== "string") continue;
@@ -47,7 +48,7 @@ async function migrateV1Slots(tx: IDBPTransaction<VaultDb, ("vaults" | "accounts
 
 /**
  * The offline cache on IndexedDB: one `vaults` slot per user and space, and one `accounts` record
- * per user id. Holds ciphertext and public parameters only. `clear(userId)` removes all of them for
+ * and one `teams` record (CachedTeams) per user id. Holds ciphertext and public parameters only. `clear(userId)` removes all of them for
  * that user.
  */
 export class IdbStorage implements VaultStorage, AccountCache {
@@ -56,7 +57,7 @@ export class IdbStorage implements VaultStorage, AccountCache {
   constructor(private readonly name = "vault") {}
 
   private open(): Promise<IDBPDatabase<VaultDb>> {
-    this.db ??= openDB<VaultDb>(this.name, 2, {
+    this.db ??= openDB<VaultDb>(this.name, 3, {
       upgrade(db, oldVersion, _newVersion, tx) {
         if (oldVersion < 1) {
           db.createObjectStore("vaults");
@@ -64,6 +65,7 @@ export class IdbStorage implements VaultStorage, AccountCache {
         } else if (oldVersion < 2) {
           migrateV1Slots(tx).catch(() => tx.abort());
         }
+        if (oldVersion < 3) db.createObjectStore("teams");
       },
     });
     return this.db;
@@ -82,10 +84,11 @@ export class IdbStorage implements VaultStorage, AccountCache {
   }
 
   async clear(userId: string): Promise<void> {
-    const tx = (await this.open()).transaction(["vaults", "accounts"], "readwrite");
+    const tx = (await this.open()).transaction(["vaults", "accounts", "teams"], "readwrite");
     await Promise.all([
       tx.objectStore("vaults").delete(userSlots(userId)),
       tx.objectStore("accounts").delete(userId),
+      tx.objectStore("teams").delete(userId),
       tx.done,
     ]);
   }
@@ -97,6 +100,14 @@ export class IdbStorage implements VaultStorage, AccountCache {
 
   async listSpaces(userId: string): Promise<string[]> {
     return (await (await this.open()).getAllKeys("vaults", userSlots(userId))).map(([, spaceId]) => spaceId);
+  }
+
+  async loadTeams(userId: string): Promise<CachedTeams | null> {
+    return (await (await this.open()).get("teams", userId)) ?? null;
+  }
+
+  async saveTeams(userId: string, v: CachedTeams): Promise<void> {
+    await (await this.open()).put("teams", v, userId);
   }
 
   async getAccount(userId: string): Promise<AccountRecord | null> {

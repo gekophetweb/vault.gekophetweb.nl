@@ -152,6 +152,8 @@ type PlainItem = { enc: string; payload: ItemPayload } | { enc: string; error: s
 type PlainFolder = { enc: string; name: string } | { enc: string; error: string };
 type PutItemWrite = Extract<PendingWrite, { op: "putItem" }>;
 type PutFolderWrite = Extract<PendingWrite, { op: "putFolder" }>;
+/** What a re-saved item edit lost to (see Vault.moveItem). */
+type LostTo = ItemDto | "unknown" | "moved" | null;
 
 /** Why a push stopped. `pull`: the server answered (or we just need the key), so still pull. */
 type Stop = { error: SyncError; pull: boolean; failure: boolean };
@@ -1045,15 +1047,16 @@ export class Vault {
   }
 
   /**
-   * Re-saves a queued item edit under a new id. With `lostTo` (the server's copy, or "unknown"
-   * when the 409 didn't carry it) it is a conflict copy; with null it is a plain move (the id was
-   * not ours). Needs the key: while locked this throws VaultLockedError and the write waits.
+   * Re-saves a queued item edit under a new id. With `lostTo` (the server's copy, "unknown" when
+   * the 409 didn't carry it, or "moved" when the item moved into a team) it is a conflict copy;
+   * with null it is a plain move (the id was not ours). Needs the key: while locked this throws
+   * VaultLockedError and the write waits.
    */
-  private moveItem(w: PutItemWrite, body: PutItemBody, lostTo: ItemDto | "unknown" | null): Promise<void> {
+  private moveItem(w: PutItemWrite, body: PutItemBody, lostTo: LostTo): Promise<void> {
     return this.usingKey(() => this.moveItemNow(w, body, lostTo));
   }
 
-  private async moveItemNow(w: PutItemWrite, body: PutItemBody, lostTo: ItemDto | "unknown" | null): Promise<void> {
+  private async moveItemNow(w: PutItemWrite, body: PutItemBody, lostTo: LostTo): Promise<void> {
     const key = this.key;
     if (!key) throw new VaultLockedError();
     const gen = this.lockGen;
@@ -1081,6 +1084,8 @@ export class Vault {
       // No server copy in the reply: forget ours and fetch everything on the next pull.
       this.srvItems.delete(w.id);
       this.forceFull = true;
+    } else if (lostTo === "moved") {
+      this.srvItems.delete(w.id);
     } else if (lostTo) {
       this.setSrvItem(lostTo);
     }
@@ -1273,10 +1278,85 @@ export class Vault {
     this.epoch = res.epoch;
     this.forceFull = false;
     if (before) this.requeueAfterRollback(before.items, before.folders);
+    const moved = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
+    if (moved.length > 0) await this.dropMoved(moved);
     this.rebuildView();
     this.lastSyncAt = this.clock().toISOString();
     this.changed();
     await this.persist();
+  }
+
+  /**
+   * Personal pull: items another device moved into a team (`moved`). The personal copy goes. A
+   * local edit of one still queued or refused is kept as a conflict copy (a new personal item with
+   * CONFLICT_FIELD), so it is never lost silently; while locked that edit stays queued instead (its
+   * push then keeps it under a new id). Queued deletes and restores of a moved item are dropped.
+   */
+  private async dropMoved(ids: string[]): Promise<void> {
+    const isPut =
+      (id: string) =>
+      (w: PendingWrite): w is PutItemWrite =>
+        w.op === "putItem" && w.id === id;
+    for (const id of ids) {
+      this.srvItems.delete(id);
+      const edit =
+        [...this.pending].reverse().find(isPut(id)) ??
+        [...this.rejectedEntries]
+          .reverse()
+          .map((r) => r.write)
+          .find(isPut(id));
+      if (edit) {
+        if (!this.key) continue;
+        try {
+          await this.moveItem(edit, edit.body, "moved");
+        } catch (e) {
+          if (e instanceof VaultLockedError) continue;
+          throw e;
+        }
+      }
+      this.pending = this.pending.filter((w) => w.id !== id);
+      this.clearRejected(id);
+      this.deferredOnce.delete(id);
+    }
+  }
+
+  /**
+   * The server's copies of every row of this space, trash and deleted folders included, decrypted,
+   * and the revision they are as of: what a team key rotation re-encrypts. Local writes are left
+   * out (they are pushed on their own). Throws VaultLockedError while locked, and a row's decrypt
+   * or unsupported-payload error when a row can't be read.
+   */
+  serverRows(): Promise<{
+    revision: number;
+    items: { id: string; deletedAt: string | null; payload: ItemPayload }[];
+    folders: { id: string; name: string }[];
+  }> {
+    return this.usingKey(async () => {
+      const key = this.requireKey();
+      const revision = this.revision;
+      const srvItems = [...this.srvItems.values()];
+      const srvFolders = [...this.srvFolders.values()];
+      const items: { id: string; deletedAt: string | null; payload: ItemPayload }[] = [];
+      for (const dto of srvItems) {
+        const p = this.plainItems.get(dto.id);
+        const payload =
+          p && p.enc === dto.payloadEnc && "payload" in p
+            ? p.payload
+            : await this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc));
+        items.push({ id: dto.id, deletedAt: dto.deletedAt, payload });
+      }
+      const folders: { id: string; name: string }[] = [];
+      for (const dto of srvFolders) {
+        const p = this.plainFolders.get(dto.id);
+        const name =
+          p && p.enc === dto.nameEnc && "name" in p
+            ? p.name
+            : await this.openWithKept(key, (c) => c.decryptFolderName(dto.id, dto.nameEnc));
+        folders.push({ id: dto.id, name });
+      }
+      if (this.key !== key) throw new VaultLockedError();
+      return { revision, items, folders };
+    });
   }
 
   /**

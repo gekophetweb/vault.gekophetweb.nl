@@ -22,6 +22,7 @@ export { personalCrypto, spaceApi, teamCrypto, type SpaceApiSource, type SpaceCr
 export {
   MemoryStorage,
   PERSONAL_SPACE,
+  type CachedTeams,
   type CachedVault,
   type PendingOp,
   type PendingWrite,
@@ -30,3 +31,4 @@ export {
   type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";
+export { VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";

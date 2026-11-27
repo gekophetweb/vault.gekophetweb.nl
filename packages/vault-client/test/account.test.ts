@@ -1,0 +1,424 @@
+import { describe, expect, it } from "vitest";
+import {
+  decryptTeamItem,
+  fingerprint,
+  generateKey,
+  newItemPayload,
+  openTeamKey,
+  openUserKeys,
+  type ItemPayload,
+} from "@vault/core";
+import { CONFLICT_FIELD, MemoryStorage, VaultAccount, VaultLockedError } from "../src/index.js";
+import { FakeServer } from "./fake-api.js";
+
+const A = "0190a0a0-0000-7000-8000-0000000000a1";
+const B = "0190a0a0-0000-7000-8000-0000000000b2";
+const C = "0190a0a0-0000-7000-8000-0000000000c3";
+const EMAIL: Record<string, string> = { [A]: "a@example.com", [B]: "b@example.com", [C]: "c@example.com" };
+
+const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]> = {}): ItemPayload =>
+  newItemPayload({ name, ...extra });
+
+type World = { server: FakeServer; keys: Record<string, Uint8Array> };
+
+function world(): World {
+  const server = new FakeServer();
+  const keys: Record<string, Uint8Array> = {};
+  for (const u of [A, B, C]) {
+    server.addUser(u, EMAIL[u]!);
+    keys[u] = generateKey();
+  }
+  return { server, keys };
+}
+
+function open(w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> {
+  return VaultAccount.open({
+    api: w.server.client(userId),
+    storage,
+    userId,
+    accountKey: w.keys[userId]!,
+    userKeys: w.server.user(userId).keys,
+  });
+}
+
+/** `member` accepts an invite to `teamId` and `admin` confirms them; both then sync. */
+async function join(admin: VaultAccount, member: VaultAccount, memberId: string, teamId: string): Promise<void> {
+  await admin.invite(teamId, EMAIL[memberId]!);
+  const invite = (await member.invites()).find((i) => i.teamId === teamId)!;
+  await member.acceptInvite(invite.id);
+  const c = await admin.confirm(teamId, memberId);
+  await c.commit();
+  await admin.sync();
+  await member.sync();
+}
+
+const names = (items: readonly { payload: ItemPayload; deletedAt?: string | null }[]) =>
+  items.map((i) => i.payload.name).sort();
+
+const rotateCalls = (w: World, userId: string) => w.server.calls.filter((c) => c.startsWith(`${userId} rotateTeam`)).length;
+
+describe("VaultAccount", () => {
+  describe("keys", () => {
+    it("creates and uploads a missing keypair on open, and opens it from then on", async () => {
+      const w = world();
+      const a = await open(w, A);
+      expect(w.server.calls.filter((c) => c === `${A} putUserKeys`)).toHaveLength(1);
+      const dto = w.server.user(A).keys!;
+      const keys = await openUserKeys(w.keys[A]!, dto);
+      expect(await a.myFingerprint()).toBe(await fingerprint(keys.publicKey));
+
+      const again = await open(w, A);
+      expect(w.server.calls.filter((c) => c === `${A} putUserKeys`)).toHaveLength(1);
+      expect(await again.myFingerprint()).toBe(await a.myFingerprint());
+    });
+  });
+
+  describe("joining", () => {
+    it("a confirmed team shows up with its decrypted name; an accepted one does not", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const b = await open(w, B);
+      const teamId = await a.createTeam("Ops");
+      expect(a.teams().map((t) => [t.name, t.role])).toEqual([["Ops", "admin"]]);
+      // The server holds no plaintext name.
+      expect(w.server.team(teamId).nameEnc).not.toContain("Ops");
+
+      await a.invite(teamId, EMAIL[B]!);
+      const [invite] = await b.invites();
+      expect(invite?.teamId).toBe(teamId);
+      await b.acceptInvite(invite!.id);
+      await b.sync();
+      expect(b.teams()).toEqual([]);
+
+      const confirm = await a.confirm(teamId, B);
+      expect(confirm.fingerprint).toBe(await b.myFingerprint());
+      await confirm.commit();
+      await a.team(teamId)!.vault.saveItem(null, login("Shared"), null);
+      await a.sync();
+
+      await b.sync();
+      expect(b.teams().map((t) => [t.id, t.name, t.role])).toEqual([[teamId, "Ops", "member"]]);
+      expect(names(b.team(teamId)!.vault.items())).toEqual(["Shared"]);
+    });
+
+    it("leave wipes the team locally at once", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const storageB = new MemoryStorage();
+      const b = await open(w, B, storageB);
+      const teamId = await a.createTeam("Ops");
+      await join(a, b, B, teamId);
+      expect(storageB.snapshot(B, teamId)).not.toBeNull();
+      await b.leave(teamId);
+      expect(b.teams()).toEqual([]);
+      expect(storageB.snapshot(B, teamId)).toBeNull();
+      expect(w.server.team(teamId).members.has(B)).toBe(false);
+    });
+  });
+
+  describe("removal", () => {
+    it("a team missing from the personal sync is wiped before the change is shown", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const storageB = new MemoryStorage();
+      const b = await open(w, B, storageB);
+      const teamId = await a.createTeam("Ops");
+      await join(a, b, B, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("Secret"), null);
+      await a.sync();
+      await b.sync();
+      const vault = b.team(teamId)!.vault;
+      expect(names(vault.items())).toEqual(["Secret"]);
+
+      w.server.removeMember(teamId, B);
+      const seen: boolean[] = [];
+      const check = () => seen.push(storageB.snapshot(B, teamId) === null && !b.teams().some((t) => t.id === teamId));
+      b.subscribe(check);
+      vault.subscribe(check);
+      await b.sync();
+      expect(b.teams()).toEqual([]);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every(Boolean)).toBe(true);
+      expect(vault.isClosed()).toBe(true);
+      expect(() => vault.items()).toThrow(VaultLockedError);
+      expect(await storageB.listSpaces(B)).toEqual(["personal"]);
+      expect(storageB.teamsSnapshot(B)!.sealedKeys.filter((k) => k.teamId === teamId)).toEqual([]);
+    });
+
+    it("on the first sync after loading a cache that still holds the team, it is wiped before any listener fires (Review Focus 3)", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const storageB = new MemoryStorage();
+      const b = await open(w, B, storageB);
+      const teamId = await a.createTeam("Ops");
+      await join(a, b, B, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("Secret"), null);
+      await a.sync();
+      await b.sync();
+      b.lock();
+
+      // Removed while this device was away.
+      w.server.removeMember(teamId, B);
+      const b2 = await open(w, B, storageB);
+      // Offline, the cache still shows it.
+      const vault = b2.team(teamId)!.vault;
+      expect(names(vault.items())).toEqual(["Secret"]);
+
+      let answered = false;
+      w.server.user(B).personal.syncGate = async () => {
+        answered = true;
+      };
+      const seen: { slot: boolean; listed: boolean; sealed: boolean }[] = [];
+      const check = () => {
+        if (!answered) return;
+        seen.push({
+          slot: storageB.snapshot(B, teamId) !== null,
+          listed: b2.teams().some((t) => t.id === teamId),
+          sealed: storageB.teamsSnapshot(B)!.sealedKeys.some((k) => k.teamId === teamId),
+        });
+      };
+      b2.subscribe(check);
+      b2.personal.subscribe(check);
+      vault.subscribe(check);
+      await b2.sync();
+
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).toEqual(seen.map(() => ({ slot: false, listed: false, sealed: false })));
+      expect(b2.teams()).toEqual([]);
+      expect(() => vault.items()).toThrow(VaultLockedError);
+      expect(await storageB.listSpaces(B)).toEqual(["personal"]);
+    });
+  });
+
+  describe("rotation", () => {
+    /** A (admin) with B and C confirmed, and items "One" (live) and "Two" (trashed) and a folder. */
+    async function team3() {
+      const w = world();
+      const a = await open(w, A);
+      const b = await open(w, B);
+      const storageC = new MemoryStorage();
+      const c = await open(w, C, storageC);
+      const teamId = await a.createTeam("Ops");
+      await join(a, b, B, teamId);
+      await join(a, c, C, teamId);
+      const v = a.team(teamId)!.vault;
+      const folder = await v.saveFolder(null, "Folder", null);
+      const one = await v.saveItem(null, login("One"), folder);
+      const two = await v.saveItem(null, login("Two"), null);
+      await v.deleteItem(two);
+      await a.sync();
+      await c.sync();
+      return { w, a, b, c, storageC, teamId, one, two };
+    }
+
+    it("an admin's sync with rotationPending rotates: new key for the rest, notes list the live items", async () => {
+      const { w, a, b, c, teamId, one } = await team3();
+      const before = w.server.team(teamId).space.itemRows.get(one)!.wrappedItemKey;
+      w.server.removeMember(teamId, B);
+      await a.sync();
+
+      const t = w.server.team(teamId);
+      expect(t.space.keyVersion).toBe(2);
+      expect(t.rotationPending).toBe(false);
+      expect(t.space.itemRows.get(one)!.wrappedItemKey).not.toBe(before);
+      expect(a.team(teamId)!.rotationPending).toBe(false);
+      expect(a.team(teamId)!.lastError).toBeNull();
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+      expect(a.team(teamId)!.vault.folders().map((f) => f.name)).toEqual(["Folder"]);
+      expect(a.team(teamId)!.name).toBe("Ops");
+      const notes = await a.notes(teamId);
+      expect(notes.removals).toEqual([{ email: EMAIL[B], at: expect.any(String), itemIds: [one], done: [] }]);
+
+      // The remaining member gets the new key; the removed one loses the team.
+      await c.sync();
+      expect(c.team(teamId)!.vault.status().lastError).toBeNull();
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+      await b.sync();
+      expect(b.teams()).toEqual([]);
+
+      // The new key opens the rows; it was sealed to C.
+      const sealed = t.members.get(C)!.wrappedTeamKey!;
+      const cKeys = await openUserKeys(w.keys[C]!, w.server.user(C).keys!);
+      const key2 = await openTeamKey(cKeys, sealed, { teamId, keyVersion: 2 }, C);
+      const row = t.space.itemRows.get(one)!;
+      const p = await decryptTeamItem(key2, { teamId, keyVersion: 2 }, one, row.wrappedItemKey, row.payloadEnc);
+      expect(p.name).toBe("One");
+    });
+
+    it("a rotation that gets one 409 resyncs, retries and keeps the edit that raced it", async () => {
+      const { w, a, b, c, teamId, one } = await team3();
+      void b;
+      w.server.removeMember(teamId, B);
+      w.server.rotateGate = async () => {
+        w.server.rotateGate = null;
+        // A member's edit lands between the admin's sync and the rotate call.
+        const cv = c.team(teamId)!.vault;
+        await cv.saveItem(one, login("One edited"), cv.items().find((i) => i.id === one)!.folderId);
+        await cv.sync();
+      };
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(2);
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      expect(a.team(teamId)!.vault.items().find((i) => i.id === one)!.payload.name).toBe("One edited");
+      await c.sync();
+      expect(c.team(teamId)!.vault.items().find((i) => i.id === one)!.payload.name).toBe("One edited");
+    });
+
+    it("after three 409s it gives up with a SyncError and leaves the team pending; a later sync rotates", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.removeMember(teamId, B);
+      w.server.failRotations = 100;
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(3);
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      expect(w.server.team(teamId).rotationPending).toBe(true);
+      expect(a.team(teamId)!.rotationPending).toBe(true);
+      expect(a.team(teamId)!.lastError?.code).toBe("conflict");
+
+      w.server.failRotations = 0;
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      expect(a.team(teamId)!.lastError).toBeNull();
+    });
+
+    it("an edit queued under the old key survives a lock and a reload across the rotation (cached sealed keys)", async () => {
+      const { w, a, c, storageC, teamId, one } = await team3();
+      const cv = c.team(teamId)!.vault;
+      await cv.saveItem(one, login("C offline edit"), cv.items().find((i) => i.id === one)!.folderId);
+      expect(cv.status().pending).toBe(1);
+      c.lock();
+
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+
+      const c2 = await open(w, C, storageC);
+      await c2.sync();
+      const v2 = c2.team(teamId)!.vault;
+      expect(v2.rejected()).toEqual([]);
+      expect(v2.status().pending).toBe(0);
+      expect(v2.items().find((i) => i.id === one)!.payload.name).toBe("C offline edit");
+      await a.sync();
+      expect(a.team(teamId)!.vault.items().find((i) => i.id === one)!.payload.name).toBe("C offline edit");
+    });
+  });
+
+  describe("move", () => {
+    it("moveToTeam makes the item leave personal and appear in the team, under a fresh item key", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      const id = await a.personal.saveItem(null, login("Mine", { username: "me" }), null);
+      await a.sync();
+      const personalKey = w.server.user(A).personal.itemRows.get(id)!.wrappedItemKey;
+
+      await a.moveToTeam(id, teamId, null);
+      expect(a.personal.items().some((i) => i.id === id)).toBe(false);
+      const moved = a.team(teamId)!.vault.items().find((i) => i.id === id);
+      expect(moved?.payload.name).toBe("Mine");
+      expect(moved?.payload.username).toBe("me");
+      expect(w.server.user(A).personal.itemRows.has(id)).toBe(false);
+      expect(w.server.team(teamId).space.itemRows.get(id)!.wrappedItemKey).not.toBe(personalKey);
+    });
+
+    it("another device drops its personal copy of a moved item, keeping a queued edit as a conflict copy", async () => {
+      const w = world();
+      const a1 = await open(w, A);
+      const teamId = await a1.createTeam("Ops");
+      const id = await a1.personal.saveItem(null, login("Mine"), null);
+      await a1.sync();
+      const a2 = await open(w, A);
+      await a2.sync();
+      expect(a2.team(teamId)).toBeDefined();
+
+      await a1.moveToTeam(id, teamId, null);
+      await a2.personal.saveItem(id, login("Edited offline"), null);
+      // The edit can't be pushed (server error), but the pull still runs and lists the move.
+      w.server.user(A).personal.writesFail = true;
+      await a2.sync();
+      const items = a2.personal.items();
+      expect(items.some((i) => i.id === id)).toBe(false);
+      const copy = items.find((i) => i.conflictOf === id);
+      expect(copy?.payload.name).toMatch(/^Edited offline \(conflict /);
+      expect(copy?.payload.fields.find((f) => f.name === CONFLICT_FIELD)?.value).toBe(id);
+      expect(a2.personal.pendingWrites().map((p) => p.id)).toEqual([copy!.id]);
+
+      w.server.user(A).personal.writesFail = false;
+      await a2.sync();
+      expect(w.server.user(A).personal.itemRows.has(copy!.id)).toBe(true);
+      expect(names(a2.team(teamId)!.vault.items())).toEqual(["Mine"]);
+    });
+
+    it("an edit of a moved item pushed before the move is seen is kept under a new id", async () => {
+      const w = world();
+      const a1 = await open(w, A);
+      const teamId = await a1.createTeam("Ops");
+      const id = await a1.personal.saveItem(null, login("Mine"), null);
+      await a1.sync();
+      const a2 = await open(w, A);
+      await a2.sync();
+      await a1.moveToTeam(id, teamId, null);
+      await a2.personal.saveItem(id, login("Edited"), null);
+      await a2.sync();
+      expect(names(a2.personal.items())).toEqual(["Edited"]);
+      expect(a2.personal.items().some((i) => i.id === id)).toBe(false);
+      expect(a2.personal.pendingWrites()).toEqual([]);
+    });
+
+    it("a refused edit of a moved item is kept as a conflict copy too", async () => {
+      const w = world();
+      const a1 = await open(w, A);
+      const teamId = await a1.createTeam("Ops");
+      const id = await a1.personal.saveItem(null, login("Mine"), null);
+      await a1.sync();
+      const a2 = await open(w, A);
+      await a2.sync();
+
+      // The edit is refused (over quota) and stays local; then another device moves the item.
+      w.server.user(A).personal.quotaChars = 2000;
+      await a2.personal.saveItem(id, login("Big edit", { notes: "x".repeat(3000) }), null);
+      await a2.sync();
+      expect(a2.personal.rejected().map((r) => r.id)).toEqual([id]);
+      w.server.user(A).personal.quotaChars = Number.POSITIVE_INFINITY;
+      await a1.moveToTeam(id, teamId, null);
+
+      w.server.user(A).personal.quotaChars = 2000;
+      await a2.sync();
+      const items = a2.personal.items();
+      expect(items.some((i) => i.id === id)).toBe(false);
+      const copy = items.find((i) => i.conflictOf === id);
+      expect(copy?.payload.notes).toBe("x".repeat(3000));
+      expect(a2.personal.rejected().map((r) => r.id)).toEqual([copy!.id]);
+    });
+
+    it("copyToPersonal saves a team item as a new personal item", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      const teamItem = await a.team(teamId)!.vault.saveItem(null, login("Shared", { password: "pw" }), null);
+      const id = await a.copyToPersonal(teamItem, teamId);
+      expect(id).not.toBe(teamItem);
+      expect(a.personal.items().find((i) => i.id === id)?.payload.password).toBe("pw");
+    });
+  });
+
+  describe("lock", () => {
+    it("lock and unlock work across all spaces", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      await a.personal.saveItem(null, login("Mine"), null);
+      await a.team(teamId)!.vault.saveItem(null, login("Shared"), null);
+      await a.sync();
+      a.lock();
+      expect(() => a.personal.items()).toThrow(VaultLockedError);
+      expect(() => a.team(teamId)!.vault.items()).toThrow(VaultLockedError);
+      await expect(a.createTeam("Other")).rejects.toThrow(VaultLockedError);
+
+      await a.unlock(w.keys[A]!, w.server.user(A).keys);
+      expect(names(a.personal.items())).toEqual(["Mine"]);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["Shared"]);
+      expect(a.team(teamId)!.name).toBe("Ops");
+    });
+  });
+});

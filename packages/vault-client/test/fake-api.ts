@@ -25,8 +25,12 @@ import {
   PutItemRequest,
   type FolderDto,
   type ItemDto,
+  type TeamDto,
+  type TeamMemberStatus,
+  type TeamRole,
+  type UserKeysDto,
 } from "@vault/api-client";
-import type { VaultApi } from "../src/index.js";
+import type { AccountApi, VaultApi } from "../src/index.js";
 
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
@@ -374,5 +378,375 @@ export class FakeApi implements VaultApi {
     const row = { ...cur, deletedAt: null, parentId, updatedAt: this.now(), revision: ++this.revision };
     this.folderRows.set(id, row);
     return this.reply(row);
+  }
+}
+
+// ---- the whole server: users, their personal spaces and teams ----
+
+type Member = {
+  role: TeamRole;
+  status: TeamMemberStatus;
+  wrappedTeamKey: string | null;
+};
+
+/** One team on the FakeServer: its metadata, members and space (a FakeApi in team mode). */
+export type FakeTeam = {
+  id: string;
+  nameEnc: string;
+  rotationPending: boolean;
+  notesEnc: string | null;
+  pendingRemovals: { email: string; at: string }[];
+  members: Map<string, Member>;
+  space: FakeApi;
+};
+
+type FakeUser = {
+  email: string;
+  keys: UserKeysDto | null;
+  /** Devices of one user share this personal space. */
+  personal: FakeApi;
+  /** Items that moved out of the personal space into a team, at the personal revision of the move. */
+  moves: { id: string; revision: number }[];
+};
+
+/**
+ * In-memory stand-in for the account, sync and team routes of apps/server, for several users.
+ * `client(userId)` is what that user's api client would be. Each user's personal space and each
+ * team's space are FakeApi instances, so the vault rules are the ones above. Team rules follow
+ * apps/server/src/teams: access needs a confirmed membership (else 404), admin routes answer a
+ * member 404, a write naming an old key version 409s, removing a confirmed member marks the team
+ * rotation pending, and a rotation must be built from the current revision and cover exactly the
+ * confirmed members and every row (else 409).
+ */
+export class FakeServer {
+  readonly users = new Map<string, FakeUser>();
+  readonly teams = new Map<string, FakeTeam>();
+  readonly invites: { id: string; teamId: string; email: string; expiresAt: string }[] = [];
+  /** Every call, as "userId method" strings. */
+  readonly calls: string[] = [];
+  /** Awaited inside rotateTeam before its checks (to land an edit between sync and rotate). */
+  rotateGate: ((teamId: string) => Promise<void>) | null = null;
+  /** When > 0, that many rotateTeam calls answer 409 whatever their body. */
+  failRotations = 0;
+  private ids = 0;
+
+  addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
+    const personal = new FakeApi();
+    this.users.set(userId, { email, keys, personal, moves: [] });
+    return personal;
+  }
+
+  user(userId: string): FakeUser {
+    const u = this.users.get(userId);
+    if (!u) throw new Error("no user " + userId);
+    return u;
+  }
+
+  team(teamId: string): FakeTeam {
+    const t = this.teams.get(teamId);
+    if (!t) throw new Error("no team " + teamId);
+    return t;
+  }
+
+  /** Removes a member as another admin's device would (a confirmed one marks the team rotation pending). */
+  removeMember(teamId: string, userId: string): void {
+    const t = this.team(teamId);
+    const m = t.members.get(userId);
+    if (!m) throw new Error("not a member");
+    t.members.delete(userId);
+    t.space.revision++;
+    if (m.status === "confirmed") {
+      t.rotationPending = true;
+      t.pendingRemovals.push({ email: this.user(userId).email, at: new Date(Date.UTC(2026, 10, 27)).toISOString() });
+    }
+  }
+
+  private verdict(code: ApiError["code"], message: string, status: number, extra: object = {}): ApiError {
+    return new ApiError(code, message, status, { code, message, ...extra }, true);
+  }
+  private notFound(): never {
+    throw this.verdict("not_found", "Not found", 404);
+  }
+  private conflict(current?: ItemDto): never {
+    throw this.verdict("conflict", "Conflict", 409, current ? { current: clone(current) } : {});
+  }
+
+  private dto(t: FakeTeam, userId: string): TeamDto {
+    const m = t.members.get(userId)!;
+    const confirmed = m.status === "confirmed";
+    return {
+      id: t.id,
+      nameEnc: confirmed ? t.nameEnc : null,
+      role: m.role,
+      status: m.status,
+      keyVersion: t.space.keyVersion,
+      wrappedTeamKey: confirmed ? m.wrappedTeamKey : null,
+      rotationPending: t.rotationPending,
+      memberCount: t.members.size,
+      notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
+    };
+  }
+
+  private myTeams(userId: string): TeamDto[] {
+    return [...this.teams.values()].filter((t) => t.members.has(userId)).map((t) => this.dto(t, userId));
+  }
+
+  /** The team, if `userId` is a confirmed member (an admin, with `admin`); else 404. */
+  private access(userId: string, teamId: string, admin = false): FakeTeam {
+    const t = this.teams.get(teamId);
+    const m = t?.members.get(userId);
+    if (!t || !m || m.status !== "confirmed" || (admin && m.role !== "admin")) this.notFound();
+    return t;
+  }
+
+  /** The space a vault write names: a team (confirmed members only) or the personal one. */
+  private spaceOf(userId: string, teamId: string | undefined): FakeApi {
+    return teamId === undefined ? this.user(userId).personal : this.access(userId, teamId).space;
+  }
+
+  private findInvite(userId: string, inviteId: string): number {
+    const email = this.user(userId).email.toLowerCase();
+    const i = this.invites.findIndex((x) => x.id === inviteId && x.email.toLowerCase() === email);
+    if (i < 0) this.notFound();
+    return i;
+  }
+
+  client(userId: string): AccountApi {
+    const log = (call: string) => this.calls.push(`${userId} ${call}`);
+    const u = () => this.user(userId);
+    return {
+      putUserKeys: async (b) => {
+        log("putUserKeys");
+        if (u().keys) throw this.verdict("conflict", "Keys exist", 409);
+        u().keys = { publicKey: b.publicKey, privateKeyEnc: b.privateKeyEnc };
+        return {};
+      },
+      sync: async (since, epoch) => {
+        log("sync");
+        const r = await u().personal.sync(since, epoch);
+        const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
+        return { ...r, teams: this.myTeams(userId), moved };
+      },
+      teamSync: async (teamId, since, epoch) => {
+        log("teamSync " + teamId);
+        return this.access(userId, teamId).space.teamSync(teamId, since, epoch);
+      },
+      putItem: async (id, b) => {
+        log("putItem " + id);
+        return this.spaceOf(userId, b.teamId).putItem(id, b);
+      },
+      deleteItem: async (id, b) => {
+        log("deleteItem " + id);
+        return this.spaceOf(userId, b?.teamId).deleteItem(id, b);
+      },
+      restoreItem: async (id, b) => {
+        log("restoreItem " + id);
+        return this.spaceOf(userId, b?.teamId).restoreItem(id, b);
+      },
+      putFolder: async (id, b) => {
+        log("putFolder " + id);
+        return this.spaceOf(userId, b.teamId).putFolder(id, b);
+      },
+      deleteFolder: async (id, b) => {
+        log("deleteFolder " + id);
+        return this.spaceOf(userId, b?.teamId).deleteFolder(id, b);
+      },
+      restoreFolder: async (id, b) => {
+        log("restoreFolder " + id);
+        return this.spaceOf(userId, b?.teamId).restoreFolder(id, b);
+      },
+      moveItemToTeam: async (id, b) => {
+        log("moveItemToTeam " + id);
+        const me = u();
+        const t = this.access(userId, b.teamId);
+        const cur = me.personal.itemRows.get(id);
+        if (!cur) return me.moves.some((m) => m.id === id) ? this.conflict() : this.notFound();
+        if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        me.personal.itemRows.delete(id);
+        me.personal.foreignIds.add(id);
+        me.moves.push({ id, revision: ++me.personal.revision });
+        const row: ItemDto = {
+          id,
+          folderId: b.folderId,
+          wrappedItemKey: b.wrappedItemKey,
+          payloadEnc: b.payloadEnc,
+          revision: ++t.space.revision,
+          updatedAt: cur.updatedAt,
+          deletedAt: null,
+        };
+        t.space.itemRows.set(id, row);
+        return clone(row);
+      },
+      createTeam: async (b) => {
+        log("createTeam");
+        const space = new FakeApi();
+        space.teamId = b.id;
+        const t: FakeTeam = {
+          id: b.id,
+          nameEnc: b.nameEnc,
+          rotationPending: false,
+          notesEnc: null,
+          pendingRemovals: [],
+          members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
+          space,
+        };
+        this.teams.set(b.id, t);
+        return this.dto(t, userId);
+      },
+      listTeams: async () => {
+        log("listTeams");
+        const email = u().email.toLowerCase();
+        return {
+          teams: this.myTeams(userId),
+          invites: this.invites
+            .filter((i) => i.email.toLowerCase() === email)
+            .map((i) => ({ id: i.id, teamId: i.teamId, inviterEmail: null, expiresAt: i.expiresAt })),
+        };
+      },
+      renameTeam: async (teamId, b) => {
+        log("renameTeam " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        t.nameEnc = b.nameEnc;
+        t.space.revision++;
+        return this.dto(t, userId);
+      },
+      deleteTeam: async (teamId) => {
+        log("deleteTeam " + teamId);
+        this.access(userId, teamId, true);
+        this.teams.delete(teamId);
+        return {};
+      },
+      rotateTeam: async (teamId, b) => {
+        log("rotateTeam " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (this.rotateGate) await this.rotateGate(teamId);
+        if (this.failRotations > 0) {
+          this.failRotations--;
+          this.conflict();
+        }
+        const confirmed = [...t.members].filter(([, m]) => m.status === "confirmed").map(([id]) => id);
+        const same = (got: string[], want: string[]) =>
+          got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));
+        const covers =
+          same(
+            b.members.map((m) => m.userId),
+            confirmed,
+          ) &&
+          same(
+            b.items.map((i) => i.id),
+            [...t.space.itemRows.keys()],
+          ) &&
+          same(
+            b.folders.map((f) => f.id),
+            [...t.space.folderRows.keys()],
+          );
+        if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
+        t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
+        for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
+        t.nameEnc = b.nameEnc;
+        t.notesEnc = b.notesEnc;
+        t.rotationPending = false;
+        t.pendingRemovals = [];
+        return this.dto(t, userId);
+      },
+      putTeamNotes: async (teamId, b) => {
+        log("putTeamNotes " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        t.notesEnc = b.notesEnc;
+        return {};
+      },
+      inviteMember: async (teamId, b) => {
+        log("inviteMember " + teamId);
+        this.access(userId, teamId, true);
+        this.invites.push({
+          id: `0190a0a0-0000-7000-8000-${String(++this.ids).padStart(12, "0")}`,
+          teamId,
+          email: b.email,
+          expiresAt: new Date(Date.UTC(2026, 11, 4)).toISOString(),
+        });
+        return {};
+      },
+      listMembers: async (teamId) => {
+        log("listMembers " + teamId);
+        const t = this.access(userId, teamId);
+        const admin = t.members.get(userId)!.role === "admin";
+        const rows = [...t.members].map(([id, m]) => ({ id, m, user: this.user(id) }));
+        if (!admin) {
+          return {
+            members: rows.filter((r) => r.m.status === "confirmed").map((r) => ({ email: r.user.email, role: r.m.role })),
+          };
+        }
+        return {
+          members: rows.map((r) => ({
+            userId: r.id,
+            email: r.user.email,
+            role: r.m.role,
+            status: r.m.status,
+            publicKey: r.m.status === "confirmed" ? (r.user.keys?.publicKey ?? null) : null,
+          })),
+          invites: this.invites
+            .filter((i) => i.teamId === teamId)
+            .map(({ id, email, expiresAt }) => ({ id, email, expiresAt })),
+          pendingRemovals: clone(t.pendingRemovals),
+        };
+      },
+      revokeInvite: async (teamId, inviteId) => {
+        log("revokeInvite " + teamId);
+        this.access(userId, teamId, true);
+        const i = this.invites.findIndex((x) => x.id === inviteId && x.teamId === teamId);
+        if (i < 0) this.notFound();
+        this.invites.splice(i, 1);
+        return {};
+      },
+      acceptInvite: async (inviteId) => {
+        log("acceptInvite " + inviteId);
+        const [inv] = this.invites.splice(this.findInvite(userId, inviteId), 1);
+        this.team(inv!.teamId).members.set(userId, { role: "member", status: "accepted", wrappedTeamKey: null });
+        return {};
+      },
+      declineInvite: async (inviteId) => {
+        log("declineInvite " + inviteId);
+        this.invites.splice(this.findInvite(userId, inviteId), 1);
+        return {};
+      },
+      memberPublicKey: async (teamId, target) => {
+        log("memberPublicKey " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        const keys = this.users.get(target)?.keys;
+        if (!m || m.status !== "accepted" || !keys) this.notFound();
+        return { publicKey: keys.publicKey };
+      },
+      confirmMember: async (teamId, target, b) => {
+        log("confirmMember " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        if (!m || m.status !== "accepted") this.notFound();
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        m.status = "confirmed";
+        m.wrappedTeamKey = b.wrappedTeamKey;
+        return {};
+      },
+      setMemberRole: async (teamId, target, b) => {
+        log("setMemberRole " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        if (!m || m.status !== "confirmed") this.notFound();
+        m.role = b.role;
+        return {};
+      },
+      removeMember: async (teamId, target) => {
+        log("removeMember " + teamId);
+        const t = this.teams.get(teamId);
+        if (!t?.members.has(userId)) this.notFound();
+        if (target !== userId) this.access(userId, teamId, true);
+        if (!t.members.has(target)) this.notFound();
+        this.removeMember(teamId, target);
+        return {};
+      },
+    };
   }
 }

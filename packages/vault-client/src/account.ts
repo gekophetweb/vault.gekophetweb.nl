@@ -1,0 +1,669 @@
+import {
+  ApiError,
+  type ApiClient,
+  type InviteForMeDto,
+  type PersonalSyncResponse,
+  type TeamDto,
+  type TeamRole,
+  type UserKeysDto,
+} from "@vault/api-client";
+import {
+  VaultError,
+  createTeamKey,
+  createUserKeys,
+  decryptTeamNotes,
+  encryptTeamItem,
+  encryptTeamName,
+  encryptTeamNotes,
+  fingerprint,
+  fromB64url,
+  openUserKeys,
+  sealTeamKey,
+  type TeamNotes,
+  type TeamRef,
+  type UserKeys,
+} from "@vault/core";
+import { v7 as uuidv7 } from "uuid";
+import { rotateOnce, type RotateOutcome } from "./rotation.js";
+import { personalCrypto, spaceApi } from "./space.js";
+import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
+import { TeamSpace, type ActivateContext } from "./team-space.js";
+import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
+
+/** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
+export type AccountApi = Pick<
+  ApiClient,
+  | "sync"
+  | "teamSync"
+  | "putItem"
+  | "deleteItem"
+  | "restoreItem"
+  | "putFolder"
+  | "deleteFolder"
+  | "restoreFolder"
+  | "moveItemToTeam"
+  | "putUserKeys"
+  | "createTeam"
+  | "listTeams"
+  | "renameTeam"
+  | "deleteTeam"
+  | "rotateTeam"
+  | "putTeamNotes"
+  | "inviteMember"
+  | "listMembers"
+  | "revokeInvite"
+  | "acceptInvite"
+  | "declineInvite"
+  | "memberPublicKey"
+  | "confirmMember"
+  | "setMemberRole"
+  | "removeMember"
+>;
+
+export type AccountOptions = {
+  api: AccountApi;
+  storage: VaultStorage;
+  userId: string;
+  /** The personal vault keeps its own copy: the caller may wipe this one at once. */
+  accountKey: Uint8Array;
+  /** The keypair upload from the login response; null when the account has none yet (it is created). */
+  userKeys: UserKeysDto | null;
+  now?: () => Date;
+};
+
+/** A team the user is a confirmed member of, with its space. */
+export type TeamView = {
+  id: string;
+  name: string;
+  role: TeamRole;
+  rotationPending: boolean;
+  keyVersion: number;
+  memberCount: number;
+  vault: Vault;
+  /** Why the last key rotation of this team (or opening its key) failed; null after a success. */
+  lastError: SyncError | null;
+};
+
+type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
+type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
+
+/** Rotation attempts per `rotate()` call: the first one and two retries after a 409. */
+const MAX_ROTATE_ATTEMPTS = 3;
+
+/**
+ * The user's account of spaces: the personal vault plus one Vault per confirmed team, the user's
+ * keypair, and the team keys (sealed to it). It owns the team lifecycle on this device:
+ *
+ * - every personal sync carries the team list; teams no longer listed (removed, left, deleted) are
+ *   wiped (vault, keys, cached space and sealed keys) before anything else happens, and before any
+ *   listener of the account or of a vault hears about that sync;
+ * - a new key version is handed to that team's Vault (unlock) as soon as it is seen, with the older
+ *   versions as `previous`, so edits queued and rows cached before a rotation stay readable; the
+ *   sealed keys are kept in storage for that (CachedTeams), across reloads;
+ * - an unlocked admin rotates a team marked rotation pending (see `rotate`).
+ *
+ * The server only ever receives ciphertext and sealed keys. The account key is not kept here: the
+ * personal Vault holds its own copy. The private key is held in memory until `lock()`.
+ */
+export class VaultAccount {
+  readonly personal: Vault;
+  private readonly api: AccountApi;
+  private readonly storage: VaultStorage;
+  private readonly userId: string;
+  private readonly clock: () => Date;
+  private keysDto: UserKeysDto;
+  private userKeys: UserKeys | null;
+  private readonly spaces = new Map<string, TeamSpace>();
+  private view: readonly TeamView[] | null = null;
+  private readonly listeners = new Set<() => void>();
+  /** Team list changes run one at a time (sync answers, listTeams, create, rotate, leave ...). */
+  private serial: Promise<void> = Promise.resolve();
+  private closed = false;
+  /** Bumped by lock(): work that started before a lock must not hand out keys after it. */
+  private lockGen = 0;
+
+  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
+    this.api = o.api;
+    this.storage = o.storage;
+    this.userId = o.userId;
+    this.clock = o.now ?? (() => new Date());
+    this.keysDto = keysDto;
+    this.userKeys = userKeys;
+    this.personal = personal;
+  }
+
+  /**
+   * Opens the keypair (creating and uploading one when `userKeys` is null), the personal vault and
+   * every team cached on this device. Nothing is synced yet: call `sync()`.
+   */
+  static async open(o: AccountOptions): Promise<VaultAccount> {
+    let dto = o.userKeys;
+    let keys: UserKeys;
+    if (dto) {
+      keys = await openUserKeys(o.accountKey, dto);
+    } else {
+      const created = await createUserKeys(o.accountKey);
+      await o.api.putUserKeys(created.upload);
+      dto = created.upload;
+      keys = created.keys;
+    }
+    const self: { account?: VaultAccount } = {};
+    const api: VaultApi = {
+      ...spaceApi(o.api, null),
+      // The team list rides on the personal sync: applied before the personal Vault sees the answer.
+      sync: async (since, epoch) => {
+        const res = await o.api.sync(since, epoch);
+        if (self.account) await self.account.onPersonalSync(res);
+        return res;
+      },
+    };
+    const personal = await Vault.open({
+      api,
+      storage: o.storage,
+      crypto: personalCrypto(o.accountKey),
+      spaceId: PERSONAL_SPACE,
+      userId: o.userId,
+      ...(o.now ? { now: o.now } : {}),
+    });
+    const account = new VaultAccount(o, dto, keys, personal);
+    self.account = account;
+    await account.loadCache();
+    return account;
+  }
+
+  // ---- views ----
+
+  /** Confirmed teams with an open space, oldest first. Stable until the next change. */
+  teams(): readonly TeamView[] {
+    if (!this.view) {
+      const out: TeamView[] = [];
+      for (const s of this.spaces.values()) {
+        if (!s.vault || !s.confirmed) continue;
+        out.push(
+          Object.freeze({
+            id: s.id,
+            name: s.name,
+            role: s.dto.role,
+            rotationPending: s.dto.rotationPending,
+            keyVersion: s.dto.keyVersion,
+            memberCount: s.dto.memberCount,
+            vault: s.vault,
+            lastError: s.lastError ? { ...s.lastError } : null,
+          }),
+        );
+      }
+      this.view = Object.freeze(out);
+    }
+    return this.view;
+  }
+
+  team(teamId: string): TeamView | undefined {
+    return this.teams().find((t) => t.id === teamId);
+  }
+
+  /** Called when the team list or a team's state changes (not for changes inside a vault). */
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  /** The fingerprint of this user's public key, to compare with what an admin sees (works locked). */
+  myFingerprint(): Promise<string> {
+    return fingerprint(fromB64url(this.keysDto.publicKey));
+  }
+
+  // ---- sync ----
+
+  /**
+   * Syncs the personal vault (which applies the team list: removals first, then new keys), then every
+   * team vault, then rotates each team this user administers that is rotation pending (unlocked
+   * only). Failures are recorded in the vaults' and teams' status; `unauthorized` is rethrown.
+   */
+  async sync(): Promise<void> {
+    await this.personal.sync();
+    await Promise.all([...this.spaces.values()].map((s) => s.vault?.sync()));
+    if (!this.userKeys) return;
+    for (const s of [...this.spaces.values()]) {
+      if (isRotator(s)) await this.rotate(s.id);
+    }
+  }
+
+  private onPersonalSync(res: PersonalSyncResponse): Promise<void> {
+    if (!res.teams) return Promise.resolve(); // an older server: the list is unknown, change nothing
+    const teams = res.teams;
+    return this.exclusive(() => this.applyTeams(teams));
+  }
+
+  /** Runs team list changes one at a time. */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.serial.then(fn);
+    this.serial = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * The server's current team list: wipes teams no longer listed (or no longer confirmed) first,
+   * stores new sealed keys, hands each team vault its current key, then tells listeners.
+   */
+  private async applyTeams(list: TeamDto[]): Promise<void> {
+    const listed = new Map(list.map((d) => [d.id, d]));
+    for (const [id, s] of [...this.spaces]) {
+      const d = listed.get(id);
+      if (!d || (d.status !== "confirmed" && (s.vault || s.sealed.size > 0))) await this.dropTeam(id);
+    }
+    for (const d of list) {
+      let s = this.spaces.get(d.id);
+      if (!s) this.spaces.set(d.id, (s = new TeamSpace(d)));
+      s.dto = d;
+      if (s.confirmed && d.wrappedTeamKey) s.sealed.set(d.keyVersion, d.wrappedTeamKey);
+    }
+    await this.saveCache();
+    for (const s of this.spaces.values()) await this.activate(s);
+    this.emit();
+  }
+
+  /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
+  private async dropTeam(teamId: string): Promise<void> {
+    const s = this.spaces.get(teamId);
+    this.spaces.delete(teamId);
+    this.view = null;
+    await this.saveCache();
+    if (s) await s.wipe(this.storage, this.userId);
+    else await this.storage.removeSpace(this.userId, teamId);
+  }
+
+  private async activate(s: TeamSpace): Promise<void> {
+    const ctx = this.activateContext();
+    if (ctx) await s.activate(ctx);
+    this.view = null;
+  }
+
+  private activateContext(): ActivateContext | null {
+    const me = this.userKeys;
+    if (!me) return null;
+    const gen = this.lockGen;
+    return {
+      me,
+      userId: this.userId,
+      api: this.api,
+      storage: this.storage,
+      clock: this.clock,
+      stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
+    };
+  }
+
+  // ---- rotation ----
+
+  /**
+   * Re-keys a team this user administers that is rotation pending (see rotateOnce): syncs it,
+   * re-encrypts the server's rows (trash included) under a fresh key sealed to every confirmed
+   * member, adds the pending removals to the notes with every live item id, and posts it built on
+   * the synced revision. A `409` (the team changed meanwhile) resyncs and retries, 3 attempts in
+   * all; then it records a SyncError (`lastError`) and leaves the team pending for the next sync.
+   * Other failures are recorded the same way; `unauthorized` is rethrown. Needs the account unlocked.
+   */
+  async rotate(teamId: string): Promise<void> {
+    this.requireUnlocked();
+    for (let attempt = 1; ; attempt++) {
+      const s = this.spaces.get(teamId);
+      if (!isRotator(s)) return;
+      let outcome: RotateOutcome;
+      try {
+        outcome = await rotateOnce({
+          api: this.api,
+          userId: this.userId,
+          teamId,
+          vault: s.vault,
+          dto: s.dto,
+          teamKey: s.currentKey()?.key,
+          apply: (r) => this.exclusive(() => this.applyRotation(s, r)),
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "unauthorized") throw err;
+        this.setError(s, this.errorOf(err));
+        return;
+      }
+      if (outcome === "done") {
+        this.setError(s, null);
+        await s.vault.sync();
+        return;
+      }
+      if (attempt >= MAX_ROTATE_ATTEMPTS) {
+        this.setError(s, {
+          code: "conflict",
+          message: "The team kept changing during the key rotation; it is retried on the next sync",
+          at: this.clock().toISOString(),
+        });
+        return;
+      }
+      // Resync the team list (another admin may have rotated it) before the next attempt.
+      await this.refreshTeams();
+    }
+  }
+
+  /** A rotation the server accepted: keep the new key (and its sealed copy) and hand it over. */
+  private async applyRotation(
+    s: TeamSpace,
+    r: { dto: TeamDto; teamKey: Uint8Array; sealed: string | undefined },
+  ): Promise<void> {
+    if (this.spaces.get(r.dto.id) !== s) {
+      r.teamKey.fill(0);
+      return;
+    }
+    const v = r.dto.keyVersion;
+    // Locked meanwhile: the key is wiped, but its sealed copy is kept for the next unlock.
+    if (this.userKeys) s.addKey(v, r.teamKey);
+    else r.teamKey.fill(0);
+    const sealed = r.sealed ?? r.dto.wrappedTeamKey;
+    if (sealed) s.sealed.set(v, sealed);
+    s.dto = r.dto;
+    await this.saveCache();
+    await this.activate(s);
+    this.emit();
+  }
+
+  private setError(s: TeamSpace, err: SyncError | null): void {
+    s.lastError = err;
+    this.emit();
+  }
+
+  // ---- teams and members ----
+
+  /** Creates a team with this user as its admin; returns its id. */
+  async createTeam(name: string): Promise<string> {
+    const me = this.requireUnlocked();
+    const id = uuidv7();
+    const ref: TeamRef = { teamId: id, keyVersion: 1 };
+    const teamKey = createTeamKey();
+    let dto: TeamDto;
+    let sealed: string;
+    try {
+      const nameEnc = await encryptTeamName(teamKey, ref, name);
+      sealed = await sealTeamKey(teamKey, me.publicKey, ref, this.userId);
+      dto = await this.api.createTeam({ id, nameEnc, wrappedTeamKey: sealed });
+    } catch (err) {
+      teamKey.fill(0);
+      throw err;
+    }
+    await this.exclusive(async () => {
+      const s = new TeamSpace(dto, new Map([[1, sealed]]));
+      if (this.userKeys) s.addKey(1, teamKey);
+      else teamKey.fill(0);
+      this.spaces.set(id, s);
+      await this.saveCache();
+      await this.activate(s);
+      this.emit();
+    });
+    return id;
+  }
+
+  /** Invites an email address (admin). The server answers the same whether or not it has an account. */
+  async invite(teamId: string, email: string): Promise<void> {
+    await this.api.inviteMember(teamId, { email });
+  }
+
+  async revokeInvite(teamId: string, inviteId: string): Promise<void> {
+    await this.api.revokeInvite(teamId, inviteId);
+  }
+
+  /** The team's members (admins also get ids, statuses, public keys, invites and pending removals). */
+  members(teamId: string): Promise<MembersList> {
+    return this.api.listMembers(teamId);
+  }
+
+  /**
+   * Confirming an accepted member (admin): fetches their public key and returns its fingerprint, to
+   * compare with what the member sees (`myFingerprint`) over another channel. `commit()` seals the
+   * current team key to that key and confirms them.
+   */
+  async confirm(teamId: string, userId: string): Promise<{ fingerprint: string; commit(): Promise<void> }> {
+    const { publicKey } = await this.api.memberPublicKey(teamId, userId);
+    const pub = fromB64url(publicKey);
+    return {
+      fingerprint: await fingerprint(pub),
+      commit: async () => {
+        const { key, ref } = this.currentKey(teamId);
+        const wrappedTeamKey = await sealTeamKey(key, pub, ref, userId);
+        await this.api.confirmMember(teamId, userId, { wrappedTeamKey, keyVersion: ref.keyVersion });
+      },
+    };
+  }
+
+  async setRole(teamId: string, userId: string, role: TeamRole): Promise<void> {
+    await this.api.setMemberRole(teamId, userId, { role });
+  }
+
+  /** Removes a member (admin); the team is then rotation pending, and this client rotates it at once. */
+  async remove(teamId: string, userId: string): Promise<void> {
+    await this.api.removeMember(teamId, userId);
+    await this.refreshTeams();
+    if (this.userKeys && isRotator(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  /** Leaves a team; it is wiped from this device at once. */
+  async leave(teamId: string): Promise<void> {
+    await this.api.removeMember(teamId, this.userId);
+    await this.forget(teamId);
+  }
+
+  async rename(teamId: string, name: string): Promise<void> {
+    const { key, ref } = this.currentKey(teamId);
+    const dto = await this.api.renameTeam(teamId, {
+      nameEnc: await encryptTeamName(key, ref, name),
+      keyVersion: ref.keyVersion,
+    });
+    await this.exclusive(async () => {
+      const s = this.spaces.get(teamId);
+      if (!s) return;
+      s.dto = dto;
+      s.name = name;
+      await this.saveCache();
+      this.emit();
+    });
+  }
+
+  /** Deletes a team (admin; needs the account password's auth key, and a TOTP code when 2FA is on). */
+  async deleteTeam(teamId: string, authKey: string, totpCode?: string): Promise<void> {
+    await this.api.deleteTeam(teamId, { authKey, ...(totpCode !== undefined ? { totpCode } : {}) });
+    await this.forget(teamId);
+  }
+
+  /** My open invites (also refreshes the team list). */
+  async invites(): Promise<InviteForMeDto[]> {
+    return (await this.refreshTeams()).invites;
+  }
+
+  /** Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet). */
+  async acceptInvite(inviteId: string): Promise<void> {
+    await this.api.acceptInvite(inviteId);
+    await this.refreshTeams();
+  }
+
+  async declineInvite(inviteId: string): Promise<void> {
+    await this.api.declineInvite(inviteId);
+  }
+
+  /** The "passwords to change" list (admins), decrypted. */
+  async notes(teamId: string): Promise<TeamNotes> {
+    const { key, ref } = this.currentKey(teamId);
+    const notesEnc = this.spaces.get(teamId)?.dto.notesEnc;
+    return notesEnc ? decryptTeamNotes(key, ref, notesEnc) : { removals: [] };
+  }
+
+  /** Saves the "passwords to change" list (admins), e.g. with items ticked off. */
+  async saveNotes(teamId: string, notes: TeamNotes): Promise<void> {
+    const { key, ref } = this.currentKey(teamId);
+    const notesEnc = await encryptTeamNotes(key, ref, notes);
+    await this.api.putTeamNotes(teamId, { notesEnc, keyVersion: ref.keyVersion });
+    await this.exclusive(async () => {
+      const s = this.spaces.get(teamId);
+      if (!s || s.dto.keyVersion !== ref.keyVersion) return;
+      s.dto = { ...s.dto, notesEnc };
+      await this.saveCache();
+    });
+  }
+
+  private async forget(teamId: string): Promise<void> {
+    await this.exclusive(async () => {
+      await this.dropTeam(teamId);
+      this.emit();
+    });
+  }
+
+  /** Fetches the team list and applies it (as a personal sync does). */
+  private async refreshTeams(): Promise<TeamsList> {
+    const res = await this.api.listTeams();
+    await this.exclusive(() => this.applyTeams(res.teams));
+    return res;
+  }
+
+  // ---- moving items ----
+
+  /**
+   * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
+   * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
+   * changes is synced first; one that still has unsynced changes is refused.
+   */
+  async moveToTeam(itemId: string, teamId: string, folderId: string | null): Promise<void> {
+    const { key, ref } = this.currentKey(teamId);
+    const vault = this.spaces.get(teamId)?.vault;
+    if (!vault) throw new VaultError("not_found", "No such team");
+    const hasLocal = () =>
+      this.personal.pendingWrites().some((w) => w.id === itemId) || this.personal.rejected().some((r) => r.id === itemId);
+    if (hasLocal()) await this.personal.sync();
+    if (hasLocal()) throw new VaultError("not_synced", "This item has changes that are not synced yet");
+    const item = this.personal.items().find((i) => i.id === itemId);
+    if (!item) throw new VaultError("not_found", "No such item");
+    if (item.deletedAt !== null) throw new VaultError("invalid_argument", "Restore the item before moving it");
+    const enc = await encryptTeamItem(key, ref, itemId, item.payload);
+    await this.api.moveItemToTeam(itemId, {
+      teamId,
+      keyVersion: ref.keyVersion,
+      folderId,
+      wrappedItemKey: enc.wrappedItemKey,
+      payloadEnc: enc.payloadEnc,
+      baseRevision: item.revision,
+    });
+    // The personal delta lists the id in `moved`, which drops the personal copy.
+    await this.personal.sync();
+    await vault.sync();
+  }
+
+  /** Saves a copy of a team item as a new personal item; returns its id. */
+  async copyToPersonal(itemId: string, teamId: string): Promise<string> {
+    const item = this.spaces
+      .get(teamId)
+      ?.vault?.items()
+      .find((i) => i.id === itemId);
+    if (!item) throw new VaultError("not_found", "No such item");
+    return this.personal.saveItem(null, item.payload, null);
+  }
+
+  // ---- lock ----
+
+  /** Locks every space and wipes the private key and every team key held in memory. */
+  lock(): void {
+    this.lockGen++;
+    this.personal.lock();
+    for (const s of this.spaces.values()) s.lock();
+    this.userKeys?.privateKey.fill(0);
+    this.userKeys = null;
+    this.emit();
+  }
+
+  /** Opens the keypair again and hands every space its key. `userKeys` null: the one opened before. */
+  async unlock(accountKey: Uint8Array, userKeys: UserKeysDto | null): Promise<void> {
+    if (this.closed) throw new VaultLockedError();
+    const dto = userKeys ?? this.keysDto;
+    const keys = await openUserKeys(accountKey, dto);
+    this.userKeys?.privateKey.fill(0);
+    this.keysDto = dto;
+    this.userKeys = keys;
+    await this.personal.unlock(personalCrypto(accountKey));
+    await this.exclusive(async () => {
+      for (const s of this.spaces.values()) await this.activate(s);
+      this.emit();
+    });
+  }
+
+  /** Ends the account for good (sign-out): closes and locks every space. */
+  close(): void {
+    this.closed = true;
+    this.personal.close();
+    for (const s of this.spaces.values()) s.vault?.close();
+    this.lock();
+  }
+
+  // ---- internals ----
+
+  private requireUnlocked(): UserKeys {
+    if (!this.userKeys) throw new VaultLockedError();
+    return this.userKeys;
+  }
+
+  /** The current key of a confirmed team (VaultLockedError while locked). */
+  private currentKey(teamId: string): { key: Uint8Array; ref: TeamRef } {
+    this.requireUnlocked();
+    const s = this.spaces.get(teamId);
+    if (!s?.confirmed) throw new VaultError("not_found", "No such team");
+    const current = s.currentKey();
+    if (!current) throw new VaultError("team_key", "The team key is not available");
+    return current;
+  }
+
+  /**
+   * Loads the cached team list and sealed keys, removes cached spaces of teams it no longer holds
+   * (left over by an interrupted removal) and opens the cached teams.
+   */
+  private async loadCache(): Promise<void> {
+    const cached = await this.storage.loadTeams(this.userId);
+    if (cached && cached.userId === this.userId) {
+      for (const d of cached.teams) {
+        const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
+        this.spaces.set(d.id, new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey]))));
+      }
+    }
+    for (const space of await this.storage.listSpaces(this.userId)) {
+      if (space !== PERSONAL_SPACE && !this.spaces.get(space)?.confirmed) await this.storage.removeSpace(this.userId, space);
+    }
+    await this.exclusive(async () => {
+      for (const s of this.spaces.values()) await this.activate(s);
+    });
+  }
+
+  private saveCache(): Promise<void> {
+    const v: CachedTeams = {
+      userId: this.userId,
+      teams: [...this.spaces.values()].map((s) => s.dto),
+      sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+    };
+    return this.storage.saveTeams(this.userId, v);
+  }
+
+  private errorOf(e: unknown): SyncError {
+    const at = this.clock().toISOString();
+    if (e instanceof ApiError || e instanceof VaultError) return { code: e.code, message: e.message, at };
+    return { code: "client_error", message: e instanceof Error ? e.message : String(e), at };
+  }
+
+  private emit(): void {
+    this.view = null;
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch {
+        // A listener's failure must not break the account.
+      }
+    }
+  }
+}
+
+/** A team this user administers that waits for a key rotation, with an open vault. */
+function isRotator(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
+  return !!s && !!s.vault && s.confirmed && s.dto.role === "admin" && s.dto.rotationPending;
+}
