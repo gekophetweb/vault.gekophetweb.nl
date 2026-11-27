@@ -1,5 +1,16 @@
 import { z } from "zod";
 
+// ---- server limits (the server enforces them; clients check them up front) ----
+
+/** Max length of an item's payloadEnc. */
+export const MAX_PAYLOAD_CHARS = 65_536;
+/** Max length of a folder's nameEnc. */
+export const MAX_NAME_CHARS = 4_096;
+/** Items per user, trash included (rows not purged yet). */
+export const MAX_ITEMS_PER_USER = 10_000;
+/** Folders per user, deleted ones included (rows not purged yet). */
+export const MAX_FOLDERS_PER_USER = 2_000;
+
 // ---- shared pieces ----
 
 export const API_ERROR_CODES = [
@@ -52,7 +63,7 @@ export const EncStringIn = z
 export const WrappedKeyIn = z
   .string()
   .max(512)
-  .regex(/^v1.[A-Za-z0-9_-]{16}.[A-Za-z0-9_-]+$/);
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);

@@ -11,6 +11,11 @@ import {
   TwoFactorSetupRequest,
   TwoFactorSetupResponse,
   SyncResponse,
+  WrappedKeyIn,
+  MAX_PAYLOAD_CHARS,
+  MAX_NAME_CHARS,
+  MAX_ITEMS_PER_USER,
+  MAX_FOLDERS_PER_USER,
   createApiClient,
   type Tokens,
 } from "../src/index.js";
@@ -450,5 +455,20 @@ describe("sync epoch (final review F4)", () => {
     await client.sync();
     expect(urls).toEqual(["https://vault.test/api/sync?since=5&epoch=e1", "https://vault.test/api/sync"]);
     expect(SyncResponse.safeParse({ revision: 1, reset: false, folders: [], items: [] }).success).toBe(false);
+  });
+});
+
+describe("WrappedKeyIn (final review minor)", () => {
+  it("needs literal dots between the parts", () => {
+    const ok = "v1.AAAAAAAAAAAAAAAA.c29tZQ";
+    expect(WrappedKeyIn.safeParse(ok).success).toBe(true);
+    expect(WrappedKeyIn.safeParse("v1xAAAAAAAAAAAAAAAAxc29tZQ").success).toBe(false);
+    expect(WrappedKeyIn.safeParse("v1.AAAAAAAAAAAAAAAA-c29tZQ").success).toBe(false);
+  });
+
+  it("exports the server limits", () => {
+    expect([MAX_PAYLOAD_CHARS, MAX_NAME_CHARS, MAX_ITEMS_PER_USER, MAX_FOLDERS_PER_USER]).toEqual([
+      65_536, 4_096, 10_000, 2_000,
+    ]);
   });
 });

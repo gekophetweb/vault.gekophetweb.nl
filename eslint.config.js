@@ -27,11 +27,12 @@ export default tseslint.config(
   { ignores: ["**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
-  // @vault/core and @vault/vault-client run in browsers, workers, the extension and React Native:
+  // @vault/core, @vault/vault-client and @vault/api-client run in browsers, workers, the extension and React Native:
   // no Node built-ins, no DOM/Node globals.
   ...[
     ["packages/core/src/**/*.ts", "@vault/core"],
     ["packages/vault-client/src/**/*.ts", "@vault/vault-client"],
+    ["packages/api-client/src/**/*.ts", "@vault/api-client"],
   ].map(([files, pkg]) => ({
     files: [files],
     rules: {
