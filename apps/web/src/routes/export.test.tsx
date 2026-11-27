@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { ApiError } from "@vault/api-client";
 import { importEncrypted, newItemPayload } from "@vault/core";
 import { collectExport, exportFileName } from "../export-flow";
 import { SessionProvider } from "../session-context";
@@ -63,6 +64,14 @@ describe("export page: encrypted", () => {
     await user.type(screen.getByLabelText("Repeat export password"), STRONG);
     expect(btn.disabled).toBe(false);
     expect(screen.getByText(/strength/i)).toBeTruthy();
+  });
+
+  it("blocks an export password below 'fair', even when typed twice", async () => {
+    const { user } = await setup();
+    await user.type(screen.getByLabelText("Export password"), "abc123");
+    await user.type(screen.getByLabelText("Repeat export password"), "abc123");
+    expect((screen.getByRole("button", { name: "Download encrypted export" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/choose a stronger password/i)).toBeTruthy();
   });
 
   it("downloads an encrypted file that opens again with the password, then records the export", async () => {
@@ -136,6 +145,38 @@ describe("export page: plain", () => {
     expect(audits(server)[0]!.body).toEqual({ kind: "plain" });
     expect((screen.getByLabelText("Master password") as HTMLInputElement).value).toBe("");
     session.dispose();
+  });
+
+  it("refuses a plain export when the session has ended", async () => {
+    const { user, download, server, session } = await setup();
+    vi.spyOn(session.api, "getAccount").mockRejectedValue(new ApiError("unauthorized", "x", 401));
+    await user.click(screen.getByRole("radio", { name: /plain json/i }));
+    await user.type(screen.getByLabelText("Master password"), server.password);
+    await user.click(screen.getByRole("button", { name: "Download unencrypted file" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Your session ended — sign in again");
+    expect(download).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Master password") as HTMLInputElement).value).toBe("");
+  });
+
+  it("refuses a plain export while offline", async () => {
+    const { user, download, server } = await setup();
+    await user.click(screen.getByRole("radio", { name: /csv/i }));
+    await user.type(screen.getByLabelText("Master password"), server.password);
+    server.state.failOnce.add("/api/account");
+    await user.click(screen.getByRole("button", { name: "Download unencrypted file" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Plain export needs a connection");
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  it("clears the typed passwords when the format changes", async () => {
+    const { user } = await setup();
+    await user.type(screen.getByLabelText("Export password"), STRONG);
+    await user.click(screen.getByRole("radio", { name: /plain json/i }));
+    await user.type(screen.getByLabelText("Master password"), "secret-ish");
+    await user.click(screen.getByRole("radio", { name: /encrypted/i }));
+    expect((screen.getByLabelText("Export password") as HTMLInputElement).value).toBe("");
+    await user.click(screen.getByRole("radio", { name: /csv/i }));
+    expect((screen.getByLabelText("Master password") as HTMLInputElement).value).toBe("");
   });
 
   it("exports CSV with the folder path", async () => {

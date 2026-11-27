@@ -7,7 +7,7 @@ import { MasterPasswordField } from "../components/MasterPasswordField";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
-import { useSession } from "../session-context";
+import { useSession, useSessionState } from "../session-context";
 
 export type AccountInfo = { email: string; twoFactorEnabled: boolean };
 
@@ -52,8 +52,18 @@ function useAction() {
 
 // ---- change password ----
 
+/** True when the server already holds this salt for the account (the change went through). */
+async function committed(session: ReturnType<typeof useSession>, email: string, salt: string): Promise<boolean> {
+  try {
+    return (await session.api.prelogin({ email })).salt === salt;
+  } catch {
+    return false;
+  }
+}
+
 export function PasswordSection() {
   const session = useSession();
+  const { email } = useSessionState();
   const [cur, setCur] = useState("");
   const [next, setNext] = useState("");
   const [next2, setNext2] = useState("");
@@ -72,7 +82,12 @@ export function PasswordSection() {
       const { authKey: currentAuthKey, accountKey } = await session.confirmPassword(cur);
       try {
         const material = await rewrapForNewPassword(accountKey, next);
-        await session.api.changePassword({ currentAuthKey, ...material });
+        try {
+          await session.api.changePassword({ currentAuthKey, ...material });
+        } catch (err) {
+          // The answer may have been lost after the server committed: its salt tells which.
+          if (!email || !(await committed(session, email, material.salt))) throw err;
+        }
         // Offline unlock must use the new password from now on.
         await session.updateAccountCache(material);
       } finally {
@@ -369,19 +384,28 @@ export function DeleteSection({ email, twoFactorEnabled }: { email: string | nul
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!ok) return;
+    let clean = true;
     const done = await run(async () => {
+      const { authKey, accountKey } = await session.confirmPassword(pw);
+      accountKey.fill(0);
+      // Capture who to wipe and stop the sync loop before the server forgets this account.
+      const userId = session.pauseBackground();
       try {
-        const { authKey, accountKey } = await session.confirmPassword(pw);
-        accountKey.fill(0);
         await session.api.deleteAccount({ authKey, ...(showCode ? { totpCode: code.trim() } : {}) });
       } catch (err) {
+        session.resumeBackground();
         if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
         throw err;
       }
       setPw("");
-      await session.wipeLocal();
+      clean = await session.wipeLocal(userId);
     });
-    if (done) navigate("/", { replace: true });
+    if (done) {
+      const notice =
+        "Your account was deleted." +
+        (clean ? "" : " Some local data could not be removed. Clear site data for this site in your browser.");
+      navigate("/login", { replace: true, state: { notice } });
+    }
   };
 
   return (

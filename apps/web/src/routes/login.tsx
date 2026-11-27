@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
 import { SecretInput } from "../components/SecretInput";
@@ -10,6 +10,7 @@ import { useSession } from "../session-context";
 export function LoginPage() {
   const session = useSession();
   const navigate = useNavigate();
+  const notice = (useLocation().state as { notice?: string } | null)?.notice;
   const [email, setEmail] = useState(() => session.lastUser()?.email ?? "");
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");
@@ -101,6 +102,11 @@ export function LoginPage() {
               onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
             />
           </div>
+        )}
+        {notice && (
+          <p className="notice" role="status">
+            {notice}
+          </p>
         )}
         <FormError error={error} />
         <button type="submit" className="btn btn-primary btn-wide" disabled={busy !== null}>

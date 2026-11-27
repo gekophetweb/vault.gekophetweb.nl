@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { configure, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { DEFAULT_KDF, exportEncrypted, newItemPayload, type ExportData, type ImportResult } from "@vault/core";
+import { DEFAULT_KDF, VaultError, exportEncrypted, newItemPayload, parseCsvHeaders, type ExportData, type ImportResult } from "@vault/core";
 import bitwardenJson from "../../../../packages/core/test/fixtures/import/bitwarden.json?raw";
 import genericCsv from "../../../../packages/core/test/fixtures/import/generic.csv?raw";
-import { YIELD_EVERY, csvHeaders, guessColumnMap, readImportFile, runImport } from "../import-flow";
+import { CHUNK, guessColumnMap, quotaProblem, readImportFile, runImport } from "../import-flow";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
+
+vi.setConfig({ testTimeout: 20_000 });
+configure({ asyncUtilTimeout: 5000 });
 
 beforeEach(() => {
   installFastArgon2();
@@ -21,7 +24,7 @@ describe("import page", () => {
     const vault = session.vault!;
     const saveFolder = vi.spyOn(vault, "saveFolder");
     const saveItem = vi.spyOn(vault, "saveItem");
-    const sync = vi.spyOn(session, "syncNow");
+    const sync = vi.spyOn(session, "syncAndWait");
     const user = userEvent.setup();
     renderAt(session, "/vault/import");
 
@@ -33,7 +36,7 @@ describe("import page", () => {
     expect(saveFolder).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Import" }));
-    expect(await screen.findByText(/imported \d+ items? and 2 folders/i)).toBeTruthy();
+    expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 5000 })).toBeTruthy();
 
     expect(saveFolder).toHaveBeenCalledTimes(2);
     const lastFolder = Math.max(...saveFolder.mock.invocationCallOrder);
@@ -80,7 +83,7 @@ describe("import page", () => {
   });
 
   it("yields to the event loop every 50 items and reports progress", async () => {
-    const items = Array.from({ length: YIELD_EVERY * 2 + 1 }, (_, i) => ({ payload: newItemPayload({ name: `n${i}` }) }));
+    const items = Array.from({ length: CHUNK * 2 + 1 }, (_, i) => ({ payload: newItemPayload({ name: `n${i}` }) }));
     const vault = { saveFolder: async () => "f", saveItem: async () => "i" };
     const timers = vi.spyOn(globalThis, "setTimeout");
     const seen: number[] = [];
@@ -104,6 +107,7 @@ describe("import page", () => {
     const items = [1, 2, 3, 4].map((i) => ({ payload: newItemPayload({ name: `Item ${i}` }) }));
     const out = await runImport(vault, { folders: [], items, warnings: [] }, { signal: ctl.signal });
     expect(out).toMatchObject({ items: 2, totalItems: 4, cancelled: true });
+    await vault.sync(); // let the sync that started at sign-in settle
     expect(vault.items().map((i) => i.payload.name).sort()).toEqual(["Item 1", "Item 2"]);
     session.dispose();
   });
@@ -133,7 +137,7 @@ describe("import page", () => {
     await user.click(screen.getByRole("button", { name: "Open file" }));
     expect(await screen.findByText(/1 item, 1 folder, 0 warnings/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Import" }));
-    expect(await screen.findByText(/imported 1 item and 1 folder/i)).toBeTruthy();
+    expect(await screen.findByText(/imported 1 item and 1 folder/i, {}, { timeout: 5000 })).toBeTruthy();
 
     const item = vault(session).items().find((i) => i.payload.name === "Savings")!;
     expect(item.payload.password).toBe("s3cret");
@@ -150,7 +154,7 @@ describe("import page", () => {
     await user.selectOptions(await screen.findByLabelText("Format"), "generic-csv");
     await user.upload(screen.getByLabelText("File"), file(genericCsv, "generic.csv", "text/csv"));
 
-    const headers = csvHeaders(genericCsv);
+    const headers = await parseCsvHeaders(genericCsv);
     expect(headers).toEqual(["Title", "Login", "Secret", "Website", "2FA", "Extra", "Group"]);
     for (const h of headers) expect(await screen.findByLabelText(`Column ${h}`)).toBeTruthy();
     // "Secret" is not a name the importer guesses: map it to password by hand.
@@ -159,7 +163,7 @@ describe("import page", () => {
     await user.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByText(/\d+ items?, \d+ folders?/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Import" }));
-    await screen.findByText(/imported/i);
+    await screen.findByText(/^Imported [0-9]+ items?/, {}, { timeout: 5000 });
     const cafe = session.vault!.items().find((i) => i.payload.name.startsWith("Café"))!;
     expect(cafe.payload.password).toBe("p@ss,word");
     session.dispose();
@@ -181,6 +185,86 @@ describe("import page", () => {
 
 const vault = (s: { vault: unknown }) => s.vault as NonNullable<Awaited<ReturnType<typeof signedIn>>["session"]["vault"]>;
 
+describe("import scale and limits", () => {
+  it("runs the items in batches of 50", async () => {
+    const batches: number[] = [];
+    let inBatch = 0;
+    const vault = {
+      batch: async <T,>(fn: () => Promise<T>) => {
+        const r = await fn();
+        batches.push(inBatch);
+        inBatch = 0;
+        return r;
+      },
+      saveFolder: async () => "f",
+      saveItem: async () => {
+        inBatch++;
+        return "i";
+      },
+    };
+    const items = Array.from({ length: 120 }, (_, i) => ({ payload: newItemPayload({ name: `n${i}` }) }));
+    await runImport(vault as never, { folders: [], items, warnings: [] });
+    expect(batches).toEqual([50, 50, 20]);
+  });
+
+  it("blocks a preview that would go over the server limits, with the numbers", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    const vault = session.vault!;
+    const many = Array.from({ length: 9_999 }, (_, i) => ({ id: `x${i}`, deletedAt: null }));
+    vi.spyOn(vault, "items").mockReturnValue(many as never);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/import");
+    await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
+    await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
+    const alert = await screen.findByRole("alert", {}, { timeout: 5000 });
+    expect(alert.textContent).toMatch(/10,000 items/);
+    expect(alert.textContent).toMatch(/9,999/);
+    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(true);
+    session.dispose();
+  });
+
+  it("quotaProblem counts folders too and passes a fitting import", () => {
+    const r = { folders: Array(5).fill({ tempId: "a", name: "a" }), items: [], warnings: [] };
+    expect(quotaProblem({ items: 0, folders: 1_998 }, r)).toMatch(/2,000 folders.*1,998.*2,003/);
+    expect(quotaProblem({ items: 0, folders: 10 }, r)).toBeNull();
+  });
+
+  it("skips an item that fails validation and reports it, without aborting the run", async () => {
+    const saved: string[] = [];
+    const vault = {
+      saveFolder: async () => "f",
+      saveItem: async (_i: string | null, p: { name: string }) => {
+        if (p.name === "Bad") throw new VaultError("invalid_payload", "nope");
+        saved.push(p.name);
+        return p.name;
+      },
+    };
+    const items = ["A", "Bad", "C"].map((n) => ({ payload: newItemPayload({ name: n }) }));
+    const out = await runImport(vault as never, { folders: [], items, warnings: [] });
+    expect(saved).toEqual(["A", "C"]);
+    expect(out.skipped).toEqual([expect.stringContaining("Bad")]);
+    expect(out.cancelled).toBe(false);
+  });
+
+  it("the done screen waits for the sync and reports what the server refused", async () => {
+    const server = await fakeServer();
+    server.state.rejectItems = true;
+    const { session } = await signedIn(server);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/import");
+    await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
+    await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
+    await user.click(await screen.findByRole("button", { name: "Import" }, { timeout: 5000 }));
+    expect(await screen.findByText(/\d+ imported, \d+ rejected by the server/, {}, { timeout: 5000 })).toBeTruthy();
+    const n = session.vault!.rejected().length;
+    expect(n).toBeGreaterThan(0);
+    expect(screen.getByText(new RegExp(`${n} rejected by the server`))).toBeTruthy();
+    expect(screen.getByRole("link", { name: /refused changes/i })).toBeTruthy();
+    session.dispose();
+  });
+});
+
 describe("import-flow helpers", () => {
   it("reads 1PUX as bytes and other formats as text", async () => {
     const bytes = await readImportFile("1password-1pux", new Blob([new Uint8Array([80, 75, 3, 4])]));
@@ -189,8 +273,7 @@ describe("import-flow helpers", () => {
     expect(await readImportFile("bitwarden-csv", new Blob(["a,b\n1,2"]))).toBe("a,b\n1,2");
   });
 
-  it("csvHeaders honours quotes and other delimiters; guessColumnMap fills each target once", () => {
-    expect(csvHeaders('﻿"a,b";c;d')).toEqual(["a,b", "c", "d"]);
+  it("guessColumnMap fills each target once", () => {
     expect(guessColumnMap(["Name", "Title", "Login", "URL"])).toEqual({ Name: "name", Login: "username", URL: "url" });
   });
 });

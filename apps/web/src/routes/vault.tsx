@@ -98,6 +98,9 @@ export function VaultLayout() {
   const online = useOnline();
   const [showRejected, setShowRejected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  useEffect(() => {
+    if (params.get("rejected") === "1") setShowRejected(true);
+  }, [params]);
   const itemMatch = useMatch("/vault/item/:id");
   const newMatch = useMatch("/vault/new");
   const trashMatch = useMatch("/vault/trash");

@@ -1,4 +1,4 @@
-import type { ExportData, GenericColumns, ImportFormatId, ImportResult } from "@vault/core";
+import { VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
 import type { Vault } from "@vault/vault-client";
 
 /** Formats that are binary files (a zip); everything else is read as text. */
@@ -71,40 +71,6 @@ const GUESS: Record<keyof GenericColumns, string[]> = {
   folder: ["folder", "group", "grouping"],
 };
 
-/** The header row of a CSV text (delimiter sniffed like the importer does; quotes honoured). */
-export function csvHeaders(text: string): string[] {
-  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const firstLine = src.split(/\r?\n/, 1)[0] ?? "";
-  let delimiter = ",";
-  let best = 0;
-  for (const d of [",", ";", "\t", "|"]) {
-    const n = firstLine.split(d).length - 1;
-    if (n > best) {
-      delimiter = d;
-      best = n;
-    }
-  }
-  const out: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (let i = 0; i < firstLine.length; i++) {
-    const ch = firstLine[i]!;
-    if (quoted) {
-      if (ch === '"' && firstLine[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else if (ch === '"') quoted = false;
-      else cur += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === delimiter) {
-      out.push(cur.trim());
-      cur = "";
-    } else cur += ch;
-  }
-  out.push(cur.trim());
-  return out.filter((h) => h !== "");
-}
-
 /** header -> target, guessed from common names; each target is used by at most one header. */
 export function guessColumnMap(headers: string[]): Record<string, keyof GenericColumns> {
   const map: Record<string, keyof GenericColumns> = {};
@@ -115,32 +81,71 @@ export function guessColumnMap(headers: string[]): Record<string, keyof GenericC
   return map;
 }
 
+// ---- limits ----
+
+/** The server's per-user caps (rows that are not purged yet, trash included). */
+export const SERVER_MAX_ITEMS = 10_000;
+export const SERVER_MAX_FOLDERS = 2_000;
+
+/** A message when the import would go over the server's limits, else null. */
+export function quotaProblem(existing: { items: number; folders: number }, result: ImportResult): string | null {
+  const n = (v: number) => v.toLocaleString("en-US");
+  const parts: string[] = [];
+  const items = existing.items + result.items.length;
+  const folders = existing.folders + result.folders.length;
+  if (items > SERVER_MAX_ITEMS) {
+    parts.push(
+      `An account can hold ${n(SERVER_MAX_ITEMS)} items. You have ${n(existing.items)} (including the trash) and this file adds ${n(result.items.length)}, which makes ${n(items)}.`,
+    );
+  }
+  if (folders > SERVER_MAX_FOLDERS) {
+    parts.push(
+      `An account can hold ${n(SERVER_MAX_FOLDERS)} folders. You have ${n(existing.folders)} and this file adds ${n(result.folders.length)}, which makes ${n(folders)}.`,
+    );
+  }
+  return parts.length ? `${parts.join(" ")} Remove some items first, or import a smaller file.` : null;
+}
+
 // ---- writing into the vault ----
 
 export type ImportProgress = { done: number; total: number; folders: number; items: number };
-export type ImportOutcome = { folders: number; items: number; totalItems: number; cancelled: boolean };
+export type ImportOutcome = {
+  folders: number;
+  items: number;
+  totalItems: number;
+  cancelled: boolean;
+  /** Items the vault refused to encrypt (failed payload validation); the run went on without them. */
+  skipped: string[];
+  /** Ids of every folder and item created, to find the ones the server later refuses. */
+  ids: string[];
+};
 
-export const YIELD_EVERY = 50;
+export const CHUNK = 50;
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
+type ImportVault = Pick<Vault, "saveFolder" | "saveItem"> & { batch?: Vault["batch"] };
+
 /**
- * Creates the folders (parents first), then the items, through the vault. Items whose folder is
- * unknown go to the top level. Yields to the event loop every 50 items. When `signal` aborts, what
- * is already created stays, and the outcome says how many items made it.
+ * Creates the folders (parents first), then the items, through the vault, in chunks of 50 inside
+ * `vault.batch` (one save per chunk instead of per write) with a yield to the event loop between
+ * chunks. Items whose folder is unknown go to the top level; an item that fails payload validation
+ * is skipped and reported. When `signal` aborts, what is created stays and the outcome says how many.
  */
 export async function runImport(
-  vault: Pick<Vault, "saveFolder" | "saveItem">,
+  vault: ImportVault,
   result: ImportResult,
   o: { signal?: AbortSignal; onProgress?: (p: ImportProgress) => void } = {},
 ): Promise<ImportOutcome> {
   const total = result.folders.length + result.items.length;
-  const outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false };
+  const outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false, skipped: [], ids: [] };
+  const batch = <T,>(fn: () => Promise<T>): Promise<T> => (vault.batch ? vault.batch(fn) : fn());
   let done = 0;
-  const step = async () => {
+  const step = () => {
     done++;
     o.onProgress?.({ done, total, folders: outcome.folders, items: outcome.items });
-    if (done % YIELD_EVERY === 0) await tick();
   };
+  const aborted = () => !!o.signal?.aborted;
+
   const ids = new Map<string, string>();
   const byTemp = new Map(result.folders.map((f) => [f.tempId, f]));
   const state = new Map<string, "busy" | "done">();
@@ -151,24 +156,41 @@ export async function runImport(
     // A parent that is missing, or part of a cycle, is dropped: the folder goes to the top level.
     const p = f.parentTempId;
     if (p !== undefined && p !== tempId && byTemp.has(p) && state.get(p) !== "busy") await create(p);
-    if (o.signal?.aborted) return;
+    if (aborted()) return;
     const parentId = p !== undefined ? (ids.get(p) ?? null) : null;
-    ids.set(tempId, await vault.saveFolder(null, f.name, parentId));
+    const id = await vault.saveFolder(null, f.name, parentId);
+    ids.set(tempId, id);
+    outcome.ids.push(id);
     state.set(tempId, "done");
     outcome.folders++;
-    await step();
+    step();
   };
-  for (const f of result.folders) {
-    if (o.signal?.aborted) break;
-    await create(f.tempId);
+  if (result.folders.length > 0) {
+    await batch(async () => {
+      for (const f of result.folders) {
+        if (aborted()) break;
+        await create(f.tempId);
+      }
+    });
   }
-  for (const it of result.items) {
-    if (o.signal?.aborted) break;
-    const folderId = it.folderTempId !== undefined ? (ids.get(it.folderTempId) ?? null) : null;
-    await vault.saveItem(null, it.payload, folderId);
-    outcome.items++;
-    await step();
+
+  for (let i = 0; i < result.items.length && !aborted(); i += CHUNK) {
+    if (i > 0) await tick();
+    await batch(async () => {
+      for (const it of result.items.slice(i, i + CHUNK)) {
+        if (aborted()) break;
+        const folderId = it.folderTempId !== undefined ? (ids.get(it.folderTempId) ?? null) : null;
+        try {
+          outcome.ids.push(await vault.saveItem(null, it.payload, folderId));
+          outcome.items++;
+        } catch (e) {
+          if (!(e instanceof VaultError && e.code === "invalid_payload")) throw e;
+          outcome.skipped.push(`"${it.payload?.name || "Untitled"}" was skipped because its data is not valid.`);
+        }
+        step();
+      }
+    });
   }
-  outcome.cancelled = !!o.signal?.aborted && outcome.items < result.items.length;
+  outcome.cancelled = aborted() && outcome.items + outcome.skipped.length < result.items.length;
   return outcome;
 }

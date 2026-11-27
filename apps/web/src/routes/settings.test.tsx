@@ -55,6 +55,37 @@ describe("settings: change password", () => {
     session.dispose();
   });
 
+  it("a lost answer: when the server already holds the new salt, the change counts and the cache is updated", async () => {
+    const { server, session, storage, region, user } = await setup();
+    const before = (await storage.getAccount(USER_ID))!;
+    server.state.loseResponse = true;
+    const r = region("Master password");
+    await user.type(r.getByLabelText("Current master password"), server.password);
+    await user.type(r.getByLabelText("New master password"), NEW_PW);
+    await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
+    await user.click(r.getByRole("button", { name: "Change master password" }));
+    expect(await r.findByText(/other devices were signed out/i)).toBeTruthy();
+    expect(calls(server, "/api/auth/prelogin").length).toBeGreaterThan(0);
+    const after = (await storage.getAccount(USER_ID))!;
+    expect(after.salt).not.toBe(before.salt);
+    expect(after.salt).toBe(server.state.newSalt);
+    session.dispose();
+  });
+
+  it("a failure before the server committed shows the error and keeps the old cache", async () => {
+    const { server, session, storage, region, user } = await setup();
+    const before = (await storage.getAccount(USER_ID))!;
+    server.state.failOnce.add("/api/account/password");
+    const r = region("Master password");
+    await user.type(r.getByLabelText("Current master password"), server.password);
+    await user.type(r.getByLabelText("New master password"), NEW_PW);
+    await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
+    await user.click(r.getByRole("button", { name: "Change master password" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/reach the server/i);
+    expect((await storage.getAccount(USER_ID))!.salt).toBe(before.salt);
+    session.dispose();
+  });
+
   it("a wrong current password shows an error and makes no network call", async () => {
     const { server, session, region, user } = await setup();
     const r = region("Master password");
@@ -110,6 +141,19 @@ describe("settings: two-step verification", () => {
     expect(r.queryByText("JBSWY3DPEHPK3PXP")).toBeNull();
     expect(server.state.twoFactorEnabled).toBe(true);
     expect(calls(server, "/api/account/2fa/enable").map((c) => c.body)).toEqual([{ code: "000000" }, { code: "123456" }]);
+    session.dispose();
+  });
+
+  it("cancelling the setup removes the secret and the QR from the page", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Two-step verification");
+    await user.click(r.getByRole("button", { name: "Set up two-step verification" }));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Continue" }));
+    await r.findByRole("img", { name: /qr code/i });
+    await user.click(r.getByRole("button", { name: "Cancel" }));
+    expect(r.queryByRole("img")).toBeNull();
+    expect(document.body.innerHTML).not.toContain("JBSWY3DPEHPK3PXP");
     session.dispose();
   });
 
@@ -196,7 +240,45 @@ describe("settings: delete account", () => {
     expect(req!.body).toEqual({ authKey: server.state.acct.registration.authKey });
     expect(await storage.getAccount(USER_ID)).toBeNull();
     expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(await storage.load(USER_ID)).toBeNull();
     expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+    expect(screen.getByText(/your account was deleted/i)).toBeTruthy();
+    session.dispose();
+  });
+
+  async function fillDelete(region: Awaited<ReturnType<typeof setup>>["region"], user: Awaited<ReturnType<typeof setup>>["user"], password: string) {
+    const r = region("Delete account");
+    await user.type(r.getByLabelText("Type your email address to confirm"), "a@example.com");
+    await user.type(r.getByLabelText("Master password"), password);
+    await user.click(r.getByRole("button", { name: "Delete account permanently" }));
+  }
+
+  it("when the server deleted the account but clearing local data fails, this device is still signed out and told", async () => {
+    const { server, session, storage, region, user } = await setup();
+    vi.spyOn(storage, "clear").mockRejectedValue(new Error("idb broke"));
+    await fillDelete(region, user, server.password);
+    await waitFor(() => expect(session.state().phase).toBe("anon"));
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(await screen.findByText(/your account was deleted/i)).toBeTruthy();
+    expect(screen.getByText(/some local data could not be removed/i)).toBeTruthy();
+    session.dispose();
+  });
+
+  it("still wipes when the session is dropped by a 401 between the delete and the wipe", async () => {
+    const { server, session, storage, region, user } = await setup();
+    const realDelete = session.api.deleteAccount.bind(session.api);
+    vi.spyOn(session.api, "deleteAccount").mockImplementation(async (b) => {
+      const r = await realDelete(b);
+      (session as unknown as { signedOutByServer(): void }).signedOutByServer();
+      return r;
+    });
+    await fillDelete(region, user, server.password);
+    await waitFor(async () => expect(await storage.getAccount(USER_ID)).toBeNull());
+    expect(await storage.load(USER_ID)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(session.state().phase).toBe("anon");
     session.dispose();
   });
 

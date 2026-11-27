@@ -368,29 +368,59 @@ export class Session {
     await this.deps.storage.putAccount({ ...rec, kdf: m.kdf, salt: m.salt, wrappedAccountKey: m.wrappedAccountKey });
   }
 
-  /** After the account was deleted on the server: drops everything this device holds for it. */
-  async wipeLocal(): Promise<void> {
-    const userId = this.st.userId;
-    if (userId) await this.endSession(userId);
+  /**
+   * Before deleting the account: stops the sync loop and timers (a sync or refresh must not fight
+   * the deletion) and returns the user id to wipe afterwards, which stays valid even if a 401 ends
+   * the session in between. Call `resumeBackground` if the deletion fails.
+   */
+  pauseBackground(): string | null {
+    this.stopBackground();
+    return this.st.userId;
   }
 
-  /** The local half of signing out: stop timers, lock, clear the cache and every token. */
-  private async endSession(userId: string): Promise<void> {
+  resumeBackground(): void {
+    if (this.st.phase === "unlocked") this.startBackground();
+  }
+
+  /**
+   * After the account was deleted on the server: drops everything this device holds for it.
+   * Every step is tried even if another fails. Returns false when something could not be removed.
+   */
+  async wipeLocal(userId: string | null): Promise<boolean> {
+    if (!userId) return true;
+    return this.endSession(userId);
+  }
+
+  /** The local half of signing out: stop timers, lock, clear the cache and every token. Each step is best effort. */
+  private async endSession(userId: string): Promise<boolean> {
+    let clean = true;
+    const attempt = async (fn: () => unknown) => {
+      try {
+        await fn();
+      } catch {
+        clean = false;
+      }
+    };
     this.stopBackground();
-    void this.deps.clipboard?.clearNow();
+    await attempt(() => {
+      void this.deps.clipboard?.clearNow();
+    });
     const vault = this.vault;
     this.vault = null;
     this.vaultUser = null;
     if (vault) {
-      vault.lock();
-      // A sync still running would save this user's slot again after we clear it.
-      if (vault.status().syncing) await vault.sync().catch(() => undefined);
+      await attempt(async () => {
+        vault.lock();
+        // A sync still running would save this user's slot again after we clear it.
+        if (vault.status().syncing) await vault.sync().catch(() => undefined);
+      });
     }
-    await this.deps.storage.clear(userId);
+    await attempt(() => this.deps.storage.clear(userId));
     this.accessToken = null;
-    this.removeRefreshTokens();
-    this.deps.local.removeItem(LAST_USER_KEY);
+    await attempt(() => this.removeRefreshTokens());
+    await attempt(() => this.deps.local.removeItem(LAST_USER_KEY));
     this.set({ phase: "anon", userId: null, email: null });
+    return clean;
   }
 
   // ---- recovery ----
@@ -448,6 +478,15 @@ export class Session {
     this.vault?.sync().catch(() => {
       // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
     });
+  }
+
+  /** Syncs and waits for it (an import wants to know what the server refused). Never rejects. */
+  async syncAndWait(): Promise<void> {
+    try {
+      await this.vault?.sync();
+    } catch {
+      // Recorded in vault.status(); onLoggedOut handled `unauthorized`.
+    }
   }
 
   /** Call after each local write: syncs once writes have paused for a second. */

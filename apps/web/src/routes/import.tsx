@@ -1,9 +1,11 @@
-import { useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { Link } from "react-router-dom";
 import {
   DEFAULT_KDF,
   DecryptError,
   IMPORTERS,
   importEncrypted,
+  parseCsvHeaders,
   inspectEncryptedExport,
   type GenericColumns,
   type ImportFormatId,
@@ -13,10 +15,10 @@ import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
 import {
   TARGET_FIELDS,
-  csvHeaders,
   exportDataToImport,
   guessColumnMap,
   isVaultExport,
+  quotaProblem,
   readImportFile,
   runImport,
   type ImportOutcome,
@@ -34,7 +36,8 @@ type Stage =
   | { s: "password"; text: string; memoryKiB: number }
   | { s: "preview"; result: ImportResult }
   | { s: "running"; result: ImportResult }
-  | { s: "done"; outcome: ImportOutcome };
+  | { s: "syncing"; outcome: ImportOutcome }
+  | { s: "done"; outcome: ImportOutcome; rejected: number };
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const mb = (kib: number) => Math.round(kib / 1024);
@@ -49,6 +52,8 @@ export function ImportPage() {
   const [exportPw, setExportPw] = useState("");
   const [progress, setProgress] = useState<ImportProgress>({ done: 0, total: 0, folders: 0, items: 0 });
   const abort = useRef<AbortController | null>(null);
+  // Leaving the page stops the import; what is already created stays.
+  useEffect(() => () => abort.current?.abort(), []);
   if (!view) return null;
 
   const parse = async (input: string | Uint8Array, columnMap?: Record<string, keyof GenericColumns>) => {
@@ -70,7 +75,7 @@ export function ImportPage() {
         setExportPw("");
         setStage({ s: "password", text: input, memoryKiB: kdf.memoryKiB });
       } else if (format === "generic-csv" && typeof input === "string") {
-        const headers = csvHeaders(input);
+        const headers = await parseCsvHeaders(input);
         setStage({ s: "map", text: input, headers, map: guessColumnMap(headers) });
       } else if (format === VAULT_EXPORT) {
         throw new Error("That is not a vault export file.");
@@ -109,7 +114,7 @@ export function ImportPage() {
     abort.current = ctl;
     setProgress({ done: 0, total: result.folders.length + result.items.length, folders: 0, items: 0 });
     setStage({ s: "running", result });
-    let outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false };
+    let outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false, skipped: [], ids: [] };
     try {
       outcome = await runImport(view.vault, result, {
         signal: ctl.signal,
@@ -123,9 +128,13 @@ export function ImportPage() {
       setError(`${describeError(err)} It stopped after ${plural(outcome.items, "item")}; they stay in your vault.`);
     } finally {
       abort.current = null;
-      session.syncNow();
     }
-    setStage({ s: "done", outcome });
+    // Wait for the sync: the server may refuse some of what was queued (quota, validation).
+    setStage({ s: "syncing", outcome });
+    await session.syncAndWait();
+    const created = new Set(outcome.ids);
+    const rejected = view.vault.rejected().filter((r) => created.has(r.id)).length;
+    setStage({ s: "done", outcome, rejected });
   };
 
   const reset = () => {
@@ -256,6 +265,17 @@ export function ImportPage() {
 
       {stage.s === "preview" && (
         <div>
+          {(() => {
+            const problem = quotaProblem(
+              { items: view.items.length + view.unsupported.length, folders: view.folders.length },
+              stage.result,
+            );
+            return problem ? (
+              <p className="form-error" role="alert">
+                {problem}
+              </p>
+            ) : null;
+          })()}
           <p className="preview-count">
             {plural(stage.result.items.length, "item")}, {plural(stage.result.folders.length, "folder")},{" "}
             {plural(stage.result.warnings.length, "warning")}
@@ -274,7 +294,13 @@ export function ImportPage() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={stage.result.items.length === 0 && stage.result.folders.length === 0}
+              disabled={
+                (stage.result.items.length === 0 && stage.result.folders.length === 0) ||
+                quotaProblem(
+                  { items: view.items.length + view.unsupported.length, folders: view.folders.length },
+                  stage.result,
+                ) !== null
+              }
               onClick={() => start(stage.result)}
             >
               Import
@@ -300,6 +326,12 @@ export function ImportPage() {
         </div>
       )}
 
+      {stage.s === "syncing" && (
+        <p className="notice" role="status">
+          Saved on this device. Syncing with the server…
+        </p>
+      )}
+
       {stage.s === "done" && (
         <div>
           <p className="notice" role="status">
@@ -307,6 +339,22 @@ export function ImportPage() {
               ? `Import stopped. ${stage.outcome.items} of ${plural(stage.outcome.totalItems, "item")} were imported and stay in your vault.`
               : `Imported ${plural(stage.outcome.items, "item")} and ${plural(stage.outcome.folders, "folder")}.`}
           </p>
+          <p role="status">
+            {stage.outcome.items + stage.outcome.folders} imported, {stage.rejected} rejected by the server.
+            {stage.rejected > 0 && (
+              <>
+                {" "}
+                <Link to="/vault?rejected=1">Review the refused changes</Link>
+              </>
+            )}
+          </p>
+          {stage.outcome.skipped.length > 0 && (
+            <ul className="warn-list" aria-label="Skipped items">
+              {stage.outcome.skipped.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
           <div className="actions">
             <button type="button" className="btn" onClick={reset}>
               Import another file

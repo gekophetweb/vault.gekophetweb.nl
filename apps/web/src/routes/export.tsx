@@ -1,8 +1,9 @@
 import { useId, useState } from "react";
+import { ApiError } from "@vault/api-client";
 import { exportCsv, exportEncrypted, exportPlainJson } from "@vault/core";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { SecretInput } from "../components/SecretInput";
-import { StrengthMeter } from "../components/StrengthMeter";
+import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
 import { downloadFile, exportFileName, collectExport, type Download } from "../export-flow";
 import { useSession, useVaultView } from "../session-context";
@@ -20,10 +21,22 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const id = useId();
+  const clearSecrets = () => {
+    setPw("");
+    setPw2("");
+    setMaster("");
+  };
+  const changeKind = (k: Kind) => {
+    clearSecrets();
+    setError(null);
+    setDone(null);
+    setKind(k);
+  };
   if (!view) return null;
 
   const mismatch = pw2 !== "" && pw !== pw2;
-  const canEncrypt = pw !== "" && pw === pw2;
+  const strongEnough = strengthOk(pw);
+  const canEncrypt = strongEnough && pw === pw2;
   const canPlain = master !== "";
 
   /** The audit entry is best effort: a failure must never block or undo the export. */
@@ -48,21 +61,30 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         setPw("");
         setPw2("");
         setDone("Export downloaded. You need the export password to open it again; it can't be recovered.");
-        await record("encrypted");
+        void record("encrypted");
       } else {
         setBusy("keys");
         // Checked on this device first: a wrong password never reaches the network.
         const { accountKey } = await session.confirmPassword(master);
         accountKey.fill(0);
+        // A plain file must not leave while the session is dead or the server can't be told.
+        try {
+          await session.api.getAccount();
+        } catch (e) {
+          if (e instanceof ApiError && e.code === "unauthorized") throw new Error("Your session ended — sign in again");
+          if (e instanceof ApiError && e.code === "network") throw new Error("Plain export needs a connection");
+          throw e;
+        }
         setBusy("file");
         const data = collectExport(view.vault);
         if (kind === "json") download(exportFileName("json"), exportPlainJson(data), "application/json");
         else download(exportFileName("csv"), exportCsv(data), "text/csv");
         setMaster("");
         setDone("Export downloaded. It is not encrypted: store it safely and delete it when you are done.");
-        await record("plain");
+        void record("plain");
       }
     } catch (err) {
+      clearSecrets();
       setError(describeError(err));
     } finally {
       setBusy(null);
@@ -79,15 +101,15 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         <fieldset className="field">
           <legend className="label">Format</legend>
           <label className="check">
-            <input type="radio" name={id} checked={kind === "encrypted"} onChange={() => setKind("encrypted")} />
+            <input type="radio" name={id} checked={kind === "encrypted"} onChange={() => changeKind("encrypted" as Kind)} />
             Encrypted file (recommended)
           </label>
           <label className="check">
-            <input type="radio" name={id} checked={kind === "json"} onChange={() => setKind("json")} />
+            <input type="radio" name={id} checked={kind === "json"} onChange={() => changeKind("json" as Kind)} />
             Plain JSON
           </label>
           <label className="check">
-            <input type="radio" name={id} checked={kind === "csv"} onChange={() => setKind("csv")} />
+            <input type="radio" name={id} checked={kind === "csv"} onChange={() => changeKind("csv" as Kind)} />
             Plain CSV
           </label>
         </fieldset>
@@ -102,6 +124,7 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
               <label htmlFor={`${id}-pw`}>Export password</label>
               <SecretInput id={`${id}-pw`} value={pw} onChange={setPw} autoComplete="new-password" />
               <StrengthMeter password={pw} />
+              {pw !== "" && !strongEnough && <p className="field-error">Choose a stronger password: at least four random words, or a long mix of characters.</p>}
             </div>
             <div className="field">
               <label htmlFor={`${id}-pw2`}>Repeat export password</label>

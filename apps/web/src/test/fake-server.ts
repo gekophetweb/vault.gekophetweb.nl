@@ -53,6 +53,12 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     ] as Json[],
     /** The code the fake server accepts for 2FA enable/disable. */
     setupCode: "123456",
+    /** Salt the server holds after a password change (prelogin answers with it). */
+    newSalt: null as string | null,
+    /** Process the next password change, then fail the response (a lost answer). */
+    loseResponse: false,
+    /** Refuse item writes (quota). */
+    rejectItems: false,
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
@@ -63,7 +69,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     const r = state.acct.registration;
     switch (url.pathname) {
       case "/api/auth/prelogin":
-        return json(200, { kdf: state.preloginKdf, salt: r.salt });
+        return json(200, { kdf: state.preloginKdf, salt: state.newSalt ?? r.salt });
       case "/api/auth/login":
         if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
         if (state.totp) {
@@ -101,6 +107,11 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(200, { email: "a@example.com", twoFactorEnabled: state.twoFactorEnabled, createdAt: "2026-01-01T00:00:00.000Z" });
       case "/api/account/password":
         if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        state.newSalt = String(body.salt);
+        if (state.loseResponse) {
+          state.loseResponse = false;
+          throw new TypeError("Failed to fetch");
+        }
         return json(204, null);
       case "/api/account/2fa/setup":
         if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
@@ -146,6 +157,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         }
         const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
         if (m && init?.method === "PUT") {
+          if (state.rejectItems) return json(400, { code: "validation", message: "Over the storage quota" });
           const row = {
             id: m[1]!,
             folderId: body.folderId ?? null,
