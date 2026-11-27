@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { newItemPayload } from "@vault/core";
+import { VaultLockedError } from "@vault/vault-client";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { signedIn } from "./test/render";
 
@@ -17,12 +18,17 @@ describe("wipeLocal", () => {
       return realSave(...a);
     };
     const userId = session.pauseBackground();
-    const pending = session.vault!.saveItem(null, newItemPayload({ name: "Late" }), null);
+    // Settled at once into a value, so the rejection is never left unhandled while the wipe runs.
+    const saved = session.vault!.saveItem(null, newItemPayload({ name: "Late" }), null).then(
+      () => null,
+      (e: unknown) => e,
+    );
     // A 401 elsewhere already dropped the session (and `session.vault`) before the wipe runs.
     (session as unknown as { signedOutByServer(): void }).signedOutByServer();
     expect(session.vault).toBeNull();
     await session.wipeLocal(userId);
-    await pending.catch(() => undefined);
+    // The vault locked under the save: it is queued (ciphertext) but reports VaultLockedError.
+    expect(await saved).toBeInstanceOf(VaultLockedError);
     expect(await storage.load(USER_ID)).toBeNull();
     expect(await storage.getAccount(USER_ID)).toBeNull();
     session.dispose();
