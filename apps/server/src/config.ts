@@ -6,6 +6,7 @@ export type Config = {
   port: number;
   databaseUrl: string;
   jwtSecret: string;
+  /** SERVER_ENC_KEY, normalized to base64url (32 bytes). */
   serverEncKey: string;
   preloginSecret: string;
   smtpUrl: string;
@@ -20,13 +21,31 @@ export type Config = {
   production: boolean;
 };
 
-// 32 bytes as base64url (43 chars); plain base64 from `openssl rand -base64 32` is accepted too.
-const B64_32 = /^[A-Za-z0-9_+/-]{43}=?$/;
+/**
+ * SERVER_ENC_KEY: exactly 32 bytes, as base64url or standard base64 (`openssl rand -base64 32`),
+ * padding optional. Returns the canonical base64url form, or null. Never echoes the value.
+ */
+function normalizeEncKey(raw: string): string | null {
+  const s = raw.trim().replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  if (!/^[A-Za-z0-9_-]{43}$/.test(s)) return null;
+  const bytes = Buffer.from(s, "base64url");
+  // Re-encoding catches non-canonical trailing bits (a 43rd char that doesn't fit 32 bytes).
+  return bytes.length === 32 && bytes.toString("base64url") === s ? s : null;
+}
+
+const EncKey = z.string().transform((v, ctx) => {
+  const key = normalizeEncKey(v);
+  if (key === null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be exactly 32 bytes, base64 or base64url encoded" });
+    return z.NEVER;
+  }
+  return key;
+});
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   JWT_SECRET: z.string().min(32, "must be at least 32 characters"),
-  SERVER_ENC_KEY: z.string().regex(B64_32, "must be 32 bytes, base64url encoded"),
+  SERVER_ENC_KEY: EncKey,
   PRELOGIN_SECRET: z.string().min(16, "must be at least 16 characters"),
   SMTP_URL: z.string().min(1),
   MAIL_FROM: z.string().min(1),
