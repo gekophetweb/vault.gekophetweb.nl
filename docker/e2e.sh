@@ -31,8 +31,10 @@ fail() {
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
-    echo "--- app logs ---" >&2
-    dc logs --no-color --tail 60 app >&2 2>/dev/null || true
+    for s in app db mailpit; do
+      echo "--- $s logs ---" >&2
+      dc logs --no-color --tail 60 "$s" >&2 2>/dev/null || true
+    done
   fi
   dc --profile e2e down -v --remove-orphans >/dev/null 2>&1 || true
   rm -f "$E2E_ENV" "$E2E_TUNNEL"
@@ -43,15 +45,29 @@ trap cleanup EXIT INT TERM
 rand_hex() { openssl rand -hex "$1"; }
 rand_b64url() { openssl rand -base64 "$1" | tr '+/' '-_' | tr -d '=\n'; }
 
+# Generate into variables first: inside a heredoc a failing openssl would not trip `set -e`.
 PGPASS=$(rand_hex 16)
+JWT_SECRET=$(rand_hex 32)
+SERVER_ENC_KEY=$(rand_b64url 32)
+PRELOGIN_SECRET=$(rand_hex 24)
+for v in PGPASS JWT_SECRET SERVER_ENC_KEY PRELOGIN_SECRET; do
+  eval "val=\${$v}"
+  [ -n "$val" ] || fail "could not generate $v (is openssl installed?)"
+done
+
+# The runner installs pnpm itself; its version must be the one the repo pins.
+pinned=$(sed -n 's/.*"packageManager": *"pnpm@\([^"]*\)".*/\1/p' package.json)
+runner=$(sed -n 's/.*npm install -g pnpm@\([0-9.]*\).*/\1/p' docker/compose.e2e.yml)
+[ -n "$pinned" ] && [ "$pinned" = "$runner" ] || fail "pnpm version mismatch: package.json '$pinned', docker/compose.e2e.yml '$runner'"
+
 cat >"$E2E_ENV" <<ENV
 POSTGRES_USER=vault
 POSTGRES_PASSWORD=$PGPASS
 POSTGRES_DB=vault
 DATABASE_URL=postgres://vault:$PGPASS@db:5432/vault
-JWT_SECRET=$(rand_hex 32)
-SERVER_ENC_KEY=$(rand_b64url 32)
-PRELOGIN_SECRET=$(rand_hex 24)
+JWT_SECRET=$JWT_SECRET
+SERVER_ENC_KEY=$SERVER_ENC_KEY
+PRELOGIN_SECRET=$PRELOGIN_SECRET
 SMTP_URL=smtp://mailpit:1025
 MAIL_FROM=vault@example.test
 APP_ORIGIN=http://vault.test:3000

@@ -6,6 +6,7 @@ const MAILPIT = process.env.E2E_MAILPIT_URL ?? "http://mailpit:8025";
 
 const TOTP_SECRET = "JBSWY3DPEHPK3PXP";
 const MASTER = "violet-anchor-granite-lantern-meadow-42";
+const B_NOTE = "edited on the second browser";
 const EXPORT_PW = "copper-willow-harbor-mosaic-river-77";
 
 /** Polls the Mailpit API for the verification mail sent to `to` and returns the link, on the app origin. */
@@ -21,8 +22,11 @@ async function verificationLink(request: APIRequestContext, to: string): Promise
         if (!msg) return "";
         const full = await request.get(`${MAILPIT}/api/v1/message/${msg.ID}`);
         const { Text } = (await full.json()) as { Text: string };
-        const m = /(https?:\/\/[^\s]+)?\/verify\?token=([A-Za-z0-9_-]+)/.exec(Text);
-        link = m ? `${BASE}/verify?token=${m[2]}` : "";
+        const m = /(https?:\/\/[^\s/]+)\/verify\?token=([A-Za-z0-9_-]+)/.exec(Text);
+        if (!m) return "";
+        // The mailed link must already point at the app origin: no rewriting.
+        expect(m[1], "origin of the mailed verification link").toBe(new URL(BASE).origin);
+        link = `${m[1]}/verify?token=${m[2]}`;
         return link;
       },
       { message: `no verification email for ${to} in Mailpit`, timeout: 30_000 },
@@ -138,21 +142,31 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
   });
 
   await test.step("a stale edit becomes a conflict copy", async () => {
+    // B goes offline while it still shows the old version, so its stale edit is deterministic.
+    await expect(pageB.getByLabel("Name", { exact: true })).toHaveValue("GitHub");
+    await ctxB.setOffline(true);
+
     // A edits and syncs first.
     await page.getByLabel("Name", { exact: true }).fill("GitHub work");
     await page.getByRole("button", { name: "Save changes" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Synced" })).toBeVisible();
     await expect(page.getByRole("link", { name: /GitHub work/ })).toBeVisible();
 
-    // B still shows the old version and edits it.
-    await expect(pageB.getByLabel("Name", { exact: true })).toHaveValue("GitHub");
-    await pageB.getByLabel("Notes", { exact: true }).fill("edited on the second browser");
+    // B edits the stale item (saved on its device only), then comes back online and syncs.
+    await pageB.getByLabel("Notes", { exact: true }).fill(B_NOTE);
     await pageB.getByRole("button", { name: "Save changes" }).click();
+    await expect(pageB.getByRole("link", { name: /GitHub/ })).toBeVisible();
+    await ctxB.setOffline(false);
     await expect(pageB.getByText("Conflict", { exact: true })).toBeVisible({ timeout: 40_000 });
     await expect(pageB.getByRole("status").filter({ hasText: "Synced" })).toBeVisible();
-    // Both versions exist on B: A's winning version and B's own edit as a conflict copy.
-    await expect(pageB.getByRole("link", { name: /GitHub work/ })).toBeVisible();
-    await expect(pageB.getByRole("link", { name: /GitHub \(conflict/ })).toBeVisible();
+
+    // The conflict copy holds B's note.
+    await pageB.getByRole("link", { name: /GitHub \(conflict/ }).click();
+    await expect(pageB.getByLabel("Notes", { exact: true })).toHaveValue(B_NOTE);
+    // The original holds A's change and not B's note.
+    await pageB.getByRole("link", { name: "GitHub work" }).click();
+    await expect(pageB.getByLabel("Name", { exact: true })).toHaveValue("GitHub work");
+    await expect(pageB.getByLabel("Notes", { exact: true })).toHaveValue("");
   });
   await ctxB.close();
 
@@ -183,7 +197,13 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
     await page.getByRole("button", { name: "Import", exact: true }).click();
     await expect(page.getByText(/Imported \d+ items?/)).toBeVisible();
     await page.getByRole("link", { name: "Vault home" }).click();
-    await expect(page.getByRole("link", { name: /GitHub work/ })).toBeVisible();
+    // The restored item is complete: username, both URLs and a working TOTP.
+    await page.getByRole("link", { name: "GitHub work" }).click();
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("GitHub work");
+    await expect(page.getByLabel("Username", { exact: true })).toHaveValue("octocat");
+    await expect(page.getByLabel("Website 1", { exact: true })).toHaveValue("https://github.com");
+    await expect(page.getByLabel("Website 2", { exact: true })).toHaveValue("https://gist.github.com");
+    await expectTotpCode(page);
   });
 
   await test.step("lock after idle", async () => {
@@ -191,8 +211,13 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
     // Fake timers (and Date) from here on; they keep ticking in real time until we jump ahead.
     await page.clock.install();
     await page.getByLabel("Lock the vault when idle").selectOption({ label: "After 1 minute" });
-    await page.clock.fastForward("02:00");
+    // Negative control: just below the timeout it is still unlocked.
+    await page.clock.fastForward("00:45");
+    await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+    await page.clock.fastForward("00:30");
     await expect(page.getByRole("heading", { name: "Unlock your vault" })).toBeVisible();
+    // Locked: no item name is left in the page.
+    await expect(page.locator("body")).not.toContainText("GitHub");
   });
 
   await test.step("unlock with the master password", async () => {

@@ -59,8 +59,9 @@ services:
       - -ec
       - |
         mkdir -p /work
-        tar -C /src --exclude=node_modules --exclude=.git --exclude=.pnpm-store --exclude=.superpowers --exclude=dist --exclude=coverage --exclude=e2e/out --exclude=secrets -cf - . | tar -C /work -xf -
-        # The image ships Node without corepack: install the pnpm pinned in package.json.
+        tar -C /src --exclude=node_modules --exclude=.git --exclude=.pnpm-store --exclude=.superpowers --exclude=dist --exclude=coverage --exclude=e2e/out --exclude=secrets --exclude=.env --exclude=.env.* --exclude=docker/.e2e-* -cf - . | tar -C /work -xf -
+        # The image ships Node without corepack. This version MUST match "packageManager" in the root
+        # package.json (docker/e2e.sh fails when they differ).
         npm install -g pnpm@9.15.0 --silent
         pnpm install --frozen-lockfile --filter '@vault/e2e...'
         exec pnpm --filter @vault/e2e e2e
