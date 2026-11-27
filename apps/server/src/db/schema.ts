@@ -45,16 +45,25 @@ export const users = pgTable(
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
 
-export const sessions = pgTable("sessions", {
-  id: id(),
-  userId: userRef(),
-  deviceName: text("device_name").notNull(),
-  deviceType: text("device_type").notNull(),
-  refreshTokenHash: text("refresh_token_hash").notNull(),
-  createdAt: ts("created_at").notNull().defaultNow(),
-  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
-  revokedAt: ts("revoked_at"),
-});
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: id(),
+    userId: userRef(),
+    deviceName: text("device_name").notNull(),
+    deviceType: text("device_type").notNull(),
+    refreshTokenHash: text("refresh_token_hash").notNull(),
+    /** Hash of the token before the last rotation; presenting it again means the token leaked. */
+    prevRefreshTokenHash: text("prev_refresh_token_hash"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+    revokedAt: ts("revoked_at"),
+  },
+  (t) => [
+    index("sessions_refresh_token_hash_idx").on(t.refreshTokenHash),
+    index("sessions_prev_refresh_token_hash_idx").on(t.prevRefreshTokenHash),
+  ],
+);
 
 export const folders = pgTable(
   "folders",
@@ -94,11 +103,15 @@ export const auditLog = pgTable("audit_log", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
-export const emailTokens = pgTable("email_tokens", {
-  id: id(),
-  userId: userRef(),
-  tokenHash: text("token_hash").notNull(),
-  purpose: text("purpose").notNull(),
-  expiresAt: ts("expires_at").notNull(),
-  usedAt: ts("used_at"),
-});
+export const emailTokens = pgTable(
+  "email_tokens",
+  {
+    id: id(),
+    userId: userRef(),
+    tokenHash: text("token_hash").notNull(),
+    purpose: text("purpose").notNull(),
+    expiresAt: ts("expires_at").notNull(),
+    usedAt: ts("used_at"),
+  },
+  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
+);

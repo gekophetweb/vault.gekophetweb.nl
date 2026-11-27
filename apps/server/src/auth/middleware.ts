@@ -1,0 +1,29 @@
+import { and, eq, isNull } from "drizzle-orm";
+import { createMiddleware } from "hono/factory";
+import type { AppDeps } from "../app.js";
+import { sessions } from "../db/schema.js";
+import { verifyAccessToken } from "./tokens.js";
+
+export type AuthEnv = { Variables: { userId: string; sessionId: string } };
+
+const unauthorized = { code: "unauthorized", message: "Authentication required" } as const;
+
+/** Valid access JWT whose session exists, is not revoked and has not expired. */
+export function requireAuth(deps: AppDeps) {
+  return createMiddleware<AuthEnv>(async (c, next) => {
+    const header = c.req.header("authorization");
+    const m = header ? /^Bearer (.+)$/.exec(header) : null;
+    const now = deps.clock();
+    const claims = m ? await verifyAccessToken(deps.config, now, m[1]!) : null;
+    if (!claims) return c.json(unauthorized, 401);
+    const [row] = await deps.db.orm
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(and(eq(sessions.id, claims.sessionId), eq(sessions.userId, claims.userId), isNull(sessions.revokedAt)))
+      .limit(1);
+    if (!row) return c.json(unauthorized, 401);
+    c.set("userId", claims.userId);
+    c.set("sessionId", claims.sessionId);
+    await next();
+  });
+}

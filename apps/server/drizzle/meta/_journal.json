@@ -8,6 +8,13 @@
       "when": 1795734979032,
       "tag": "0000_colorful_midnight",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795738320322,
+      "tag": "0001_auth_tokens",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
+import { authRoutes } from "./auth/routes.js";
 import type { Mailer } from "./mail/mailer.js";
 
 export type AppDeps = {
@@ -21,6 +22,8 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ status: "error", db: "error" }, 503);
     }
   });
+
+  app.route("/api/auth", authRoutes(deps));
 
   return app;
 }

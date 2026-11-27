@@ -15,6 +15,8 @@ export { KdfParamsError, UnsupportedPayloadError, VaultError } from "./errors.js
 export { hkdf } from "./crypto/hkdf.js";
 export {
   DEFAULT_KDF,
+  KDF_MIN,
+  assertKdfParams,
   deriveMasterKey,
   deriveSubKeys,
   setArgon2id,
@@ -27,6 +29,7 @@ export {
   unlockAccount,
   deriveAuthKey,
   deriveLoginKeys,
+  deriveRecoveryAuth,
   openAccountKey,
   recoverAccount,
   rewrapForNewPassword,

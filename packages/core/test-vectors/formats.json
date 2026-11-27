@@ -29,5 +29,10 @@
     "accountKeyHex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
     "ivHex": "6162636465666768696a6b6c",
     "nameEnc": "v1.YWJjZGVmZ2hpamts.9yQ6ka90qUtMxLo2RZs8sv-cJZMdu6YcLXjBIiOBZg"
+  },
+  "recoveryAuth": {
+    "recoveryKey": "J28S-54WM-JPB9-F64S-KADS-S7CY-KYGA-38N3-MJJT-D9X8-N6NA-QB5D-NTQG",
+    "info": "vault-recovery-auth-v1",
+    "recoveryAuth": "P-QSR-L7NFaQmDVuFEUWZRGEh9WNHe1GjpXegfUKlHU"
   }
 }

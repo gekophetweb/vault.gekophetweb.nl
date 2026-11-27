@@ -8,6 +8,7 @@ import formats from "../test-vectors/formats.json";
 import {
   decryptFolderName,
   decryptItem,
+  deriveRecoveryAuth,
   formatRecoveryKey,
   openAccountKey,
   parseRecoveryKey,
@@ -43,5 +44,12 @@ describe("frozen format vectors", () => {
   it("folder name decrypts", async () => {
     const v = formats.folder;
     expect(await decryptFolderName(hex(v.accountKeyHex), v.id, v.nameEnc)).toBe(v.name);
+  });
+});
+
+describe("frozen recovery-auth vector", () => {
+  it("derives the frozen recoveryAuth from the recovery key", async () => {
+    const v = formats.recoveryAuth;
+    expect(await deriveRecoveryAuth(v.recoveryKey)).toBe(v.recoveryAuth);
   });
 });

@@ -6,6 +6,7 @@ export const HKDF_INFO = {
   auth: "vault-auth-v1",
   wrap: "vault-wrap-v1",
   recovery: "vault-recovery-v1",
+  recoveryAuth: "vault-recovery-auth-v1",
 } as const;
 
 /** HKDF-SHA256 with an empty salt. */

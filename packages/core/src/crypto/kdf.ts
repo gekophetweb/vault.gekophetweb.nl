@@ -37,7 +37,6 @@ export function setArgon2id(fn: Argon2idFn): void {
   currentArgon2id = fn;
 }
 
-// TODO: Phase 2: enforce minimum KDF params from server
 /** Argon2id over the NFC-normalized, UTF-8 encoded password. Returns 32 bytes. */
 export async function deriveMasterKey(password: string, salt: Uint8Array, p: KdfParams): Promise<Uint8Array> {
   if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
@@ -59,4 +58,17 @@ export async function deriveMasterKey(password: string, salt: Uint8Array, p: Kdf
 export async function deriveSubKeys(masterKey: Uint8Array): Promise<{ authKey: Uint8Array; wrapKey: Uint8Array }> {
   const [authKey, wrapKey] = await Promise.all([hkdf(masterKey, HKDF_INFO.auth), hkdf(masterKey, HKDF_INFO.wrap)]);
   return { authKey, wrapKey };
+}
+
+/** Minimum Argon2id cost a client accepts from the server (and the server accepts from clients). */
+export const KDF_MIN: Readonly<{ memoryKiB: number; iterations: number }> = Object.freeze({
+  memoryKiB: 65536,
+  iterations: 3,
+});
+
+/** Throws KdfParamsError when the params are not argon2id or are cheaper than `min`. Blocks KDF downgrades. */
+export function assertKdfParams(p: KdfParams, min: { memoryKiB: number; iterations: number } = KDF_MIN): void {
+  if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
+  if (!(p.memoryKiB >= min.memoryKiB)) throw new KdfParamsError("KDF memory cost is below the minimum");
+  if (!(p.iterations >= min.iterations)) throw new KdfParamsError("KDF iteration count is below the minimum");
 }
