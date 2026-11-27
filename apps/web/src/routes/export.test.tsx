@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
-import { importEncrypted, newItemPayload } from "@vault/core";
+import { encrypt, generateKey, importEncrypted, newItemPayload, utf8, wrapKey } from "@vault/core";
 import { collectExport, exportFileName } from "../export-flow";
 import { SessionProvider } from "../session-context";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
@@ -225,5 +225,36 @@ describe("export helpers", () => {
 
   it("names the file by local date", () => {
     expect(exportFileName("csv", new Date(2026, 10, 7))).toBe("vault-export-2026-11-07.csv");
+  });
+});
+
+describe("export page: items from a newer app version", () => {
+  it("says how many items can't be exported here", async () => {
+    const server = await fakeServer();
+    const accountKey = server.state.acct.secrets.accountKey;
+    for (const id of ["0190a000-0000-7000-8000-0000000000f1", "0190a000-0000-7000-8000-0000000000f2"]) {
+      const itemKey = generateKey();
+      server.state.items.set(id, {
+        id,
+        folderId: null,
+        wrappedItemKey: await wrapKey(accountKey, itemKey, utf8("item-key:" + id)),
+        payloadEnc: await encrypt(itemKey, utf8(JSON.stringify({ v: 2, type: "login", name: "Future" })), utf8("item:" + id)),
+        revision: ++server.state.revision,
+        updatedAt: "2026-11-01T10:00:00.000Z",
+        deletedAt: null,
+      });
+    }
+    const { session } = await signedIn(server);
+    await session.syncAndWait();
+    expect(session.vault!.unsupported()).toHaveLength(2);
+    render(
+      <SessionProvider session={session}>
+        <MemoryRouter>
+          <ExportPage download={vi.fn()} />
+        </MemoryRouter>
+      </SessionProvider>,
+    );
+    expect(await screen.findByText(/2 items created by a newer app version can.t be exported here/)).toBeTruthy();
+    session.dispose();
   });
 });

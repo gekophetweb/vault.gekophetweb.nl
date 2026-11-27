@@ -1,5 +1,7 @@
 import { VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
 import type { Vault } from "@vault/vault-client";
+// The server's per-user caps (rows that are not purged yet, trash included).
+import { MAX_FOLDERS_PER_USER, MAX_ITEMS_PER_USER } from "@vault/api-client";
 
 /** Formats that are binary files (a zip); everything else is read as text. */
 const BINARY_FORMATS: ReadonlySet<string> = new Set<ImportFormatId>(["1password-1pux"]);
@@ -83,9 +85,6 @@ export function guessColumnMap(headers: string[]): Record<string, keyof GenericC
 
 // ---- limits ----
 
-/** The server's per-user caps (rows that are not purged yet, trash included). */
-export const SERVER_MAX_ITEMS = 10_000;
-export const SERVER_MAX_FOLDERS = 2_000;
 
 /** A message when the import would go over the server's limits, else null. */
 export function quotaProblem(existing: { items: number; folders: number }, result: ImportResult): string | null {
@@ -93,14 +92,14 @@ export function quotaProblem(existing: { items: number; folders: number }, resul
   const parts: string[] = [];
   const items = existing.items + result.items.length;
   const folders = existing.folders + result.folders.length;
-  if (items > SERVER_MAX_ITEMS) {
+  if (items > MAX_ITEMS_PER_USER) {
     parts.push(
-      `An account can hold ${n(SERVER_MAX_ITEMS)} items. You have ${n(existing.items)} (including the trash) and this file adds ${n(result.items.length)}, which makes ${n(items)}.`,
+      `An account can hold ${n(MAX_ITEMS_PER_USER)} items. You have ${n(existing.items)} (including the trash) and this file adds ${n(result.items.length)}, which makes ${n(items)}.`,
     );
   }
-  if (folders > SERVER_MAX_FOLDERS) {
+  if (folders > MAX_FOLDERS_PER_USER) {
     parts.push(
-      `An account can hold ${n(SERVER_MAX_FOLDERS)} folders. You have ${n(existing.folders)} and this file adds ${n(result.folders.length)}, which makes ${n(folders)}.`,
+      `An account can hold ${n(MAX_FOLDERS_PER_USER)} folders. You have ${n(existing.folders)} and this file adds ${n(result.folders.length)}, which makes ${n(folders)}.`,
     );
   }
   return parts.length ? `${parts.join(" ")} Remove some items first, or import a smaller file.` : null;

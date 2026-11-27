@@ -297,17 +297,22 @@ export class Session {
         if (e instanceof DecryptError) throw new WrongPasswordError();
         throw e;
       }
-      await this.deps.storage.putAccount({
-        userId: res.userId,
-        email: a.email,
-        kdf: res.kdf,
-        salt: res.salt,
-        wrappedAccountKey: res.wrappedAccountKey,
-      });
-      // One signed-in user per browser profile: drop other users' refresh tokens.
-      this.removeRefreshTokens(res.userId);
-      this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
-      await this.openVault(accountKey);
+      try {
+        await this.deps.storage.putAccount({
+          userId: res.userId,
+          email: a.email,
+          kdf: res.kdf,
+          salt: res.salt,
+          wrappedAccountKey: res.wrappedAccountKey,
+        });
+        // One signed-in user per browser profile: drop other users' refresh tokens.
+        this.removeRefreshTokens(res.userId);
+        this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
+        await this.openVault(accountKey);
+      } finally {
+        // openVault wipes it too; this also covers a failure before it (putAccount, storage ...).
+        accountKey.fill(0);
+      }
     } catch (e) {
       await this.abortLogin(res.userId);
       throw e;

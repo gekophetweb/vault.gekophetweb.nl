@@ -97,6 +97,12 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
       <p className="lead">
         Download your items and folders. Items in the trash are not included. Conflict copies are.
       </p>
+      {view.unsupported.length > 0 && (
+        <p className="notice notice-warn">
+          {view.unsupported.length} {view.unsupported.length === 1 ? "item" : "items"} created by a newer app version
+          can&apos;t be exported here. Update the app to export {view.unsupported.length === 1 ? "it" : "them"}.
+        </p>
+      )}
       <form onSubmit={run} noValidate>
         <fieldset className="field">
           <legend className="label">Format</legend>
