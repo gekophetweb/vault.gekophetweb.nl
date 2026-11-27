@@ -642,10 +642,25 @@ export class Vault {
     const seenVersion = b ? b.version : existing ? itemVersion(existing) : undefined;
     let next = newItemPayload(payload);
     let enc;
+    /** A pre-rotation server row this edit is built on: its revision and content (see staleBases). */
+    let builtOnOld: { revision: number; json: string } | undefined;
     if (existing) {
       const prev = await this.plainPayload(key, existing);
       next = newItemPayload(withPasswordChange(prev, next, now));
-      enc = await key.reencryptItem(itemId, existing.wrappedItemKey, next);
+      // A cached row from before a rotation has its item key wrapped by an older team key: it gets
+      // a fresh item key under the current one instead, and the content of the server row it is
+      // built on is remembered, so the rotated row's 409 can be told apart from a remote edit.
+      enc = await key.reencryptItem(itemId, existing.wrappedItemKey, next).catch(async (e: unknown) => {
+        if (!(this.previous.length > 0 && e instanceof VaultError && e.code === "decrypt")) throw e;
+        const srvOld = this.srvItems.get(itemId);
+        if (srvOld) {
+          const was = await this.openWithKept(key, (c) =>
+            c.decryptItem(srvOld.id, srvOld.wrappedItemKey, srvOld.payloadEnc),
+          ).catch(() => null);
+          if (was) builtOnOld = { revision: srvOld.revision, json: JSON.stringify(was) };
+        }
+        return key.encryptItem(itemId, next);
+      });
     } else {
       enc = await key.encryptItem(itemId, next);
     }
@@ -654,6 +669,9 @@ export class Vault {
     if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
     const srv = this.srvItems.get(itemId);
     const baseRevision = this.builtOnBase(itemId, seen, srv && itemVersion(srv) === seenVersion ? srv : undefined);
+    if (builtOnOld && !locked && baseRevision === builtOnOld.revision && !this.staleBases.has(itemId)) {
+      this.staleBases.set(itemId, builtOnOld.json);
+    }
     if (this.clearRejected(itemId)) this.rebuildView();
     await this.enqueue({
       op: "putItem",
@@ -1362,6 +1380,7 @@ export class Vault {
       const prev = this.pending[last];
       if (prev && prev.op === w.op && prev !== this.pushing) {
         this.pending.splice(last, 1);
+        this.deferredOnce.delete(w.id);
         w.baseRevision = prev.baseRevision;
       }
     }
@@ -1550,6 +1569,7 @@ export class Vault {
   private drop(w: PendingWrite): void {
     const i = this.pending.indexOf(w);
     if (i >= 0) this.pending.splice(i, 1);
+    this.deferredOnce.delete(w.id);
   }
 
   /** A permanent refusal: stop pushing the write but keep it applied locally; tell the UI. */
@@ -1591,7 +1611,28 @@ export class Vault {
       if ("payload" in p) return p.payload;
       throw new VaultError(p.error, "This item can't be edited by this version of the app");
     }
-    return key.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc);
+    return this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc));
+  }
+
+  /**
+   * Decrypts with `key`, then (team spaces) with the kept older-version cryptos, so cached rows from
+   * before a rotation stay readable until the rotated rows arrive. Throws `key`'s error if none
+   * opens it. The personal vault keeps no older cryptos: one attempt, as before.
+   */
+  private async openWithKept<T>(key: SpaceCrypto, open: (c: SpaceCrypto) => Promise<T>): Promise<T> {
+    try {
+      return await open(key);
+    } catch (e) {
+      if (!(e instanceof VaultError && e.code === "decrypt")) throw e;
+      for (const c of [...this.previous]) {
+        try {
+          return await open(c);
+        } catch {
+          // not this one either
+        }
+      }
+      throw e;
+    }
   }
 
   /** Decrypts every visible row whose ciphertext changed since it was last decrypted. */
@@ -1609,7 +1650,9 @@ export class Vault {
       try {
         entry = {
           enc: dto.payloadEnc,
-          payload: deepFreeze(await key.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc)),
+          payload: deepFreeze(
+            await this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc)),
+          ),
         };
       } catch (e) {
         entry = { enc: dto.payloadEnc, error: e instanceof VaultError ? e.code : "decrypt" };
@@ -1623,7 +1666,7 @@ export class Vault {
       if (this.plainFolders.get(dto.id)?.enc === dto.nameEnc) continue;
       let entry: PlainFolder;
       try {
-        entry = { enc: dto.nameEnc, name: await key.decryptFolderName(dto.id, dto.nameEnc) };
+        entry = { enc: dto.nameEnc, name: await this.openWithKept(key, (c) => c.decryptFolderName(dto.id, dto.nameEnc)) };
       } catch (e) {
         entry = { enc: dto.nameEnc, error: e instanceof VaultError ? e.code : "decrypt" };
       }

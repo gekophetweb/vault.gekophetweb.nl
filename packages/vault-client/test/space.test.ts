@@ -317,6 +317,54 @@ describe("locking a team vault", () => {
   });
 });
 
+describe("cached rows from before a rotation", () => {
+  it("lock, unlock(v2, previous v1), restore of a purged v1 item: pushed under v2, readable by a v2 client", async () => {
+    const api = teamApi();
+    const key1 = createTeamKey();
+    const key2 = createTeamKey();
+    const a = await openTeam(api, teamCrypto(key1, ref(1)));
+    const x = await a.saveItem(null, login("Trashed", { password: "keep me" }), null);
+    await a.sync();
+    await a.deleteItem(x);
+    await a.sync();
+    await a.restoreItem(x);
+    api.purge(x);
+    await rotate(api, key1, key2);
+
+    a.lock();
+    await a.unlock(teamCrypto(key2, ref(2)), { previous: [teamCrypto(key1, ref(1))] });
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(api.writeSpaces.at(-1)).toMatchObject({ call: "putItem " + x, keyVersion: 2 });
+    const b = await openTeam(api, teamCrypto(key2, ref(2)));
+    await b.sync();
+    expect(byName(b, "Trashed")?.payload.password).toBe("keep me");
+  });
+
+  it("after unlock(v2, previous v1) cached v1 rows are readable items (not unsupported), and can be edited", async () => {
+    const api = teamApi();
+    const key1 = createTeamKey();
+    const key2 = createTeamKey();
+    const a = await openTeam(api, teamCrypto(key1, ref(1)));
+    const folderId = await a.saveFolder(null, "Ops", null);
+    const x = await a.saveItem(null, login("Cached", { password: "v1" }), folderId);
+    await a.sync();
+    a.lock();
+    await a.unlock(teamCrypto(key2, ref(2)), { previous: [teamCrypto(key1, ref(1))] });
+
+    expect(a.unsupported()).toEqual([]);
+    expect(byName(a, "Cached")?.payload.password).toBe("v1");
+    expect(a.folders().map((f) => f.name)).toEqual(["Ops"]);
+
+    await rotate(api, key1, key2);
+    await a.saveItem(x, login("Cached", { password: "edited after" }), folderId);
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect((await serverPayload(api, key2, 2, x)).password).toBe("edited after");
+    expect(conflictCopies(a)).toEqual([]);
+  });
+});
+
 describe("space checks", () => {
   it("a crypto of another space is refused by open and unlock (and wiped)", async () => {
     const OTHER = "0190a0a0-0000-7000-8000-0000000000ef";
