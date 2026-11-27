@@ -7,7 +7,7 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
-import { sessions, users } from "../db/schema.js";
+import { sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { verifyLoginTotp } from "./two-factor.js";
@@ -147,6 +147,18 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
     });
+  });
+
+  /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
+  app.put("/keys", auth, async (c) => {
+    const b = await parseBody(c, S.PutUserKeysRequest);
+    const rows = await db.orm
+      .insert(userKeys)
+      .values({ userId: c.get("userId"), ...b })
+      .onConflictDoNothing()
+      .returning({ userId: userKeys.userId });
+    if (rows.length === 0) return fail(c, 409, "conflict", "Keys already exist");
+    return c.body(null, 204);
   });
 
   app.get("/sessions", auth, async (c) => {

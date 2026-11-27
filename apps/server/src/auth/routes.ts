@@ -6,7 +6,7 @@ import * as S from "@vault/api-client";
 import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
-import { emailTokens, sessions, users } from "../db/schema.js";
+import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
@@ -94,11 +94,14 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     let userId: string | undefined;
     if (!existing) {
       try {
-        const [row] = await db.orm
-          .insert(users)
-          .values({ email, ...creds })
-          .returning({ id: users.id });
-        userId = row?.id;
+        userId = await db.orm.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(users)
+            .values({ email, ...creds })
+            .returning({ id: users.id });
+          if (row && b.keys) await tx.insert(userKeys).values({ userId: row.id, ...b.keys });
+          return row?.id;
+        });
       } catch (e) {
         if (!isUniqueViolation(e)) throw e;
       }
@@ -111,6 +114,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
           .update(users)
           .set(creds)
           .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)));
+        // The takeover replaces the account key, so the old keypair (wrapped under it) goes too.
+        await tx.delete(userKeys).where(eq(userKeys.userId, existing.id));
+        if (b.keys) await tx.insert(userKeys).values({ userId: existing.id, ...b.keys });
         await tx
           .update(emailTokens)
           .set({ usedAt: now })
@@ -230,6 +236,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       lastSeenAt: now,
     });
     await audit(db, u.id, "login", req);
+    const [k] = await db.orm
+      .select({ publicKey: userKeys.publicKey, privateKeyEnc: userKeys.privateKeyEnc })
+      .from(userKeys)
+      .where(eq(userKeys.userId, u.id))
+      .limit(1);
     return c.json({
       accessToken: await signAccessToken(config, now, { userId: u.id, sessionId }),
       refreshToken: refresh.token,
@@ -237,6 +248,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
       userId: u.id,
+      keys: k ?? null,
     });
   });
 

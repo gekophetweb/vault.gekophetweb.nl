@@ -50,6 +50,13 @@
       "when": 1795792409531,
       "tag": "0006_sync_epoch",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795800982275,
+      "tag": "0007_user_keys",
+      "breakpoints": true
     }
   ]
 }

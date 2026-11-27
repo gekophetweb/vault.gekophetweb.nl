@@ -113,6 +113,13 @@ export type SessionDto = z.infer<typeof SessionDto>;
 export const PreloginRequest = z.object({ email: z.string().email() });
 export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 
+/** An X25519 public key: exactly 32 bytes as unpadded base64url (43 chars). */
+const B64url32 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const UserKeysDto = z.object({ publicKey: B64url32, privateKeyEnc: EncStringIn });
+export type UserKeysDto = z.infer<typeof UserKeysDto>;
+export const PutUserKeysRequest = UserKeysDto;
+export const PutUserKeysResponse = Empty;
+
 export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
@@ -122,6 +129,8 @@ export const RegisterRequest = z.object({
   wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
   recoveryAuth: AuthKey,
+  /** Optional while older web builds still register without a keypair. */
+  keys: UserKeysDto.optional(),
 });
 export const RegisterResponse = Empty;
 
@@ -142,6 +151,7 @@ export const LoginResponse = z.object({
   salt: Salt,
   wrappedAccountKey: EncString,
   userId: Uuid,
+  keys: UserKeysDto.nullable(),
 });
 
 export const RefreshRequest = z.object({ refreshToken: z.string() });

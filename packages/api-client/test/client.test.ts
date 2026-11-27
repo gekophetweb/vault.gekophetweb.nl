@@ -472,3 +472,15 @@ describe("WrappedKeyIn (final review minor)", () => {
     ]);
   });
 });
+
+describe("putUserKeys", () => {
+  it("sends PUT /api/account/keys with the keys", async () => {
+    const { client, fetchMock } = setup(() => new Response(null, { status: 204 }));
+    const keys = { publicKey: "A".repeat(43), privateKeyEnc: ENC };
+    await client.putUserKeys(keys);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://vault.test/api/account/keys");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toEqual(keys);
+  });
+});

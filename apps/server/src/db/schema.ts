@@ -53,6 +53,16 @@ export const users = pgTable(
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
 
+/** Account X25519 keypair: the public key in the clear, the private key wrapped under the account key. */
+export const userKeys = pgTable("user_keys", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  publicKey: text("public_key").notNull(),
+  privateKeyEnc: text("private_key_enc").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
 export const sessions = pgTable(
   "sessions",
   {
