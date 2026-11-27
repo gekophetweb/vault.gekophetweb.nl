@@ -289,6 +289,36 @@ export function createApiClient(opts: ApiClientOptions) {
     deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
 
+    inviteMember: (id: string, b: In<typeof S.InviteMemberRequest>): Promise<Out<typeof S.InviteMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/invites`, b, S.InviteMemberResponse, true),
+    listMembers: (id: string): Promise<Out<typeof S.ListMembersResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/members`, undefined, S.ListMembersResponse, true),
+    revokeInvite: (id: string, inviteId: string): Promise<Out<typeof S.RevokeInviteResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/invites/${enc(inviteId)}`, undefined, S.RevokeInviteResponse, true),
+    acceptInvite: (inviteId: string): Promise<Out<typeof S.AcceptInviteResponse>> =>
+      call("POST", `/api/team-invites/${enc(inviteId)}/accept`, {}, S.AcceptInviteResponse, true),
+    declineInvite: (inviteId: string): Promise<Out<typeof S.DeclineInviteResponse>> =>
+      call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
+    memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
+    confirmMember: (
+      id: string,
+      userId: string,
+      b: In<typeof S.ConfirmMemberRequest>,
+    ): Promise<Out<typeof S.ConfirmMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true),
+    setMemberRole: (
+      id: string,
+      userId: string,
+      b: In<typeof S.SetMemberRoleRequest>,
+    ): Promise<Out<typeof S.SetMemberRoleResponse>> =>
+      call("PATCH", `/api/teams/${enc(id)}/members/${enc(userId)}`, b, S.SetMemberRoleResponse, true),
+    /** Removes a member (admin) or, with your own id, leaves the team. */
+    removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
+    teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
+
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>
       call("POST", "/api/audit/export", b, S.RecordExportResponse, true),

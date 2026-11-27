@@ -325,7 +325,8 @@ export const TeamDto = z.object({
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
-export const InviteForMeDto = z.object({ id: Uuid, teamId: Uuid, expiresAt: Iso });
+/** An open invite for me; inviterEmail is the inviter's current email, null if that account is gone. */
+export const InviteForMeDto = z.object({ id: Uuid, teamId: Uuid, inviterEmail: z.string().nullable(), expiresAt: Iso });
 export type InviteForMeDto = z.infer<typeof InviteForMeDto>;
 
 export const CreateTeamRequest = z.object({
@@ -346,3 +347,52 @@ export const RenameTeamResponse = TeamDto;
 
 export const DeleteTeamRequest = DeleteAccountRequest;
 export const DeleteTeamResponse = Empty;
+
+// ---- team members and invites ----
+
+export const InviteMemberRequest = z.object({ email: z.string().email().max(254) });
+export const InviteMemberResponse = Empty;
+
+/** Admins get userId, status, invites and pendingRemovals; plain members only email and role. */
+export const TeamMemberDto = z.object({
+  userId: Uuid.optional(),
+  email: z.string(),
+  role: TeamRole,
+  status: TeamMemberStatus.optional(),
+});
+export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
+export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
+export type TeamInviteDto = z.infer<typeof TeamInviteDto>;
+export const PendingRemovalDto = z.object({ email: z.string(), at: Iso });
+export type PendingRemovalDto = z.infer<typeof PendingRemovalDto>;
+
+export const ListMembersRequest = Empty;
+export const ListMembersResponse = z.object({
+  members: z.array(TeamMemberDto),
+  invites: z.array(TeamInviteDto).optional(),
+  pendingRemovals: z.array(PendingRemovalDto).optional(),
+});
+
+export const RevokeInviteResponse = Empty;
+export const AcceptInviteResponse = Empty;
+export const DeclineInviteResponse = Empty;
+
+export const MemberPublicKeyResponse = z.object({ publicKey: z.string() });
+
+export const ConfirmMemberRequest = z.object({
+  wrappedTeamKey: SealedIn,
+  keyVersion: z.number().int().positive(),
+});
+export const ConfirmMemberResponse = Empty;
+
+export const SetMemberRoleRequest = z.object({ role: TeamRole });
+export const SetMemberRoleResponse = Empty;
+
+export const RemoveMemberResponse = Empty;
+
+export const TeamAuditEventDto = z.object({
+  event: z.string(),
+  actorEmail: z.string().nullable(),
+  createdAt: Iso,
+});
+export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });

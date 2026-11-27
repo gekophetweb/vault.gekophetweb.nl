@@ -9,6 +9,7 @@ import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
+import { dropMembershipsIn } from "../teams/members.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
@@ -16,6 +17,9 @@ import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const normEmail = (e: string): string => e.trim().toLowerCase();
+
+/** Thrown inside the account-delete transaction to roll it back. */
+class LastAdmin extends Error {}
 
 const onError = (err: unknown, c: Context) => {
   if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
@@ -210,7 +214,20 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const gate = await totpGate(deps, c, u, totpCode);
       if (gate) return gate;
-      await db.orm.delete(users).where(eq(users.id, u.id));
+      // Team memberships go first (as removals, or the team itself when they are its only member); the
+      // user row lock serializes this against that user's concurrent accepts.
+      const dropped = await db.orm.transaction(async (tx) => {
+        await tx.select({ id: users.id }).from(users).where(eq(users.id, u.id)).for("update");
+        if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
+          throw new LastAdmin();
+        }
+        await tx.delete(users).where(eq(users.id, u.id));
+        return true;
+      }).catch((e: unknown) => {
+        if (e instanceof LastAdmin) return false;
+        throw e;
+      });
+      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams first"), failed: false };
       try {
         await deps.mailer.send(
           u.email,

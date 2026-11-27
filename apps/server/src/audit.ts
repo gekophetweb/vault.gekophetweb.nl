@@ -15,7 +15,13 @@ export type AuditEvent =
   | "session_revoked"
   | "team_created"
   | "team_renamed"
-  | "team_deleted";
+  | "team_deleted"
+  | "team_invited"
+  | "team_accepted"
+  | "team_confirmed"
+  | "team_role_changed"
+  | "team_removed"
+  | "team_left";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 

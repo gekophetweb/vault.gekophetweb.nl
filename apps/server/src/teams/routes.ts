@@ -13,14 +13,9 @@ import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { teamAccess } from "./access.js";
+import { Stop, UUID, mountMemberRoutes } from "./members.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** Thrown inside a transaction to roll it back and answer with `res`. */
-class Stop {
-  constructor(readonly res: Response) {}
-}
 
 const isUniqueViolation = (e: unknown): boolean => {
   for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
@@ -157,8 +152,14 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
     const invites = me
       ? await db.orm
-          .select({ id: teamInvites.id, teamId: teamInvites.teamId, expiresAt: teamInvites.expiresAt })
+          .select({
+            id: teamInvites.id,
+            teamId: teamInvites.teamId,
+            inviterEmail: users.email,
+            expiresAt: teamInvites.expiresAt,
+          })
           .from(teamInvites)
+          .leftJoin(users, eq(users.id, teamInvites.invitedBy))
           .where(and(eq(teamInvites.email, me.email.trim().toLowerCase()), gt(teamInvites.expiresAt, deps.clock())))
       : [];
     return c.json({
@@ -212,6 +213,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       return { res: c.body(null, 204), failed: false };
     });
   });
+
+  mountMemberRoutes(app, deps);
 
   return app;
 }
