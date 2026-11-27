@@ -127,6 +127,8 @@ export const FOLDER_DELETED_MESSAGE = "folder was deleted on another device";
 const MAX_RUNS = 3;
 /** Queued writes between saves inside Vault.batch. */
 const BATCH_CHECKPOINT = 200;
+/** Acks between cache saves while a push runs (see Vault.push). */
+const PUSH_PERSIST_EVERY = 50;
 
 /**
  * After this many failed runs in a row on anything but a plain network error (a proxy answering
@@ -220,6 +222,9 @@ export class Vault {
   private running: Promise<void> | null = null;
   /** The write currently being pushed: never coalesced into. */
   private pushing: PendingWrite | null = null;
+  /** While a push runs, ack saves are coalesced (see push). */
+  private inPush = false;
+  private unsavedAcks = 0;
   /** The next pull must be a full one (a 409 came without the server's copy). */
   private forceFull = false;
   private saving: Promise<void> = Promise.resolve();
@@ -620,8 +625,44 @@ export class Vault {
     return { code: "client_error", message: errMessage(e), at };
   }
 
-  /** Pushes until the queue is empty (null) or a write can't go through now (the Stop). */
+  /**
+   * Pushes until the queue is empty (null) or a write can't go through now (the Stop).
+   *
+   * Acks update the in-memory state (and the view) at once, but the cache is saved at most once
+   * per PUSH_PERSIST_EVERY acks and once at the end of the run, also when it stops or throws.
+   * Losing the unsaved acks to a crash is safe: those writes stay queued in the cache and are
+   * pushed again; the server then answers a byte-identical 409 (or an idempotent delete/restore),
+   * which is taken as the ack, so no conflict copy is made.
+   */
   private async push(): Promise<Stop | null> {
+    this.inPush = true;
+    this.unsavedAcks = 0;
+    let result: Stop | null = null;
+    try {
+      result = await this.pushLoop();
+    } finally {
+      this.inPush = false;
+      if (this.unsavedAcks > 0) {
+        this.unsavedAcks = 0;
+        try {
+          await this.persist();
+        } catch (e) {
+          result ??= { error: this.errorOf(e), pull: false, failure: true };
+        }
+      }
+    }
+    return result;
+  }
+
+  /** The cache save after an ack: deferred while a push runs (see push). */
+  private ackPersist(): Promise<void> {
+    if (!this.inPush) return this.persist();
+    if (++this.unsavedAcks < PUSH_PERSIST_EVERY) return Promise.resolve();
+    this.unsavedAcks = 0;
+    return this.persist();
+  }
+
+  private async pushLoop(): Promise<Stop | null> {
     for (;;) {
       const w = this.pending[0];
       if (!w) return null;
@@ -817,7 +858,7 @@ export class Vault {
           this.drop(w);
           this.srvItems.delete(w.id);
           this.rebuildView();
-          return this.persist();
+          return this.ackPersist();
         }
         return this.recreateItem(w);
       }
@@ -874,7 +915,7 @@ export class Vault {
         this.drop(w);
         this.srvFolders.delete(w.id);
         this.rebuildView();
-        return this.persist();
+        return this.ackPersist();
       }
       if (isPermanent(e)) return this.reject(w, e.message);
       throw e;
@@ -1184,7 +1225,7 @@ export class Vault {
     this.setSrvItem(dto);
     this.rebase(w.id, dto.revision);
     this.rebuildView();
-    return this.persist();
+    return this.ackPersist();
   }
 
   private ackFolder(w: PendingWrite, dto: FolderDto): Promise<void> {
@@ -1192,7 +1233,7 @@ export class Vault {
     this.setSrvFolder(dto);
     this.rebase(w.id, dto.revision);
     this.rebuildView();
-    return this.persist();
+    return this.ackPersist();
   }
 
   /** Later queued writes of an id the server just accepted build on the new revision. */
@@ -1213,7 +1254,7 @@ export class Vault {
     this.lastError = { code: "validation", message, at };
     this.rejectedThisRun++;
     this.rebuildView();
-    return this.persist();
+    return this.ackPersist();
   }
 
   /** The base revision of the first refused write of `id`, or undefined when there is none. */

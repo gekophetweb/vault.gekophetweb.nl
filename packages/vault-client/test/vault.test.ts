@@ -1353,3 +1353,52 @@ describe("restore epoch (final review F4)", () => {
     expect(seen).toBe("epoch-0");
   });
 });
+
+describe("push saves the cache in chunks (final review F6)", () => {
+  it("500 queued writes acked: at most 12 cache saves for the whole sync, and all acks are kept", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    await v.batch(async () => {
+      for (let i = 0; i < 500; i++) await v.saveItem(null, login(`Item ${i}`), null);
+    });
+    let saves = 0;
+    const realSave = storage.save.bind(storage);
+    storage.save = async (...a) => {
+      saves++;
+      return realSave(...a);
+    };
+    await v.sync();
+    expect(api.itemRows.size).toBe(500);
+    expect(v.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(saves).toBeLessThanOrEqual(12);
+    expect(storage.snapshot(USER)?.pending).toEqual([]);
+    expect(storage.snapshot(USER)?.items).toHaveLength(500);
+  });
+
+  it("a push that stops midway still saves the acks it got (once, at the end of the run)", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    for (let i = 0; i < 10; i++) await v.saveItem(null, login(`Item ${i}`), null);
+    api.failAfter = 7;
+    await v.sync();
+    expect(v.status().pending).toBe(3);
+    expect(storage.snapshot(USER)?.pending).toHaveLength(3);
+    expect(storage.snapshot(USER)?.items).toHaveLength(7);
+  });
+
+  it("an ack lost to a crash is re-pushed and acknowledged by the byte-identical 409", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    const id = await v.saveItem(null, login("Lost ack"), null);
+    const stale = storage.snapshot(USER)!; // the cache as a crash before the end-of-run save leaves it
+    await v.sync();
+    const again = await open(api, new MemoryStorage([stale]));
+    await again.sync();
+    expect(again.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(conflictCopies(again)).toHaveLength(0);
+    expect(again.items().map((i) => i.id)).toEqual([id]);
+  });
+});
