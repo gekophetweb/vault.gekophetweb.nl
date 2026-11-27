@@ -23,7 +23,7 @@ export type AppDeps = {
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
 
-  app.use("*", securityHeaders());
+  app.use("*", securityHeaders({ production: deps.config.production }));
 
   app.get("/api/health", async (c) => {
     try {

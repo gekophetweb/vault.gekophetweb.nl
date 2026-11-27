@@ -7,7 +7,8 @@
   "scripts": {
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "db:migrate": "pnpm --filter @vault/server db:migrate"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",

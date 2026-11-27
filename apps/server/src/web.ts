@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import type { Context, MiddlewareHandler } from "hono";
 
@@ -16,7 +16,7 @@ export const CSP = [
 ].join("; ");
 
 /** Security headers on every response (API and app alike). HSTS only in production. */
-export function securityHeaders(): MiddlewareHandler {
+export function securityHeaders(opts: { production: boolean }): MiddlewareHandler {
   return async (c, next) => {
     await next();
     const h = c.res.headers;
@@ -25,9 +25,8 @@ export function securityHeaders(): MiddlewareHandler {
     h.set("Referrer-Policy", "no-referrer");
     h.set("X-Content-Type-Options", "nosniff");
     h.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-    if (process.env.NODE_ENV === "production") {
-      h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
-    }
+    h.set("Cross-Origin-Opener-Policy", "same-origin");
+    if (opts.production) h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   };
 }
 
@@ -49,50 +48,58 @@ const MIME: Record<string, string> = {
 /** Vite's hashed output (`assets/name-HASH.ext`) never changes under the same name. */
 const HASHED = /^assets\/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/;
 
-async function fileAt(root: string, rel: string): Promise<string | null> {
-  const full = resolve(root, rel);
-  if (full !== root && !full.startsWith(root + sep)) return null;
+const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
+
+/**
+ * The file under `root` that the URL path `path` names, or null. Both the lexical path and the
+ * real path (symlinks resolved) must stay inside the real root, so neither `..` nor a symlink can
+ * escape it. `path` is Hono's `c.req.path`, which Hono has already percent-decoded once.
+ */
+export async function resolveWebFile(root: string, path: string): Promise<{ full: string; rel: string } | null> {
+  const rel = path.replace(/^\/+/, "");
+  if (rel.includes("\0")) return null;
+  const realRoot = await realpath(root).catch(() => null);
+  if (!realRoot) return null;
+  const full = resolve(realRoot, rel);
+  if (!inside(realRoot, full)) return null;
   try {
-    return (await stat(full)).isFile() ? full : null;
+    const real = await realpath(full);
+    if (!inside(realRoot, real) || !(await stat(real)).isFile()) return null;
+    return { full: real, rel: real.slice(realRoot.length + 1).split(sep).join("/") };
   } catch {
     return null;
   }
 }
 
 /**
- * Serves the built web app from `dir`: real files by path, anything else that is not under
- * /api and has no file extension gets index.html (client-side routes). Only GET and HEAD.
+ * Serves the built web app from `dir`: real files by path; any other GET/HEAD outside /api
+ * without a file extension gets index.html (client-side routes). Returns null when it has no
+ * answer (the caller sends its JSON 404).
  */
 export function webApp(dir: string): (c: Context) => Promise<Response | null> {
   const root = resolve(dir);
-  const send = async (c: Context, full: string, rel: string) => {
+  const send = async (c: Context, f: { full: string; rel: string }) => {
     const cache =
-      rel === "index.html" ? "no-store" : HASHED.test(rel) ? "public, max-age=31536000, immutable" : "no-cache";
+      f.rel === "index.html" ? "no-store" : HASHED.test(f.rel) ? "public, max-age=31536000, immutable" : "no-cache";
     const headers = {
-      "Content-Type": MIME[extname(full).toLowerCase()] ?? "application/octet-stream",
+      "Content-Type": MIME[extname(f.full).toLowerCase()] ?? "application/octet-stream",
       "Cache-Control": cache,
     };
     if (c.req.method === "HEAD") return c.body(null, 200, headers);
-    return c.body(new Uint8Array(await readFile(full)), 200, headers);
+    return c.body(new Uint8Array(await readFile(f.full)), 200, headers);
   };
   return async (c) => {
     if (c.req.method !== "GET" && c.req.method !== "HEAD") return null;
     const path = c.req.path;
     if (path === "/api" || path.startsWith("/api/")) return null;
-    let rel: string;
-    try {
-      rel = decodeURIComponent(path).replace(/^\/+/, "");
-    } catch {
-      return null;
-    }
-    if (rel.includes("\0")) return null;
+    const rel = path.replace(/^\/+/, "");
     if (rel !== "" && rel !== "index.html") {
-      const full = await fileAt(root, rel);
-      if (full) return send(c, full, rel.replace(/\\/g, "/"));
+      const file = await resolveWebFile(root, path);
+      if (file) return send(c, file);
       // A missing asset is a 404, not the app shell (a stale tab would otherwise run HTML as JS).
       if (rel.startsWith("assets/") || extname(rel) !== "") return null;
     }
-    const index = await fileAt(root, "index.html");
-    return index ? send(c, index, "index.html") : null;
+    const index = await resolveWebFile(root, "/index.html");
+    return index ? send(c, index) : null;
   };
 }

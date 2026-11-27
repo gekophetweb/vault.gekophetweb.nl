@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/main.ts",
+    "db:migrate": "tsx src/db/migrate-cli.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
