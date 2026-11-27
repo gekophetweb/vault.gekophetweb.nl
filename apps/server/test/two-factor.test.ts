@@ -18,8 +18,8 @@ async function withAccount() {
   return { s, authKey, auth, userId };
 }
 
-async function enabled(s: Setup, auth: Record<string, string>) {
-  const setupRes = await s.post("/api/account/2fa/setup", {}, auth);
+async function enabled(s: Setup, auth: Record<string, string>, authKey: string) {
+  const setupRes = await s.post("/api/account/2fa/setup", { authKey }, auth);
   expect(setupRes.status).toBe(200);
   const { secret, otpauthUri } = (await setupRes.json()) as { secret: string; otpauthUri: string };
   const en = await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, auth);
@@ -36,8 +36,8 @@ describe("2fa setup and enable", () => {
   });
 
   it("setup returns a secret and otpauth URI and stores the secret encrypted as pending", async () => {
-    const { s, auth, userId } = await withAccount();
-    const res = await s.post("/api/account/2fa/setup", {}, auth);
+    const { s, auth, userId, authKey } = await withAccount();
+    const res = await s.post("/api/account/2fa/setup", { authKey }, auth);
     expect(res.status).toBe(200);
     const { secret, otpauthUri } = (await res.json()) as { secret: string; otpauthUri: string };
     expect(secret).toMatch(/^[A-Z2-7]{32}$/);
@@ -57,9 +57,9 @@ describe("2fa setup and enable", () => {
   });
 
   it("enable with a wrong code -> 401 totp_invalid and nothing changes; without setup -> 400", async () => {
-    const { s, auth } = await withAccount();
+    const { s, auth, authKey } = await withAccount();
     expect((await s.post("/api/account/2fa/enable", { code: "123456" }, auth)).status).toBe(400);
-    await s.post("/api/account/2fa/setup", {}, auth);
+    await s.post("/api/account/2fa/setup", { authKey }, auth);
     const res = await s.post("/api/account/2fa/enable", { code: "000000" }, auth);
     expect(res.status).toBe(401);
     expect((await body(res)).code).toBe("totp_invalid");
@@ -68,21 +68,21 @@ describe("2fa setup and enable", () => {
   });
 
   it("enable moves pending to the live secret, audits 2fa_enabled, and setup is then a conflict", async () => {
-    const { s, auth } = await withAccount();
-    await enabled(s, auth);
+    const { s, auth, authKey } = await withAccount();
+    await enabled(s, auth, authKey);
     const [row] = await db.sql`select * from users`;
     expect(row!.totp_login_secret_enc).toMatch(/^v1\./);
     expect(row!.totp_login_pending_enc).toBeNull();
     expect(Number(row!.totp_login_last_step)).toBe(Math.floor(s.now.t / 30_000));
     expect(await db.sql`select 1 from audit_log where event = '2fa_enabled'`).toHaveLength(1);
-    expect((await s.post("/api/account/2fa/setup", {}, auth)).status).toBe(409);
+    expect((await s.post("/api/account/2fa/setup", { authKey }, auth)).status).toBe(409);
   });
 });
 
 describe("login with 2FA", () => {
   it("without a code -> totp_required (not counted as a failure); with the code -> ok; replay -> totp_invalid", async () => {
     const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth);
+    const { secret } = await enabled(s, auth, authKey);
 
     for (let i = 0; i < 6; i++) {
       const res = await s.post("/api/auth/login", loginBody(authKey));
@@ -107,7 +107,7 @@ describe("login with 2FA", () => {
 
   it("accepts the previous step once and rejects it again; older-than-last steps never work", async () => {
     const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth);
+    const { secret } = await enabled(s, auth, authKey);
     s.now.t += 60_000;
     const prev = await codeAt(secret, s.now.t - 30_000);
     await loginOk(s, authKey, prev);
@@ -121,7 +121,7 @@ describe("login with 2FA", () => {
 
   it("accepts the next step (clock skew) and rejects steps two or more away", async () => {
     const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth);
+    const { secret } = await enabled(s, auth, authKey);
     s.now.t += 60_000;
     const far = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t + 60_000)));
     expect((await body(far)).code).toBe("totp_invalid");
@@ -132,7 +132,7 @@ describe("login with 2FA", () => {
 
   it("a wrong code counts as a failed login and eventually locks; wrong password never reveals 2FA", async () => {
     const { s, auth, authKey } = await withAccount();
-    await enabled(s, auth);
+    await enabled(s, auth, authKey);
     const wrongPw = await s.post("/api/auth/login", loginBody(WRONG));
     expect((await body(wrongPw)).code).toBe("invalid_credentials");
     s.now.t += 61_000;
@@ -147,8 +147,8 @@ describe("login with 2FA", () => {
 
   it("garbage code formats are totp_invalid, not errors", async () => {
     const { s, auth, authKey } = await withAccount();
-    await enabled(s, auth);
-    for (const c of ["", "abc", "1234567890123456789", "12 34"]) {
+    await enabled(s, auth, authKey);
+    for (const c of ["", "abc", "1234567890123456", "12 34"]) {
       const res = await s.post("/api/auth/login", loginBody(authKey, EMAIL, c));
       expect(res.status).toBe(401);
     }
@@ -158,7 +158,7 @@ describe("login with 2FA", () => {
 describe("2fa disable", () => {
   it("needs the authKey and a fresh code, then clears everything and audits", async () => {
     const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth);
+    const { secret } = await enabled(s, auth, authKey);
     s.now.t += 30_000;
     const codeNow = await codeAt(secret, s.now.t);
 

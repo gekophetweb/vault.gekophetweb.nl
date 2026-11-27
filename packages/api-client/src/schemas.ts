@@ -20,7 +20,12 @@ export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
 
 /** Wire shape of every non-2xx body. */
-export const ApiErrorBody = z.object({ code: ApiErrorCode, message: z.string() });
+export const ApiErrorBody = z.object({
+  code: ApiErrorCode,
+  message: z.string(),
+  /** Seconds until retry, on `locked` (423). */
+  retryAfter: z.number().optional(),
+});
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
 
 export const KdfParamsDto = z.object({
@@ -106,7 +111,7 @@ export const VerifyEmailResponse = Empty;
 export const LoginRequest = z.object({
   email: z.string().email(),
   authKey: AuthKey,
-  totpCode: z.string().optional(),
+  totpCode: z.string().max(16).optional(),
   deviceName: z.string().min(1).max(100),
   deviceType: DeviceType,
 });
@@ -152,7 +157,7 @@ export const ChangePasswordRequest = z.object({
 });
 export const ChangePasswordResponse = Empty;
 
-export const TwoFactorSetupRequest = Empty;
+export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
 export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
 export const TwoFactorEnableRequest = z.object({ code: z.string().min(1).max(16) });
 export const TwoFactorEnableResponse = Empty;

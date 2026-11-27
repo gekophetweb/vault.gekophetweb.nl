@@ -29,6 +29,13 @@
       "when": 1795739566806,
       "tag": "0003_login_lockout_2fa",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795740106307,
+      "tag": "0004_login_attempts_last_failed",
+      "breakpoints": true
     }
   ]
 }

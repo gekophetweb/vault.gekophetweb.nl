@@ -7,9 +7,9 @@ import { DEFAULT_KDF, KdfParamsError, assertKdfParams, type KdfParams } from "@v
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { emailTokens, sessions, users } from "../db/schema.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
-import { clearFailures, emailHash, lockedFor, recordFailure } from "../security/lockout.js";
+import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
@@ -188,12 +188,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const email = normEmail(b.email);
     const hash = emailHash(config.preloginSecret, email);
 
-    // Checked before any Argon2 work, and keyed by email (known or not) so a lock reveals nothing.
-    const locked = await lockedFor(db, hash, deps.clock());
-    if (locked !== null) {
-      c.header("Retry-After", String(locked));
-      return c.json({ code: "locked", message: "Too many failed attempts", retryAfter: locked }, 423);
-    }
+    // One atomic statement before any Argon2 work: refuses while locked, otherwise counts this
+    // attempt up front. Keyed by email (known or not) so a lock reveals nothing.
+    const reserved = await reserveAttempt(db, hash, deps.clock());
+    if (!reserved) return lockedResponse(c, (await lockedFor(db, hash, deps.clock())) ?? 1);
+    const release = () => releaseAttempt(db, hash, reserved.tookLock);
 
     const [u] = await db.orm
       .select()
@@ -204,18 +203,22 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const valid = await verifySecret(u ? u.authHash : await dummyHash(), b.authKey);
     const req = auditReq(c, config.preloginSecret);
     if (!u || !valid) {
-      await recordFailure(db, hash, deps.clock());
       if (u) await audit(db, u.id, "login_failed", req);
       return fail(c, 401, "invalid_credentials", "Invalid email or password");
     }
-    if (!u.emailVerifiedAt) return fail(c, 403, "email_unverified", "Verify your email address first");
+    if (!u.emailVerifiedAt) {
+      await release();
+      return fail(c, 403, "email_unverified", "Verify your email address first");
+    }
 
     // Only reachable with the right authKey, so these answers do not help enumerate accounts.
     if (u.totpLoginSecretEnc) {
-      if (b.totpCode === undefined) return fail(c, 401, "totp_required", "Two-factor code required");
+      if (b.totpCode === undefined) {
+        await release(); // asking for the code is not a failed attempt
+        return fail(c, 401, "totp_required", "Two-factor code required");
+      }
       const ok = await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.totpCode);
       if (!ok) {
-        await recordFailure(db, hash, deps.clock());
         await audit(db, u.id, "login_failed", req);
         return fail(c, 401, "totp_invalid", "Invalid two-factor code");
       }

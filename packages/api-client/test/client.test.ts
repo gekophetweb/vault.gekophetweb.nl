@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  ApiErrorBody,
   LoginRequest,
   LoginResponse,
   PutItemRequest,
   RegisterRequest,
   TwoFactorDisableRequest,
   TwoFactorEnableRequest,
+  TwoFactorSetupRequest,
   TwoFactorSetupResponse,
   SyncResponse,
   createApiClient,
@@ -256,6 +258,10 @@ describe("two-factor", () => {
   it("validates the request and response shapes", () => {
     expect(TwoFactorSetupResponse.safeParse({ secret: "ABC", otpauthUri: "otpauth://totp/x" }).success).toBe(true);
     expect(TwoFactorSetupResponse.safeParse({ secret: "ABC" }).success).toBe(false);
+    expect(TwoFactorSetupRequest.safeParse({ authKey: "k" }).success).toBe(true);
+    expect(TwoFactorSetupRequest.safeParse({}).success).toBe(false);
+    expect(LoginRequest.safeParse({ email: "a@b.test", authKey: "x", totpCode: "1".repeat(17), deviceName: "L", deviceType: "web" }).success).toBe(false);
+    expect(ApiErrorBody.safeParse({ code: "locked", message: "m", retryAfter: 60 }).success).toBe(true);
     expect(TwoFactorEnableRequest.safeParse({ code: "123456" }).success).toBe(true);
     expect(TwoFactorEnableRequest.safeParse({}).success).toBe(false);
     expect(TwoFactorDisableRequest.safeParse({ authKey: "k", code: "123456" }).success).toBe(true);
@@ -268,7 +274,7 @@ describe("two-factor", () => {
         ? json(200, { secret: "ABC", otpauthUri: "otpauth://totp/x" })
         : new Response(null, { status: 204 }),
     );
-    await expect(client.twoFactorSetup()).resolves.toEqual({ secret: "ABC", otpauthUri: "otpauth://totp/x" });
+    await expect(client.twoFactorSetup({ authKey: "k" })).resolves.toEqual({ secret: "ABC", otpauthUri: "otpauth://totp/x" });
     await expect(client.twoFactorEnable({ code: "123456" })).resolves.toEqual({});
     await expect(client.twoFactorDisable({ authKey: "k", code: "123456" })).resolves.toEqual({});
     expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([

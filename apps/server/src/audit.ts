@@ -17,7 +17,8 @@ export type AuditEvent =
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
 /**
- * Client IP. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
+ * Client IP. Invariant: the only ingress is the Cloudflare tunnel (no host ports in production), so
+ * cf-connecting-ip is set by Cloudflare and can be trusted. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
  * client-controlled and never used. Outside production we may fall back to the socket address.
  */
 export function clientIp(c: Context): string | undefined {

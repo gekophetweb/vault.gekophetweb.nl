@@ -24,3 +24,9 @@ export async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): 
   }
   return r.data;
 }
+
+/** 423: the email is locked; the lock is counted down in seconds. */
+export const lockedResponse = (c: Context, retryAfter: number) => {
+  c.header("Retry-After", String(retryAfter));
+  return c.json({ code: "locked", message: "Too many failed attempts", retryAfter }, 423);
+};

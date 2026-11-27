@@ -123,4 +123,6 @@ export const loginAttempts = pgTable("login_attempts", {
   emailHash: text("email_hash").primaryKey(),
   failed: integer("failed").notNull().default(0),
   lockedUntil: ts("locked_until"),
+  /** Last counted attempt; the counter restarts when this is over 24 h old. */
+  lastFailedAt: ts("last_failed_at"),
 });

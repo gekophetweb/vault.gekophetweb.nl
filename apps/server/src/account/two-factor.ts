@@ -18,7 +18,8 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { verifySecret } from "../auth/password.js";
 import { users } from "../db/schema.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
+import { emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
@@ -89,68 +90,118 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   const loadUser = async (userId: string) => {
-    const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
+    const [u] = await db.orm
+      .select()
+      .from(users)
+      .where(and(eq(users.id, userId), isNull(users.deletedAt)))
+      .limit(1);
     return u;
   };
+  type User = NonNullable<Awaited<ReturnType<typeof loadUser>>>;
   const badCode = (c: Parameters<typeof fail>[0]) => fail(c, 401, "totp_invalid", "Invalid code");
 
+  /**
+   * Re-auth and code checks here are guessing oracles, so they share the login lockout (same row,
+   * per email): locked -> 423 before any Argon2/TOTP work; the attempt is counted up front, a bad
+   * answer stays counted and is audited as login_failed, anything else is given back. Only a
+   * successful login deletes the row.
+   */
+  async function guarded(
+    c: Parameters<typeof fail>[0],
+    u: User,
+    run: () => Promise<{ res: Response; failed: boolean }>,
+  ): Promise<Response> {
+    const hash = emailHash(config.preloginSecret, u.email.trim().toLowerCase());
+    const reserved = await reserveAttempt(db, hash, deps.clock());
+    if (!reserved) return lockedResponse(c, (await lockedFor(db, hash, deps.clock())) ?? 1);
+    let out: { res: Response; failed: boolean };
+    try {
+      out = await run();
+    } catch (e) {
+      await releaseAttempt(db, hash, reserved.tookLock);
+      throw e;
+    }
+    if (out.failed) await audit(db, u.id, "login_failed", auditReq(c, config.preloginSecret));
+    else await releaseAttempt(db, hash, reserved.tookLock);
+    return out.res;
+  }
+
   app.post("/2fa/setup", auth, async (c) => {
+    const { authKey } = await parseBody(c, S.TwoFactorSetupRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
-    if (u.totpLoginSecretEnc) return fail(c, 409, "conflict", "Two-factor authentication is already enabled");
-    const secret = base32Encode(randomBytes(SECRET_BYTES));
-    await db.orm
-      .update(users)
-      .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
-      .where(eq(users.id, u.id));
-    const otpauthUri = toOtpauthUri({
-      secret,
-      issuer: "Vault",
-      label: u.email,
-      algorithm: "SHA1",
-      digits: 6,
-      period: PERIOD_S,
+    return guarded(c, u, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      if (u.totpLoginSecretEnc) {
+        return { res: fail(c, 409, "conflict", "Two-factor authentication is already enabled"), failed: false };
+      }
+      const secret = base32Encode(randomBytes(SECRET_BYTES));
+      await db.orm
+        .update(users)
+        .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
+        .where(eq(users.id, u.id));
+      const otpauthUri = toOtpauthUri({
+        secret,
+        issuer: "Vault",
+        label: u.email,
+        algorithm: "SHA1",
+        digits: 6,
+        period: PERIOD_S,
+      });
+      return { res: c.json({ secret, otpauthUri }), failed: false };
     });
-    return c.json({ secret, otpauthUri });
   });
 
   app.post("/2fa/enable", auth, async (c) => {
     const { code } = await parseBody(c, S.TwoFactorEnableRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
-    if (u.totpLoginSecretEnc) return fail(c, 409, "conflict", "Two-factor authentication is already enabled");
-    if (!u.totpLoginPendingEnc) return fail(c, 400, "validation", "Start setup first");
-    const secret = await decryptSecret(deps, u.id, u.totpLoginPendingEnc);
-    const step = await matchTotpStep(secret, code, deps.clock().getTime(), u.totpLoginLastStep);
-    if (step === null) return badCode(c);
-    // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
-    const rows = await db.orm
-      .update(users)
-      .set({ totpLoginSecretEnc: u.totpLoginPendingEnc, totpLoginPendingEnc: null, totpLoginLastStep: step })
-      .where(and(eq(users.id, u.id), eq(users.totpLoginPendingEnc, u.totpLoginPendingEnc), isNull(users.totpLoginSecretEnc)))
-      .returning({ id: users.id });
-    if (rows.length === 0) return fail(c, 409, "conflict", "Setup changed, start again");
-    await audit(db, u.id, "2fa_enabled", auditReq(c, config.preloginSecret));
-    return c.body(null, 204);
+    return guarded(c, u, async () => {
+      const pending = u.totpLoginPendingEnc;
+      if (u.totpLoginSecretEnc) {
+        return { res: fail(c, 409, "conflict", "Two-factor authentication is already enabled"), failed: false };
+      }
+      if (!pending) return { res: fail(c, 400, "validation", "Start setup first"), failed: false };
+      const secret = await decryptSecret(deps, u.id, pending);
+      const step = await matchTotpStep(secret, code, deps.clock().getTime(), u.totpLoginLastStep);
+      if (step === null) return { res: badCode(c), failed: true };
+      // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
+      const rows = await db.orm
+        .update(users)
+        .set({ totpLoginSecretEnc: pending, totpLoginPendingEnc: null, totpLoginLastStep: step })
+        .where(and(eq(users.id, u.id), eq(users.totpLoginPendingEnc, pending), isNull(users.totpLoginSecretEnc)))
+        .returning({ id: users.id });
+      if (rows.length === 0) {
+        return { res: fail(c, 409, "conflict", "Setup changed, start again"), failed: false };
+      }
+      await audit(db, u.id, "2fa_enabled", auditReq(c, config.preloginSecret));
+      return { res: c.body(null, 204), failed: false };
+    });
   });
 
   app.post("/2fa/disable", auth, async (c) => {
     const b = await parseBody(c, S.TwoFactorDisableRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
-    if (!(await verifySecret(u.authHash, b.authKey))) {
-      return fail(c, 401, "invalid_credentials", "Invalid password");
-    }
-    if (!u.totpLoginSecretEnc) return fail(c, 400, "validation", "Two-factor authentication is not enabled");
-    if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.code))) {
-      return badCode(c);
-    }
-    await db.orm
-      .update(users)
-      .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })
-      .where(eq(users.id, u.id));
-    await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
-    return c.body(null, 204);
+    return guarded(c, u, async () => {
+      if (!(await verifySecret(u.authHash, b.authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      if (!u.totpLoginSecretEnc) {
+        return { res: fail(c, 400, "validation", "Two-factor authentication is not enabled"), failed: false };
+      }
+      if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.code))) {
+        return { res: badCode(c), failed: true };
+      }
+      await db.orm
+        .update(users)
+        .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })
+        .where(eq(users.id, u.id));
+      await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
+      return { res: c.body(null, 204), failed: false };
+    });
   });
 
   return app;
