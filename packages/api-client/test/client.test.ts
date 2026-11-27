@@ -77,6 +77,14 @@ describe("schemas", () => {
         baseRevision: null,
       }).success,
     ).toBe(true);
+    expect(
+      PutItemRequest.safeParse({
+        folderId: null,
+        wrappedItemKey: `v1.AAAAAAAAAAAAAAAA.${"x".repeat(500)}`,
+        payloadEnc: ENC,
+        baseRevision: null,
+      }).success,
+    ).toBe(false);
     expect(SyncResponse.safeParse({ revision: 3, reset: false, folders: [], items: [item] }).success).toBe(true);
     expect(LoginResponse.safeParse({}).success).toBe(false);
   });

@@ -1,4 +1,5 @@
 import { and, asc, count, eq, gt, isNull, sql } from "drizzle-orm";
+import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
@@ -11,6 +12,10 @@ import { nextRevision, type Tx } from "./revision.js";
 export const MAX_PAYLOAD_CHARS = 65_536;
 export const MAX_NAME_CHARS = 4_096;
 export const MAX_ITEMS_PER_USER = 10_000;
+export const MAX_FOLDERS_PER_USER = 2_000;
+/** Cap on sum(length(payload_enc) + length(wrapped_item_key)) over a user's non-purged items. */
+export const QUOTA_CHARS = 64 * 1024 * 1024;
+export const MAX_BODY_BYTES = 256 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -70,7 +75,11 @@ async function liveFolder(tx: Tx, userId: string, id: string): Promise<boolean> 
 export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db } = deps;
   const app = new Hono<AuthEnv>();
-  app.use("*", requireAuth(deps));
+  const guard = [requireAuth(deps), bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
+  })] as const;
+  for (const path of ["/sync", "/items/*", "/folders/*"]) app.use(path, ...guard);
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
     console.error("vault route error:", e instanceof Error ? e.name : "unknown");
@@ -128,6 +137,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(eq(users.id, userId))
           .limit(1);
         if (!u) return null;
+        // Tombstones (soft-deleted, not yet purged rows) are always included so the client sees the trash.
         // A delta can't be trusted when rows it would have shown were purged, or when the client is
         // ahead of the server (restored backup): hand over everything and tell it to replace its cache.
         const base = since !== undefined && since >= u.purged && since <= u.revision ? since : null;
@@ -137,7 +147,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(
             base !== null
               ? and(eq(folders.userId, userId), gt(folders.revision, base))
-              : and(eq(folders.userId, userId), isNull(folders.deletedAt)),
+              : eq(folders.userId, userId),
           )
           .orderBy(asc(folders.revision));
         const it = await tx
@@ -146,7 +156,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(
             base !== null
               ? and(eq(items.userId, userId), gt(items.revision, base))
-              : and(eq(items.userId, userId), isNull(items.deletedAt)),
+              : eq(items.userId, userId),
           )
           .orderBy(asc(items.revision));
         return {
@@ -165,8 +175,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   // ---- items ----
 
   const getItem = async (tx: Tx, userId: string, id: string): Promise<ItemRow | undefined> => {
-    const [row] = await tx.select().from(items).where(eq(items.id, id)).limit(1);
-    if (row && row.userId !== userId) throw notFound();
+    // Another user's id is invisible here; a create over it then fails on the primary key and maps to 404.
+    const [row] = await tx.select().from(items).where(and(eq(items.id, id), eq(items.userId, userId))).limit(1);
     return row;
   };
 
@@ -183,6 +193,16 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         const [n] = await tx.select({ n: count() }).from(items).where(eq(items.userId, userId));
         if ((n?.n ?? 0) >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
       }
+      const [used] = await tx
+        .select({ n: sql<string>`coalesce(sum(length(${items.payloadEnc}) + length(${items.wrappedItemKey})), 0)` })
+        .from(items)
+        .where(eq(items.userId, userId));
+      const after =
+        Number(used?.n ?? 0) -
+        (cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0) +
+        b.payloadEnc.length +
+        b.wrappedItemKey.length;
+      if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
       if (b.folderId !== null && !(await liveFolder(tx, userId, b.folderId))) return invalid("Invalid request: folderId");
       const values = {
         folderId: b.folderId,
@@ -192,7 +212,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         updatedAt: now,
       };
       if (cur) {
-        const [row] = await tx.update(items).set(values).where(eq(items.id, id)).returning();
+        const [row] = await tx.update(items).set(values).where(and(eq(items.id, id), eq(items.userId, userId))).returning();
         return new Reply(200, itemDto(row!));
       }
       const [row] = await tx.insert(items).values({ id, userId, ...values }).returning();
@@ -209,7 +229,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [row] = await tx
         .update(items)
         .set({ deletedAt: now, revision: rev, updatedAt: now })
-        .where(eq(items.id, id))
+        .where(and(eq(items.id, id), eq(items.userId, userId)))
         .returning();
       return new Reply(200, itemDto(row!));
     });
@@ -225,7 +245,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [row] = await tx
         .update(items)
         .set({ deletedAt: null, folderId, revision: rev, updatedAt: now })
-        .where(eq(items.id, id))
+        .where(and(eq(items.id, id), eq(items.userId, userId)))
         .returning();
       return new Reply(200, itemDto(row!));
     });
@@ -234,8 +254,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   // ---- folders ----
 
   const getFolder = async (tx: Tx, userId: string, id: string): Promise<FolderRow | undefined> => {
-    const [row] = await tx.select().from(folders).where(eq(folders.id, id)).limit(1);
-    if (row && row.userId !== userId) throw notFound();
+    const [row] = await tx.select().from(folders).where(and(eq(folders.id, id), eq(folders.userId, userId))).limit(1);
     return row;
   };
 
@@ -260,14 +279,18 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const cur = await getFolder(tx, userId, id);
       if (cur) {
         if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(folderDto(cur));
-      } else if (b.baseRevision !== null) return notFound();
+      } else {
+        if (b.baseRevision !== null) return notFound();
+        const [n] = await tx.select({ n: count() }).from(folders).where(eq(folders.userId, userId));
+        if ((n?.n ?? 0) >= MAX_FOLDERS_PER_USER) return invalid("Folder limit reached");
+      }
       if (b.parentId !== null) {
         if (!(await liveFolder(tx, userId, b.parentId))) return invalid("Invalid request: parentId");
         if (cur && (await wouldCycle(tx, userId, id, b.parentId))) return invalid("Invalid request: parentId");
       }
       const values = { parentId: b.parentId, nameEnc: b.nameEnc, revision: rev, updatedAt: now };
       if (cur) {
-        const [row] = await tx.update(folders).set(values).where(eq(folders.id, id)).returning();
+        const [row] = await tx.update(folders).set(values).where(and(eq(folders.id, id), eq(folders.userId, userId))).returning();
         return new Reply(200, folderDto(row!));
       }
       const [row] = await tx.insert(folders).values({ id, userId, ...values }).returning();
@@ -293,7 +316,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [row] = await tx
         .update(folders)
         .set({ deletedAt: now, revision: rev, updatedAt: now })
-        .where(eq(folders.id, id))
+        .where(and(eq(folders.id, id), eq(folders.userId, userId)))
         .returning();
       return new Reply(200, folderDto(row!));
     });
@@ -309,7 +332,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [row] = await tx
         .update(folders)
         .set({ deletedAt: null, parentId, revision: rev, updatedAt: now })
-        .where(eq(folders.id, id))
+        .where(and(eq(folders.id, id), eq(folders.userId, userId)))
         .returning();
       return new Reply(200, folderDto(row!));
     });

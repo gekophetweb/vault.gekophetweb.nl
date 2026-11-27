@@ -206,6 +206,10 @@ export function createApiClient(opts: ApiClientOptions) {
         S.SyncResponse,
         true,
       ),
+    /**
+     * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
+     * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
+     */
     putFolder: (
       id: string,
       b: In<typeof S.PutFolderRequest>,
@@ -215,6 +219,10 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/folders/${enc(id)}`, undefined, S.DeleteFolderResponse, true),
     restoreFolder: (id: string): Promise<Out<typeof S.RestoreFolderResponse>> =>
       call("POST", `/api/folders/${enc(id)}/restore`, {}, S.RestoreFolderResponse, true),
+    /**
+     * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
+     * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
+     */
     putItem: (id: string, b: In<typeof S.PutItemRequest>): Promise<Out<typeof S.PutItemResponse>> =>
       call("PUT", `/api/items/${enc(id)}`, b, S.PutItemResponse, true),
     deleteItem: (id: string): Promise<Out<typeof S.DeleteItemResponse>> =>

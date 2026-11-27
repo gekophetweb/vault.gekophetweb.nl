@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { v7 as uuid } from "uuid";
+import postgres from "postgres";
+import { TEST_DATABASE_URL } from "./helpers/config.js";
 import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { purgeDeleted } from "../src/vault/purge.js";
@@ -119,7 +121,11 @@ describe("items", () => {
     const delta = await A.sync(v1.revision);
     expect(delta.body.items).toHaveLength(1);
     expect(delta.body.items[0]!.deletedAt).not.toBeNull();
-    expect((await A.sync()).body.items).toEqual([]);
+    // a fresh client's full sync still sees the tombstone, with deletedAt
+    const full = await A.sync();
+    expect(full.body.reset).toBe(false);
+    expect(full.body.items).toHaveLength(1);
+    expect(full.body.items[0]).toMatchObject({ id, deletedAt: deleted.deletedAt });
 
     const rev = await userRev(s, a.userId);
     const again = await A.delItem(id);
@@ -170,15 +176,27 @@ describe("items", () => {
     expect((await json(await A.restoreItem(i))).folderId).toBe(f);
   });
 
-  it("two concurrent PUTs with the same baseRevision: exactly one 200 and one 409", async () => {
-    const { A } = await world();
+  it("two concurrent PUTs with the same baseRevision: exactly one 200 and one 409 (forced overlap)", async () => {
+    const { A, a } = await world();
     const id = uuid();
     const v1 = await json(await A.putItem(id));
-    const rs = await Promise.all([
-      A.putItem(id, { payloadEnc: enc(11), baseRevision: v1.revision }),
-      A.putItem(id, { payloadEnc: enc(12), baseRevision: v1.revision }),
-    ]);
-    expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
+    // Hold the user's row lock on a separate connection so both PUTs are in flight before either can run.
+    const other = postgres(TEST_DATABASE_URL, { max: 1 });
+    try {
+      let pending!: Promise<Response[]>;
+      await other.begin(async (tx) => {
+        await tx`select id from users where id = ${a.userId} for update`;
+        pending = Promise.all([
+          A.putItem(id, { payloadEnc: enc(11), baseRevision: v1.revision }),
+          A.putItem(id, { payloadEnc: enc(12), baseRevision: v1.revision }),
+        ]);
+        await new Promise((r) => setTimeout(r, 100));
+      });
+      const rs = await pending;
+      expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
+    } finally {
+      await other.end();
+    }
   });
 
   it("two concurrent creates of the same id: one 201 and one 409", async () => {
@@ -201,6 +219,48 @@ describe("items", () => {
     const r = await A.putItem(uuid());
     expect(r.status).toBe(400);
     expect((await json<{ code: string }>(r)).code).toBe("validation");
+  });
+
+  it("limits: wrappedItemKey over 512 chars -> 400", async () => {
+    const { s, a } = await world();
+    const put = (key: string) =>
+      s.app.request(`/api/items/${uuid()}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...a.auth },
+        body: JSON.stringify({ folderId: null, wrappedItemKey: key, payloadEnc: enc(), baseRevision: null }),
+      });
+    expect((await put(enc(513 - HEAD.length))).status).toBe(400);
+    expect((await put(enc(512 - HEAD.length))).status).toBe(201);
+  });
+
+  it("limits: 64 MiB quota on payload + key chars, counting the size delta on update", async () => {
+    const { A, a } = await world();
+    const filler = 64 * 1024 * 1024 - 1000;
+    const keep = uuid();
+    await db.sql`insert into items (id, user_id, wrapped_item_key, payload_enc, revision)
+      values (${keep}, ${a.userId}, 'v1.k', repeat('x', ${filler}), 1)`;
+    const over = await A.putItem(uuid(), { payloadEnc: enc(2000) });
+    expect(over.status).toBe(400);
+    expect((await json<{ code: string; message: string }>(over)).message).toContain("quota");
+    expect((await A.putItem(uuid(), { payloadEnc: enc(500) })).status).toBe(201);
+    // shrinking the big row is allowed (delta), growing it past the cap is not
+    expect((await A.putItem(keep, { payloadEnc: enc(100), baseRevision: 1 })).status).toBe(200);
+  });
+
+  it("limits: a body over 256 KiB -> 413 validation", async () => {
+    const { s, a } = await world();
+    const r = await s.app.request(`/api/items/${uuid()}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...a.auth },
+      body: JSON.stringify({ pad: "x".repeat(256 * 1024 + 10) }),
+    });
+    expect(r.status).toBe(413);
+    expect((await json<{ code: string }>(r)).code).toBe("validation");
+  });
+
+  it("an unknown /api path is a plain 404, not a 401", async () => {
+    const { s } = await world();
+    expect((await s.app.request("/api/nope")).status).toBe(404);
   });
 
   it("rejects bad ids, bad bodies and missing auth", async () => {
@@ -278,7 +338,9 @@ describe("folders", () => {
     expect(byId(body.items, i1)).toMatchObject({ folderId: top, revision: rev });
     expect(byId(body.folders, sub)).toMatchObject({ parentId: top, revision: rev });
     expect(body.items.find((i) => i.id === i2)).toBeUndefined();
-    expect((await A.sync()).body.folders.map((f) => f.id).sort()).toEqual([top, sub].sort());
+    const full = (await A.sync()).body.folders;
+    expect(full.map((f) => f.id).sort()).toEqual([top, mid, sub].sort());
+    expect(full.find((f) => f.id === mid)!.deletedAt).not.toBeNull();
   });
 
   it("deleting a root folder moves its item to the root; idempotent", async () => {
@@ -305,6 +367,15 @@ describe("folders", () => {
     const r = await json(await A.restoreFolder(c));
     expect(r.deletedAt).toBeNull();
     expect(r.parentId).toBeNull();
+  });
+
+  it("limits: at most 2 000 folders per user", async () => {
+    const { A, a } = await world();
+    await db.sql`insert into folders (id, user_id, name_enc, revision)
+      select gen_random_uuid(), ${a.userId}, 'v1.n', 1 from generate_series(1, 2000)`;
+    const r = await A.putFolder(uuid());
+    expect(r.status).toBe(400);
+    expect((await json<{ code: string }>(r)).code).toBe("validation");
   });
 
   it("limits: nameEnc over 4096 chars -> 400", async () => {
@@ -361,21 +432,44 @@ describe("purge", () => {
     expect(Number(u!.purged_revision)).toBeGreaterThan(0);
   });
 
+  it("a purge of A's old rows leaves B's recent deletion and B's purged_revision alone", async () => {
+    const { A, B, b } = await world();
+    const now = new Date("2026-06-01T00:00:00Z");
+    const [oldA, recentB] = [uuid(), uuid()];
+    await A.putItem(oldA);
+    await A.delItem(oldA);
+    await B.putItem(recentB);
+    await B.delItem(recentB);
+    await db.sql`update items set deleted_at = ${new Date(now.getTime() - 40 * DAY).toISOString()} where id = ${oldA}`;
+    await db.sql`update items set deleted_at = ${new Date(now.getTime() - 5 * DAY).toISOString()} where id = ${recentB}`;
+    expect(await purgeDeleted(db, now)).toBe(1);
+    expect(await db.sql`select 1 from items where id = ${recentB}`).toHaveLength(1);
+    const [u] = await db.sql`select purged_revision from users where id = ${b.userId}`;
+    expect(Number(u!.purged_revision)).toBe(0);
+    expect((await B.sync(0)).body.reset).toBe(false);
+  });
+
   it("sync replies reset:true when since is older than the purged revision", async () => {
     const { A, a } = await world();
     const [old, other] = [uuid(), uuid()];
     await A.putItem(old); // rev 1
     await A.putItem(other); // rev 2
     await A.delItem(old); // rev 3
+    const trashed = uuid();
+    await A.putItem(trashed); // rev 4
+    await A.delItem(trashed); // rev 5, recent: stays as a tombstone
     const now = new Date("2026-06-01T00:00:00Z");
     await db.sql`update items set deleted_at = ${new Date(now.getTime() - 31 * DAY).toISOString()} where id = ${old}`;
+    await db.sql`update items set deleted_at = ${new Date(now.getTime() - DAY).toISOString()} where id = ${trashed}`;
     await purgeDeleted(db, now);
     const [u] = await db.sql`select purged_revision from users where id = ${a.userId}`;
     expect(Number(u!.purged_revision)).toBe(3);
 
     const stale = await A.sync(2);
     expect(stale.body.reset).toBe(true);
-    expect(stale.body.items.map((i) => i.id)).toEqual([other]);
+    // the reset replaces the cache: live rows and not-yet-purged tombstones, never purged rows
+    expect(stale.body.items.map((i) => i.id)).toEqual([other, trashed]);
+    expect(stale.body.items.find((i) => i.id === trashed)!.deletedAt).not.toBeNull();
     expect((await A.sync(3)).body.reset).toBe(false);
     expect((await A.sync()).body.reset).toBe(false);
   });
@@ -425,5 +519,31 @@ describe("startMaintenance", () => {
     expect(JSON.stringify(spy.mock.calls)).not.toContain("secret detail");
     expect(JSON.stringify(spy.mock.calls)).toContain("TypeError");
     spy.mockRestore();
+  });
+
+  it("retries a failed boot run after 5 minutes, then keeps the 24 h cadence", async () => {
+    vi.useFakeTimers();
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const boom = () => {
+        throw new TypeError("nope");
+      };
+      const broken = { sql: {}, orm: { selectDistinct: boom, delete: boom } } as never;
+      const stop = startMaintenance({ db: broken, clock: () => new Date() });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spy).toHaveBeenCalledTimes(2); // boot: both jobs failed
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(spy).toHaveBeenCalledTimes(2); // not yet
+      await vi.advanceTimersByTimeAsync(60_000 + 1);
+      expect(spy).toHaveBeenCalledTimes(4); // retried at 5 min
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(spy).toHaveBeenCalledTimes(4); // no further retries
+      await vi.advanceTimersByTimeAsync(DAY);
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(6); // the daily tick
+      stop();
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

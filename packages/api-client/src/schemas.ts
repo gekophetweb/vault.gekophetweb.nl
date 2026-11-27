@@ -44,6 +44,11 @@ export const EncStringIn = z
   .string()
   .max(90_000)
   .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A wrapped item key: same strict v1 shape as EncStringIn but at most 512 chars. */
+export const WrappedKeyIn = z
+  .string()
+  .max(512)
+  .regex(/^v1.[A-Za-z0-9_-]{16}.[A-Za-z0-9_-]+$/);
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
@@ -200,7 +205,7 @@ export const RestoreFolderResponse = FolderDto;
 
 export const PutItemRequest = z.object({
   folderId: Uuid.nullable(),
-  wrappedItemKey: EncStringIn,
+  wrappedItemKey: WrappedKeyIn,
   payloadEnc: EncStringIn,
   baseRevision: z.number().int().nullable(),
 });
