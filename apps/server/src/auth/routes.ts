@@ -109,11 +109,14 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Whoever registered first could be a squatter, so a new attempt takes the account over and
       // voids the old links. Nothing can be logged in yet (login needs a verified email).
       const now = deps.clock();
-      await db.orm.transaction(async (tx) => {
-        await tx
+      const tookOver = await db.orm.transaction(async (tx) => {
+        const updated = await tx
           .update(users)
           .set(creds)
-          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)));
+          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)))
+          .returning({ id: users.id });
+        // The victim verified after the check above: leave their keys and tokens alone.
+        if (updated.length === 0) return false;
         // The takeover replaces the account key, so the old keypair (wrapped under it) goes too.
         await tx.delete(userKeys).where(eq(userKeys.userId, existing.id));
         if (b.keys) await tx.insert(userKeys).values({ userId: existing.id, ...b.keys });
@@ -123,8 +126,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(
             and(eq(emailTokens.userId, existing.id), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)),
           );
+        return true;
       });
-      userId = existing.id;
+      if (tookOver) userId = existing.id;
     }
     if (userId) {
       await sendVerification(userId, email);

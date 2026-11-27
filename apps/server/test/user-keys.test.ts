@@ -41,11 +41,50 @@ describe("user keypairs", () => {
     expect(r.body.keys).toBeNull();
     const { upload } = await createUserKeys(new Uint8Array(32).fill(7));
     expect((await put(s, upload, r.auth)).status).toBe(204);
-    const again = await put(s, upload, r.auth);
+    const other = (await createUserKeys(new Uint8Array(32).fill(9))).upload;
+    const again = await put(s, other, r.auth);
     expect(again.status).toBe(409);
     expect(((await again.json()) as { code: string }).code).toBe("conflict");
     const login = await s.post("/api/auth/login", loginBody(r.acct.registration.authKey, EMAIL));
     expect(((await login.json()) as { keys: unknown }).keys).toEqual(upload);
+  });
+
+  describe("re-registering an unverified account", () => {
+    const keysRow = async (email: string) =>
+      db.sql`select k.public_key, k.private_key_enc from user_keys k join users u on u.id = k.user_id where lower(u.email) = ${email}`;
+    const reg = async (s: Setup, withKeys: boolean) => {
+      const acct = await createAccount(PASSWORD, FAST);
+      const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+      const { keys, ...rest } = acct.registration;
+      const res = await s.post("/api/auth/register", { email: EMAIL, ...(withKeys ? { ...rest, keys } : rest), recoveryAuth });
+      expect(res.status).toBe(201);
+      return { keys, authKey: rest.authKey };
+    };
+
+    it("replaces the old keypair with the new one", async () => {
+      const s = setup(db);
+      await reg(s, true);
+      const second = await reg(s, true);
+      const rows = await keysRow(EMAIL);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ public_key: second.keys.publicKey, private_key_enc: second.keys.privateKeyEnc });
+    });
+
+    it("removes the old keypair when the new registration has none", async () => {
+      const s = setup(db);
+      await reg(s, true);
+      await reg(s, false);
+      expect(await keysRow(EMAIL)).toHaveLength(0);
+    });
+
+    it("leaves a verified account's keys untouched", async () => {
+      const s = setup(db);
+      const first = await registerWith(s, true);
+      await reg(s, true);
+      expect(await keysRow(EMAIL)).toMatchObject([
+        { public_key: first.keys.publicKey, private_key_enc: first.keys.privateKeyEnc },
+      ]);
+    });
   });
 
   it("PUT requires authentication", async () => {
