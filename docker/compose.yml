@@ -1,10 +1,6 @@
-# Production stack: app (API + web), db, cloudflared (tunnel) and backup.
+# Production stack: app (API + web), db, cloudflared (tunnel) and backup. Included by ../compose.yaml.
 # Nothing is published on host ports: the only way in is the Cloudflare Tunnel.
-#
-#   docker compose --env-file .env -f docker/compose.yml up -d --build
-#
-# (--env-file is needed because compose reads interpolation values from the project directory, docker/.)
-name: vault
+# Each service gets only the variables it needs (no whole-.env env_file); `:?` stops startup when one is missing.
 
 services:
   app:
@@ -12,8 +8,16 @@ services:
       context: ..
       dockerfile: apps/server/Dockerfile
       target: runtime
-    env_file: ${ENV_FILE:-../.env}
     restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      SERVER_ENC_KEY: ${SERVER_ENC_KEY:?set SERVER_ENC_KEY in .env}
+      PRELOGIN_SECRET: ${PRELOGIN_SECRET:?set PRELOGIN_SECRET in .env}
+      SMTP_URL: ${SMTP_URL:?set SMTP_URL in .env}
+      MAIL_FROM: ${MAIL_FROM:?set MAIL_FROM in .env}
+      APP_ORIGIN: ${APP_ORIGIN:?set APP_ORIGIN in .env}
     depends_on:
       db:
         condition: service_healthy
@@ -29,6 +33,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - backups:/backups:ro # so a restore can read the dumps from inside this container
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
@@ -39,7 +44,9 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2025.11.1
     restart: unless-stopped
-    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    # The token is read from a file secret, so it is not in the command line or the environment.
+    command: tunnel --no-autoupdate run --token-file /run/secrets/tunnel_token
+    secrets: [tunnel_token]
     depends_on:
       app:
         condition: service_healthy
@@ -51,9 +58,9 @@ services:
     restart: unless-stopped
     environment:
       PGHOST: db
-      PGUSER: ${POSTGRES_USER}
-      PGPASSWORD: ${POSTGRES_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB}
+      PGUSER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:?set POSTGRES_DB in .env}
     volumes:
       - backups:/backups
     depends_on:
@@ -70,3 +77,8 @@ networks:
 volumes:
   pgdata:
   backups:
+
+secrets:
+  # Relative to this file. Create it with: mkdir -p secrets && printf '%s' '<token>' > secrets/tunnel_token
+  tunnel_token:
+    file: ${TUNNEL_TOKEN_FILE:-../secrets/tunnel_token}

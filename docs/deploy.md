@@ -4,14 +4,17 @@ Everything runs in Docker on your server, and nothing is published on a host por
 Cloudflare Tunnel: `cloudflared` makes an outbound connection to Cloudflare and forwards
 `https://vault.gekophetweb.nl` to `http://app:3000` on the internal Docker network.
 
-| Container     | What it does                                                    | Networks          |
-| ------------- | --------------------------------------------------------------- | ----------------- |
+| Container     | What it does                                                    | Networks           |
+| ------------- | --------------------------------------------------------------- | ------------------ |
 | `app`         | Hono API plus the built web app, runs migrations at start       | `internal`, `edge` |
-| `db`          | `postgres:17`, data in the `pgdata` volume                      | `internal` only   |
-| `cloudflared` | Cloudflare Tunnel                                               | `edge` only       |
-| `backup`      | Daily `pg_dump`, dumps in the `backups` volume                  | `internal` only   |
+| `db`          | `postgres:17`, data in the `pgdata` volume                      | `internal` only    |
+| `cloudflared` | Cloudflare Tunnel                                               | `edge` only        |
+| `backup`      | Daily `pg_dump`, dumps in the `backups` volume                  | `internal` only    |
 
 `internal` has no route to the outside world. `app` is also on `edge` so it can send mail through your SMTP server.
+Each container only receives the variables it needs: `app` the app settings, `db` and `backup` the `POSTGRES_*`
+values, `cloudflared` only the token file. The services are defined in `docker/compose.yml`; `compose.yaml` in the
+repo root includes it, so every command below runs from the repo root and reads `./.env` automatically.
 
 ## 1. Create the tunnel
 
@@ -22,7 +25,7 @@ Cloudflare Tunnel: `cloudflared` makes an outbound connection to Cloudflare and 
    - Service type `HTTP`, URL `app:3000` (that is, `http://app:3000`)
 4. Save. The DNS record is created for you. The tunnel shows as *Down* until `cloudflared` runs in step 3.
 
-## 2. Fill in `.env`
+## 2. Fill in `.env` and the tunnel secret
 
 On the server, clone the repository and create `.env` from the template:
 
@@ -41,8 +44,20 @@ openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'    # SERVER_ENC_KEY
 ```
 
 Set `DATABASE_URL=postgres://vault:<POSTGRES_PASSWORD>@db:5432/vault`, `APP_ORIGIN=https://vault.gekophetweb.nl`,
-`TUNNEL_TOKEN` to the token from step 1, and `SMTP_URL`/`MAIL_FROM` to a real mail server (the app mails
-verification and recovery links; without working mail nobody can finish registering).
+and `SMTP_URL`/`MAIL_FROM` to a real mail server (the app mails verification and recovery links; without working
+mail nobody can finish registering). Compose refuses to start when a required variable is missing.
+
+The tunnel token goes in a file that cloudflared reads with `--token-file`, so it is not in the command line, in
+`docker inspect` or in the container environment:
+
+```sh
+mkdir -p secrets
+printf '%s' '<tunnel token>' > secrets/tunnel_token
+chmod 755 secrets && chmod 644 secrets/tunnel_token   # cloudflared runs as a non-root user in its container
+```
+
+`secrets/` is git-ignored and docker-ignored. The token file has to be readable by cloudflared's user, so keep the
+checkout itself private to your own user on the host.
 
 `SERVER_ENC_KEY` encrypts two-factor secrets at rest. Back it up with your other secrets: losing it locks
 every user with two-factor out of login.
@@ -50,68 +65,71 @@ every user with two-factor out of login.
 ## 3. Start
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml up -d --build
+docker compose up -d --build
 ```
 
-`--env-file .env` is needed because Compose reads its variables from the directory of the compose file (`docker/`).
 The first build takes a few minutes. Check that all four containers are up and `app` is `healthy`:
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml ps
+docker compose ps
 ```
 
 Then open https://vault.gekophetweb.nl.
 
 To try the stack on the machine itself without the tunnel, add the local override. It publishes the app on
-`127.0.0.1:3000` only (set `LOCAL_PORT` if that port is taken) and switches `cloudflared` off:
+`127.0.0.1:3000` only (set `LOCAL_PORT` if that port is taken) and switches `cloudflared` off. Compose still
+checks that the secret file exists, so create an empty one (`mkdir -p secrets && touch secrets/tunnel_token`):
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml -f docker/compose.local.yml up -d --build
+docker compose -f compose.yaml -f docker/compose.local.yml up -d --build
 ```
 
-`sh docker/smoke-test.sh` runs the whole stack end to end on a throwaway project (register, login, item, backup)
-and prints `SMOKE OK`.
+`sh docker/smoke-test.sh` runs the whole stack end to end on a throwaway project (register, login, item, backup,
+restore into a scratch database, graceful stop) and prints `SMOKE OK`.
 
 ## Logs
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml logs -f app
-docker compose --env-file .env -f docker/compose.yml logs --tail 100 cloudflared backup
+docker compose logs -f app
+docker compose logs --tail 100 cloudflared backup
 ```
 
 ## Updating
 
 ```sh
 git pull
-docker compose --env-file .env -f docker/compose.yml up -d --build
+docker compose up -d --build
 ```
 
 Pending database migrations run automatically when `app` starts. Take a manual backup first when a release
-contains a migration (see below). Old images can be removed with `docker image prune`.
+contains a migration (see below). Old images can be removed with `docker image prune`. When a new
+`cloudflared` release comes out, bump the pinned tag in `docker/compose.yml`.
 
 ## Backups
 
 `backup` dumps the database every day at 03:00 container time (UTC) with `pg_dump -Fc` and keeps the newest
 14 daily dumps and 8 weekly dumps (Sunday's dump is copied to `weekly/`). A dump is written to a temp file and
-renamed only when it is complete. If a dump fails, the container exits non-zero (visible in `docker compose ps`)
-and restarts for the next run.
+renamed only when it is complete. A failed dump is retried up to 5 times, 5 minutes apart; after that it logs
+`GIVING UP ... NO BACKUP` and tries again the next day. The container's healthcheck turns **unhealthy** when the
+newest daily dump is older than 26 hours, so check `docker compose ps` now and then (or watch it with your
+monitoring).
 
 They live in the `backups` volume:
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml exec backup ls -l /backups/daily /backups/weekly
+docker compose exec backup ls -l /backups/daily /backups/weekly /backups/manual
 ```
 
-Take a dump right now:
+Take a manual dump right now (goes to `manual/`, never rotated or deleted automatically):
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml exec backup backup.sh once
+docker compose exec backup backup.sh once
 ```
 
 Copy a dump to the host:
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml cp backup:/backups/daily/<file>.dump ./
+docker compose cp backup:/backups/daily/<file>.dump ./
 ```
 
 ### Offsite copy
@@ -124,30 +142,36 @@ at rest when you store them offsite.
 
 ### Restore
 
-This replaces the current database contents with the dump. Stop the app first so nothing writes during the restore:
+A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
+Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
+restore the dump from the mounted backups (`/backups` is mounted read-only in `db`):
 
 ```sh
-docker compose --env-file .env -f docker/compose.yml stop app cloudflared
-docker compose --env-file .env -f docker/compose.yml exec backup \
-  pg_restore --clean --if-exists --no-owner -d vault /backups/daily/<file>.dump
-docker compose --env-file .env -f docker/compose.yml start app cloudflared
+docker compose stop app cloudflared
+docker compose exec db sh -c 'ls -l /backups/daily /backups/weekly /backups/manual'    # pick a dump
+docker compose exec db sh -c '
+  psql -U "$POSTGRES_USER" -d postgres \
+    -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
+    -c "create database \"$POSTGRES_DB\"" &&
+  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump'
+docker compose start app cloudflared
 ```
 
-Use your `POSTGRES_DB` instead of `vault` if you changed it. Dumps from the host go in through `cp` into the
-`backup` container first (`docker compose ... cp ./file.dump backup:/tmp/file.dump`, then restore from `/tmp`).
-`pg_restore` may print a few harmless notices about objects that did not exist yet. Afterwards check
-`docker compose ... logs app` and log in. Clients that were ahead of the restored data are told to replace their
-local cache on the next sync.
+A dump from the host goes in by first copying it into the backup container
+(`docker compose cp ./file.dump backup:/backups/manual/`). Afterwards check `docker compose logs app` and log in.
+Pending migrations run again on the next app start. Clients that were ahead of the restored data are told to
+replace their local cache on the next sync.
 
-Test a restore on a scratch machine before you need it.
+Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
+every run).
 
 ## Security checklist
 
 - [ ] Every secret in `.env` is freshly generated (not the dev values), `.env` is `chmod 600` and not in git.
-- [ ] `SERVER_ENC_KEY`, `JWT_SECRET` and `POSTGRES_PASSWORD` are stored in a password manager or other backup, separate from the server.
-- [ ] No host ports are published: `docker compose ... config | grep -c 'ports:'` prints `0`, and `docker ps` shows no `0.0.0.0:` mappings for this project. Never run production with `compose.local.yml`.
+- [ ] `SERVER_ENC_KEY`, `JWT_SECRET`, `POSTGRES_PASSWORD` and the tunnel token are stored in a password manager or other backup, separate from the server.
+- [ ] No host ports are published: `docker compose config | grep -c 'ports:'` prints `0`, and `docker ps` shows no `0.0.0.0:` mappings for this project. Never run production with `docker/compose.local.yml`.
 - [ ] Host firewall allows only SSH (ideally key-only, or reachable only over a VPN); inbound 80/443 are not needed because the tunnel is outbound.
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
-- [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks).
-- [ ] Backups are copied offsite and a restore has been tested.
-- [ ] `docker compose ... logs app` is checked now and then.
+- [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
+- [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
+- [ ] `docker compose logs app` is checked now and then.

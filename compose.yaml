@@ -1,0 +1,6 @@
+# Production stack entry point: `docker compose up -d --build` from the repo root reads ./.env.
+# The services live in docker/compose.yml. Nothing is published on host ports.
+name: vault
+
+include:
+  - docker/compose.yml

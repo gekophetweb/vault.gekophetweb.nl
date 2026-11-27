@@ -3,10 +3,12 @@
 .superpowers
 **/dist
 **/coverage
-.env
-.env.*
+**/.env
+**/.env.*
+# Anchored on purpose: a **/ negation makes BuildKit walk into node_modules (and fail on its symlinks).
 !.env.example
-docker/.smoke.env
-**/*.log
+secrets/
+docker/.smoke-*
 .pnpm-store
 .turbo
+**/*.log

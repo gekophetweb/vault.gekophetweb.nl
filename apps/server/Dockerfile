@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Production image for the vault server (API + built web app). Build context is the repo root:
+# Production image for the vault server (API + built web app). Build context is the repo root.
+# Build on the target architecture (the argon2 native binding is platform-specific); for cross-builds use docker buildx --platform.
 #   docker build -f apps/server/Dockerfile .
 
 # ---- build: install, build the web app, bundle the server ----
@@ -34,7 +35,7 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # Only the native argon2 binding is installed (the matching linux-x64-gnu build from the lockfile);
-# everything else is inlined in dist/main.js.
+# everything else is inlined in dist/main.mjs.
 COPY --from=build /repo/node_modules/@node-rs ./node_modules/@node-rs
 COPY --from=build /repo/apps/server/dist ./dist
 COPY --from=build /repo/apps/server/drizzle ./drizzle
@@ -44,4 +45,4 @@ USER node
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
-CMD ["node", "dist/main.js"]
+CMD ["node", "dist/main.mjs"]

@@ -11,7 +11,13 @@ const db = createDb(config.databaseUrl);
 const mailer = new SmtpMailer(config.smtpUrl, config.mailFrom);
 
 // Apply pending migrations before taking traffic (dev and prod alike). Drizzle records what ran.
-await migrate(db);
+// A short-lived quiet connection: only the migrations silence Postgres NOTICEs.
+const migrationDb = createDb(config.databaseUrl, { max: 1, quiet: true });
+try {
+  await migrate(migrationDb, config.migrationsDir);
+} finally {
+  await migrationDb.sql.end({ timeout: 5 });
+}
 
 const app = createApp({ config, db, mailer, clock: () => new Date(), webDistDir: config.webDistDir });
 const server = serve({ fetch: app.fetch, port: config.port });
@@ -21,7 +27,10 @@ console.log(`vault server listening on :${config.port}`);
 // Graceful shutdown (docker stop sends SIGTERM): stop taking connections, let the pool drain, exit.
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
-  if (shuttingDown) return;
+  if (shuttingDown) {
+    console.log(`${signal} received again, exiting now`);
+    process.exit(1);
+  }
   shuttingDown = true;
   console.log(`${signal} received, shutting down`);
   const force = setTimeout(() => process.exit(1), 10_000);

@@ -4,6 +4,7 @@ import { defineConfig } from "tsup";
 // Only the native argon2 binding stays external; the Docker image copies it next to the bundle.
 export default defineConfig({
   entry: { main: "src/main.ts" },
+  outExtension: () => ({ js: ".mjs" }), // .mjs: Node treats it as ESM without a package.json in the image
   format: ["esm"],
   platform: "node",
   target: "node22",

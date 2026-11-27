@@ -14,6 +14,8 @@ export type Config = {
   tunnelToken?: string;
   kdfMin: KdfMin;
   webDistDir?: string;
+  /** Drizzle migrations folder; unset means the source-relative default. */
+  migrationsDir?: string;
   /** NODE_ENV=production: enables HSTS. */
   production: boolean;
 };
@@ -32,6 +34,7 @@ const envSchema = z.object({
   TUNNEL_TOKEN: z.string().min(1).optional(),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   WEB_DIST_DIR: z.string().min(1).optional(),
+  MIGRATIONS_DIR: z.string().min(1).optional(),
   NODE_ENV: z.string().optional(),
 });
 
@@ -59,6 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     tunnelToken: e.TUNNEL_TOKEN,
     kdfMin: { memoryKiB: 65536, iterations: 3 },
     webDistDir: e.WEB_DIST_DIR,
+    migrationsDir: e.MIGRATIONS_DIR,
     production: e.NODE_ENV === "production",
   };
 }
