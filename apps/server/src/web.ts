@@ -17,16 +17,22 @@ export const CSP = [
 
 /** Security headers on every response (API and app alike). HSTS only in production. */
 export function securityHeaders(opts: { production: boolean }): MiddlewareHandler {
+  const headers: [string, string][] = [
+    ["Content-Security-Policy", CSP],
+    ["X-Frame-Options", "DENY"],
+    ["Referrer-Policy", "no-referrer"],
+    ["X-Content-Type-Options", "nosniff"],
+    ["Permissions-Policy", "camera=(), microphone=(), geolocation=()"],
+    ["Cross-Origin-Opener-Policy", "same-origin"],
+    ...(opts.production ? [["Strict-Transport-Security", "max-age=31536000; includeSubDomains"] as [string, string]] : []),
+  ];
   return async (c, next) => {
+    // Set up front (merged into responses built with c.json/c.body; with @hono/node-server this is
+    // what survives the HEAD-from-GET rewrite) and again on the final response, which also covers
+    // responses built directly with `new Response`.
+    for (const [k, v] of headers) c.header(k, v);
     await next();
-    const h = c.res.headers;
-    h.set("Content-Security-Policy", CSP);
-    h.set("X-Frame-Options", "DENY");
-    h.set("Referrer-Policy", "no-referrer");
-    h.set("X-Content-Type-Options", "nosniff");
-    h.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-    h.set("Cross-Origin-Opener-Policy", "same-origin");
-    if (opts.production) h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    for (const [k, v] of headers) c.res.headers.set(k, v);
   };
 }
 

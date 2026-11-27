@@ -136,6 +136,8 @@ describe("static web app", () => {
     const res = await app().request("/api/health");
     expect(res.status).toBe(503);
     expectSecurityHeaders(res);
+    const head = await app().request("/api/health", { method: "HEAD" });
+    expectSecurityHeaders(head);
     const root = await app().request("/");
     expect(root.status).toBe(404);
     expectSecurityHeaders(root);
