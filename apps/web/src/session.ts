@@ -174,6 +174,8 @@ export class Session {
   private accessToken: string | null = null;
   private readonly listeners = new Set<() => void>();
   private vaultUser: string | null = null;
+  /** The vault of the signed-in user even after a 401 dropped `vault`: the wipe must wait for its saves. */
+  private lastVault: Vault | null = null;
   private stopTriggers: (() => void) | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kdfMin: { memoryKiB: number; iterations: number };
@@ -402,17 +404,19 @@ export class Session {
       }
     };
     this.stopBackground();
-    await attempt(() => {
-      void this.deps.clipboard?.clearNow();
+    await attempt(async () => {
+      await this.deps.clipboard?.clearNow();
     });
-    const vault = this.vault;
+    // After a 401 `this.vault` is already null; the last one may still have a save or sync running.
+    const vault = this.vault ?? this.lastVault;
+    this.lastVault = null;
     this.vault = null;
     this.vaultUser = null;
     if (vault) {
       await attempt(async () => {
         vault.lock();
-        // A sync still running would save this user's slot again after we clear it.
-        if (vault.status().syncing) await vault.sync().catch(() => undefined);
+        // A sync or save still running would write this user's slot again after we clear it.
+        await vault.idle();
       });
     }
     await attempt(() => this.deps.storage.clear(userId));
@@ -526,6 +530,7 @@ export class Session {
         await this.vault.unlock(accountKey);
       } else {
         this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
+        this.lastVault = this.vault;
         this.vaultUser = userId;
       }
     } finally {

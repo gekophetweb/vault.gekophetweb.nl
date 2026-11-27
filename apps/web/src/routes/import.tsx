@@ -37,7 +37,7 @@ type Stage =
   | { s: "preview"; result: ImportResult }
   | { s: "running"; result: ImportResult }
   | { s: "syncing"; outcome: ImportOutcome }
-  | { s: "done"; outcome: ImportOutcome; rejected: number };
+  | { s: "done"; outcome: ImportOutcome; rejected: number; unsynced: boolean };
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const mb = (kib: number) => Math.round(kib / 1024);
@@ -134,7 +134,8 @@ export function ImportPage() {
     await session.syncAndWait();
     const created = new Set(outcome.ids);
     const rejected = view.vault.rejected().filter((r) => created.has(r.id)).length;
-    setStage({ s: "done", outcome, rejected });
+    const st = view.vault.status();
+    setStage({ s: "done", outcome, rejected, unsynced: st.pending > 0 || (st.lastError !== null && st.rejected === 0) });
   };
 
   const reset = () => {
@@ -340,8 +341,10 @@ export function ImportPage() {
               : `Imported ${plural(stage.outcome.items, "item")} and ${plural(stage.outcome.folders, "folder")}.`}
           </p>
           <p role="status">
-            {stage.outcome.items + stage.outcome.folders} imported, {stage.rejected} rejected by the server.
-            {stage.rejected > 0 && (
+            {stage.unsynced
+              ? `${stage.outcome.items + stage.outcome.folders} saved on this device; not yet uploaded (offline or sync problem).`
+              : `${stage.outcome.items + stage.outcome.folders} imported, ${stage.rejected} rejected by the server.`}
+            {!stage.unsynced && stage.rejected > 0 && (
               <>
                 {" "}
                 <Link to="/vault?rejected=1">Review the refused changes</Link>

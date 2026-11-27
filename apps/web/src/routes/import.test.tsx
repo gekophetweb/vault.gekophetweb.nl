@@ -107,7 +107,6 @@ describe("import page", () => {
     const items = [1, 2, 3, 4].map((i) => ({ payload: newItemPayload({ name: `Item ${i}` }) }));
     const out = await runImport(vault, { folders: [], items, warnings: [] }, { signal: ctl.signal });
     expect(out).toMatchObject({ items: 2, totalItems: 4, cancelled: true });
-    await vault.sync(); // let the sync that started at sign-in settle
     expect(vault.items().map((i) => i.payload.name).sort()).toEqual(["Item 1", "Item 2"]);
     session.dispose();
   });
@@ -245,6 +244,21 @@ describe("import scale and limits", () => {
     expect(saved).toEqual(["A", "C"]);
     expect(out.skipped).toEqual([expect.stringContaining("Bad")]);
     expect(out.cancelled).toBe(false);
+  });
+
+  it("the done screen says so when the upload did not happen, instead of '0 rejected'", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/import");
+    await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
+    await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
+    const button = await screen.findByRole("button", { name: "Import" });
+    server.state.offline = true;
+    await user.click(button);
+    expect(await screen.findByText(/saved on this device; not yet uploaded/)).toBeTruthy();
+    expect(screen.queryByText(/rejected by the server/)).toBeNull();
+    session.dispose();
   });
 
   it("the done screen waits for the sync and reports what the server refused", async () => {
