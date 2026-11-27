@@ -15,6 +15,7 @@ import {
   Vault,
   VaultLockedError,
   filterItems,
+  personalCrypto,
   type CachedVault,
   type DecryptedItem,
 } from "../src/index.js";
@@ -28,7 +29,7 @@ const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]
   newItemPayload({ name, ...extra });
 
 function open(api: FakeApi, storage = new MemoryStorage(), userId = USER): Promise<Vault> {
-  return Vault.open({ api, storage, accountKey, userId });
+  return Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId });
 }
 
 const byName = (v: Vault, name: string): DecryptedItem | undefined =>
@@ -675,7 +676,7 @@ describe("rollback and refused writes", () => {
     v.lock();
     await v.discardRejected(v.rejected()[0]!.id);
     expect(v.status().rejected).toBe(0);
-    await v.unlock(accountKey);
+    await v.unlock(personalCrypto(accountKey));
     expect(v.items()).toEqual([]);
   });
 });
@@ -976,12 +977,12 @@ describe("sync()", () => {
 describe("lock()", () => {
   it("keeps its own copy of the key, so the caller can wipe theirs right after open/unlock", async () => {
     const mine = accountKey.slice();
-    const v = await Vault.open({ api: new FakeApi(), storage: new MemoryStorage(), accountKey: mine, userId: USER });
+    const v = await Vault.open({ api: new FakeApi(), storage: new MemoryStorage(), crypto: personalCrypto(mine), spaceId: "personal", userId: USER });
     mine.fill(0);
     await v.saveItem(null, login("Kept"), null);
     v.lock();
     const again = accountKey.slice();
-    await v.unlock(again);
+    await v.unlock(personalCrypto(again));
     again.fill(0);
     expect(byName(v, "Kept")).toBeDefined();
   });
@@ -1046,7 +1047,7 @@ describe("lock()", () => {
     expect(api.calls.at(-1)).toBe("sync");
     expect(api.itemRows.has(later)).toBe(false);
 
-    await a.unlock(accountKey);
+    await a.unlock(personalCrypto(accountKey));
     expect(a.items().some((i) => i.id === fromB)).toBe(true);
     await a.sync();
     expect(a.status()).toMatchObject({ pending: 0, lastError: null });
@@ -1294,7 +1295,7 @@ describe("close()", () => {
     expect(await saving).toBeInstanceOf(VaultLockedError);
     expect(storage.snapshot(USER)).toEqual(before);
     expect(v.isClosed()).toBe(true);
-    await expect(v.unlock(accountKey)).rejects.toBeInstanceOf(VaultLockedError);
+    await expect(v.unlock(personalCrypto(accountKey))).rejects.toBeInstanceOf(VaultLockedError);
     await v.sync();
     expect(storage.snapshot(USER)).toEqual(before);
   });

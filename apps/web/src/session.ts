@@ -12,7 +12,7 @@ import {
   recoverAccount,
   rewrapForNewPassword,
 } from "@vault/core";
-import { Vault, type VaultStorage } from "@vault/vault-client";
+import { PERSONAL_SPACE, Vault, personalCrypto, type VaultStorage } from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
 import type { AccountCache } from "./idb-storage";
 
@@ -588,9 +588,15 @@ export class Session {
       this.otherTab = false;
       try {
         if (this.vault && this.vaultUser === userId && !this.vault.isClosed()) {
-          await this.vault.unlock(accountKey);
+          await this.vault.unlock(personalCrypto(accountKey));
         } else {
-          this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
+          this.vault = await Vault.open({
+            api: this.api,
+            storage: this.deps.storage,
+            crypto: personalCrypto(accountKey),
+            spaceId: PERSONAL_SPACE,
+            userId,
+          });
           this.lastVault = this.vault;
           this.vaultUser = userId;
         }

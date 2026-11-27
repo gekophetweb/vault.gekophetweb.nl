@@ -1,6 +1,6 @@
-import { openDB, type DBSchema, type IDBPDatabase } from "idb";
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from "idb";
 import type { KdfParams } from "@vault/core";
-import type { CachedVault, VaultStorage } from "@vault/vault-client";
+import { PERSONAL_SPACE, type CachedVault, type VaultStorage } from "@vault/vault-client";
 
 /**
  * What this device remembers about a signed-in user so the vault can be unlocked offline:
@@ -19,14 +19,36 @@ export interface AccountCache {
   putAccount(rec: AccountRecord): Promise<void>;
 }
 
+/** A `vaults` slot: one per user and space ("personal" or a team id). */
+type SlotKey = [userId: string, spaceId: string];
+
 interface VaultDb extends DBSchema {
-  vaults: { key: string; value: CachedVault };
+  vaults: { key: SlotKey; value: CachedVault };
   accounts: { key: string; value: AccountRecord };
 }
 
+/** Every slot of one user: array keys sort after `[userId]` and before `[userId, []]`. */
+const userSlots = (userId: string) => IDBKeyRange.bound([userId], [userId, []]);
+
 /**
- * The offline cache on IndexedDB: one `vaults` slot and one `accounts` record per user id.
- * Holds ciphertext and public parameters only. `clear(userId)` removes both for that user.
+ * Version 1 kept one `vaults` slot per user, keyed by the user id alone: each becomes that user's
+ * personal space. Runs inside the upgrade transaction (any failure aborts the upgrade).
+ */
+async function migrateV1Slots(tx: IDBPTransaction<VaultDb, ("vaults" | "accounts")[], "versionchange">) {
+  const store = tx.objectStore("vaults");
+  for (const k of (await store.getAllKeys()) as unknown[]) {
+    if (typeof k !== "string") continue;
+    const legacy = k as unknown as SlotKey;
+    const v = await store.get(legacy);
+    if (v) await store.put(v, [k, PERSONAL_SPACE]);
+    await store.delete(legacy);
+  }
+}
+
+/**
+ * The offline cache on IndexedDB: one `vaults` slot per user and space, and one `accounts` record
+ * per user id. Holds ciphertext and public parameters only. `clear(userId)` removes all of them for
+ * that user.
  */
 export class IdbStorage implements VaultStorage, AccountCache {
   private db: Promise<IDBPDatabase<VaultDb>> | null = null;
@@ -34,30 +56,47 @@ export class IdbStorage implements VaultStorage, AccountCache {
   constructor(private readonly name = "vault") {}
 
   private open(): Promise<IDBPDatabase<VaultDb>> {
-    this.db ??= openDB<VaultDb>(this.name, 1, {
-      upgrade(db) {
-        db.createObjectStore("vaults");
-        db.createObjectStore("accounts");
+    this.db ??= openDB<VaultDb>(this.name, 2, {
+      upgrade(db, oldVersion, _newVersion, tx) {
+        if (oldVersion < 1) {
+          db.createObjectStore("vaults");
+          db.createObjectStore("accounts");
+        } else if (oldVersion < 2) {
+          migrateV1Slots(tx).catch(() => tx.abort());
+        }
       },
     });
     return this.db;
   }
 
-  async load(userId: string): Promise<CachedVault | null> {
-    return (await (await this.open()).get("vaults", userId)) ?? null;
+  async load(userId: string, spaceId: string = PERSONAL_SPACE): Promise<CachedVault | null> {
+    return (await (await this.open()).get("vaults", [userId, spaceId])) ?? null;
   }
 
-  async save(userId: string, v: CachedVault): Promise<void> {
-    await (await this.open()).put("vaults", v, userId);
+  async save(userId: string, spaceId: string, v: CachedVault): Promise<void> {
+    await (await this.open()).put("vaults", v, [userId, spaceId]);
+  }
+
+  async removeSpace(userId: string, spaceId: string): Promise<void> {
+    await (await this.open()).delete("vaults", [userId, spaceId]);
   }
 
   async clear(userId: string): Promise<void> {
     const tx = (await this.open()).transaction(["vaults", "accounts"], "readwrite");
-    await Promise.all([tx.objectStore("vaults").delete(userId), tx.objectStore("accounts").delete(userId), tx.done]);
+    await Promise.all([
+      tx.objectStore("vaults").delete(userSlots(userId)),
+      tx.objectStore("accounts").delete(userId),
+      tx.done,
+    ]);
   }
 
   async listUsers(): Promise<string[]> {
-    return (await (await this.open()).getAllKeys("vaults")).map(String);
+    const keys = await (await this.open()).getAllKeys("vaults");
+    return [...new Set(keys.map(([userId]) => userId))];
+  }
+
+  async listSpaces(userId: string): Promise<string[]> {
+    return (await (await this.open()).getAllKeys("vaults", userSlots(userId))).map(([, spaceId]) => spaceId);
   }
 
   async getAccount(userId: string): Promise<AccountRecord | null> {

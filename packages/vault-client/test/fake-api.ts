@@ -11,6 +11,11 @@
  * - unpurged tombstones in full syncs, and `reset: true` when `since` is below the purge mark,
  *   ahead of the server, or sent under another sync epoch (a restored backup).
  * Server verdicts are thrown as ApiErrors with `serverBody: true`, like the real client does.
+ *
+ * With `teamId` set it stands in for that team's space instead (the same routes with a team
+ * target): `teamSync` answers, every write must name the team (else 404), and a put whose
+ * `keyVersion` is not `keyVersion` answers 409, with `current` for an existing id and without it
+ * for a new one, checked after the base revision like the server does.
  */
 import {
   ApiError,
@@ -26,6 +31,7 @@ import type { VaultApi } from "../src/index.js";
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
 type SyncResult = Awaited<ReturnType<VaultApi["sync"]>>;
+type SpaceBody = { teamId?: string; keyVersion?: number };
 
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -38,6 +44,14 @@ type State = {
 };
 
 export class FakeApi implements VaultApi {
+  /** The team this fake is the space of; null for the personal vault. */
+  teamId: string | null = null;
+  /** The team's current key version (team mode). */
+  keyVersion = 1;
+  /** The space each write named (`teamId` and, for puts, `keyVersion`), in call order. */
+  readonly writeSpaces: { call: string; teamId: string | null; keyVersion: number | null }[] = [];
+  /** The `since` of every sync / teamSync call, in order. */
+  readonly syncSince: (number | undefined)[] = [];
   revision = 0;
   purgedRevision = 0;
   /** The sync epoch; `restore` changes it, like the UPDATE deploy.md runs after pg_restore. */
@@ -77,7 +91,7 @@ export class FakeApi implements VaultApi {
   }
 
   get syncCalls(): number {
-    return this.calls.filter((c) => c === "sync").length;
+    return this.calls.filter((c) => c === "sync" || c === "teamSync").length;
   }
 
   private async enter(call: string): Promise<void> {
@@ -89,7 +103,7 @@ export class FakeApi implements VaultApi {
     if (this.offline) throw new ApiError("network", "Network error");
     if (this.badGateway) throw new ApiError("validation", "Bad Gateway", 502);
     if (this.unauthorized) throw this.verdict("unauthorized", "Authentication required", 401);
-    if (call !== "sync") {
+    if (call !== "sync" && call !== "teamSync") {
       if (this.writeGate) await this.writeGate(call);
       if (this.writesFail) throw this.verdict("internal", "Internal error", 500);
     }
@@ -116,6 +130,18 @@ export class FakeApi implements VaultApi {
   private conflict(current: ItemDto | FolderDto): never {
     throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
   }
+  /** A 409 without `current` (the server's answer to a stale keyVersion on a new id). */
+  private conflictNoCurrent(): never {
+    throw this.verdict("conflict", "The server has a different version", 409);
+  }
+  /** Records the space a write named; a write naming another space sees nothing here (404). */
+  private space(call: string, b: SpaceBody | undefined): void {
+    this.writeSpaces.push({ call, teamId: b?.teamId ?? null, keyVersion: b?.keyVersion ?? null });
+    if ((b?.teamId ?? null) !== this.teamId) this.notFound();
+  }
+  private staleKey(b: SpaceBody): boolean {
+    return this.teamId !== null && b.keyVersion !== this.keyVersion;
+  }
   private liveFolder(id: string): boolean {
     const f = this.folderRows.get(id);
     return !!f && f.deletedAt === null;
@@ -137,6 +163,32 @@ export class FakeApi implements VaultApi {
     this.itemRows.delete(id);
     this.folderRows.delete(id);
     this.purgedRevision = Math.max(this.purgedRevision, row.revision);
+  }
+
+  /**
+   * A team key rotation (team mode): the key version goes up and every given row is replaced by
+   * its re-encrypted copy, all at one new revision (like POST /api/teams/:id/rotate).
+   */
+  rotate(
+    keyVersion: number,
+    rows: {
+      items?: { id: string; wrappedItemKey: string; payloadEnc: string }[];
+      folders?: { id: string; nameEnc: string }[];
+    },
+  ): void {
+    this.keyVersion = keyVersion;
+    const rev = ++this.revision;
+    const now = this.now();
+    for (const r of rows.items ?? []) {
+      const cur = this.itemRows.get(r.id);
+      if (!cur) throw new Error("rotate: unknown item " + r.id);
+      this.itemRows.set(r.id, { ...cur, ...r, revision: rev, updatedAt: now });
+    }
+    for (const r of rows.folders ?? []) {
+      const cur = this.folderRows.get(r.id);
+      if (!cur) throw new Error("rotate: unknown folder " + r.id);
+      this.folderRows.set(r.id, { ...cur, ...r, revision: rev, updatedAt: now });
+    }
   }
 
   /** The whole server state, for `restore` (a database backup). */
@@ -165,6 +217,17 @@ export class FakeApi implements VaultApi {
 
   async sync(since?: number, epoch?: string): Promise<SyncResult> {
     await this.enter("sync");
+    return this.answerSync(since, epoch);
+  }
+
+  async teamSync(teamId: string, since?: number, epoch?: string): Promise<SyncResult> {
+    await this.enter("teamSync");
+    if (teamId !== this.teamId) this.notFound();
+    return this.answerSync(since, epoch);
+  }
+
+  private async answerSync(since: number | undefined, epoch: string | undefined): Promise<SyncResult> {
+    this.syncSince.push(since);
     const sameEpoch = epoch === undefined || epoch === this.epoch;
     const base =
       since !== undefined && sameEpoch && since >= this.purgedRevision && since <= this.revision ? since : null;
@@ -190,12 +253,15 @@ export class FakeApi implements VaultApi {
     if (!parsed.success) this.invalid("Invalid request: body");
     const b = parsed.data;
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) this.invalid("Invalid request: payloadEnc");
+    this.space("putItem " + id, b);
     const cur = this.itemRows.get(id);
     if (cur) {
       if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+      if (this.staleKey(b)) this.conflict(cur);
     } else {
       if (b.baseRevision !== null) this.notFound();
       if (this.foreignIds.has(id)) this.notFound();
+      if (this.staleKey(b)) this.conflictNoCurrent();
       if (this.itemRows.size >= this.maxItems) this.invalid("Item limit reached");
     }
     let used = 0;
@@ -221,8 +287,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async deleteItem(id: string): Promise<ItemDto> {
+  async deleteItem(id: string, b?: SpaceBody): Promise<ItemDto> {
     await this.enter("deleteItem " + id);
+    this.space("deleteItem " + id, b);
     const cur = this.itemRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt !== null) return this.reply(cur);
@@ -232,8 +299,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async restoreItem(id: string): Promise<ItemDto> {
+  async restoreItem(id: string, b?: SpaceBody): Promise<ItemDto> {
     await this.enter("restoreItem " + id);
+    this.space("restoreItem " + id, b);
     const cur = this.itemRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt === null) return this.reply(cur);
@@ -249,12 +317,15 @@ export class FakeApi implements VaultApi {
     if (!parsed.success) this.invalid("Invalid request: body");
     const b = parsed.data;
     if (b.nameEnc.length > MAX_NAME_CHARS) this.invalid("Invalid request: nameEnc");
+    this.space("putFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (cur) {
       if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+      if (this.staleKey(b)) this.conflict(cur);
     } else {
       if (b.baseRevision !== null) this.notFound();
       if (this.foreignIds.has(id)) this.notFound();
+      if (this.staleKey(b)) this.conflictNoCurrent();
       if (this.folderRows.size >= this.maxFolders) this.invalid("Folder limit reached");
     }
     if (b.parentId !== null) {
@@ -274,8 +345,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async deleteFolder(id: string): Promise<FolderDto> {
+  async deleteFolder(id: string, b?: SpaceBody): Promise<FolderDto> {
     await this.enter("deleteFolder " + id);
+    this.space("deleteFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt !== null) return this.reply(cur);
@@ -292,8 +364,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async restoreFolder(id: string): Promise<FolderDto> {
+  async restoreFolder(id: string, b?: SpaceBody): Promise<FolderDto> {
     await this.enter("restoreFolder " + id);
+    this.space("restoreFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt === null) return this.reply(cur);
