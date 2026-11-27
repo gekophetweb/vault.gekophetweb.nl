@@ -123,10 +123,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   // ---- audit ----
 
-  /** The client reports an export (its kind is validated, not stored: audit rows have no detail column). */
+  /** The client reports an export; the kind is part of the event name (audit_log.event is free text). */
   app.post("/audit/export", async (c) => {
-    await parseBody(c, S.RecordExportRequest);
-    await audit(db, c.get("userId"), "export", auditReq(c, deps.config.preloginSecret));
+    const { kind } = await parseBody(c, S.RecordExportRequest);
+    await audit(db, c.get("userId"), kind === "plain" ? "export_plain" : "export_encrypted", auditReq(c, deps.config.preloginSecret));
     return c.body(null, 204);
   });
 

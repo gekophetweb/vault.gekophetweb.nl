@@ -10,7 +10,8 @@ export type AuditEvent =
   | "password_changed"
   | "2fa_enabled"
   | "2fa_disabled"
-  | "export"
+  | "export_plain"
+  | "export_encrypted"
   | "session_revoked";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };

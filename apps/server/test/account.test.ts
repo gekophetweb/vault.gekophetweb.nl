@@ -396,7 +396,8 @@ describe("export audit and account info", () => {
     for (const kind of ["encrypted", "plain"]) {
       expect((await s.post("/api/audit/export", { kind }, auth)).status).toBe(204);
     }
-    expect(await db.sql`select 1 from audit_log where event = 'export'`).toHaveLength(2);
+    expect(await db.sql`select 1 from audit_log where event = 'export_encrypted'`).toHaveLength(1);
+    expect(await db.sql`select 1 from audit_log where event = 'export_plain'`).toHaveLength(1);
   });
 
   it("POST /api/audit/export needs auth and a valid kind", async () => {
@@ -404,7 +405,7 @@ describe("export audit and account info", () => {
     expect((await s.post("/api/audit/export", { kind: "plain" })).status).toBe(401);
     expect((await s.post("/api/audit/export", { kind: "other" }, auth)).status).toBe(400);
     expect((await s.post("/api/audit/export", {}, auth)).status).toBe(400);
-    expect(await db.sql`select 1 from audit_log where event = 'export'`).toHaveLength(0);
+    expect(await db.sql`select 1 from audit_log where event like 'export%'`).toHaveLength(0);
   });
 
   it("GET /api/account reports the email and whether 2FA is on", async () => {
