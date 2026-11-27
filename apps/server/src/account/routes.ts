@@ -119,6 +119,12 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return u;
   };
 
+  app.get("/", auth, async (c) => {
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return c.json({ email: u.email, twoFactorEnabled: u.totpLoginSecretEnc !== null, createdAt: u.createdAt.toISOString() });
+  });
+
   app.post("/password", auth, async (c) => {
     const b = await parseBody(c, S.ChangePasswordRequest);
     const bad = checkNewMaterial(deps, b);

@@ -185,6 +185,8 @@ export function createApiClient(opts: ApiClientOptions) {
     recover: (b: In<typeof S.RecoverRequest>): Promise<Out<typeof S.RecoverResponse>> =>
       call("POST", "/api/auth/recover", b, S.RecoverResponse, false),
 
+    getAccount: (): Promise<Out<typeof S.AccountInfoResponse>> =>
+      call("GET", "/api/account", undefined, S.AccountInfoResponse, true),
     changePassword: (
       b: In<typeof S.ChangePasswordRequest>,
     ): Promise<Out<typeof S.ChangePasswordResponse>> =>
@@ -242,8 +244,9 @@ export function createApiClient(opts: ApiClientOptions) {
     restoreItem: (id: string): Promise<Out<typeof S.RestoreItemResponse>> =>
       call("POST", `/api/items/${enc(id)}/restore`, {}, S.RestoreItemResponse, true),
 
-    exportAudit: (): Promise<Out<typeof S.ExportAuditResponse>> =>
-      call("GET", "/api/audit/export", undefined, S.ExportAuditResponse, true),
+    /** Tells the server an export happened (audit only; the file never leaves the browser). */
+    recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>
+      call("POST", "/api/audit/export", b, S.RecordExportResponse, true),
     health: (): Promise<Out<typeof S.HealthResponse>> =>
       call("GET", "/api/health", undefined, S.HealthResponse, false),
   };

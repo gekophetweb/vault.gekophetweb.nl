@@ -6,6 +6,7 @@ import {
   assertKdfParams,
   createAccount,
   deriveLoginKeys,
+  type KdfParams,
   deriveRecoveryAuth,
   openAccountKey,
   recoverAccount,
@@ -333,6 +334,48 @@ export class Session {
     } catch {
       // Offline or already revoked: the local sign-out below still happens.
     }
+    await this.endSession(userId);
+    return true;
+  }
+
+  /**
+   * Re-authentication for sensitive actions (plain export, password change, 2FA, deletion): checks
+   * the master password against this device's cached account record, with no network call. Returns
+   * the `authKey` to send where the server needs proof, and the account key (the caller wipes it).
+   * Throws WrongPasswordError for a wrong password.
+   */
+  async confirmPassword(password: string): Promise<{ authKey: string; accountKey: Uint8Array }> {
+    const userId = this.st.userId;
+    const rec = userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, this.kdfMin);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    try {
+      return { authKey, accountKey: await openAccountKey(wrapKey, rec.wrappedAccountKey) };
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    } finally {
+      wrapKey.fill(0);
+    }
+  }
+
+  /** After a password change: the cached record must match the server's, or the old password would keep unlocking offline. */
+  async updateAccountCache(m: { kdf: KdfParams; salt: string; wrappedAccountKey: string }): Promise<void> {
+    const userId = this.st.userId;
+    const rec = userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) return;
+    await this.deps.storage.putAccount({ ...rec, kdf: m.kdf, salt: m.salt, wrappedAccountKey: m.wrappedAccountKey });
+  }
+
+  /** After the account was deleted on the server: drops everything this device holds for it. */
+  async wipeLocal(): Promise<void> {
+    const userId = this.st.userId;
+    if (userId) await this.endSession(userId);
+  }
+
+  /** The local half of signing out: stop timers, lock, clear the cache and every token. */
+  private async endSession(userId: string): Promise<void> {
     this.stopBackground();
     void this.deps.clipboard?.clearNow();
     const vault = this.vault;
@@ -348,7 +391,6 @@ export class Session {
     this.removeRefreshTokens();
     this.deps.local.removeItem(LAST_USER_KEY);
     this.set({ phase: "anon", userId: null, email: null });
-    return true;
   }
 
   // ---- recovery ----

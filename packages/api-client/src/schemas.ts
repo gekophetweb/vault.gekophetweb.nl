@@ -235,14 +235,15 @@ export const FolderConflictBody = z.object({
 
 // ---- audit / health ----
 
-export const AuditEntryDto = z.object({
-  id: Uuid,
-  event: z.string(),
-  userAgent: z.string().nullable(),
+export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]) });
+export const RecordExportResponse = Empty;
+
+export const AccountInfoRequest = Empty;
+export const AccountInfoResponse = z.object({
+  email: z.string(),
+  twoFactorEnabled: z.boolean(),
   createdAt: Iso,
 });
-export const ExportAuditRequest = Empty;
-export const ExportAuditResponse = z.object({ entries: z.array(AuditEntryDto) });
 
 export const HealthRequest = Empty;
 export const HealthResponse = z.object({ status: z.string(), db: z.string() });

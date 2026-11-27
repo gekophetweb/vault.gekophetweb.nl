@@ -102,6 +102,8 @@ export function VaultLayout() {
   const newMatch = useMatch("/vault/new");
   const trashMatch = useMatch("/vault/trash");
   const settingsMatch = useMatch("/vault/settings");
+  const importMatch = useMatch("/vault/import");
+  const exportMatch = useMatch("/vault/export");
 
   // Auto-lock after the idle timeout (setting in localStorage; 0 = never).
   const [lockMinutes, setLockMinutes] = useState(() => getAutoLockMinutes(localStorage));
@@ -123,7 +125,7 @@ export function VaultLayout() {
     folder === "all" ? true : folder === "fav" ? i.payload.favorite : i.folderId === folder,
   );
   const detailOpen = !!itemMatch || !!newMatch;
-  const wide = !!trashMatch || !!settingsMatch;
+  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch;
   const folderName = view.folders.find((f) => f.id === folder)?.name;
   const heading = folder === "all" ? "All items" : folder === "fav" ? "Favourites" : (folderName ?? "Folder");
   const listSearch = location.search;
@@ -213,6 +215,12 @@ export function VaultLayout() {
         <ul className="views views-bottom">
           <li>
             <NavLink to="/vault/trash">Trash</NavLink>
+          </li>
+          <li>
+            <NavLink to="/vault/import">Import</NavLink>
+          </li>
+          <li>
+            <NavLink to="/vault/export">Export</NavLink>
           </li>
           <li>
             <NavLink to="/vault/settings">Settings</NavLink>

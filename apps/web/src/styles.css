@@ -1091,3 +1091,69 @@ button.pill {
     transition: none;
   }
 }
+
+/* ---- import, export, settings blocks ---- */
+
+.settings-block {
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.settings-block > h2 {
+  font-size: var(--step-1);
+  margin: 0 0 0.5rem;
+}
+.map-list,
+.device-list,
+.warn-list {
+  list-style: none;
+  margin: 0.5rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+.map-list li,
+.device-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-small);
+}
+.map-list select {
+  width: auto;
+}
+.device-list li > div {
+  display: grid;
+  min-width: 0;
+}
+.warn-list {
+  max-height: 14rem;
+  overflow-y: auto;
+  font-size: var(--step--1);
+  color: var(--warn);
+  list-style: disc inside;
+}
+progress {
+  width: 100%;
+  height: 0.75rem;
+}
+.qr {
+  display: block;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--r-small);
+  margin: 0.5rem 0;
+}
+.btn-danger,
+.danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.btn-danger:hover:not(:disabled),
+.danger-solid:hover:not(:disabled) {
+  background: #862620;
+}

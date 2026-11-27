@@ -43,7 +43,16 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     /** While set, /api/sync waits for it before answering (a slow sync). */
     syncGate: null as Promise<void> | null,
     items: new Map<string, Json>(),
+    folders: new Map<string, Json>(),
     revision: 0,
+    /** Account state for the settings screens. */
+    twoFactorEnabled: !!opts.totp,
+    sessions: [
+      { id: "0190a000-0000-7000-8000-0000000000a1", deviceName: "This browser", deviceType: "web", createdAt: "2026-11-01T10:00:00.000Z", lastSeenAt: "2026-11-26T10:00:00.000Z", current: true },
+      { id: "0190a000-0000-7000-8000-0000000000a2", deviceName: "Old phone", deviceType: "android", createdAt: "2026-10-01T10:00:00.000Z", lastSeenAt: "2026-10-05T10:00:00.000Z", current: false },
+    ] as Json[],
+    /** The code the fake server accepts for 2FA enable/disable. */
+    setupCode: "123456",
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
@@ -77,7 +86,39 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(200, { accessToken: "access-2", refreshToken: "refresh-2" });
       case "/api/sync":
         if (state.syncGate) await state.syncGate;
-        return json(200, { revision: state.revision, reset: false, folders: [], items: [...state.items.values()] });
+        return json(200, { revision: state.revision, reset: false, folders: [...state.folders.values()], items: [...state.items.values()] });
+      case "/api/audit/export":
+        return json(204, null);
+      case "/api/account":
+        if (init?.method === "DELETE") {
+          if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+          if (state.twoFactorEnabled) {
+            if (body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+            if (body.totpCode !== state.setupCode) return json(401, { code: "totp_invalid", message: "bad code" });
+          }
+          return json(204, null);
+        }
+        return json(200, { email: "a@example.com", twoFactorEnabled: state.twoFactorEnabled, createdAt: "2026-01-01T00:00:00.000Z" });
+      case "/api/account/password":
+        if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        return json(204, null);
+      case "/api/account/2fa/setup":
+        if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        return json(200, {
+          secret: "JBSWY3DPEHPK3PXP",
+          otpauthUri: "otpauth://totp/Vault:a%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Vault",
+        });
+      case "/api/account/2fa/enable":
+        if (body.code !== state.setupCode) return json(401, { code: "totp_invalid", message: "bad code" });
+        state.twoFactorEnabled = true;
+        return json(204, null);
+      case "/api/account/2fa/disable":
+        if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        if (body.code !== state.setupCode) return json(401, { code: "totp_invalid", message: "bad code" });
+        state.twoFactorEnabled = false;
+        return json(204, null);
+      case "/api/account/sessions":
+        return json(200, { sessions: state.sessions });
       case "/api/auth/recover/challenge":
         if (body.recoveryAuth !== state.recoveryAuth) return json(401, { code: "invalid_credentials", message: "bad" });
         return json(200, { wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery });
@@ -85,6 +126,24 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         return json(204, null);
       default: {
+        const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
+        if (sm && init?.method === "DELETE") {
+          state.sessions = state.sessions.filter((x) => x.id !== sm[1]);
+          return json(204, null);
+        }
+        const fm = /^\/api\/folders\/([^/]+)$/.exec(url.pathname);
+        if (fm && init?.method === "PUT") {
+          const row = {
+            id: fm[1]!,
+            parentId: body.parentId ?? null,
+            nameEnc: body.nameEnc,
+            revision: ++state.revision,
+            updatedAt: new Date().toISOString(),
+            deletedAt: null,
+          };
+          state.folders.set(row.id, row);
+          return json(200, row);
+        }
         const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
         if (m && init?.method === "PUT") {
           const row = {

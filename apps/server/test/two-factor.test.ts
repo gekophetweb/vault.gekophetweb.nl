@@ -183,3 +183,14 @@ describe("2fa disable", () => {
     expect(res.status).toBe(400);
   });
 });
+
+describe("account info", () => {
+  it("GET /api/account shows twoFactorEnabled once 2FA is confirmed, not while pending", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const info = async () => (await (await s.app.request("/api/account", { headers: auth })).json()) as { twoFactorEnabled: boolean };
+    await s.post("/api/account/2fa/setup", { authKey }, auth);
+    expect((await info()).twoFactorEnabled).toBe(false);
+    await enabled(s, auth, authKey);
+    expect((await info()).twoFactorEnabled).toBe(true);
+  });
+});

@@ -1,0 +1,228 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { AUTO_LOCK_KEY } from "../session";
+import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
+import { renderAt, signedIn } from "../test/render";
+
+beforeEach(() => {
+  installFastArgon2();
+});
+
+const NEW_PW = "violet tractor moonlit harbor 42";
+
+async function setup(opts: { twoFactor?: boolean } = {}) {
+  const server = await fakeServer();
+  if (opts.twoFactor) server.state.twoFactorEnabled = true;
+  const { session, storage } = await signedIn(server);
+  renderAt(session, "/vault/settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  await screen.findByText("Old phone"); // the sessions list has loaded
+  const region = (name: string) => within(screen.getByRole("region", { name }));
+  return { server, session, storage, region, user: userEvent.setup() };
+}
+const calls = (s: Awaited<ReturnType<typeof fakeServer>>, path: string) => s.state.requests.filter((r) => r.path === path);
+
+describe("settings: change password", () => {
+  it("re-wraps the account key, sends no password, and updates the cached account record", async () => {
+    const { server, session, storage, region, user } = await setup();
+    const before = (await storage.getAccount(USER_ID))!;
+    const r = region("Master password");
+    await user.type(r.getByLabelText("Current master password"), server.password);
+    await user.type(r.getByLabelText("New master password"), NEW_PW);
+    await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
+    await user.click(r.getByRole("button", { name: "Change master password" }));
+    expect(await r.findByText(/other devices were signed out/i)).toBeTruthy();
+
+    const [req] = calls(server, "/api/account/password");
+    expect(Object.keys(req!.body).sort()).toEqual(["authKey", "currentAuthKey", "kdf", "salt", "wrappedAccountKey"]);
+    expect(req!.body.currentAuthKey).toBe(server.state.acct.registration.authKey);
+    const wire = JSON.stringify(server.state.requests);
+    expect(wire).not.toContain(NEW_PW);
+    expect(wire).not.toContain(server.password);
+
+    const after = (await storage.getAccount(USER_ID))!;
+    expect(after.salt).toBe(req!.body.salt);
+    expect(after.wrappedAccountKey).toBe(req!.body.wrappedAccountKey);
+    expect(after.salt).not.toBe(before.salt);
+    expect(after.wrappedAccountKey).not.toBe(before.wrappedAccountKey);
+    // The new password now opens the cache offline; the old one no longer does.
+    const ok = await session.confirmPassword(NEW_PW);
+    expect(ok.accountKey.length).toBe(32);
+    await expect(session.confirmPassword(server.password)).rejects.toThrow(/wrong master password/i);
+    // The form is cleared.
+    expect((r.getByLabelText("Current master password") as HTMLInputElement).value).toBe("");
+    session.dispose();
+  });
+
+  it("a wrong current password shows an error and makes no network call", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Master password");
+    const before = server.state.requests.length;
+    await user.type(r.getByLabelText("Current master password"), "nope nope nope");
+    await user.type(r.getByLabelText("New master password"), NEW_PW);
+    await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
+    await user.click(r.getByRole("button", { name: "Change master password" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/wrong master password/i);
+    expect(server.state.requests.length).toBe(before);
+    session.dispose();
+  });
+
+  it("needs a new password that is at least fair and typed twice the same", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Master password");
+    const btn = r.getByRole("button", { name: "Change master password" }) as HTMLButtonElement;
+    await user.type(r.getByLabelText("Current master password"), server.password);
+    await user.type(r.getByLabelText("New master password"), "hunter2");
+    await user.type(r.getByLabelText("Repeat new master password"), "hunter2");
+    expect(btn.disabled).toBe(true);
+    await user.clear(r.getByLabelText("New master password"));
+    await user.type(r.getByLabelText("New master password"), NEW_PW);
+    expect(btn.disabled).toBe(true); // repeat does not match
+    session.dispose();
+  });
+});
+
+describe("settings: two-step verification", () => {
+  it("setup re-authenticates, shows a QR and the secret, and turns on with a code", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Two-step verification");
+    expect(r.getByText(/verification is off/i)).toBeTruthy();
+    expect(r.getByText(/recovering your account also needs a code/i)).toBeTruthy();
+    await user.click(r.getByRole("button", { name: "Set up two-step verification" }));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Continue" }));
+
+    const img = (await r.findByRole("img", { name: /qr code/i })) as HTMLImageElement;
+    expect(img.src.startsWith("data:image/svg+xml")).toBe(true);
+    expect(r.getByText("JBSWY3DPEHPK3PXP")).toBeTruthy();
+    const [setupReq] = calls(server, "/api/account/2fa/setup");
+    expect(setupReq!.body).toEqual({ authKey: server.state.acct.registration.authKey });
+
+    await user.type(r.getByLabelText("Code from your authenticator app"), "000000");
+    await user.click(r.getByRole("button", { name: "Turn on" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/code didn't work/i);
+    const code = r.getByLabelText("Code from your authenticator app");
+    await user.clear(code);
+    await user.type(code, "123456");
+    await user.click(r.getByRole("button", { name: "Turn on" }));
+    expect(await r.findByText(/verification is on/i)).toBeTruthy();
+    expect(r.queryByText("JBSWY3DPEHPK3PXP")).toBeNull();
+    expect(server.state.twoFactorEnabled).toBe(true);
+    expect(calls(server, "/api/account/2fa/enable").map((c) => c.body)).toEqual([{ code: "000000" }, { code: "123456" }]);
+    session.dispose();
+  });
+
+  it("a wrong master password stops setup before the server is asked", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Two-step verification");
+    await user.click(r.getByRole("button", { name: "Set up two-step verification" }));
+    await user.type(r.getByLabelText("Master password"), "wrong wrong");
+    await user.click(r.getByRole("button", { name: "Continue" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/wrong master password/i);
+    expect(calls(server, "/api/account/2fa/setup")).toHaveLength(0);
+    session.dispose();
+  });
+
+  it("turns off with the master password and a code", async () => {
+    const { server, session, region, user } = await setup({ twoFactor: true });
+    const r = region("Two-step verification");
+    expect(await r.findByText(/verification is on/i)).toBeTruthy();
+    await user.click(r.getByRole("button", { name: "Turn off two-step verification" }));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.type(r.getByLabelText("Code from your authenticator app"), "123456");
+    await user.click(r.getByRole("button", { name: "Turn off" }));
+    expect(await r.findByText(/verification is off/i)).toBeTruthy();
+    expect(server.state.twoFactorEnabled).toBe(false);
+    expect(calls(server, "/api/account/2fa/disable")[0]!.body).toEqual({
+      authKey: server.state.acct.registration.authKey,
+      code: "123456",
+    });
+    session.dispose();
+  });
+});
+
+describe("settings: devices", () => {
+  it("lists devices with 'This device', and revokes another one after a confirmation", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Devices");
+    expect(r.getByText("This device")).toBeTruthy();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    await user.click(r.getByRole("button", { name: "Revoke Old phone" }));
+    expect(calls(server, "/api/account/sessions/0190a000-0000-7000-8000-0000000000a2")).toHaveLength(0);
+    await user.click(r.getByRole("button", { name: "Revoke Old phone" }));
+    await waitFor(() => expect(r.queryByText("Old phone")).toBeNull());
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(session.state().phase).toBe("unlocked");
+    session.dispose();
+  });
+
+  it("revoking this device signs out locally", async () => {
+    const { server, session, region, user } = await setup();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(region("Devices").getByRole("button", { name: "Revoke This browser" }));
+    await waitFor(() => expect(session.state().phase).toBe("anon"));
+    expect(calls(server, "/api/account/sessions/0190a000-0000-7000-8000-0000000000a1")).toHaveLength(1);
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+    session.dispose();
+  });
+});
+
+describe("settings: auto-lock", () => {
+  it("stores the chosen minutes under the existing setting key", async () => {
+    const { session, region, user } = await setup();
+    await user.selectOptions(region("Auto-lock").getByLabelText("Lock the vault when idle"), "5");
+    expect(localStorage.getItem(AUTO_LOCK_KEY)).toBe("5");
+    session.dispose();
+  });
+});
+
+describe("settings: delete account", () => {
+  it("needs the exact email, then the master password, then wipes this device", async () => {
+    const { server, session, storage, region, user } = await setup();
+    const r = region("Delete account");
+    const btn = r.getByRole("button", { name: "Delete account permanently" }) as HTMLButtonElement;
+    await user.type(r.getByLabelText("Master password"), server.password);
+    expect(btn.disabled).toBe(true);
+    await user.type(r.getByLabelText("Type your email address to confirm"), "A@example.com");
+    expect(btn.disabled).toBe(true); // not the exact email
+    await user.clear(r.getByLabelText("Type your email address to confirm"));
+    await user.type(r.getByLabelText("Type your email address to confirm"), "a@example.com");
+    expect(btn.disabled).toBe(false);
+    await user.click(btn);
+
+    await waitFor(() => expect(session.state().phase).toBe("anon"));
+    const [req] = calls(server, "/api/account").filter((c) => "authKey" in c.body);
+    expect(req!.body).toEqual({ authKey: server.state.acct.registration.authKey });
+    expect(await storage.getAccount(USER_ID)).toBeNull();
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+    session.dispose();
+  });
+
+  it("a wrong master password deletes nothing and makes no call", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Delete account");
+    await user.type(r.getByLabelText("Type your email address to confirm"), "a@example.com");
+    await user.type(r.getByLabelText("Master password"), "wrong wrong");
+    const before = server.state.requests.length;
+    await user.click(r.getByRole("button", { name: "Delete account permanently" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/wrong master password/i);
+    expect(server.state.requests.length).toBe(before);
+    expect(session.state().phase).toBe("unlocked");
+    session.dispose();
+  });
+
+  it("asks for an authenticator code when 2FA is on", async () => {
+    const { server, session, region, user } = await setup({ twoFactor: true });
+    const r = region("Delete account");
+    await user.type(r.getByLabelText("Type your email address to confirm"), "a@example.com");
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.type(await r.findByLabelText("Code from your authenticator app"), "123456");
+    await user.click(r.getByRole("button", { name: "Delete account permanently" }));
+    await waitFor(() => expect(session.state().phase).toBe("anon"));
+    const [req] = calls(server, "/api/account").filter((c) => "authKey" in c.body);
+    expect(req!.body.totpCode).toBe("123456");
+    session.dispose();
+  });
+});

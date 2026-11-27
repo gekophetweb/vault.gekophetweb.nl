@@ -389,3 +389,32 @@ describe("notifications and cleanup", () => {
     }
   });
 });
+
+describe("export audit and account info", () => {
+  it("POST /api/audit/export audits an export and answers 204", async () => {
+    const { s, auth } = await withAccount();
+    for (const kind of ["encrypted", "plain"]) {
+      expect((await s.post("/api/audit/export", { kind }, auth)).status).toBe(204);
+    }
+    expect(await db.sql`select 1 from audit_log where event = 'export'`).toHaveLength(2);
+  });
+
+  it("POST /api/audit/export needs auth and a valid kind", async () => {
+    const { s, auth } = await withAccount();
+    expect((await s.post("/api/audit/export", { kind: "plain" })).status).toBe(401);
+    expect((await s.post("/api/audit/export", { kind: "other" }, auth)).status).toBe(400);
+    expect((await s.post("/api/audit/export", {}, auth)).status).toBe(400);
+    expect(await db.sql`select 1 from audit_log where event = 'export'`).toHaveLength(0);
+  });
+
+  it("GET /api/account reports the email and whether 2FA is on", async () => {
+    const { s, auth } = await withAccount();
+    expect((await get(s, "/api/account", {})).status).toBe(401);
+    const res = await get(s, "/api/account", auth);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { email: string; twoFactorEnabled: boolean; createdAt: string };
+    expect(body.email.toLowerCase()).toBe(EMAIL.toLowerCase());
+    expect(body.twoFactorEnabled).toBe(false);
+    expect(Number.isNaN(Date.parse(body.createdAt))).toBe(false);
+  });
+});

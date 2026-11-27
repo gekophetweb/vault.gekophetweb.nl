@@ -1,0 +1,156 @@
+import { useId, useState } from "react";
+import { exportCsv, exportEncrypted, exportPlainJson } from "@vault/core";
+import { MasterPasswordField } from "../components/MasterPasswordField";
+import { SecretInput } from "../components/SecretInput";
+import { StrengthMeter } from "../components/StrengthMeter";
+import { describeError } from "../errors";
+import { downloadFile, exportFileName, collectExport, type Download } from "../export-flow";
+import { useSession, useVaultView } from "../session-context";
+
+type Kind = "encrypted" | "json" | "csv";
+
+export function ExportPage({ download = downloadFile }: { download?: Download }) {
+  const session = useSession();
+  const view = useVaultView();
+  const [kind, setKind] = useState<Kind>("encrypted");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [master, setMaster] = useState("");
+  const [busy, setBusy] = useState<null | "keys" | "file">(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const id = useId();
+  if (!view) return null;
+
+  const mismatch = pw2 !== "" && pw !== pw2;
+  const canEncrypt = pw !== "" && pw === pw2;
+  const canPlain = master !== "";
+
+  /** The audit entry is best effort: a failure must never block or undo the export. */
+  const record = async (k: "encrypted" | "plain") => {
+    try {
+      await session.api.recordExport({ kind: k });
+    } catch {
+      // Offline or the server is down: the file was already saved.
+    }
+  };
+
+  const run = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setError(null);
+    setDone(null);
+    try {
+      if (kind === "encrypted") {
+        setBusy("keys");
+        const text = await exportEncrypted(collectExport(view.vault), pw);
+        download(exportFileName("json"), text, "application/json");
+        setPw("");
+        setPw2("");
+        setDone("Export downloaded. You need the export password to open it again; it can't be recovered.");
+        await record("encrypted");
+      } else {
+        setBusy("keys");
+        // Checked on this device first: a wrong password never reaches the network.
+        const { accountKey } = await session.confirmPassword(master);
+        accountKey.fill(0);
+        setBusy("file");
+        const data = collectExport(view.vault);
+        if (kind === "json") download(exportFileName("json"), exportPlainJson(data), "application/json");
+        else download(exportFileName("csv"), exportCsv(data), "text/csv");
+        setMaster("");
+        setDone("Export downloaded. It is not encrypted: store it safely and delete it when you are done.");
+        await record("plain");
+      }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section className="page">
+      <h1>Export</h1>
+      <p className="lead">
+        Download your items and folders. Items in the trash are not included. Conflict copies are.
+      </p>
+      <form onSubmit={run} noValidate>
+        <fieldset className="field">
+          <legend className="label">Format</legend>
+          <label className="check">
+            <input type="radio" name={id} checked={kind === "encrypted"} onChange={() => setKind("encrypted")} />
+            Encrypted file (recommended)
+          </label>
+          <label className="check">
+            <input type="radio" name={id} checked={kind === "json"} onChange={() => setKind("json")} />
+            Plain JSON
+          </label>
+          <label className="check">
+            <input type="radio" name={id} checked={kind === "csv"} onChange={() => setKind("csv")} />
+            Plain CSV
+          </label>
+        </fieldset>
+
+        {kind === "encrypted" ? (
+          <>
+            <p className="hint">
+              The file is encrypted with a password you choose here. It can differ from your master password. Anyone
+              with the file and that password can read everything in it.
+            </p>
+            <div className="field">
+              <label htmlFor={`${id}-pw`}>Export password</label>
+              <SecretInput id={`${id}-pw`} value={pw} onChange={setPw} autoComplete="new-password" />
+              <StrengthMeter password={pw} />
+            </div>
+            <div className="field">
+              <label htmlFor={`${id}-pw2`}>Repeat export password</label>
+              <SecretInput id={`${id}-pw2`} value={pw2} onChange={setPw2} autoComplete="new-password" />
+              {mismatch && <p className="field-error">The passwords don&apos;t match.</p>}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="notice notice-danger">
+              <p>
+                <strong>This file is not encrypted.</strong> Everyone who gets it can read every password in it.
+              </p>
+              <p>
+                {kind === "csv"
+                  ? "A CSV file opened in a spreadsheet can run formulas hidden in your items. Import it into another password manager as a file, and don't open it in Excel or Sheets."
+                  : "Store it somewhere safe and delete it as soon as you no longer need it."}
+              </p>
+            </div>
+            <MasterPasswordField
+              value={master}
+              onChange={setMaster}
+              hint="Enter your master password to confirm it's you."
+            />
+          </>
+        )}
+
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+        {done && (
+          <p className="notice" role="status">
+            {done}
+          </p>
+        )}
+        <div className="actions">
+          {kind === "encrypted" ? (
+            <button type="submit" className="btn btn-primary" disabled={!canEncrypt || busy !== null}>
+              {busy ? "Encrypting…" : "Download encrypted export"}
+            </button>
+          ) : (
+            <button type="submit" className="btn btn-primary danger-solid" disabled={!canPlain || busy !== null}>
+              {busy ? "Checking…" : "Download unencrypted file"}
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}

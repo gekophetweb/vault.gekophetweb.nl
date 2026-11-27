@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import type { Phase, Session } from "./session";
 import { SessionProvider, useSessionState } from "./session-context";
+import { ExportPage } from "./routes/export";
+import { ImportPage } from "./routes/import";
 import { ItemEditorRoute } from "./routes/item-editor";
 import { LoginPage } from "./routes/login";
 import { RecoverPage } from "./routes/recover";
@@ -74,11 +76,13 @@ export function AppRoutes() {
             <VaultLayout />
           </Gate>
         }
-            >
+        >
         <Route index element={null} />
         <Route path="item/:id" element={<ItemEditorRoute />} />
         <Route path="new" element={<ItemEditorRoute />} />
         <Route path="trash" element={<TrashPage />} />
+        <Route path="import" element={<ImportPage />} />
+        <Route path="export" element={<ExportPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Home />} />

@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
+import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
@@ -80,7 +81,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     maxSize: MAX_BODY_BYTES,
     onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
   })] as const;
-  for (const path of ["/sync", "/items/*", "/folders/*"]) app.use(path, ...guard);
+  for (const path of ["/sync", "/items/*", "/folders/*", "/audit/*"]) app.use(path, ...guard);
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
     console.error("vault route error:", e instanceof Error ? e.name : "unknown");
@@ -119,6 +120,15 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
     return c.json(reply.body as never, reply.status);
   };
+
+  // ---- audit ----
+
+  /** The client reports an export (its kind is validated, not stored: audit rows have no detail column). */
+  app.post("/audit/export", async (c) => {
+    await parseBody(c, S.RecordExportRequest);
+    await audit(db, c.get("userId"), "export", auditReq(c, deps.config.preloginSecret));
+    return c.body(null, 204);
+  });
 
   // ---- sync ----
 
