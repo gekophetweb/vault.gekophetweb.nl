@@ -35,6 +35,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "decryptTeamItem",
   "decryptTeamName",
   "decryptTeamNotes",
+  "decryptTeamRoster",
   "deriveAuthKey",
   "deriveLoginKeys",
   "deriveMasterKey",
@@ -47,6 +48,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "encryptTeamItem",
   "encryptTeamName",
   "encryptTeamNotes",
+  "encryptTeamRoster",
   "estimateStrength",
   "exportCsv",
   "exportEncrypted",
@@ -91,9 +93,11 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "toOtpauthUri",
   "unlockAccount",
   "unwrapKey",
+  "unwrapTeamKeyLink",
   "utf8",
   "withPasswordChange",
   "wrapKey",
+  "wrapTeamKeyLink",
 ];
 
 describe("public API surface", () => {

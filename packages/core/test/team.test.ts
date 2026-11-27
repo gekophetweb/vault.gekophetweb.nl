@@ -9,12 +9,15 @@ import {
   decryptTeamItem,
   decryptTeamName,
   decryptTeamNotes,
+  decryptTeamRoster,
   encrypt,
   encryptItem,
   encryptTeamFolderName,
   encryptTeamItem,
   encryptTeamName,
   encryptTeamNotes,
+  encryptTeamRoster,
+  fromB64url,
   generateKey,
   generateKeyPair,
   newItemPayload,
@@ -22,9 +25,13 @@ import {
   reencryptTeamItem,
   rotateTeam,
   sealTeamKey,
+  toB64url,
+  unwrapTeamKeyLink,
   utf8,
   wrapKey,
+  wrapTeamKeyLink,
   type TeamNotes,
+  type TeamRoster,
 } from "../src/index.js";
 import { openSealed } from "../src/crypto/seal.js";
 
@@ -90,6 +97,30 @@ describe("team crypto", () => {
     await expect(decryptTeamNotes(tk, ref, junk)).rejects.toBeInstanceOf(DecryptError);
   });
 
+  it("roster round-trips; AAD mismatches and invalid shape throw", async () => {
+    const tk = createTeamKey();
+    const roster: TeamRoster = { members: [{ userId: "u1", publicKey: toB64url(generateKeyPair().publicKey) }] };
+    const e = await encryptTeamRoster(tk, ref, roster);
+    expect(await decryptTeamRoster(tk, ref, e)).toEqual(roster);
+    for (const r of bad) await expect(decryptTeamRoster(tk, r, e)).rejects.toBeInstanceOf(DecryptError);
+    const junk = await encrypt(tk, utf8('{"members":[{"userId":1}]}'), utf8("team-roster:t1:1"));
+    await expect(decryptTeamRoster(tk, ref, junk)).rejects.toBeInstanceOf(DecryptError);
+    // Not interchangeable with the notes.
+    const n = await encryptTeamNotes(tk, ref, notes);
+    await expect(decryptTeamRoster(tk, ref, n)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("a key link opens the next key with the previous one, at exactly that team and version", async () => {
+    const k1 = createTeamKey();
+    const k2 = createTeamKey();
+    const next = { teamId: "t1", keyVersion: 2 };
+    const link = await wrapTeamKeyLink(k1, k2, next);
+    expect(await unwrapTeamKeyLink(k1, link, next)).toEqual(k2);
+    await expect(unwrapTeamKeyLink(k2, link, next)).rejects.toBeInstanceOf(DecryptError);
+    await expect(unwrapTeamKeyLink(k1, link, { teamId: "t2", keyVersion: 2 })).rejects.toBeInstanceOf(DecryptError);
+    await expect(unwrapTeamKeyLink(k1, link, { teamId: "t1", keyVersion: 3 })).rejects.toBeInstanceOf(DecryptError);
+  });
+
   it("personal and team items do not open with each other's functions", async () => {
     const k = createTeamKey();
     const p = await encryptItem(k, "i1", payload);
@@ -107,6 +138,7 @@ describe("team crypto", () => {
     const { teamKey, body } = await rotateTeam({
       teamId: "t1",
       fromVersion: 3,
+      fromKey: oldKey,
       name: "Acme",
       notes,
       members: [
@@ -131,6 +163,15 @@ describe("team crypto", () => {
     await expect(decryptTeamItem(oldKey, nr, "i1", it.wrappedItemKey, it.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
     await expect(decryptTeamFolderName(oldKey, nr, "f1", body.folders[0]!.nameEnc)).rejects.toBeInstanceOf(DecryptError);
     await expect(openSealed(m1, body.members[0]!.wrappedTeamKey, utf8("team-key:t1:3:u1"))).rejects.toBeInstanceOf(DecryptError);
+    // The roster is exactly the sealed-to members, under the new key; the link chains old to new.
+    expect(await decryptTeamRoster(teamKey, nr, body.rosterEnc)).toEqual({
+      members: [
+        { userId: "u1", publicKey: toB64url(m1.publicKey) },
+        { userId: "u2", publicKey: toB64url(m2.publicKey) },
+      ],
+    });
+    await expect(decryptTeamRoster(oldKey, nr, body.rosterEnc)).rejects.toBeInstanceOf(DecryptError);
+    expect(await unwrapTeamKeyLink(oldKey, body.keyLink, nr)).toEqual(teamKey);
   });
 
   it("test vectors decrypt", async () => {
@@ -143,5 +184,8 @@ describe("team crypto", () => {
     expect(await decryptTeamFolderName(tk, vref, v.folderId, v.folderNameEnc)).toBe(v.folderName);
     expect(await decryptTeamName(tk, vref, v.nameEnc)).toBe(v.name);
     expect(await decryptTeamNotes(tk, vref, v.notesEnc)).toEqual(v.notes);
+    expect(await decryptTeamRoster(tk, vref, v.rosterEnc)).toEqual(v.roster);
+    expect(fromB64url(v.roster.members[0]!.publicKey)).toEqual(hex(v.userPublicHex));
+    expect(await unwrapTeamKeyLink(hex(v.prevTeamKeyHex), v.keyLink, vref)).toEqual(tk);
   });
 });

@@ -3,10 +3,18 @@
 import { writeFileSync } from "node:fs";
 import { x25519 } from "@noble/curves/ed25519";
 import { encryptWithIv } from "../src/crypto/aead.js";
-import { utf8 } from "../src/crypto/encoding.js";
+import { toB64url, utf8 } from "../src/crypto/encoding.js";
 import { sealWithEphemeral } from "../src/crypto/seal.js";
 import { itemAad } from "../src/item.js";
-import { teamFolderAad, teamItemKeyAad, teamKeyAad, teamNameAad, teamNotesAad } from "../src/team.js";
+import {
+  teamFolderAad,
+  teamItemKeyAad,
+  teamKeyAad,
+  teamKeyChainAad,
+  teamNameAad,
+  teamNotesAad,
+  teamRosterAad,
+} from "../src/team.js";
 
 const toHex = (b: Uint8Array): string => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 const seq = (n: number, start: number): Uint8Array => Uint8Array.from({ length: n }, (_, i) => (start + i) & 0xff);
@@ -18,11 +26,14 @@ const folderId = "folder-1";
 const userPriv = seq(32, 0x11);
 const userPub = x25519.getPublicKey(userPriv);
 const teamKey = seq(32, 0x51);
+/** The key of version keyVersion - 1, which the key link chains from. */
+const prevTeamKey = seq(32, 0x41);
 const itemKey = seq(32, 0x71);
 const payload = { v: 1, type: "login", name: "Shared login", username: "ops", password: "s3cret", urls: [], fields: [], passwordHistory: [], favorite: false };
 const notes = { removals: [{ email: "gone@example.com", at: "2026-01-01T00:00:00.000Z", itemIds: [itemId], done: [] as string[] }] };
 const name = "Acme Ops";
 const folderName = "Infrastructure";
+const roster = { members: [{ userId, publicKey: toB64url(userPub) }] };
 
 const out = {
   teamId: ref.teamId,
@@ -45,5 +56,9 @@ const out = {
   nameEnc: await encryptWithIv(teamKey, seq(12, 0xd0), utf8(name), teamNameAad(ref)),
   notes,
   notesEnc: await encryptWithIv(teamKey, seq(12, 0xe0), utf8(JSON.stringify(notes)), teamNotesAad(ref)),
+  roster,
+  rosterEnc: await encryptWithIv(teamKey, seq(12, 0xf0), utf8(JSON.stringify(roster)), teamRosterAad(ref)),
+  prevTeamKeyHex: toHex(prevTeamKey),
+  keyLink: await encryptWithIv(prevTeamKey, seq(12, 0x60), teamKey, teamKeyChainAad(ref)),
 };
 writeFileSync(new URL("../test-vectors/team.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");

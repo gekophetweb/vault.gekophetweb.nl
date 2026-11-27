@@ -39,5 +39,16 @@
       }
     ]
   },
-  "notesEnc": "v1.4OHi4-Tl5ufo6err.O-h53JxrmQBcjZDzFilZImTxqr5kpq3GPvw-RKCWSr92e8yL_OHJghoP3drV7DuB8Ij2vmR-DN7dhw8UkkKnTcQ9KhW8-W6UCD-ayR2r1ePM4GRnqA-NdZ_9hnK1zKdDgrzCpDusXhYBTjk8MzHSZ-aQUmqI-G3Nvac"
+  "notesEnc": "v1.4OHi4-Tl5ufo6err.O-h53JxrmQBcjZDzFilZImTxqr5kpq3GPvw-RKCWSr92e8yL_OHJghoP3drV7DuB8Ij2vmR-DN7dhw8UkkKnTcQ9KhW8-W6UCD-ayR2r1ePM4GRnqA-NdZ_9hnK1zKdDgrzCpDusXhYBTjk8MzHSZ-aQUmqI-G3Nvac",
+  "roster": {
+    "members": [
+      {
+        "userId": "user-1",
+        "publicKey": "TSe87jE1xJRLKNJ92Amwe-EMNRYNIBMcqn6FV1SY0Hw"
+      }
+    ]
+  },
+  "rosterEnc": "v1.8PHy8_T19vf4-fr7.5X2DWy1ILz6BtQxA8FliIWVxpmW5xxLRasyWiGEHQ1ACoLoG389RgbZUCWahrmsJkQqxhBbiWFbFO0NfuBLzFK5Wi18HmU4NmUJB2EAG-2zpy2dDSRU6uR9iq0qSYC8tW2A_b1gnR4wjzxs",
+  "prevTeamKeyHex": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+  "keyLink": "v1.YGFiY2RlZmdoaWpr.IDcIQuSYpSbDY11oNCKObVurLUeWM2nC_s92hivskNzmm7sVf54DOVUiFvd6oHUn"
 }

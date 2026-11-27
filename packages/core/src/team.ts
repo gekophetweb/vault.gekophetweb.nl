@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
-import { fromUtf8, utf8 } from "./crypto/encoding.js";
+import { fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
 import { openSealed, seal, type SealedString } from "./crypto/seal.js";
 import { decodePayload, itemAad, parsePayload, type EncryptedItem, type ItemPayload } from "./item.js";
@@ -20,6 +20,16 @@ export const TeamNotesSchema = z.object({
 });
 export type TeamNotes = z.infer<typeof TeamNotesSchema>;
 
+/**
+ * The verified members of a team: each confirmed member's user id and the exact public key (b64url)
+ * an admin sealed the team key to. Encrypted with the team key, so the server can neither read nor
+ * forge it; a rotation seals only to these keys.
+ */
+export const TeamRosterSchema = z.object({
+  members: z.array(z.object({ userId: z.string(), publicKey: z.string() })),
+});
+export type TeamRoster = z.infer<typeof TeamRosterSchema>;
+
 /** Internal (vector generation only): not exported from index. Changing these locks teams out. */
 export const teamKeyAad = (r: TeamRef, userId: string) => utf8(`team-key:${r.teamId}:${r.keyVersion}:${userId}`);
 export const teamItemKeyAad = (r: TeamRef, itemId: string) =>
@@ -28,6 +38,9 @@ export const teamFolderAad = (r: TeamRef, folderId: string) =>
   utf8(`team-folder:${r.teamId}:${r.keyVersion}:${folderId}`);
 export const teamNameAad = (r: TeamRef) => utf8(`team-name:${r.teamId}:${r.keyVersion}`);
 export const teamNotesAad = (r: TeamRef) => utf8(`team-notes:${r.teamId}:${r.keyVersion}`);
+export const teamRosterAad = (r: TeamRef) => utf8(`team-roster:${r.teamId}:${r.keyVersion}`);
+/** `r` is the NEW key's ref: the link wraps key `keyVersion` under key `keyVersion - 1`. */
+export const teamKeyChainAad = (r: TeamRef) => utf8(`team-key-chain:${r.teamId}:${r.keyVersion}`);
 
 export function createTeamKey(): Uint8Array {
   return generateKey();
@@ -127,9 +140,40 @@ export async function decryptTeamNotes(teamKey: Uint8Array, ref: TeamRef, notesE
   return parsed.data;
 }
 
+export function encryptTeamRoster(teamKey: Uint8Array, ref: TeamRef, roster: TeamRoster): Promise<EncString> {
+  return encrypt(teamKey, utf8(JSON.stringify(TeamRosterSchema.parse(roster))), teamRosterAad(ref));
+}
+
+export async function decryptTeamRoster(teamKey: Uint8Array, ref: TeamRef, rosterEnc: string): Promise<TeamRoster> {
+  const plaintext = await decrypt(teamKey, rosterEnc, teamRosterAad(ref));
+  let json: unknown;
+  try {
+    json = JSON.parse(fromUtf8(plaintext));
+  } catch {
+    throw new DecryptError("invalid roster");
+  }
+  const parsed = TeamRosterSchema.safeParse(json);
+  if (!parsed.success) throw new DecryptError("invalid roster");
+  return parsed.data;
+}
+
+/**
+ * The key chain: `nextKey` (at `next.keyVersion`) wrapped by the key one version before it, so a
+ * member holding that key can check that a newly sealed key really is the team's next one.
+ */
+export function wrapTeamKeyLink(prevKey: Uint8Array, nextKey: Uint8Array, next: TeamRef): Promise<EncString> {
+  return wrapKey(prevKey, nextKey, teamKeyChainAad(next));
+}
+
+export function unwrapTeamKeyLink(prevKey: Uint8Array, linkEnc: string, next: TeamRef): Promise<Uint8Array> {
+  return unwrapKey(prevKey, linkEnc, teamKeyChainAad(next));
+}
+
 export type RotateTeamInput = {
   teamId: string;
   fromVersion: number;
+  /** The team key of `fromVersion`: it wraps the new key into the key chain (`keyLink`). */
+  fromKey: Uint8Array;
   name: string;
   notes: TeamNotes;
   members: { userId: string; publicKey: Uint8Array }[];
@@ -141,19 +185,31 @@ export type RotateTeamBody = {
   keyVersion: number;
   nameEnc: EncString;
   notesEnc: EncString;
+  /** The members sealed to (user id and public key), encrypted under the new key. */
+  rosterEnc: EncString;
+  /** The new key wrapped by the old one (`team-key-chain:<teamId>:<keyVersion>`). */
+  keyLink: EncString;
   members: { userId: string; wrappedTeamKey: SealedString }[];
   items: { id: string; wrappedItemKey: EncString; payloadEnc: EncString }[];
   folders: { id: string; nameEnc: EncString }[];
 };
 
-/** Fresh team key at `fromVersion + 1`; every item gets a fresh item key. */
+/**
+ * Fresh team key at `fromVersion + 1`; every item gets a fresh item key. The new roster is exactly
+ * `members` (the keys sealed to), and the key link chains the new key to `fromKey`.
+ */
 export async function rotateTeam(input: RotateTeamInput): Promise<{ teamKey: Uint8Array; body: RotateTeamBody }> {
   const ref: TeamRef = { teamId: input.teamId, keyVersion: input.fromVersion + 1 };
   const teamKey = createTeamKey();
+  const roster: TeamRoster = {
+    members: input.members.map((m) => ({ userId: m.userId, publicKey: toB64url(m.publicKey) })),
+  };
   const body: RotateTeamBody = {
     keyVersion: ref.keyVersion,
     nameEnc: await encryptTeamName(teamKey, ref, input.name),
     notesEnc: await encryptTeamNotes(teamKey, ref, input.notes),
+    rosterEnc: await encryptTeamRoster(teamKey, ref, roster),
+    keyLink: await wrapTeamKeyLink(input.fromKey, teamKey, ref),
     members: await Promise.all(
       input.members.map(async (m) => ({
         userId: m.userId,
