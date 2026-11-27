@@ -90,6 +90,12 @@ smoke register || fail "register"
 psql_db() { dc exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" "$@"' sh "$@"; }
 psql_db -d vault -c "update users set email_verified_at = now() where email_verified_at is null" >/dev/null || fail "mark verified"
 smoke login-and-item || fail "login and item"
+# The sync epoch and revision this client last saw, for the restore check at the end.
+before_restore=$(smoke sync-state | tail -n 1 | tr -d '\r')
+case "$before_restore" in
+  *" "*) ;;
+  *) fail "sync-state printed '$before_restore'" ;;
+esac
 
 echo "== security headers on /"
 smoke headers || fail "security headers"
@@ -148,8 +154,15 @@ dc exec -T db sh -c '
   psql -U "$POSTGRES_USER" -d postgres \
     -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
     -c "create database \"$POSTGRES_DB\"" &&
-  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" '"$latest" >/dev/null || fail "documented restore failed"
+  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" '"$latest"' &&
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"' >/dev/null || fail "documented restore failed"
 after=$(psql_db -d vault -c "select count(*) from items" | tr -d '\r')
 [ "$after" = "$want" ] || fail "items after restore: $after, expected $want"
+
+echo "== after the restore a client with the old epoch gets reset:true"
+dc up -d --wait --wait-timeout 120 app || fail "app did not come back after the restore"
+# shellcheck disable=SC2086 # two words: epoch and revision
+smoke expect-reset $before_restore || fail "a client with the pre-restore epoch was not reset"
 
 echo "SMOKE OK"

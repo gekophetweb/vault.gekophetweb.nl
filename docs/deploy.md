@@ -144,7 +144,8 @@ at rest when you store them offsite.
 
 A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
 Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
-restore the dump from the mounted backups (`/backups` is mounted read-only in `db`):
+restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
+sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost:
 
 ```sh
 docker compose stop app cloudflared
@@ -153,14 +154,19 @@ docker compose exec db sh -c '
   psql -U "$POSTGRES_USER" -d postgres \
     -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
     -c "create database \"$POSTGRES_DB\"" &&
-  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump'
+  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"'
 docker compose start app cloudflared
 ```
 
 A dump from the host goes in by first copying it into the backup container
 (`docker compose cp ./file.dump backup:/backups/manual/`). Afterwards check `docker compose logs app` and log in.
-Pending migrations run again on the next app start. Clients that were ahead of the restored data are told to
-replace their local cache on the next sync.
+Pending migrations run again on the next app start (a dump from before the `sync_epoch` column existed gets it
+then, with a fresh value per user). Because of the new epoch every client is told to replace its local cache on its
+next sync, even one whose revision the restored data has already caught up with, and it re-sends the rows the
+backup is missing. Do not skip the `UPDATE`: without it a client that was behind on revision could miss its lost
+rows silently.
 
 Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
 every run).
