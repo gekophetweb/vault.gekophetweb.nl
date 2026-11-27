@@ -28,7 +28,8 @@ extension and phone.
 These are left out of v1. The data model leaves room for them later.
 
 - Sharing items between users, family or organisation accounts *(my call: per-item keys, §7,
-  keep this possible later)*
+  keep this possible later)*. **Update 2026-11-27:** company teams are now designed in
+  `2026-11-27-teams-design.md`, as their own phase after Phase 2.
 - Passkey (WebAuthn credential) storage
 - Paid tiers, payments or subscriptions — everything is free
 - Self-hosting by third parties (it is one hosted service)

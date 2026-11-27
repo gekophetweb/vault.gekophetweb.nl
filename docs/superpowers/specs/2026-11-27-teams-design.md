@@ -1,0 +1,340 @@
+# Vault — Teams (Company Sharing) — Design
+
+Date: 2026-11-27
+Status: Draft, awaiting approval
+Builds on: `docs/superpowers/specs/2026-11-26-password-vault-design.md` (the "main spec"). This design
+lifts the "sharing" non-goal in main spec §3. Everything not mentioned here stays as the main spec says.
+
+## 1. Intent
+
+A **small company** can create a **team** in the vault and keep its shared logins there. The logins
+belong to the company, not to whoever created them, so they stay when someone leaves. **Admins**
+decide who is in the team.
+
+**Why:** today every item belongs to one person. A company that shares logins has to pass passwords
+around outside the vault, and loses them when the person who stored them leaves.
+
+What counts as success: a company admin creates a team, invites colleagues, moves the company's logins
+into it, and every member sees and uses them on web, extension and phone. When someone is removed,
+their access ends straight away and the admin knows which passwords to change.
+
+## 2. Goals
+
+- Anyone can create a team and becomes its first **admin**. Teams are free, like everything else.
+- Admins invite people by email. An invitee joins only after **accepting**, and becomes a member
+  only after an admin **confirms** them (§6.4).
+- One person can be in several teams, alongside their personal vault.
+- **The team owns team items.** An item is either personal or the team's, never both.
+- **Every member sees every team item.** There are no collections or per-item access lists.
+- Team items have the same features as personal items: TOTP, folders (nested), trash, conflict copies, search.
+- A member can move a personal item into a team. It then leaves their personal vault.
+- Removing a member ends their access straight away, rotates the team's keys, and gives admins a list
+  of items whose passwords the removed person could have seen.
+- Zero-knowledge stays: the server never sees a team key, an item key or a team item in plaintext,
+  and it can't secretly add itself (or anyone) as a member.
+
+## 3. Non-goals (this phase)
+
+- Collections, or limiting which members see which team items.
+- Sharing a single item with a single person, or sharing a personal item without handing it over.
+- A read-only member role. *(Two roles only: admin and member, §5.)*
+- Policies an admin enforces on members (require 2FA, minimum master password, disable export).
+- An admin resetting a member's master password or recovering their account.
+- SSO, SCIM or directory sync. Billing or paid tiers.
+- Team management screens in the browser extension and phone app. They **show and use** team items in
+  this phase; creating teams, inviting and removing are on the web app only. *(my call)*
+
+## 4. Anti-goals (failure even if it "works")
+
+- The server or its operator can read a team item, or can add a key of its own so a client wraps the
+  team key for it.
+- A removed member can still read or change team items through the server.
+- A team loses its items because the person who created them left or deleted their account.
+- A team ends up with no admin, so nobody can manage it.
+- A member's edit to a team item is silently overwritten by another member's edit.
+- An outsider can find out whether an email address has an account by inviting it.
+
+## 5. Roles *(my call)*
+
+| | Member | Admin |
+|---|---|---|
+| See, copy and autofill team items | ✓ | ✓ |
+| Create, edit, move into the team, trash and restore team items and folders | ✓ | ✓ |
+| Invite people, confirm and remove members, change roles | | ✓ |
+| Rename or delete the team, rotate keys, export the team, view the team log | | ✓ |
+| Leave the team | ✓ | ✓ (unless they are the last admin) |
+
+- A team always has at least one admin. The last admin can't leave, be demoted or be removed. They can
+  promote someone first, or delete the team.
+- Moving a team item **out** to a personal vault isn't offered. A member can **copy** a team item into
+  their own vault (they can read it anyway). *(my call: otherwise any member could take an item away
+  from the company.)*
+
+## 6. Approaches
+
+### 6.1 Considered
+
+**Where team items live**
+
+| | Approach | Trade-offs |
+|---|---|---|
+| **A (chosen)** | The existing `items` and `folders` tables get an optional `team_id`. A row belongs either to a user or to a team. | One code path for sync, conflicts, trash and restore. Every query must check access through team membership, so access bugs hide there and need heavy testing (§11). |
+| B | Separate `team_items` / `team_folders` tables and endpoints | Access rules easier to see. Sync, conflicts, trash and restore built twice, and they drift. |
+
+**How members get the keys**
+
+| | Approach | Trade-offs |
+|---|---|---|
+| **A (chosen)** | One **team key** per team, wrapped to each member's public key. Team item keys are wrapped with the team key. | Adding a member wraps one key. Removing one rotates the team key and re-wraps the team's items on the admin's client. |
+| B | Every item key wrapped to every member directly | No team key, but adding a member re-wraps every item, and the server stores items × members keys. Dropped. |
+
+**Chosen: 1A + 2A**, by the user, with the keypair primitive and admin confirmation (below) as Claude's calls they accepted.
+
+### 6.2 User keypairs *(Claude's call, accepted)*
+
+- Every user gets an **X25519 keypair**, via `@noble/curves` (pure TypeScript, so web, extension
+  and phone run the same code). WebCrypto's X25519 isn't reliable on React Native. RSA-OAEP means large
+  keys and slow key generation on phones.
+- The **private key** is encrypted with the account key (AES-256-GCM, AAD `"private-key"`) and stored on the
+  server. The **public key** is stored in plain. A master password change or a recovery doesn't touch them,
+  because the account key doesn't change.
+- **New accounts:** `createAccount()` makes the keypair, and register sends it.
+- **Existing accounts:** on the next unlock, the client makes a keypair and uploads it
+  (`PUT /api/account/keys`, accepted only while the user has none). A user without keys can't create,
+  accept or be confirmed into a team, and the UI makes the keys on the spot.
+- **Fingerprint:** the first 128 bits of SHA-256 of the public key, shown as 8 groups of 4 hex characters.
+
+### 6.3 Sealed box (wrapping a key to a public key)
+
+`seal(recipientPub, plaintext, aad)`: a new ephemeral X25519 key → ECDH → HKDF-SHA256 (salt
+`ephPub ‖ recipientPub`, info `"vault/seal/v1"`) → AES-256-GCM with `aad`. The output is an EncString-style
+string with its own version prefix holding `ephPub`, nonce and ciphertext. It lives in `packages/core`, with
+fixed test vectors that run on every platform, like the rest of the crypto (main spec §7.3).
+
+### 6.4 Team keys and confirmation
+
+- **Team key:** a random 256-bit key with a `key_version` that starts at 1.
+- **For each confirmed member:** `seal(memberPub, teamKey, "team-key:<teamId>:<keyVersion>:<memberUserId>")`.
+- **Team item key:** wrapped with the team key, AAD `"team-item-key:<teamId>:<keyVersion>:<itemId>"`.
+  The payload keeps the AAD `"item:<itemId>"`. The team id in the AAD means the server can't pass off a
+  team's item as personal, or as another team's.
+- **Team folder names** are encrypted with the team key, AAD `"team-folder:<teamId>:<keyVersion>:<folderId>"`.
+- **The team name** is encrypted with the team key. *(my call, to check: it keeps the name zero-knowledge, but
+  the invite email and the accept screen can only show who invited you, not the team name. The name appears
+  once an admin confirms you.)*
+
+**Joining, in three steps:**
+
+1. **Invite.** An admin enters an email. The server stores the invite and emails a link. The reply is
+   the same whether or not the email has an account. Someone without an account signs up first, then the
+   invite is waiting for them.
+2. **Accept.** The invitee accepts while logged in, with a verified email that matches the invite, and the
+   server records their user id. They are now
+   `accepted`: they can see the team in a list but get no keys or items.
+3. **Confirm.** An admin's client fetches the invitee's public key and shows its fingerprint. The admin
+   can compare it with the one the invitee sees in their settings (in person, by phone). Then the client
+   seals the team key to it and sends that. Only now is the member `confirmed`.
+
+The comparison is offered, not forced. Without it, a hostile server could still hand the admin a key of its
+own at this step. With it, it can't. The UI says this in one plain line.
+
+### 6.5 Removing a member and key rotation
+
+1. An admin removes a member (or a member leaves). The server ends their access **straight away**: their
+   membership row is deleted, and every team endpoint and sync answer for them stops in the same transaction.
+2. The team is marked **rotation pending**. The next time an admin's client is unlocked, or right away if one
+   is, it rotates:
+   - a new team key at `key_version + 1`, sealed to each remaining confirmed member;
+   - **a new item key for every team item**, with the payload re-encrypted. *(my call: re-wrapping alone isn't
+     enough, because the removed member's client may have kept the old item keys)*;
+   - every team folder name and the team name, re-encrypted.
+   This covers items and folders in the trash too. It sends all of this as one `POST /api/teams/:id/rotate` with the team revision it was based on. The server
+   applies it in a single transaction, or answers `409` if anything in the team changed in the meantime, and the
+   client syncs and tries again. The request must contain every live and trashed row of the team, or it's
+   refused. This endpoint has its own body limit, the team's storage quota, instead of the usual 256 KiB.
+   A member confirmed during rotation pending gets the old key, and the rotation then includes them.
+3. Members can keep reading and writing during rotation pending. Writes still use the old key version, and the
+   rotation includes them, because it starts from the newest revision.
+4. **"Passwords to change" list:** every live team item that existed while the removed person was confirmed.
+   Admins see it after a removal and can tick items off. *(my call: the list of item ids, with who was removed
+   and when, is stored in `teams.notes_enc`, encrypted with the team key, so the server doesn't learn which
+   items are ticked off. Being exact about "could have seen" isn't possible, so it's every item the person had
+   access to.)*
+
+The UI says plainly that rotation stops future access, but whatever the person already saw or copied can only
+be fixed by changing those passwords.
+
+## 7. Data model (server)
+
+New tables:
+
+```
+teams          id, name_enc, key_version, rotation_pending (bool), revision, purged_revision,
+               sync_epoch, notes_enc NULL, created_at, deleted_at
+team_members   team_id, user_id, role ('admin'|'member'), status ('accepted'|'confirmed'),
+               wrapped_team_key NULL, key_version NULL, confirmed_at NULL, created_at
+               PRIMARY KEY (team_id, user_id)
+team_invites   id, team_id, email (lowercased), invited_by, token_hash, expires_at,
+               accepted_by NULL, created_at
+user_keys      user_id PK, public_key, private_key_enc, created_at
+```
+
+Changes to existing tables:
+
+```
+items        user_id becomes NULL-able (still ON DELETE CASCADE, for personal rows)
+             + team_id NULL REFERENCES teams ON DELETE CASCADE
+             + key_version NULL      (set for team items)
+             + created_by NULL REFERENCES users ON DELETE SET NULL   (team items only)
+             CHECK exactly one of user_id / team_id is set
+folders      the same four changes
+audit_log    + team_id NULL         (team events: invited, accepted, confirmed, removed, left,
+                                     role_changed, rotated, renamed, exported, deleted)
+space_moves  item_id, user_id, revision, created_at
+             (an item that left a personal space; personal sync reports it as gone, §8)
+```
+
+- A row is a team row when `team_id` is set, else personal. Team rows have `user_id` NULL, so deleting the
+  user who created them never cascades into the team. A check constraint keeps the folder and its
+  items in the same space: a team item's `folder_id` must be a folder of the same team, and a team
+  folder's `parent_id` too.
+- **Revisions per space.** A team has its own `revision`, `purged_revision` and `sync_epoch`, exactly like
+  `users` today. A write to a team row bumps the team's revision (and so serializes that team's writes),
+  not the user's.
+- `notes_enc` holds the "passwords to change" list (§6.5), encrypted with the team key.
+- **Limits** *(my call)*: 50 confirmed members per team, 20 teams per user, the per-user item limit and
+  storage quota apply per team as well, and 20 open invites per team.
+
+## 8. API
+
+```
+PUT    /api/account/keys                  first upload of a keypair (existing accounts)
+GET    /api/teams/:id/members/:userId/public-key   for confirming (admin; only for an `accepted` member)
+
+POST   /api/teams                         create: name_enc, own sealed team key
+GET    /api/teams                         my teams, role, status, pending invites for my email
+PATCH  /api/teams/:id                     rename (admin)
+DELETE /api/teams/:id                     delete the team and all its items, after re-entering the
+                                          master password; gone for everyone at once (admin)
+POST   /api/teams/:id/invites             invite by email (admin)
+DELETE /api/teams/:id/invites/:inviteId   cancel an invite (admin)
+POST   /api/invites/:token/accept         accept (logged in)
+POST   /api/teams/:id/members/:userId/confirm   sealed team key (admin)
+PATCH  /api/teams/:id/members/:userId     change role (admin)
+DELETE /api/teams/:id/members/:userId     remove (admin) or leave (self)
+POST   /api/teams/:id/rotate              new key version + all re-wrapped rows (admin)
+PUT    /api/teams/:id/notes               the "passwords to change" list (admin)
+GET    /api/teams/:id/audit               team log (admin)
+
+POST   /api/items/:id/move-to-team        teamId, new wrappedItemKey, payloadEnc, folderId, baseRevision
+```
+
+- **Items and folders:** the existing `PUT`/`DELETE`/`restore` endpoints take an optional `teamId` in the
+  body. With it, the write goes to that team's space and bumps its revision. Every lookup goes through one
+  helper that answers "may this user write here?" from `team_members` (confirmed only). A row in a space the
+  user can't reach answers **404**, the same as a row that doesn't exist.
+- **Move to team** runs in one transaction across both spaces: the row keeps its id, gets the new key and
+  `team_id`, and loses `user_id`. A `space_moves` row is written at the new personal revision, and both
+  revisions are bumped. The owner's next personal sync lists the id under `moved` (the client drops its
+  personal copy), and the team sync brings the team copy. Purging old `space_moves` rows follows
+  `purged_revision`, like tombstones.
+- **Writes after a rotation:** a team write whose `wrappedItemKey` is for an older `key_version` than the team's
+  current one answers `409` with the current row, so the client syncs, gets the new team key and redoes the
+  write.
+- **Sync:** `GET /api/sync` keeps `since` and `epoch` for the personal space and adds one cursor per team,
+  `team=<teamId>:<revision>:<epoch>` (repeatable). The answer adds a `teams` array: per confirmed team its id,
+  `name_enc`, role, `key_version`, the member's `wrapped_team_key`, `rotation_pending`, revision, epoch,
+  `reset`, and that team's changed folders and items. A team the user is no longer in is listed in `removed`,
+  and the client deletes everything it cached for it.
+- Request and response shapes are Zod schemas in `packages/api-client`, as today.
+
+## 9. Clients
+
+- **`packages/core`:** keypairs, `seal`/`open`, fingerprints, team key create and unwrap, `encryptTeamItem` /
+  `decryptTeamItem`, team folder and name encryption, and a `rotateTeam` helper that takes the decrypted team
+  and returns the full rotation request. New test vectors for each.
+- **`@vault/vault-client`:** a vault is now a set of **spaces** (personal plus each team), each with its own
+  cursor, cache and conflict copies. A conflict copy of a team item is created in the same team.
+  Rotation is triggered here when an unlocked admin sees `rotation_pending`. The offline cache stays encrypted,
+  and a team's cache is dropped when sync lists it as removed.
+- **Web app:**
+  - A space switcher in the sidebar: "My vault" and each team. "All items" search covers every space, and
+    each result shows which space it's in.
+  - Team settings (admins): members with role and status, invite, confirm with fingerprint, remove,
+    change role, rename, delete, team log, the "passwords to change" list.
+  - Item screen: "Move to team…" on personal items, "Copy to my vault" on team items. The move warns that the
+    item will belong to the team.
+  - Settings shows your own fingerprint.
+- **Extension and phone:** team items show up in lists, autofill and TOTP like personal ones, labelled with
+  the team name. No team management screens (§3).
+
+## 10. Other behaviour
+
+- **Account deletion:** blocked while the user is the last admin of a team that has other members. The UI asks
+  them to promote someone or delete the team. A team where they are the only member is deleted with the account.
+  Team items they created stay with the team. *(my call)*
+- **Export:** a personal export covers the personal vault only. Admins can export a team separately, from the
+  same formats, with the same master-password prompt and audit entry. *(my call)*
+- **Import:** imports can go into a team (admins and members). *(my call)*
+- **GDPR:** team members and admins see each other's email addresses. The privacy policy mentions this, and
+  deleting an account removes the person from every team.
+- **Emails:** invite (with the inviter's email, not the team name), "you were confirmed", "you were removed".
+
+## 11. Testing
+
+Integration tests against real Postgres, as in Phase 2. The pinned cases:
+
+1. **Access, the biggest risk.** For every items, folders, sync and team endpoint: a non-member, an
+   `accepted`-but-unconfirmed member and a removed member get 404 or nothing in sync, and can't tell a team row
+   from a missing id. A member can't do admin actions. One test table over all endpoints × all roles.
+2. **Removal.** Right after removal the person's next sync lists the team as removed, and every write fails.
+   After rotation, an old team key and old item keys decrypt nothing the team holds.
+3. **Rotation races.** A member edits during rotation: the rotation gets `409`, retries, and the edit survives.
+4. **The last admin** can't leave, be demoted, be removed or delete their account while others are in the team.
+5. **Invite probing.** Inviting an email with and without an account gives the same answer and timing class.
+6. **Concurrent edits** by two members on one team item: one `409`, and a conflict copy in the team.
+7. **Moving an item** into a team: gone from the owner's personal sync, present in the team's, in one step,
+   and the old personal item key can't open the team copy.
+8. **Crypto vectors:** seal/open, fingerprint and team AADs pass on Node, browser and React Native. A swapped
+   team id or key version in any AAD fails to decrypt.
+
+Playwright: admin creates a team, invites a second user, who signs up and accepts. The admin confirms with the
+fingerprint, moves an item in, and the second user sees it. The admin removes them, rotation runs, and the item
+is gone from their vault.
+
+## 12. Delivery
+
+A new phase between Phase 2 (server and web) and Phase 3 (browser extension), so the extension and phone app
+are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/`. Rough order:
+
+1. Core crypto: keypairs, sealed box, team keys, vectors.
+2. Account keypairs: register, upload for existing accounts.
+3. Teams, members, invites and confirmation (server + api-client).
+4. Team items and folders, spaces in sync, move to team.
+5. Removal and rotation.
+6. `vault-client` spaces.
+7. Web UI.
+8. End-to-end tests.
+
+## 13. Left to the builder
+
+- Exact UI layout, wording and email templates.
+- Invite link lifetime (suggested: 7 days) and the token format (reuse `email_tokens` style hashing).
+- How sync cursors are encoded on the wire, as long as each space keeps its own revision and epoch.
+- Index choices for the new `team_id` columns.
+
+## 14. Calls made by Claude (to check)
+
+- Two roles, admin and member, where members can create, edit and trash team items (§5).
+- No moving items out of a team; copying is allowed (§5).
+- X25519 with `@noble/curves` and the sealed-box construction (§6.2–6.3).
+- Admin confirmation with an optional fingerprint check (§6.4).
+- The team name is encrypted, so invites can't show it (§6.4).
+- Rotation makes new item keys and re-encrypts payloads, not just re-wraps (§6.5).
+- The "passwords to change" list is every item the removed person had access to (§6.5).
+- Limits: 50 members per team, 20 teams per user (§7).
+- Team management only on the web app this phase (§3).
+- Account deletion is blocked for the last admin of a team with others in it (§10).
+- Team export is separate and admin only. Imports can go into a team (§10).
+- Deleting a team is immediate and final, behind the master password, with no 30-day undo (§8).
+- Delivery as its own phase before the extension (§12).
