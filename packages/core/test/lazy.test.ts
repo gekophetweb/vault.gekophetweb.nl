@@ -23,5 +23,6 @@ describe("lazy importers", () => {
     expect(loaded).toEqual({ papaparse: 1, fxp: 0, fflate: 0 });
     core.exportCsv({ folders: [], items: [] });
     expect(loaded.fxp + loaded.fflate).toBe(0);
-  });
+    // Cold runs transform the whole core module graph (incl. the EFF wordlist) on first import.
+  }, 60_000);
 });
