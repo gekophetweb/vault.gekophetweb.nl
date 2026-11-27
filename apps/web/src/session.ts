@@ -150,9 +150,26 @@ export type SessionDeps = {
   events?: EventTarget;
   /** Cleared on lock and sign-out (a copied password must not outlive the session). */
   clipboard?: { clearNow(): Promise<void> | void };
+  /**
+   * The single-writer lock (defaults to `navigator.locks`). Null, or a browser without Web Locks,
+   * means no cross-tab guard: the session just proceeds (see `Session`).
+   */
+  locks?: WriterLocks | null;
 };
 
 type LastUser = { userId: string; email: string };
+
+/** The slice of the Web Locks API (`navigator.locks`) the session uses. */
+export type WriterLocks = {
+  request(
+    name: string,
+    options: { mode: "exclusive"; ifAvailable: true },
+    callback: (lock: unknown) => Promise<void> | void,
+  ): Promise<unknown>;
+};
+
+/** The Web Lock held by the tab that writes a user's vault cache. */
+export const writerLockName = (userId: string) => `vault:${userId}`;
 
 /**
  * The signed-in user, the open vault and the tokens.
@@ -162,6 +179,11 @@ type LastUser = { userId: string; email: string };
  *   need a full login. It is a bearer credential: anyone who can read this origin's storage (an XSS
  *   bug, a malicious extension) can use it until it is rotated or revoked. It can't decrypt anything.
  * - The account key lives in memory only (inside the Vault), never in any storage.
+ * - Single writer per user: an open vault holds the Web Lock `vault:<userId>` (exclusive, taken
+ *   with ifAvailable). A second tab of the same browser profile that finds it taken opens no vault
+ *   and writes nothing; `inOtherTab()` turns true and the app shows a full-screen notice. The lock
+ *   is released on lock, sign-out and dispose (unmount). Browsers without `navigator.locks` (very
+ *   old ones) get no guard: the session proceeds as if the lock were free.
  */
 export class Session {
   readonly api: ApiClient;
@@ -179,6 +201,11 @@ export class Session {
   private stopTriggers: (() => void) | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kdfMin: { memoryKiB: number; iterations: number };
+  /** The writer lock this tab holds, if any. */
+  private writer: { userId: string; release: () => void } | null = null;
+  /** A lock() or sign-out still finishing: the old vault's saves, then the writer lock's release. */
+  private releasing: Promise<void> | null = null;
+  private otherTab = false;
 
   constructor(private readonly deps: SessionDeps) {
     this.kdfMin = deps.kdfMin ?? KDF_MIN;
@@ -194,6 +221,11 @@ export class Session {
 
   state(): SessionState {
     return this.st;
+  }
+
+  /** True when another tab holds this user's vault: this tab opened nothing and writes nothing. */
+  inOtherTab(): boolean {
+    return this.otherTab;
   }
 
   subscribe = (fn: () => void): (() => void) => {
@@ -310,16 +342,21 @@ export class Session {
   lock(): void {
     if (this.st.phase !== "unlocked") return;
     this.stopBackground();
-    this.vault?.lock();
+    const vault = this.vault;
+    vault?.lock();
     void this.deps.clipboard?.clearNow();
     this.set({ ...this.st, phase: "locked" });
+    // Another tab may take over while this one is locked, so this vault ends here (its in-flight
+    // saves still land first) and the writer lock is released; unlock opens the cache afresh.
+    if (vault) this.retire(vault);
   }
 
   /** Writes waiting to sync, for the lock screen (needs no key). */
   async pendingCount(): Promise<number> {
     const userId = this.st.userId;
     if (!userId) return 0;
-    return this.vault ? this.vault.status().pending : (await Vault.peekStatus(this.deps.storage, userId)).pending;
+    const v = this.openVaultOrNull();
+    return v ? v.status().pending : (await Vault.peekStatus(this.deps.storage, userId)).pending;
   }
 
   /**
@@ -329,7 +366,8 @@ export class Session {
   async logout(confirm: (pending: number) => boolean | Promise<boolean>): Promise<boolean> {
     const userId = this.st.userId;
     if (!userId) return true;
-    const { pending } = this.vault ? this.vault.status() : await Vault.peekStatus(this.deps.storage, userId);
+    const v = this.openVaultOrNull();
+    const { pending } = v ? v.status() : await Vault.peekStatus(this.deps.storage, userId);
     if (pending > 0 && !(await confirm(pending))) return false;
     try {
       await this.api.logout();
@@ -421,6 +459,11 @@ export class Session {
       });
     }
     await attempt(() => this.deps.storage.clear(userId));
+    await attempt(async () => {
+      await this.releasing;
+      this.releaseWriter();
+    });
+    this.otherTab = false;
     this.accessToken = null;
     await attempt(() => this.removeRefreshTokens());
     await attempt(() => this.deps.local.removeItem(LAST_USER_KEY));
@@ -503,9 +546,12 @@ export class Session {
     }, WRITE_SYNC_DEBOUNCE_MS);
   }
 
-  /** Stops timers and listeners (tests, hot reload). */
+  /** Stops timers and listeners and ends the open vault, releasing the writer lock (unmount, tests). */
   dispose(): void {
     this.stopBackground();
+    const vault = this.vault;
+    if (vault) this.retire(vault);
+    else this.releaseWriter();
   }
 
   // ---- internals ----
@@ -527,12 +573,25 @@ export class Session {
   private async openVault(accountKey: Uint8Array): Promise<void> {
     const userId = this.st.userId!;
     try {
-      if (this.vault && this.vaultUser === userId) {
-        await this.vault.unlock(accountKey);
-      } else {
-        this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
-        this.lastVault = this.vault;
-        this.vaultUser = userId;
+      await this.releasing;
+      if (!(await this.acquireWriter(userId))) {
+        // Another tab writes this user's cache: open nothing here, write nothing.
+        this.otherTab = true;
+        this.set({ ...this.st, phase: "locked" });
+        return;
+      }
+      this.otherTab = false;
+      try {
+        if (this.vault && this.vaultUser === userId && !this.vault.isClosed()) {
+          await this.vault.unlock(accountKey);
+        } else {
+          this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
+          this.lastVault = this.vault;
+          this.vaultUser = userId;
+        }
+      } catch (e) {
+        if (!this.vault || this.vault.isClosed()) this.releaseWriter();
+        throw e;
       }
     } finally {
       accountKey.fill(0);
@@ -564,6 +623,64 @@ export class Session {
     this.writeTimer = null;
   }
 
+  /** The vault when it is open (not closed by a lock or sign-out), else null. */
+  private openVaultOrNull(): Vault | null {
+    return this.vault && !this.vault.isClosed() ? this.vault : null;
+  }
+
+  /**
+   * Takes the writer lock for `userId` if no other tab holds it. True when this tab may open the
+   * vault (also when Web Locks are unavailable: no guard, see the class comment).
+   */
+  private acquireWriter(userId: string): Promise<boolean> {
+    if (this.writer?.userId === userId) return Promise.resolve(true);
+    this.releaseWriter();
+    const locks = this.deps.locks !== undefined ? this.deps.locks : (globalThis.navigator?.locks ?? null);
+    if (!locks) return Promise.resolve(true);
+    return new Promise<boolean>((resolve, reject) => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      locks
+        .request(writerLockName(userId), { mode: "exclusive", ifAvailable: true }, (lock) => {
+          if (!lock) {
+            resolve(false);
+            return;
+          }
+          this.writer = { userId, release };
+          resolve(true);
+          return held; // held until releaseWriter()
+        })
+        .catch(reject);
+    });
+  }
+
+  private releaseWriter(): void {
+    const w = this.writer;
+    this.writer = null;
+    w?.release();
+  }
+
+  /**
+   * Ends a vault this session is done with: its in-flight saves land, then it is closed (it writes
+   * nothing more) and the writer lock is released. `openVault` and sign-out wait for this.
+   */
+  private retire(vault: Vault): void {
+    const prev = this.releasing;
+    const run = (async () => {
+      await prev;
+      await vault.idle();
+      vault.close();
+      await vault.idle();
+      // Not when a newer vault of this session took the lock in the meantime.
+      if (!this.openVaultOrNull()) this.releaseWriter();
+    })();
+    const settled = run.catch(() => undefined);
+    this.releasing = settled;
+    void settled.then(() => {
+      if (this.releasing === settled) this.releasing = null;
+    });
+  }
+
   private tokens(): Tokens | null {
     const userId = this.st.userId;
     const refreshToken = userId ? this.deps.local.getItem(refreshKey(userId)) : null;
@@ -586,7 +703,9 @@ export class Session {
   private signedOutByServer(): void {
     if (!this.st.userId) return;
     this.stopBackground();
-    this.vault?.lock();
+    const vault = this.vault;
+    vault?.lock();
+    if (vault) this.retire(vault);
     this.vault = null;
     this.vaultUser = null;
     this.accessToken = null;
@@ -606,7 +725,10 @@ export class Session {
     } catch {
       // Offline: the refresh token is dropped below; the server session expires on its own.
     }
-    this.vault?.lock();
+    const vault = this.vault;
+    vault?.lock();
+    if (vault) this.retire(vault);
+    else this.releaseWriter();
     this.vault = null;
     this.vaultUser = null;
     this.accessToken = null;

@@ -51,7 +51,15 @@ export type CachedVault = {
   rejected: RejectedEntry[];
 };
 
-/** Offline caches, one slot per user. A vault only ever reads and writes its own user's slot. */
+/**
+ * Offline caches, one slot per user. A vault only ever reads and writes its own user's slot.
+ *
+ * Contract: single writer per user per storage. At most one open Vault may write a given user's
+ * slot in a given storage at a time; two writers would overwrite each other's queue. Apps with
+ * several windows or tabs over one storage must guard this themselves (the web app holds a Web
+ * Lock per user for the open vault's lifetime). `save` replaces the whole slot; `load` returns
+ * what the last `save` stored (or null); `clear` removes the slot.
+ */
 export interface VaultStorage {
   load(userId: string): Promise<CachedVault | null>;
   save(userId: string, v: CachedVault): Promise<void>;

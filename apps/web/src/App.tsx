@@ -1,8 +1,9 @@
-import type { ReactNode } from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import type { Phase, Session } from "./session";
-import { SessionProvider, useSessionState } from "./session-context";
+import { SessionProvider, useSession, useSessionState } from "./session-context";
+import { AuthShell } from "./components/AuthShell";
 import { ExportPage } from "./routes/export";
 import { ImportPage } from "./routes/import";
 import { ItemEditorRoute } from "./routes/item-editor";
@@ -34,6 +35,8 @@ function Home() {
 const defaultQueryClient = new QueryClient();
 
 export function App({ session, queryClient = defaultQueryClient }: { session: Session; queryClient?: QueryClient }) {
+  // Unmount ends the vault and releases the single-writer lock (a page unload releases it anyway).
+  useEffect(() => () => session.dispose(), [session]);
   return (
     <QueryClientProvider client={queryClient}>
       <SessionProvider session={session}>
@@ -45,8 +48,22 @@ export function App({ session, queryClient = defaultQueryClient }: { session: Se
   );
 }
 
+export const OTHER_TAB_NOTICE = "Your vault is open in another tab. Use that tab, or close it and reload here.";
+
+/** Full-screen notice while another tab holds this user's vault (this tab opens and writes nothing). */
+function OtherTabNotice() {
+  return (
+    <AuthShell title="Open in another tab">
+      <p role="alert">{OTHER_TAB_NOTICE}</p>
+    </AuthShell>
+  );
+}
+
 /** The route table (tests render it inside a MemoryRouter). */
 export function AppRoutes() {
+  const session = useSession();
+  const otherTab = useSyncExternalStore(session.subscribe, () => session.inOtherTab());
+  if (otherTab) return <OtherTabNotice />;
   return (
     <Routes>
       <Route path="/" element={<Home />} />
