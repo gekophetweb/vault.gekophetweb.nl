@@ -1,0 +1,12 @@
+**/node_modules
+.git
+.superpowers
+**/dist
+**/coverage
+.env
+.env.*
+!.env.example
+docker/.smoke.env
+**/*.log
+.pnpm-store
+.turbo

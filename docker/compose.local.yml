@@ -1,0 +1,26 @@
+# Local override of docker/compose.yml: run the production stack on this machine without the tunnel.
+#
+#   docker compose --env-file .env -f docker/compose.yml -f docker/compose.local.yml up -d --build
+#
+# Publishes the app on 127.0.0.1 only (set LOCAL_PORT if 3000 is taken) and switches cloudflared off.
+services:
+  app:
+    ports:
+      - "127.0.0.1:${LOCAL_PORT:-3000}:3000"
+
+  cloudflared:
+    profiles: ["disabled"]
+
+  # Test client for docker/smoke-test.sh: registers a user and creates an item over the app network.
+  smoke:
+    profiles: ["smoke"]
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+      target: smoke
+    environment:
+      SMOKE_BASE_URL: http://app:3000
+    networks: [edge]
+    depends_on:
+      app:
+        condition: service_healthy

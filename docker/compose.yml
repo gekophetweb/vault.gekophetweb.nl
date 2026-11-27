@@ -1,0 +1,72 @@
+# Production stack: app (API + web), db, cloudflared (tunnel) and backup.
+# Nothing is published on host ports: the only way in is the Cloudflare Tunnel.
+#
+#   docker compose --env-file .env -f docker/compose.yml up -d --build
+#
+# (--env-file is needed because compose reads interpolation values from the project directory, docker/.)
+name: vault
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+      target: runtime
+    env_file: ${ENV_FILE:-../.env}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal, edge]
+    # No `ports:`. cloudflared reaches it as http://app:3000 on the edge network.
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.11.1
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [edge]
+
+  backup:
+    build:
+      context: ./backup
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+    volumes:
+      - backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal]
+
+networks:
+  # internal: true gives no route to the outside world: the db and the backup job cannot call out.
+  internal:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata:
+  backups:
