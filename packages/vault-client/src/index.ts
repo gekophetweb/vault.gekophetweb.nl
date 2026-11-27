@@ -1,12 +1,15 @@
 export {
   CONFLICT_FIELD,
+  FOLDER_DELETED_MESSAGE,
   Vault,
   VaultLockedError,
+  VaultStorageError,
   filterItems,
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,
   type RejectedWrite,
+  type SyncError,
   type UnsupportedItem,
   type VaultApi,
   type VaultOptions,
@@ -19,5 +22,6 @@ export {
   type PendingWrite,
   type PutFolderBody,
   type PutItemBody,
+  type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";

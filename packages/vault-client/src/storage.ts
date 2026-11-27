@@ -13,6 +13,13 @@ export type PutItemBody = { folderId: string | null; wrappedItemKey: string; pay
 /** The encrypted fields of a queued folder PUT (ciphertext only). */
 export type PutFolderBody = { parentId: string | null; nameEnc: string };
 
+type StateOp = "deleteItem" | "restoreItem" | "deleteFolder" | "restoreFolder";
+
+/** A delete or restore (one union member per op, so `switch (w.op)` narrows). */
+type StateWrite = {
+  [K in StateOp]: { op: K; id: string; baseRevision: number | null; queuedAt: string };
+}[StateOp];
+
 /**
  * A local write not yet confirmed by the server. `baseRevision` is the server revision the write
  * was made against (null for a create); deletes and restores carry it for information only.
@@ -22,19 +29,17 @@ export type PendingWrite =
   | { op: "putFolder"; id: string; body: PutFolderBody; baseRevision: number | null; queuedAt: string }
   | StateWrite;
 
-/** A delete or restore (one union member per op, so `switch (w.op)` narrows). */
-type StateWrite = {
-  [K in "deleteItem" | "restoreItem" | "deleteFolder" | "restoreFolder"]: {
-    op: K;
-    id: string;
-    baseRevision: number | null;
-    queuedAt: string;
-  };
-}["deleteItem" | "restoreItem" | "deleteFolder" | "restoreFolder"];
+/**
+ * A write the server refused for good (validation: quota, limits ...), or a folder rename that lost
+ * to a remote delete. It is no longer pushed but still applied locally (the row shows `localOnly`)
+ * until the user saves that row again or calls `discardRejected(id)`. `message` is the server's.
+ */
+export type RejectedEntry = { id: string; op: PendingOp; message: string; at: string; write: PendingWrite };
 
 /**
- * The offline cache. Ciphertext only: it holds no plaintext and no keys, so it can be written to
- * IndexedDB / disk as is. `folders` and `items` include local, not yet pushed, writes.
+ * One user's offline cache. Ciphertext only: it holds no plaintext and no keys, so it can be
+ * written to IndexedDB / disk as is. `folders` and `items` are the server's copies as last seen;
+ * local changes live in `pending` (and `rejected`) and are applied on top when the vault opens.
  */
 export type CachedVault = {
   userId: string;
@@ -43,38 +48,52 @@ export type CachedVault = {
   folders: FolderDto[];
   items: ItemDto[];
   pending: PendingWrite[];
+  rejected: RejectedEntry[];
 };
 
+/** Offline caches, one slot per user. A vault only ever reads and writes its own user's slot. */
 export interface VaultStorage {
-  load(): Promise<CachedVault | null>;
-  save(v: CachedVault): Promise<void>;
-  clear(): Promise<void>;
+  load(userId: string): Promise<CachedVault | null>;
+  save(userId: string, v: CachedVault): Promise<void>;
+  clear(userId: string): Promise<void>;
+  listUsers(): Promise<string[]>;
 }
 
 const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-/** Keeps the cache in memory (tests). Stores deep copies, like a real serializing store would. */
+/** Keeps the caches in memory (tests). Stores deep copies, like a real serializing store would. */
 export class MemoryStorage implements VaultStorage {
-  private data: CachedVault | null;
+  private readonly slots = new Map<string, CachedVault>();
 
-  constructor(initial: CachedVault | null = null) {
-    this.data = initial ? copy(initial) : null;
+  constructor(initial: CachedVault[] = []) {
+    for (const v of initial) this.slots.set(v.userId, copy(v));
   }
 
-  async load(): Promise<CachedVault | null> {
-    return this.data ? copy(this.data) : null;
+  async load(userId: string): Promise<CachedVault | null> {
+    const v = this.slots.get(userId);
+    return v ? copy(v) : null;
   }
 
-  async save(v: CachedVault): Promise<void> {
-    this.data = copy(v);
+  async save(userId: string, v: CachedVault): Promise<void> {
+    this.slots.set(userId, copy(v));
   }
 
-  async clear(): Promise<void> {
-    this.data = null;
+  async clear(userId: string): Promise<void> {
+    this.slots.delete(userId);
   }
 
-  /** A copy of what is currently stored. */
-  snapshot(): CachedVault | null {
-    return this.data ? copy(this.data) : null;
+  async listUsers(): Promise<string[]> {
+    return [...this.slots.keys()];
+  }
+
+  /** A copy of what is stored for `userId`. */
+  snapshot(userId: string): CachedVault | null {
+    const v = this.slots.get(userId);
+    return v ? copy(v) : null;
+  }
+
+  /** A copy of every slot. */
+  all(): CachedVault[] {
+    return [...this.slots.values()].map(copy);
   }
 }

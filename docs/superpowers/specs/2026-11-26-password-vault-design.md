@@ -156,6 +156,10 @@ Decrypted item payload (stored only on the client, versioned):
 }
 ```
 
+Field names starting with `vault:` are reserved for the app. `vault:conflictOf` (value: the original
+item id) marks a conflict copy made by sync (`CONFLICT_FIELD` in `@vault/vault-client`). A user field
+named `conflictOf` is an ordinary field.
+
 ### 7.5 Sync
 
 - Every write raises that row's `revision` (server-side counter per user).

@@ -9,22 +9,25 @@ import {
   type ItemPayload,
 } from "@vault/core";
 import {
+  CONFLICT_FIELD,
   MemoryStorage,
   Vault,
   VaultLockedError,
   filterItems,
+  type CachedVault,
   type DecryptedItem,
 } from "../src/index.js";
 import { FakeApi } from "./fake-api.js";
 
 const USER = "0190a0a0-0000-7000-8000-0000000000aa";
+const OTHER = "0190a0a0-0000-7000-8000-0000000000bb";
 const accountKey = generateKey();
 
 const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]> = {}): ItemPayload =>
   newItemPayload({ name, ...extra });
 
-function open(api: FakeApi, storage = new MemoryStorage(), key = accountKey): Promise<Vault> {
-  return Vault.open({ api, storage, accountKey: key, userId: USER });
+function open(api: FakeApi, storage = new MemoryStorage(), userId = USER): Promise<Vault> {
+  return Vault.open({ api, storage, accountKey, userId });
 }
 
 const byName = (v: Vault, name: string): DecryptedItem | undefined =>
@@ -32,9 +35,9 @@ const byName = (v: Vault, name: string): DecryptedItem | undefined =>
 
 const conflictCopies = (v: Vault) => v.items().filter((i) => i.conflictOf !== undefined);
 
-/** A cache saved by one vault, loaded into fresh storage (as after an app restart). */
+/** The caches saved by one app, loaded into fresh storage (as after an app restart). */
 function reloaded(storage: MemoryStorage): MemoryStorage {
-  return new MemoryStorage(JSON.parse(JSON.stringify(storage.snapshot())));
+  return new MemoryStorage(storage.all());
 }
 
 describe("offline writes", () => {
@@ -46,8 +49,8 @@ describe("offline writes", () => {
     const id = await v1.saveItem(null, login("Mail", { username: "me@x.test", password: "hunter2" }), null);
     expect(byName(v1, "Mail")?.id).toBe(id);
     await v1.sync();
-    expect(v1.status().pending).toBe(1);
-    expect(v1.status().lastError).toMatch(/network/i);
+    expect(v1.status()).toMatchObject({ pending: 1, consecutiveFailures: 1, syncing: false });
+    expect(v1.status().lastError).toMatchObject({ code: "network" });
     expect(api.itemRows.size).toBe(0);
 
     const v2 = await open(api, reloaded(storage));
@@ -56,7 +59,7 @@ describe("offline writes", () => {
 
     api.offline = false;
     await v2.sync();
-    expect(v2.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(v2.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null, consecutiveFailures: 0 });
     expect(v2.status().lastSyncAt).not.toBeNull();
     expect(api.itemRows.get(id)?.revision).toBe(1);
     expect(byName(v2, "Mail")?.revision).toBe(1);
@@ -102,9 +105,13 @@ describe("offline writes", () => {
       folder,
     );
     await v.sync();
+    api.quotaChars = 0;
+    await v.saveItem(null, login("RejectedSecretName", { password: "rejected-pw-456" }), null);
+    await v.sync();
     api.offline = true;
     await v.saveItem(null, login("PendingSecretName", { password: "pending-pw-123" }), null);
-    const saved = JSON.stringify(storage.snapshot());
+    expect(v.rejected()).toHaveLength(1);
+    const saved = JSON.stringify(storage.all());
     for (const plain of [
       "SecretFolderName",
       "SecretItemName",
@@ -114,9 +121,39 @@ describe("offline writes", () => {
       "secret-host",
       "PendingSecretName",
       "pending-pw-123",
+      "RejectedSecretName",
+      "rejected-pw-456",
     ])
       expect(saved).not.toContain(plain);
     expect(saved).not.toContain(toB64url(accountKey));
+  });
+});
+
+describe("storage per user", () => {
+  it("a second user's vault never touches the first user's slot", async () => {
+    const storage = new MemoryStorage();
+    const apiA = new FakeApi();
+    apiA.offline = true;
+    const a = await open(apiA, storage, USER);
+    await a.saveItem(null, login("A's"), null);
+    await a.saveFolder(null, "A's folder", null);
+    const before = storage.snapshot(USER);
+    expect(before?.pending).toHaveLength(2);
+
+    const apiB = new FakeApi();
+    const b = await open(apiB, storage, OTHER);
+    await b.saveItem(null, login("B's"), null);
+    await b.sync();
+    expect(b.status().pending).toBe(0);
+    expect(storage.snapshot(USER)).toEqual(before);
+    expect((await storage.listUsers()).sort()).toEqual([USER, OTHER].sort());
+
+    expect(await Vault.peekStatus(storage, USER)).toEqual({ pending: 2, rejected: 0 });
+    expect(await Vault.peekStatus(storage, OTHER)).toEqual({ pending: 0, rejected: 0 });
+    expect(await Vault.peekStatus(storage, "0190a0a0-0000-7000-8000-0000000000cc")).toEqual({
+      pending: 0,
+      rejected: 0,
+    });
   });
 });
 
@@ -126,7 +163,7 @@ describe("conflicts", () => {
     const a = await open(api);
     const id = await a.saveItem(null, login("Bank", { username: "u", password: "base" }), null);
     await a.sync();
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     await b.sync();
     expect(byName(b, "Bank")?.id).toBe(id);
 
@@ -154,9 +191,36 @@ describe("conflicts", () => {
       expect(copies[0]!.conflictOf).toBe(id);
       expect(copies[0]!.payload.password).toBe("from-b");
       expect(copies[0]!.payload.name).toMatch(/^Bank \(conflict \d{4}-\d\d-\d\dT[\d:.]+Z\)$/);
-      expect(copies[0]!.payload.fields).toContainEqual({ name: "conflictOf", value: id, hidden: false });
+      expect(copies[0]!.payload.fields).toContainEqual({ name: CONFLICT_FIELD, value: id, hidden: false });
       expect(copies[0]!.id).not.toBe(id);
     }
+  });
+
+  it("uses the reserved field name vault:conflictOf; a user field named conflictOf is ordinary", async () => {
+    expect(CONFLICT_FIELD).toBe("vault:conflictOf");
+    const v = await open(new FakeApi());
+    await v.saveItem(null, login("Mine", { fields: [{ name: "conflictOf", value: "x", hidden: false }] }), null);
+    expect(byName(v, "Mine")?.conflictOf).toBeUndefined();
+  });
+
+  it("a coalesced put that conflicts yields one copy holding the latest local edit", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("C", { password: "0" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    api.offline = true;
+    await a.saveItem(id, login("C", { password: "1" }), null);
+    await a.saveItem(id, login("C", { password: "2" }), null);
+    api.offline = false;
+    await b.saveItem(id, login("C", { password: "b" }), null);
+    await b.sync();
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)?.payload.password).toBe("b");
+    const copies = conflictCopies(a);
+    expect(copies.map((c) => c.payload.password)).toEqual(["2"]);
+    expect(api.itemRows.size).toBe(2);
   });
 
   it("an edit against a remote delete survives as a live conflict copy", async () => {
@@ -165,7 +229,7 @@ describe("conflicts", () => {
     const folder = await a.saveFolder(null, "Work", null);
     const id = await a.saveItem(null, login("Wiki", { password: "old" }), folder);
     await a.sync();
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     await b.sync();
 
     api.offline = true;
@@ -187,13 +251,13 @@ describe("conflicts", () => {
     expect(filterItems(a.items(), "wiki").map((i) => i.id)).toEqual([copy!.id]);
   });
 
-  it("a conflict copy goes to no folder when its folder is gone", async () => {
+  it("a conflict copy goes to no folder when its folder is gone (structured field retry)", async () => {
     const api = new FakeApi();
     const a = await open(api);
     const folder = await a.saveFolder(null, "Temp", null);
     const id = await a.saveItem(null, login("X"), folder);
     await a.sync();
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     await b.sync();
     api.offline = true;
     await a.saveItem(id, login("X edited"), folder);
@@ -215,7 +279,7 @@ describe("conflicts", () => {
     const a = await open(api);
     const id = await a.saveFolder(null, "Base", null);
     await a.sync();
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     await b.sync();
     api.offline = true;
     await a.saveFolder(id, "From A", null);
@@ -228,9 +292,114 @@ describe("conflicts", () => {
     for (const v of [a, b]) expect(v.folders().map((f) => f.name)).toEqual(["From A"]);
     expect(api.folderRows.size).toBe(1);
   });
+
+  it("a folder rename that loses to a remote delete is listed in rejected()", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveFolder(null, "Base", null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    api.offline = true;
+    await a.saveFolder(id, "Renamed", null);
+    api.offline = false;
+    await b.deleteFolder(id);
+    await b.sync();
+    await a.sync();
+    expect(a.status().pending).toBe(0);
+    expect(a.rejected()).toEqual([
+      { id, op: "putFolder", message: "folder was deleted on another device", at: expect.any(String) },
+    ]);
+    const f = a.folders().find((x) => x.id === id)!;
+    expect(f.deletedAt).not.toBeNull();
+    expect(f.localOnly).toBe(true);
+    await a.discardRejected(id);
+    const reverted = a.folders().find((x) => x.id === id);
+    expect(reverted?.name).toBe("Base");
+    expect(reverted?.localOnly).toBeUndefined();
+    expect(a.rejected()).toEqual([]);
+  });
+
+  it("a lost response is acknowledged by the 409 that follows, without a conflict copy", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const id = await v.saveItem(null, login("Lost"), null);
+    const f = await v.saveFolder(null, "Lost folder", null);
+    api.loseResponses = 1;
+    await v.sync();
+    expect(v.status().pending).toBe(2);
+    expect(api.itemRows.has(id)).toBe(true);
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(conflictCopies(v)).toHaveLength(0);
+    expect(api.itemRows.size).toBe(1);
+
+    await v.saveItem(id, login("Lost edit"), null);
+    await v.saveFolder(f, "Renamed folder", null);
+    api.loseResponses = 2;
+    // Each lost response stops one run (it looks like a network failure).
+    await v.sync();
+    await v.sync();
+    await v.sync();
+    expect(v.status().pending).toBe(0);
+    expect(conflictCopies(v)).toHaveLength(0);
+    expect(api.itemRows.size).toBe(1);
+    expect(v.folders().map((x) => x.name)).toEqual(["Renamed folder"]);
+    expect(byName(v, "Lost edit")?.revision).toBe(api.itemRows.get(id)?.revision);
+  });
+
+  it("an edit made while that item is being pushed is pushed after it, by a follow-up run", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const id = await v.saveItem(null, login("E1"), null);
+    await v.sync();
+    await v.saveItem(id, login("E2"), null);
+    api.writeGate = async () => {
+      api.writeGate = null;
+      await v.saveItem(id, login("E3"), null);
+    };
+    await v.sync();
+    expect(v.status().pending).toBe(0);
+    expect(conflictCopies(v)).toHaveLength(0);
+    expect(byName(v, "E3")?.revision).toBe(api.itemRows.get(id)?.revision);
+    const other = await open(api, new MemoryStorage());
+    await other.sync();
+    expect(other.items().map((i) => i.payload.name)).toEqual(["E3"]);
+  });
+
+  it("a delete followed by a put of the same id keeps the edit", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const id = await v.saveItem(null, login("D"), null);
+    await v.sync();
+    api.offline = true;
+    await v.deleteItem(id);
+    await v.saveItem(id, login("D edited in trash"), null);
+    api.offline = false;
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, rejected: 0 });
+    expect(api.itemRows.get(id)?.deletedAt).not.toBeNull();
+    const live = filterItems(v.items(), "D edited");
+    expect(live).toHaveLength(1);
+    expect(api.itemRows.get(live[0]!.id)?.deletedAt).toBeNull();
+  });
+
+  it("a create over another user's id (404) moves the item to a new id", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const taken = "0190a0a0-0000-7000-8000-0000000000ee";
+    api.foreignIds.add(taken);
+    await v.saveItem(taken, login("Mine after all"), null);
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, rejected: 0 });
+    const [item] = v.items();
+    expect(item?.payload.name).toBe("Mine after all");
+    expect(item?.id).not.toBe(taken);
+    expect(api.itemRows.has(item!.id)).toBe(true);
+  });
 });
 
-describe("server purges and resets", () => {
+describe("server purges, resets and rollbacks", () => {
   it("recreates an item the server purged (404) under the same id", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -247,7 +416,6 @@ describe("server purges and resets", () => {
     expect(a.status().pending).toBe(0);
     expect(api.itemRows.get(id)?.deletedAt).toBeNull();
     expect(byName(a, "Still wanted")?.id).toBe(id);
-    expect(api.calls).toContain("putItem " + id);
   });
 
   it("restoring an item the server purged recreates it from the local copy", async () => {
@@ -265,30 +433,43 @@ describe("server purges and resets", () => {
     expect(byName(a, "Trashed")?.deletedAt).toBeNull();
   });
 
+  it("a delete of an item the server no longer has (404) is dropped", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Gone"), null);
+    await a.sync();
+    api.offline = true;
+    await a.deleteItem(id);
+    api.offline = false;
+    api.purge(id);
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(a.items()).toEqual([]);
+  });
+
   it("reset:true replaces the cache but keeps a pending edit visible, then pushes it", async () => {
     const api = new FakeApi();
     const a = await open(api);
     const keep = await a.saveItem(null, login("Keep"), null);
     const gone = await a.saveItem(null, login("Gone"), null);
     await a.sync();
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     await b.sync();
     await b.deleteItem(gone);
     await b.sync();
     api.purge(gone);
 
-    let edited = false;
     api.syncGate = async () => {
       api.syncGate = null;
       await a.saveItem(keep, login("Keep edited"), null);
-      edited = true;
+      api.offline = true; // the follow-up run can't push it yet
     };
     await a.sync();
-    expect(edited).toBe(true);
     expect(a.items().map((i) => i.id)).toEqual([keep]);
     expect(byName(a, "Keep edited")?.id).toBe(keep);
     expect(a.status().pending).toBe(1);
 
+    api.offline = false;
     await a.sync();
     expect(a.status().pending).toBe(0);
     await b.sync();
@@ -299,7 +480,7 @@ describe("server purges and resets", () => {
   it("merges a delta pull by revision, tombstones included", async () => {
     const api = new FakeApi();
     const a = await open(api);
-    const b = await open(api);
+    const b = await open(api, new MemoryStorage());
     const f = await a.saveFolder(null, "F", null);
     const x = await a.saveItem(null, login("X"), f);
     await a.sync();
@@ -309,6 +490,30 @@ describe("server purges and resets", () => {
     await b.sync();
     expect(b.folders()[0]?.deletedAt).not.toBeNull();
     expect(b.items().find((i) => i.id === x)?.folderId).toBeNull();
+  });
+
+  it("a server rollback re-queues every local row the server lost or holds older", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const x = await a.saveItem(null, login("X v1"), null);
+    await a.sync();
+    const backup = api.backup();
+    const f = await a.saveFolder(null, "New folder", null);
+    const y = await a.saveItem(null, login("Y"), f);
+    await a.saveItem(x, login("X v2"), null);
+    await a.sync();
+    expect(api.revision).toBe(4);
+
+    api.restore(backup);
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0 });
+    expect(conflictCopies(a)).toHaveLength(0);
+    expect(a.items().map((i) => i.payload.name).sort()).toEqual(["X v2", "Y"]);
+    const fresh = await open(api, new MemoryStorage());
+    await fresh.sync();
+    expect(fresh.items().map((i) => i.payload.name).sort()).toEqual(["X v2", "Y"]);
+    expect(fresh.items().find((i) => i.id === y)?.folderId).toBe(f);
+    expect(fresh.folders().map((x) => x.name)).toEqual(["New folder"]);
   });
 });
 
@@ -326,7 +531,7 @@ describe("push failures", () => {
     api.failAfter = 1;
     await v.sync();
     expect(v.pendingWrites().map((w) => w.id)).toEqual([ids[1], ids[2]]);
-    expect(v.status().lastError).toMatch(/network/i);
+    expect(v.status().lastError?.code).toBe("network");
     expect(api.syncCalls).toBe(0);
 
     api.offline = false;
@@ -336,31 +541,129 @@ describe("push failures", () => {
     expect([...api.itemRows.keys()].sort()).toEqual([...ids].sort());
   });
 
-  it("a thrown fetch error counts as a network failure", async () => {
+  it("a thrown non-api error is a client_error: the queue is kept", async () => {
     const api = new FakeApi();
     const v = await open(api);
     api.putItem = async () => {
-      throw new TypeError("fetch failed");
+      throw new TypeError("boom");
     };
     await v.saveItem(null, login("A"), null);
     await v.sync();
     expect(v.status().pending).toBe(1);
-    expect(v.status().lastError).not.toBeNull();
+    expect(v.status().lastError).toMatchObject({ code: "client_error", message: expect.stringContaining("boom") });
   });
 
-  it("a quota validation error drops the write, keeps local state and lists it in rejected()", async () => {
+  it("a proxy 502 (validation code, no server body) keeps the queue and rejects nothing", async () => {
     const api = new FakeApi();
     const v = await open(api);
+    await v.saveItem(null, login("A"), null);
+    api.badGateway = true;
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 1, rejected: 0, consecutiveFailures: 1 });
+    expect(v.status().lastError).toMatchObject({ code: "validation", message: "Bad Gateway" });
+    expect(v.rejected()).toEqual([]);
+    api.badGateway = false;
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, lastError: null, consecutiveFailures: 0 });
+  });
+
+  it("an internal error on push stops the push but still pulls the other device's changes", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const b = await open(api, new MemoryStorage());
+    await b.saveItem(null, login("From B"), null);
+    await b.sync();
+    await a.saveItem(null, login("From A"), null);
+    api.writesFail = true;
+    await a.sync();
+    expect(byName(a, "From B")).toBeDefined();
+    expect(a.status()).toMatchObject({ pending: 1, consecutiveFailures: 1 });
+    expect(a.status().lastError?.code).toBe("internal");
+    await a.sync();
+    expect(a.status().consecutiveFailures).toBe(2);
+    api.writesFail = false;
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, consecutiveFailures: 0, lastError: null });
+  });
+
+  it("a storage failure is reported as storage_error", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    await v.saveItem(null, login("A"), null);
+    storage.save = async () => {
+      throw new Error("disk full");
+    };
+    await v.sync();
+    expect(v.status().lastError?.code).toBe("storage_error");
+  });
+
+  it("a quota rejection drops the write, keeps it locally as localOnly, and persists it", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
     api.quotaChars = 2_000;
     const big = await v.saveItem(null, login("Big", { notes: "x".repeat(5_000) }), null);
     const small = await v.saveItem(null, login("Small"), null);
     await v.sync();
-    expect(v.status().pending).toBe(0);
-    expect(v.rejected()).toEqual([{ id: big, op: "putItem", message: expect.stringMatching(/quota/) }]);
-    expect(v.status().lastError).toMatch(/quota/);
-    expect(byName(v, "Big")?.id).toBe(big);
+    expect(v.status()).toMatchObject({ pending: 0, rejected: 1 });
+    expect(v.rejected()).toEqual([
+      { id: big, op: "putItem", message: expect.stringMatching(/quota/), at: expect.any(String) },
+    ]);
+    expect(v.status().lastError).toMatchObject({ code: "validation", message: expect.stringMatching(/quota/) });
+    expect(byName(v, "Big")).toMatchObject({ id: big, localOnly: true });
+    expect(byName(v, "Small")?.localOnly).toBeUndefined();
     expect(api.itemRows.has(small)).toBe(true);
     expect(api.itemRows.has(big)).toBe(false);
+
+    const again = await open(api, reloaded(storage));
+    expect(again.rejected()).toHaveLength(1);
+    expect(byName(again, "Big")?.localOnly).toBe(true);
+    expect(await Vault.peekStatus(storage, USER)).toEqual({ pending: 0, rejected: 1 });
+
+    // Saving it again (smaller) clears the rejection and pushes it.
+    await again.saveItem(big, login("Big"), null);
+    expect(again.rejected()).toEqual([]);
+    expect(byName(again, "Big")?.localOnly).toBeUndefined();
+    await again.sync();
+    expect(api.itemRows.has(big)).toBe(true);
+  });
+
+  it("discardRejected reverts an edit to the server copy and removes a never-synced create", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const kept = await v.saveItem(null, login("Server copy"), null);
+    await v.sync();
+    api.quotaChars = 1_000;
+    await v.saveItem(kept, login("Too big", { notes: "y".repeat(3_000) }), null);
+    const created = await v.saveItem(null, login("New and big", { notes: "z".repeat(3_000) }), null);
+    await v.sync();
+    expect(v.rejected().map((r) => r.id)).toEqual([kept, created]);
+    await v.discardRejected(kept);
+    await v.discardRejected(created);
+    expect(v.items().map((i) => i.payload.name)).toEqual(["Server copy"]);
+    expect(v.status().rejected).toBe(0);
+  });
+
+  it("re-saving a refused edit after a remote change makes a conflict copy, not an overwrite", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("R", { password: "base" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    api.quotaChars = 1_000;
+    await a.saveItem(id, login("R", { password: "mine", notes: "q".repeat(3_000) }), null);
+    await a.sync();
+    expect(a.rejected()).toHaveLength(1);
+    api.quotaChars = Number.POSITIVE_INFINITY;
+    await b.saveItem(id, login("R", { password: "theirs" }), null);
+    await b.sync();
+    await a.sync();
+    await a.saveItem(id, login("R", { password: "mine, smaller" }), null);
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)?.payload.password).toBe("theirs");
+    expect(conflictCopies(a).map((c) => c.payload.password)).toEqual(["mine, smaller"]);
   });
 
   it("unauthorized stops, keeps pending and rethrows", async () => {
@@ -370,6 +673,7 @@ describe("push failures", () => {
     api.unauthorized = true;
     await expect(v.sync()).rejects.toMatchObject({ code: "unauthorized" });
     expect(v.status().pending).toBe(1);
+    expect(v.status().lastError?.code).toBe("unauthorized");
     api.unauthorized = false;
     await v.sync();
     expect(v.status().pending).toBe(0);
@@ -403,7 +707,7 @@ describe("unsupported payloads", () => {
     await v.sync();
     expect(api.calls.filter((c) => c.endsWith(id))).toEqual([]);
     expect(api.itemRows.get(id)).toEqual(row);
-    expect(storage.snapshot()?.items.find((i) => i.id === id)).toEqual(row);
+    expect(storage.snapshot(USER)?.items.find((i) => i.id === id)).toEqual(row);
 
     const v2 = await open(api, reloaded(storage));
     expect(v2.unsupported()).toEqual([{ id, reason: "unsupported_payload" }]);
@@ -418,6 +722,43 @@ describe("sync()", () => {
     await Promise.all([v.sync(), v.sync()]);
     expect(api.syncCalls).toBe(1);
     expect(api.calls.filter((c) => c.startsWith("putItem"))).toHaveLength(1);
+  });
+
+  it("an edit made during the pull gets one follow-up run", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    api.syncGate = async () => {
+      api.syncGate = null;
+      await v.saveItem(null, login("During pull"), null);
+    };
+    await v.sync();
+    expect(api.syncCalls).toBe(2);
+    expect(v.status().pending).toBe(0);
+    expect(api.itemRows.size).toBe(1);
+  });
+
+  it("stops after 3 runs when edits keep arriving", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    let n = 0;
+    api.syncGate = async () => {
+      await v.saveItem(null, login("Edit " + n++), null);
+    };
+    await v.sync();
+    expect(api.syncCalls).toBe(3);
+    expect(v.status().pending).toBe(1);
+  });
+
+  it("reports syncing while a run is in flight", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    let during: boolean | undefined;
+    api.syncGate = async () => {
+      during = v.status().syncing;
+    };
+    await v.sync();
+    expect(during).toBe(true);
+    expect(v.status().syncing).toBe(false);
   });
 
   it("notifies subscribers on changes until they unsubscribe", async () => {
@@ -442,31 +783,77 @@ describe("sync()", () => {
     expect(v.items()).not.toBe(first);
   });
 
-  it("ignores a cache saved for another user", async () => {
-    const api = new FakeApi();
-    const storage = new MemoryStorage({
-      userId: "0190a0a0-0000-7000-8000-0000000000bb",
-      revision: 9,
-      folders: [],
-      items: [],
-      pending: [],
-    });
-    const v = await open(api, storage);
-    expect(v.status().pending).toBe(0);
-    expect(storage.snapshot()?.userId).toBe(USER);
+  it("opens an older cache without a rejected list", async () => {
+    const old = { userId: USER, revision: 0, folders: [], items: [], pending: [] } as unknown as CachedVault;
+    const v = await open(new FakeApi(), new MemoryStorage([old]));
+    expect(v.status()).toMatchObject({ pending: 0, rejected: 0 });
   });
 });
 
 describe("lock()", () => {
-  it("wipes the decrypted state: every accessor throws VaultLockedError", async () => {
+  it("wipes the decrypted state: plaintext accessors and writes throw VaultLockedError", async () => {
     const v = await open(new FakeApi());
-    await v.saveItem(null, login("A"), null);
+    const id = await v.saveItem(null, login("A"), null);
     v.lock();
     expect(() => v.items()).toThrow(VaultLockedError);
     expect(() => v.folders()).toThrow(VaultLockedError);
     expect(() => v.unsupported()).toThrow(VaultLockedError);
     await expect(v.saveItem(null, login("B"), null)).rejects.toBeInstanceOf(VaultLockedError);
-    await expect(v.sync()).rejects.toBeInstanceOf(VaultLockedError);
+    await expect(v.saveFolder(null, "F", null)).rejects.toBeInstanceOf(VaultLockedError);
+    await expect(v.deleteItem(id)).rejects.toBeInstanceOf(VaultLockedError);
+  });
+
+  it("status, rejected and pendingWrites still work while locked, and sync pushes", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    await v.saveItem(null, login("A"), null);
+    v.lock();
+    expect(v.status()).toMatchObject({ pending: 1, rejected: 0 });
+    expect(v.rejected()).toEqual([]);
+    expect(v.pendingWrites()).toHaveLength(1);
+    await v.sync();
+    expect(v.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(api.itemRows.size).toBe(1);
+  });
+
+  it("a conflict that needs a copy waits for the unlock; the push stops there but the pull runs", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("L", { password: "base" }), null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    api.offline = true;
+    await a.saveItem(id, login("L", { password: "mine" }), null);
+    const later = await a.saveItem(null, login("Later"), null);
+    api.offline = false;
+    await b.saveItem(id, login("L", { password: "theirs" }), null);
+    const fromB = await b.saveItem(null, login("From B"), null);
+    await b.sync();
+
+    a.lock();
+    await a.sync();
+    expect(a.pendingWrites().map((w) => w.id)).toEqual([id, later]);
+    expect(a.status().lastError?.code).toBe("vault_locked");
+    expect(api.calls.at(-1)).toBe("sync");
+    expect(api.itemRows.has(later)).toBe(false);
+
+    await a.unlock(accountKey);
+    expect(a.items().some((i) => i.id === fromB)).toBe(true);
+    await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, lastError: null });
+    expect(conflictCopies(a).map((c) => c.payload.password)).toEqual(["mine"]);
+    expect(a.items().find((i) => i.id === id)?.payload.password).toBe("theirs");
+  });
+
+  it("a save racing lock() still queues its ciphertext, then throws VaultLockedError", async () => {
+    const storage = new MemoryStorage();
+    const v = await open(new FakeApi(), storage);
+    const saving = v.saveItem(null, login("Racing"), null);
+    v.lock();
+    await expect(saving).rejects.toBeInstanceOf(VaultLockedError);
+    expect(v.status().pending).toBe(1);
+    expect(storage.snapshot(USER)?.pending).toHaveLength(1);
   });
 });
 
@@ -524,4 +911,3 @@ describe("filterItems", () => {
     expect(ids("")).toEqual(["1", "2", "4", "5"]);
   });
 });
-
