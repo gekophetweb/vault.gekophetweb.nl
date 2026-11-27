@@ -1,0 +1,124 @@
+import { describe, expect, it } from "vitest";
+import {
+  DecryptError,
+  DEFAULT_KDF,
+  IMPORTERS,
+  ImportError,
+  KdfParamsError,
+  exportCsv,
+  exportEncrypted,
+  exportPlainJson,
+  importEncrypted,
+  newItemPayload,
+  type ExportData,
+} from "../src/index.js";
+
+const data: ExportData = {
+  folders: [
+    { id: "f-1", name: "Work", parentId: null },
+    { id: "f-2", name: "Cafés", parentId: "f-1" },
+  ],
+  items: [
+    {
+      id: "i-1",
+      folderId: "f-2",
+      payload: newItemPayload({
+        name: "Café ☕",
+        username: "barista",
+        password: 'p@ss,"word"',
+        urls: [
+          { url: "https://cafe.example.com", match: "domain" },
+          { url: "https://cafe.example.org", match: "exact" },
+        ],
+        totp: { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1", digits: 6, period: 30, issuer: "Cafe", label: "barista" },
+        notes: "Recovery: 1234, 5678\nsecond line",
+        fields: [{ name: "pin", value: "0000", hidden: true }],
+        futureKey: { keep: "me" },
+      }),
+    },
+    { id: "i-2", folderId: null, payload: newItemPayload({ name: "=SUM(A1)", password: "+1", notes: "@cmd" }) },
+  ],
+};
+
+describe("encrypted export", () => {
+  it("round-trips, keeping unknown payload keys, and has the documented envelope", async () => {
+    const json = await exportEncrypted(data, "correct horse");
+    const env = JSON.parse(json);
+    expect(env.format).toBe("vault-export");
+    expect(env.version).toBe(1);
+    expect(env.kdf).toEqual(DEFAULT_KDF);
+    expect(typeof env.salt).toBe("string");
+    expect(env.data).toMatch(/^v1\./);
+    expect(json).not.toContain("barista");
+    const back = await importEncrypted(json, "correct horse");
+    expect(back).toEqual(data);
+    expect((back.items[0]!.payload as Record<string, unknown>).futureKey).toEqual({ keep: "me" });
+  }, 30_000);
+
+  it("uses a fresh salt each time", async () => {
+    const a = JSON.parse(await exportEncrypted({ folders: [], items: [] }, "pw"));
+    const b = JSON.parse(await exportEncrypted({ folders: [], items: [] }, "pw"));
+    expect(a.salt).not.toBe(b.salt);
+  }, 30_000);
+
+  it("rejects the wrong password with DecryptError", async () => {
+    const json = await exportEncrypted(data, "right");
+    await expect(importEncrypted(json, "wrong")).rejects.toBeInstanceOf(DecryptError);
+  }, 30_000);
+
+  it("rejects non-JSON, wrong format and wrong version with ImportError", async () => {
+    await expect(importEncrypted("{nope", "x")).rejects.toBeInstanceOf(ImportError);
+    await expect(importEncrypted(JSON.stringify({ format: "other", version: 1 }), "x")).rejects.toBeInstanceOf(ImportError);
+    const json = JSON.parse(await exportEncrypted({ folders: [], items: [] }, "x"));
+    await expect(importEncrypted(JSON.stringify({ ...json, version: 2 }), "x")).rejects.toBeInstanceOf(ImportError);
+  }, 30_000);
+
+  it("rejects a weak or absurd embedded kdf before deriving anything", async () => {
+    const json = JSON.parse(await exportEncrypted({ folders: [], items: [] }, "x"));
+    const weak = { ...json, kdf: { alg: "argon2id", memoryKiB: 8, iterations: 1, parallelism: 1 } };
+    await expect(importEncrypted(JSON.stringify(weak), "x")).rejects.toBeInstanceOf(KdfParamsError);
+    const huge = { ...json, kdf: { alg: "argon2id", memoryKiB: 64 * 1024 * 1024, iterations: 3, parallelism: 1 } };
+    await expect(importEncrypted(JSON.stringify(huge), "x")).rejects.toBeInstanceOf(KdfParamsError);
+    const other = { ...json, kdf: { alg: "scrypt", memoryKiB: 65536, iterations: 3, parallelism: 1 } };
+    await expect(importEncrypted(JSON.stringify(other), "x")).rejects.toBeInstanceOf(KdfParamsError);
+  }, 30_000);
+});
+
+describe("plain exports", () => {
+  it("exportPlainJson is the ExportData as JSON", () => {
+    expect(JSON.parse(exportPlainJson(data))).toEqual(JSON.parse(JSON.stringify(data)));
+  });
+
+  it("exportCsv writes the documented columns, urls newline-joined, totp as otpauth URI, folder path", () => {
+    const csv = exportCsv(data);
+    expect(csv.split("\n")[0]).toBe("folder,name,username,password,url,totp,notes");
+    expect(csv).toContain("Work/Cafés");
+    expect(csv).toContain("otpauth://totp/Cafe:barista?secret=JBSWY3DPEHPK3PXP");
+    expect(csv).toContain("https://cafe.example.com\nhttps://cafe.example.org");
+  });
+
+  it("does not alter values that look like spreadsheet formulas", () => {
+    const rows = exportCsv(data).split("\n");
+    expect(rows.some((r) => r.startsWith(",=SUM(A1),,+1,"))).toBe(true);
+  });
+
+  it("exportCsv -> generic-csv import keeps every field in the CSV columns", async () => {
+    const r = await IMPORTERS["generic-csv"].parse(exportCsv(data));
+    expect(r.warnings).toEqual([]);
+    expect(r.items).toHaveLength(2);
+    const [a, b] = r.items.map((i) => i.payload);
+    expect(a!.name).toBe("Café ☕");
+    expect(a!.username).toBe("barista");
+    expect(a!.password).toBe('p@ss,"word"');
+    expect(a!.urls.map((u) => u.url)).toEqual(["https://cafe.example.com", "https://cafe.example.org"]);
+    expect(a!.totp).toMatchObject({ secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1", digits: 6, period: 30, issuer: "Cafe", label: "barista" });
+    expect(a!.notes).toBe("Recovery: 1234, 5678\nsecond line");
+    expect(r.folders).toEqual([
+      { tempId: "f1", name: "Work" },
+      { tempId: "f2", name: "Cafés", parentTempId: "f1" },
+    ]);
+    expect(r.items[0]!.folderTempId).toBe("f2");
+    expect(b).toMatchObject({ name: "=SUM(A1)", password: "+1", notes: "@cmd" });
+    expect(r.items[1]!.folderTempId).toBeUndefined();
+  });
+});

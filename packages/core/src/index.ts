@@ -11,7 +11,7 @@ export {
   type EncString,
 } from "./crypto/aead.js";
 export { DecryptError, EncodingError } from "./crypto/errors.js";
-export { KdfParamsError, UnsupportedPayloadError, VaultError } from "./errors.js";
+export { ImportError, KdfParamsError, UnsupportedPayloadError, VaultError } from "./errors.js";
 export { hkdf } from "./crypto/hkdf.js";
 export {
   DEFAULT_KDF,
@@ -68,3 +68,7 @@ export {
 export { generatePassphrase, passphraseEntropy, type PassphraseOptions } from "./generator/passphrase.js";
 export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
 export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";
+export { IMPORTERS } from "./import/index.js";
+export type { GenericColumns, ImportFormatId, ImportResult, Importer, ParseOptions } from "./import/index.js";
+export { exportEncrypted, importEncrypted, exportPlainJson, type ExportData } from "./export/vault-export.js";
+export { exportCsv } from "./export/csv-export.js";

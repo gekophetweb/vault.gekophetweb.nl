@@ -11,10 +11,14 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.src.json && tsc --noEmit -p tsconfig.scripts.json"
   },
   "dependencies": {
+    "fast-xml-parser": "^5.12.1",
+    "fflate": "^0.8.3",
     "hash-wasm": "^4.11.0",
+    "papaparse": "^5.7.1",
     "zod": "^3.23.0"
   },
   "devDependencies": {
-    "@types/node": "22"
+    "@types/node": "22",
+    "@types/papaparse": "^5.5.2"
   }
 }

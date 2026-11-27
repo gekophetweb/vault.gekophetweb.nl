@@ -1,0 +1,4 @@
+otpauth://totp/Café%20☕:barista@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Caf%C3%A9%20%E2%98%95
+otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQ&issuer=GitHub&algorithm=SHA256&digits=8&period=60
+
+otpauth://hotp/Old:me?secret=JBSWY3DPEHPK3PXP&counter=3

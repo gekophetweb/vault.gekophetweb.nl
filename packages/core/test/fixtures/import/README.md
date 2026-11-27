@@ -1,0 +1,1 @@
+These fixtures are hand-made to match each exporter's documented format (header names, JSON shapes). They are not real exports. Every sample has a note with a comma and a newline, a non-ASCII name ("Café ☕"), and a TOTP item where the format supports it. The Google Authenticator and 1PUX samples are built in test code (protobuf encoder / zip).
