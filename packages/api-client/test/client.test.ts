@@ -46,7 +46,11 @@ function setup(handler: (url: string, init: RequestInit) => Response | Promise<R
     onLoggedOut,
     fetch: fetchMock as unknown as typeof fetch,
   });
-  return { client, fetchMock, setTokens, onLoggedOut };
+  /** What another tab writes to the shared token store. */
+  const storeElsewhere = (t: Tokens) => {
+    tokens = t;
+  };
+  return { client, fetchMock, setTokens, onLoggedOut, storeElsewhere };
 }
 
 const auth = (init: RequestInit) => (init.headers as Record<string, string>).Authorization;
@@ -366,5 +370,71 @@ describe("refresh failure policy", () => {
     ).rejects.toMatchObject({ code: "invalid_credentials" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+});
+
+describe("refresh superseded by another tab (final review F3)", () => {
+  const expired = () => json(401, { code: "unauthorized", message: "expired" });
+  const superseded = () => json(409, { code: "refresh_superseded", message: "rotated" });
+  const ok = { revision: 1, reset: false, folders: [], items: [] };
+
+  it("re-reads the tokens another tab stored and retries with them, without logging out", async () => {
+    const { client, setTokens, onLoggedOut, storeElsewhere } = setup((url, init) => {
+      if (url.endsWith("/api/auth/refresh")) {
+        storeElsewhere({ accessToken: "tab2-access", refreshToken: "tab2-refresh" });
+        return superseded();
+      }
+      return auth(init) === "Bearer tab2-access" ? json(200, ok) : expired();
+    });
+    await expect(client.sync()).resolves.toEqual(ok);
+    expect(onLoggedOut).not.toHaveBeenCalled();
+    expect(setTokens).not.toHaveBeenCalled();
+  });
+
+  it("waits 500 ms and re-reads once when the other tab has not stored its tokens yet", async () => {
+    const { client, onLoggedOut, storeElsewhere } = setup((url, init) => {
+      if (url.endsWith("/api/auth/refresh")) {
+        setTimeout(() => storeElsewhere({ accessToken: "tab2-access", refreshToken: "tab2-refresh" }), 200);
+        return superseded();
+      }
+      return auth(init) === "Bearer tab2-access" ? json(200, ok) : expired();
+    });
+    await expect(client.sync()).resolves.toEqual(ok);
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+
+  it("gives up as network (still signed in) when the tokens never change", async () => {
+    const { client, fetchMock, onLoggedOut } = setup((url) =>
+      url.endsWith("/api/auth/refresh") ? superseded() : expired(),
+    );
+    await expect(client.sync()).rejects.toMatchObject({ code: "network" });
+    expect(onLoggedOut).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("an HTML 403 from a proxy on refresh is transient: network, not logged out", async () => {
+    const { client, onLoggedOut } = setup((url) =>
+      url.endsWith("/api/auth/refresh")
+        ? new Response("<html>Access denied</html>", { status: 403, headers: { "Content-Type": "text/html" } })
+        : expired(),
+    );
+    await expect(client.sync()).rejects.toMatchObject({ code: "network" });
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+
+  it("a 401 on refresh whose body code is not unauthorized does not log out", async () => {
+    const { client, onLoggedOut } = setup((url) =>
+      url.endsWith("/api/auth/refresh") ? json(401, { code: "rate_limited", message: "odd" }) : expired(),
+    );
+    await expect(client.sync()).rejects.toMatchObject({ code: "network" });
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+
+  it("a 403 with the server's unauthorized body still logs out", async () => {
+    const { client, onLoggedOut } = setup((url) =>
+      url.endsWith("/api/auth/refresh") ? json(403, { code: "unauthorized", message: "no" }) : expired(),
+    );
+    await expect(client.sync()).rejects.toMatchObject({ code: "unauthorized" });
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
   });
 });

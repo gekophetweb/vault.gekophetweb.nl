@@ -31,11 +31,20 @@ export type ApiClientOptions = {
   baseUrl: string;
   getTokens: () => Tokens | null | Promise<Tokens | null>;
   setTokens: (tokens: Tokens) => void | Promise<void>;
-  onLoggedOut: () => void;
+  /**
+   * The server ended the session. `presentedRefreshToken` is the refresh token it refused (absent
+   * when there were no tokens at all): remove it only if it is still the stored one, since another
+   * tab sharing the store may have replaced it.
+   */
+  onLoggedOut: (presentedRefreshToken?: string) => void;
   fetch?: typeof fetch;
 };
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
+
+/** After a `refresh_superseded`, how long to wait for the other tab to store its new tokens. */
+const SUPERSEDED_WAIT_MS = 500;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function createApiClient(opts: ApiClientOptions) {
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
@@ -77,10 +86,21 @@ export function createApiClient(opts: ApiClientOptions) {
     return new ApiError(code, res.statusText || `HTTP ${res.status}`, res.status, json);
   }
 
+  /** The server's own error code in a response body, if it has one. */
+  async function bodyCode(res: Response): Promise<string | null> {
+    const parsed = S.ApiErrorBody.safeParse(await res.json().catch(() => undefined));
+    return parsed.success ? parsed.data.code : null;
+  }
+
   /**
    * One refresh at a time: concurrent 401s share the same in-flight request.
-   * Resolves when fresh tokens are stored. A 401/403 from the refresh endpoint logs the
-   * user out (once, here); network errors, 5xx and 429 throw "network" and keep the tokens.
+   * Resolves when fresh tokens are stored (or found stored by another tab). Only a 401/403 whose
+   * body is the server's own `unauthorized` logs the user out (once, here); anything else (a
+   * proxy's HTML 403, network errors, 5xx, 429) throws "network" and keeps the tokens.
+   *
+   * `409 refresh_superseded`: another tab sharing the token store rotated this refresh token a
+   * moment ago. Its new tokens are re-read from `getTokens()` (once more after 500 ms if they are
+   * not there yet); if they never show up it is a "network" failure, not a logout.
    */
   function refreshOnce(staleAccess: string | null): Promise<void> {
     if (refreshing) return refreshing;
@@ -98,9 +118,23 @@ export function createApiClient(opts: ApiClientOptions) {
         { refreshToken: current.refreshToken },
         null,
       );
-      if (res.status === 401 || res.status === 403) {
-        opts.onLoggedOut();
-        throw new ApiError("unauthorized", "Session expired", res.status);
+      if (res.status === 409 || res.status === 401 || res.status === 403) {
+        const code = await bodyCode(res);
+        if (res.status === 409 && code === "refresh_superseded") {
+          const changed = async () => {
+            const t = await opts.getTokens();
+            return !!t && t.refreshToken !== current.refreshToken;
+          };
+          if (await changed()) return;
+          await sleep(SUPERSEDED_WAIT_MS);
+          if (await changed()) return;
+          throw new ApiError("network", "Refresh superseded by another tab", res.status);
+        }
+        if (res.status !== 409 && code === "unauthorized") {
+          opts.onLoggedOut(current.refreshToken);
+          throw new ApiError("unauthorized", "Session expired", res.status);
+        }
+        throw new ApiError("network", `Refresh failed (HTTP ${res.status})`, res.status);
       }
       if (!res.ok) throw new ApiError("network", `Refresh failed (HTTP ${res.status})`, res.status);
       const parsed = S.RefreshResponse.safeParse(await res.json().catch(() => undefined));
