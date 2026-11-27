@@ -59,6 +59,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     loseResponse: false,
     /** Refuse item writes (quota). */
     rejectItems: false,
+    /** The account's keypair upload (public key, encrypted private key), as login returns it; null when it has none. */
+    keys: (acct.registration.keys ?? null) as Json | null,
+    /** The keypair each email registered with (or null without one), as the real server stores it. */
+    registeredKeys: new Map<string, Json | null>(),
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
@@ -83,9 +87,14 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           salt: r.salt,
           wrappedAccountKey: r.wrappedAccountKey,
           userId: USER_ID,
+          keys: state.keys,
         });
       case "/api/auth/register":
+        state.registeredKeys.set(String(body.email), (body.keys as Json | undefined) ?? null);
         return json(201, {});
+      case "/api/account/keys":
+        state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
+        return json(200, {});
       case "/api/auth/logout":
         return json(204, null);
       case "/api/auth/refresh":

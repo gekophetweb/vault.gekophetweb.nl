@@ -69,8 +69,10 @@ describe("RegisterPage", () => {
 
     const reg = server.state.requests.find((r) => r.path === "/api/auth/register")!;
     expect(Object.keys(reg.body).sort()).toEqual(
-      ["authKey", "email", "kdf", "recoveryAuth", "salt", "wrappedAccountKey", "wrappedAccountKeyRecovery"].sort(),
+      ["authKey", "email", "keys", "kdf", "recoveryAuth", "salt", "wrappedAccountKey", "wrappedAccountKeyRecovery"].sort(),
     );
+    expect(reg.body.keys).toEqual(registration.keys);
+    expect(server.state.registeredKeys.get("new@example.com")).toEqual(registration.keys);
     expect(reg.body.authKey).toBe(registration.authKey);
     expect(typeof reg.body.recoveryAuth).toBe("string");
     const wire = JSON.stringify(server.state.requests);
