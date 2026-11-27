@@ -3,13 +3,14 @@ import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
-import { DEFAULT_KDF, KdfParamsError, assertKdfParams, type KdfParams } from "@vault/core";
+import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { emailTokens, sessions, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { checkNewMaterial, normEmail } from "../account/routes.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
@@ -24,7 +25,6 @@ import {
   signAccessToken,
 } from "./tokens.js";
 
-const normEmail = (e: string): string => e.trim().toLowerCase();
 const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
 const isUniqueViolation = (e: unknown): boolean =>
   typeof e === "object" && e !== null && (e as { code?: unknown }).code === "23505";
@@ -71,16 +71,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.post("/register", ipRateLimit("register", limits.register, deps.clock), async (c) => {
     const b = await parseBody(c, S.RegisterRequest);
-    try {
-      assertKdfParams(b.kdf, config.kdfMin);
-    } catch (e) {
-      if (e instanceof KdfParamsError) return fail(c, 400, "validation", e.message);
-      throw e;
-    }
-    const saltBytes = Buffer.from(b.salt, "base64url");
-    if (!/^[A-Za-z0-9_-]+$/.test(b.salt) || saltBytes.length < 16) {
-      return fail(c, 400, "validation", "Invalid request: salt");
-    }
+    const bad = checkNewMaterial(deps, b);
+    if (bad) return fail(c, 400, "validation", bad);
     const email = normEmail(b.email);
 
     // Hash up front so every branch takes about as long as a fresh registration.
@@ -275,11 +267,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
 
     // The token just replaced, presented again within the grace window: a benign concurrent refresh.
-    if (
-      cur.prevRefreshTokenHash === h &&
-      cur.rotatedAt &&
-      now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS
-    ) {
+    if (cur.prevRefreshTokenHash === h && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) {
       return denied();
     }
 

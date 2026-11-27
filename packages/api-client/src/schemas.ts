@@ -143,6 +143,7 @@ export const RecoverRequest = z.object({
   salt: Salt,
   authKey: AuthKey,
   wrappedAccountKey: EncStringIn,
+  totpCode: z.string().max(16).optional(),
 });
 export const RecoverResponse = Empty;
 
@@ -164,7 +165,7 @@ export const TwoFactorEnableResponse = Empty;
 export const TwoFactorDisableRequest = z.object({ authKey: AuthKey, code: z.string().min(1).max(16) });
 export const TwoFactorDisableResponse = Empty;
 
-export const DeleteAccountRequest = z.object({ authKey: AuthKey });
+export const DeleteAccountRequest = z.object({ authKey: AuthKey, totpCode: z.string().max(16).optional() });
 export const DeleteAccountResponse = Empty;
 
 export const ListSessionsRequest = Empty;

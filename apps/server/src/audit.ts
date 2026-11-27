@@ -11,8 +11,7 @@ export type AuditEvent =
   | "2fa_enabled"
   | "2fa_disabled"
   | "export"
-  | "session_revoked"
-  | "account_deleted";
+  | "session_revoked";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 

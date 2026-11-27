@@ -9,12 +9,13 @@ import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
-import { guardedByEmail } from "../security/guard.js";
+import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const normEmail = (e: string): string => e.trim().toLowerCase();
+export const normEmail = (e: string): string => e.trim().toLowerCase();
 
 const onError = (err: unknown, c: Context) => {
   if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
@@ -23,7 +24,7 @@ const onError = (err: unknown, c: Context) => {
 };
 
 /** The new password material must meet the configured KDF minimum and carry a real salt. Returns an error message or null. */
-function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: string }): string | null {
+export function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: string }): string | null {
   try {
     assertKdfParams(b.kdf, deps.config.kdfMin);
   } catch (e) {
@@ -42,7 +43,7 @@ const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: 
   wrappedAccountKey: b.wrappedAccountKey,
 });
 
-/** Unauthenticated recovery, step 1 and 2. Both share one 5/hour per-IP limit and the email lockout. */
+/** Unauthenticated recovery, step 1 and 2. Both share one 10/hour per-IP limit and the email lockout. */
 export function recoveryRoutes(deps: AppDeps): Hono {
   const { db, config } = deps;
   const app = new Hono();
@@ -83,6 +84,8 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
       if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      const gate = await totpGate(deps, c, u, b.totpCode);
+      if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       await db.orm.transaction(async (tx) => {
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
@@ -92,6 +95,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
           .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
+      await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false, clear: true };
     });
   });
@@ -134,6 +138,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(and(eq(sessions.userId, u.id), ne(sessions.id, c.get("sessionId")), isNull(sessions.revokedAt)));
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
+      await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
     });
   });
@@ -178,15 +183,15 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   app.delete("/", auth, async (c) => {
-    const { authKey } = await parseBody(c, S.DeleteAccountRequest);
+    const { authKey, totpCode } = await parseBody(c, S.DeleteAccountRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
       if (!(await verifySecret(u.authHash, authKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      // Audited first: the row cascades away with the user, which is fine.
-      await audit(db, u.id, "account_deleted", auditReq(c, config.preloginSecret));
+      const gate = await totpGate(deps, c, u, totpCode);
+      if (gate) return gate;
       await db.orm.delete(users).where(eq(users.id, u.id));
       try {
         await deps.mailer.send(
@@ -202,4 +207,34 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   return app;
+}
+
+type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: number | null };
+
+/**
+ * Second factor for sensitive account actions on 2FA accounts, checked only after the password-level
+ * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
+ * (counted). Returns null when the action may proceed.
+ */
+async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+  const enc = u.totpLoginSecretEnc;
+  if (!enc) return null;
+  if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };
+  if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: enc }, code))) {
+    return { res: fail(c, 401, "totp_invalid", "Invalid two-factor code"), failed: true };
+  }
+  return null;
+}
+
+/** Tells the owner their password changed. Mail errors never change the response. */
+async function notifyPasswordChanged(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your master password was changed",
+      "Your vault master password was just changed. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
 }

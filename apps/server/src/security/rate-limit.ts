@@ -14,7 +14,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
-  recover: { limit: 5, windowMs: 3_600_000 },
+  recover: { limit: 10, windowMs: 3_600_000 },
 };
 
 export const SWEEP_INTERVAL_MS = 60_000;
