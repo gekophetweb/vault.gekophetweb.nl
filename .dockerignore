@@ -7,7 +7,7 @@
 **/.env.*
 # Anchored on purpose: a **/ negation makes BuildKit walk into node_modules (and fail on its symlinks).
 !.env.example
-secrets/
+**/secrets/
 docker/.smoke-*
 .pnpm-store
 .turbo
