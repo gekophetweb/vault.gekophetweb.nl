@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import * as S from "@vault/api-client";
 import { KdfParamsError, assertKdfParams } from "@vault/core";
@@ -221,6 +221,11 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
           throw new LastAdmin();
         }
+        // Surviving team rows lose what could identify the actor (IP hash, user agent).
+        await tx
+          .update(auditLog)
+          .set({ ipHash: null, userAgent: null })
+          .where(and(eq(auditLog.userId, u.id), isNotNull(auditLog.teamId)));
         // Personal audit rows go with the account; team rows stay (user_id becomes null).
         await tx.delete(auditLog).where(and(eq(auditLog.userId, u.id), isNull(auditLog.teamId)));
         await tx.delete(users).where(eq(users.id, u.id));

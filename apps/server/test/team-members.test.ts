@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, fromB64url, openTeamKey, sealTeamKey } from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
+import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInvites, teamMembers, teams } from "../src/db/schema.js";
 
 const { db } = withTestDb();
@@ -12,7 +13,7 @@ type U = Awaited<ReturnType<typeof newUser>>;
 const call = (s: Setup, method: string, path: string, h: Record<string, string>, body?: unknown) =>
   s.app.request(path, {
     method,
-    headers: { "content-type": "application/json", ...h },
+    headers: { "content-type": "application/json", "user-agent": "vitest-agent", "cf-connecting-ip": "203.0.113.7", ...h },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 const code = async (r: Response) => ((await r.json()) as { code: string }).code;
@@ -405,8 +406,13 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     const bob = await fullMember(s, a2, t, "bob@example.com");
     await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, a2.auth);
     await invite(s, a2, t.id, "zed@example.com");
+    const before = await db.sql`select 1 from audit_log where user_id = ${a2.userId} and team_id is not null and ip_hash is not null and user_agent is not null`;
+    expect(before.length).toBeGreaterThan(0);
     expect((await call(s, "DELETE", "/api/account", a2.auth, { authKey: a2.authKey })).status).toBe(204);
     expect(await db.sql`select 1 from audit_log where user_id = ${a2.userId}`).toHaveLength(0);
+    const orphans = await db.sql`select ip_hash, user_agent from audit_log where user_id is null and team_id = ${t.id}`;
+    expect(orphans.length).toBeGreaterThan(0);
+    expect(orphans.every((r) => r.ip_hash === null && r.user_agent === null)).toBe(true);
     const events = await audit(s, a1, t.id);
     const mine = events.filter((e) => e.actorEmail === null).map((e) => e.event);
     for (const e of ["team_invited", "team_confirmed", "team_removed", "team_left"]) expect(mine).toContain(e);
@@ -432,6 +438,7 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     const normal = await invite(s, admin, t.id, "new@example.com");
     const n = s.mailer.sent.length;
     const dup = await invite(s, admin, t.id, "Bob@example.com");
+    expect(dup.status).toBe(204);
     expect(dup.status).toBe(normal.status);
     expect(await dup.text()).toBe(await normal.text());
     expect(s.mailer.sent.length).toBe(n);
@@ -458,7 +465,7 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     await invite(s, admin, t.id, "bob@example.com");
     const inv = (await listTeams(s, bob)).invites[0]!;
     const { users } = await import("../src/db/schema.js");
-    for (let i = 0; i < 49; i++) {
+    for (let i = 0; i < MAX_TEAM_MEMBERS - 1; i++) {
       const id = v7();
       await db.orm.insert(users).values({
         id,
