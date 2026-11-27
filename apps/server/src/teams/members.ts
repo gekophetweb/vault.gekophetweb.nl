@@ -201,9 +201,16 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (!access) return nf(c);
     const rows = await db.orm
-      .select({ userId: teamMembers.userId, email: users.email, role: teamMembers.role, status: teamMembers.status })
+      .select({
+        userId: teamMembers.userId,
+        email: users.email,
+        role: teamMembers.role,
+        status: teamMembers.status,
+        publicKey: userKeys.publicKey,
+      })
       .from(teamMembers)
       .innerJoin(users, eq(users.id, teamMembers.userId))
+      .leftJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
       .where(eq(teamMembers.teamId, teamId))
       .orderBy(teamMembers.createdAt, teamMembers.userId);
     const role = (r: string): S.TeamRole => (r === "admin" ? "admin" : "member");
@@ -225,6 +232,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         email: r.email,
         role: role(r.role),
         status: r.status === "confirmed" ? "confirmed" : "accepted",
+        // What a rotation seals the new team key to. An accepted member's key is fetched (and its
+        // fingerprint checked) through the confirm flow's public-key endpoint instead.
+        publicKey: r.status === "confirmed" ? (r.publicKey ?? null) : null,
       })),
       invites: invites.map((i) => ({ id: i.id, email: i.email, expiresAt: i.expiresAt.toISOString() })),
       pendingRemovals: Array.isArray(team?.p) ? team.p : [],

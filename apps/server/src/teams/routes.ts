@@ -19,6 +19,8 @@ import { Stop, UUID, mountMemberRoutes } from "./members.js";
 import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
+/** `PUT /:id/notes`: room for a notesEnc at its schema maximum (EncStringIn, 90,000 chars). */
+const NOTES_BODY_BYTES = 256 * 1024;
 
 const isUniqueViolation = (e: unknown): boolean => {
   for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
@@ -97,9 +99,15 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   const tooLarge = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
   const small = bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge });
   // A rotation carries the whole team, so its limit is the team's storage quota (plus overhead).
-  const large = bodyLimit({ maxSize: rotateBodyLimit(), onError: tooLarge });
-  const isRotate = (c: Context) => c.req.method === "POST" && /^\/api\/teams\/[^/]+\/rotate$/.test(c.req.path);
-  app.use("*", requireAuth(deps), (c, next) => (isRotate(c) ? large : small)(c, next));
+  const rotate = bodyLimit({ maxSize: rotateBodyLimit(), onError: tooLarge });
+  // Notes up to their schema maximum must fit.
+  const notes = bodyLimit({ maxSize: NOTES_BODY_BYTES, onError: tooLarge });
+  const limitFor = (c: Context) => {
+    if (c.req.method === "POST" && /^\/api\/teams\/[^/]+\/rotate$/.test(c.req.path)) return rotate;
+    if (c.req.method === "PUT" && /^\/api\/teams\/[^/]+\/notes$/.test(c.req.path)) return notes;
+    return small;
+  };
+  app.use("*", requireAuth(deps), (c, next) => limitFor(c)(c, next));
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
     console.error("team route error:", e instanceof Error ? e.name : "unknown");

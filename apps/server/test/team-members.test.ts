@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { v7 } from "uuid";
 import { eq } from "drizzle-orm";
-import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, fromB64url, openTeamKey, sealTeamKey } from "@vault/core";
+import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, fromB64url, openTeamKey, sealTeamKey, toB64url } from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
@@ -249,6 +249,28 @@ describe("team members", () => {
     };
     expect(Object.keys(memberView)).toEqual(["members"]);
     expect(memberView.members.map((m) => Object.keys(m).sort())).toEqual([["email", "role"], ["email", "role"]]);
+  });
+
+  it("the admin view carries confirmed members' public keys (null for accepted); the plain view has none", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    const carol = await newUser(s, "carol@example.com");
+    await join(s, admin, t.id, carol, "carol@example.com");
+    const view = (await (await call(s, "GET", `/api/teams/${t.id}/members`, admin.auth)).json()) as {
+      members: { userId: string; status: string; publicKey: string | null }[];
+    };
+    const key = (u: U) => view.members.find((m) => m.userId === u.userId)!.publicKey;
+    expect(key(admin)).toBe(toB64url(admin.keys.publicKey));
+    expect(key(bob)).toBe(toB64url(bob.keys.publicKey));
+    expect(key(carol)).toBeNull();
+    expect(view.members.find((m) => m.userId === carol.userId)!.status).toBe("accepted");
+
+    const memberView = (await (await call(s, "GET", `/api/teams/${t.id}/members`, bob.auth)).json()) as {
+      members: Record<string, unknown>[];
+    };
+    for (const m of memberView.members) expect(m).not.toHaveProperty("publicKey");
   });
 
   it("last admin: demote, remove, leave and account delete answer 409 last_admin with no change", async () => {

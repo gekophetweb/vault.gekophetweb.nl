@@ -433,6 +433,8 @@ export const TeamMemberDto = z.object({
   email: z.string(),
   role: TeamRole,
   status: TeamMemberStatus.optional(),
+  /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
+  publicKey: z.string().nullable().optional(),
 });
 export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
 export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });

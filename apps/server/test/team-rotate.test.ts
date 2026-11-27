@@ -9,6 +9,7 @@ import {
   encryptTeamItem,
   encryptTeamNotes,
   newItemPayload,
+  fromB64url,
   openTeamKey,
   rotateTeam,
   type TeamNotes,
@@ -54,8 +55,17 @@ async function world() {
 }
 type W = Awaited<ReturnType<typeof world>>;
 
-/** What an admin's client does: sync, decrypt every row (trash included) with `t`'s key, and rotate. */
-async function build(w: W, by: U, t: Team, members: U[], notes: TeamNotes = { removals: [] }) {
+/**
+ * What an admin's client does: sync, decrypt every row (trash included) with `t`'s key, take the
+ * confirmed members and their public keys from the admin members view, and rotate. `skip` leaves
+ * members out (to build a body that misses one).
+ */
+async function build(w: W, by: U, t: Team, o: { notes?: TeamNotes; skip?: string[] } = {}) {
+  const view = await call(w.s, "GET", `/api/teams/${t.id}/members`, by.auth);
+  expect(view.status).toBe(200);
+  const members = (await json<{ members: { userId: string; status: string; publicKey: string | null }[] }>(view)).members
+    .filter((m) => m.status === "confirmed" && !(o.skip ?? []).includes(m.userId))
+    .map((m) => ({ userId: m.userId, publicKey: fromB64url(m.publicKey!) }));
   const r = await w.sync(by);
   expect(r.status).toBe(200);
   const sync = await json<Sync>(r);
@@ -69,8 +79,8 @@ async function build(w: W, by: U, t: Team, members: U[], notes: TeamNotes = { re
     teamId: t.id,
     fromVersion: t.ref.keyVersion,
     name: "Team",
-    notes,
-    members: members.map((u) => ({ userId: u.userId, publicKey: u.keys.publicKey })),
+    notes: o.notes ?? { removals: [] },
+    members,
     items,
     folders,
   });
@@ -82,7 +92,9 @@ describe("team key rotation", () => {
   it("after a removal: 200, rotationPending clears, every member opens the new key, every row is re-keyed, old-version writes 409", async () => {
     const w = await world();
     expect((await w.teamOf(w.admin))?.rotationPending).toBe(true);
-    const { body, next, before } = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const { body, next, before } = await build(w, w.admin, w.team);
+    // The admin view named exactly the remaining confirmed members.
+    expect(body.members.map((m) => m.userId).sort()).toEqual([w.admin.userId, w.member.userId].sort());
     const r = await w.rotate(w.admin, body);
     expect(r.status).toBe(200);
     expect(await json<TeamDto>(r)).toMatchObject({ id: w.team.id, keyVersion: 2, rotationPending: false });
@@ -148,9 +160,9 @@ describe("team key rotation", () => {
   it("a member confirmed during rotation pending holds the old key and must be in the rotation", async () => {
     const w = await world();
     await confirm(w.s, w.admin, w.team, w.accepted);
-    const without = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const without = await build(w, w.admin, w.team, { skip: [w.accepted.userId] });
     expect((await w.rotate(w.admin, without.body)).status).toBe(409);
-    const { body, next } = await build(w, w.admin, w.team, [w.admin, w.member, w.accepted]);
+    const { body, next } = await build(w, w.admin, w.team);
     expect((await w.rotate(w.admin, body)).status).toBe(200);
     const dto = (await w.teamOf(w.accepted))!;
     expect(await openTeamKey(w.accepted.keys, dto.wrappedTeamKey!, next.ref, w.accepted.userId)).toEqual(next.key);
@@ -165,7 +177,7 @@ describe("team key rotation", () => {
       folders: await db.sql`select id, revision, name_enc, key_version from folders order by id`,
     });
     const before = await snapshot();
-    const { body } = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const { body } = await build(w, w.admin, w.team);
     const bad: [string, unknown][] = [
       ["missing an item", { ...body, items: body.items.filter((i) => i.id !== w.ids.trashed) }],
       ["an item twice", { ...body, items: [...body.items, body.items[0]!] }],
@@ -190,7 +202,7 @@ describe("team key rotation", () => {
 
   it("a member edit after the admin's sync: the rotate gets 409, a rebuilt rotate succeeds and carries the edit", async () => {
     const w = await world();
-    const stale = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const stale = await build(w, w.admin, w.team);
     const live = stale.before.items.find((i) => i.id === w.ids.live)!;
     const edit = await call(w.s, "PUT", `/api/items/${w.ids.live}`, w.member.auth, {
       folderId: null,
@@ -201,7 +213,7 @@ describe("team key rotation", () => {
     });
     expect(edit.status).toBe(200);
     expect((await w.rotate(w.admin, stale.body)).status).toBe(409);
-    const { body, next } = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const { body, next } = await build(w, w.admin, w.team);
     expect((await w.rotate(w.admin, body)).status).toBe(200);
     const row = (await json<Sync>(await w.sync(w.admin))).items.find((i) => i.id === w.ids.live)!;
     expect((await decryptTeamItem(next.key, next.ref, row.id, row.wrappedItemKey, row.payloadEnc)).name).toBe("Edited during rotation");
@@ -210,8 +222,8 @@ describe("team key rotation", () => {
   it("two admins rotating at once: one 200, one 409, and the winner's key is the team's", async () => {
     const w = await world();
     expect((await call(w.s, "PATCH", `/api/teams/${w.team.id}/members/${w.member.userId}`, w.admin.auth, { role: "admin" })).status).toBe(204);
-    const one = await build(w, w.admin, w.team, [w.admin, w.member]);
-    const two = await build(w, w.member, w.team, [w.admin, w.member]);
+    const one = await build(w, w.admin, w.team);
+    const two = await build(w, w.member, w.team);
     expect(one.body.baseRevision).toBe(two.body.baseRevision);
     const res = await Promise.all([w.rotate(w.admin, one.body), w.rotate(w.member, two.body)]);
     expect(res.map((r) => r.status).sort()).toEqual([200, 409]);
@@ -230,15 +242,15 @@ describe("team key rotation", () => {
       const r = await call(w.s, "PUT", `/api/items/${id}`, w.admin.auth, { folderId: null, ...e, baseRevision: null, teamId: w.team.id, keyVersion: 1 });
       expect(r.status).toBe(201);
     }
-    const { body } = await build(w, w.admin, w.team, [w.admin, w.member]);
+    const { body } = await build(w, w.admin, w.team);
     expect(JSON.stringify(body).length).toBeGreaterThan(256 * 1024);
     expect((await w.rotate(w.admin, body)).status).toBe(200);
   });
 
   it("other team routes keep the small body limit", async () => {
     const w = await world();
-    const r = await call(w.s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, {
-      notesEnc: "v1.AAAAAAAAAAAAAAAA." + "x".repeat(80_000),
+    const r = await call(w.s, "PATCH", `/api/teams/${w.team.id}`, w.admin.auth, {
+      nameEnc: "v1.AAAAAAAAAAAAAAAA." + "x".repeat(80_000),
       keyVersion: 1,
     });
     expect(r.status).toBe(413);
@@ -270,10 +282,21 @@ describe("team notes", () => {
     expect((await w.teamOf(w.admin))!.notesEnc).toBe(notesEnc);
   });
 
+  it("notes at their schema maximum fit the notes route's own body limit", async () => {
+    const w = await world();
+    const prefix = "v1.AAAAAAAAAAAAAAAA.";
+    const notesEnc = prefix + "x".repeat(90_000 - prefix.length);
+    expect(notesEnc.length).toBe(90_000);
+    expect((await call(w.s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, { notesEnc, keyVersion: 1 })).status).toBe(204);
+    expect((await w.teamOf(w.admin))!.notesEnc).toBe(notesEnc);
+    // One character more is a validation error, not a body-limit one.
+    expect((await call(w.s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, { notesEnc: notesEnc + "x", keyVersion: 1 })).status).toBe(400);
+  });
+
   it("a rotation replaces the notes with the ones it carries, under the new key", async () => {
     const w = await world();
     const notes: TeamNotes = { removals: [{ email: "removed@example.com", at: "2026-01-01T00:00:00.000Z", itemIds: [w.ids.live], done: [] }] };
-    const { body, next } = await build(w, w.admin, w.team, [w.admin, w.member], notes);
+    const { body, next } = await build(w, w.admin, w.team, { notes });
     expect((await w.rotate(w.admin, body)).status).toBe(200);
     const mine = (await w.teamOf(w.admin))!;
     expect(await decryptTeamNotes(next.key, next.ref, mine.notesEnc!)).toEqual(notes);
