@@ -18,8 +18,8 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { verifySecret } from "../auth/password.js";
 import { users } from "../db/schema.js";
-import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
-import { emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
@@ -100,31 +100,8 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
   type User = NonNullable<Awaited<ReturnType<typeof loadUser>>>;
   const badCode = (c: Parameters<typeof fail>[0]) => fail(c, 401, "totp_invalid", "Invalid code");
 
-  /**
-   * Re-auth and code checks here are guessing oracles, so they share the login lockout (same row,
-   * per email): locked -> 423 before any Argon2/TOTP work; the attempt is counted up front, a bad
-   * answer stays counted and is audited as login_failed, anything else is given back. Only a
-   * successful login deletes the row.
-   */
-  async function guarded(
-    c: Parameters<typeof fail>[0],
-    u: User,
-    run: () => Promise<{ res: Response; failed: boolean }>,
-  ): Promise<Response> {
-    const hash = emailHash(config.preloginSecret, u.email.trim().toLowerCase());
-    const reserved = await reserveAttempt(db, hash, deps.clock());
-    if (!reserved) return lockedResponse(c, (await lockedFor(db, hash, deps.clock())) ?? 1);
-    let out: { res: Response; failed: boolean };
-    try {
-      out = await run();
-    } catch (e) {
-      await releaseAttempt(db, hash, reserved.tookLock);
-      throw e;
-    }
-    if (out.failed) await audit(db, u.id, "login_failed", auditReq(c, config.preloginSecret));
-    else await releaseAttempt(db, hash, reserved.tookLock);
-    return out.res;
-  }
+  const guarded = (c: Parameters<typeof fail>[0], u: User, run: () => Promise<GuardOutcome>) =>
+    guardedByEmail(deps, c, u.email, u.id, run);
 
   app.post("/2fa/setup", auth, async (c) => {
     const { authKey } = await parseBody(c, S.TwoFactorSetupRequest);

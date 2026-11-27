@@ -2,13 +2,19 @@ import type { Context, MiddlewareHandler } from "hono";
 import { clientIp } from "../audit.js";
 
 export type RateLimitSpec = { limit: number; windowMs: number };
-export type RateLimits = { prelogin: RateLimitSpec; login: RateLimitSpec; register: RateLimitSpec };
+export type RateLimits = {
+  prelogin: RateLimitSpec;
+  login: RateLimitSpec;
+  register: RateLimitSpec;
+  recover: RateLimitSpec;
+};
 
 /** Per client IP: prelogin 30/min, login 10/min, register 5/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
+  recover: { limit: 5, windowMs: 3_600_000 },
 };
 
 export const SWEEP_INTERVAL_MS = 60_000;
@@ -27,7 +33,8 @@ export function ipBucket(ip: string): string {
   const [head = "", tail] = a.split("::");
   const h = head === "" ? [] : head.split(":");
   const t = tail === undefined || tail === "" ? [] : tail.split(":");
-  const groups = tail === undefined ? h : [...h, ...Array<string>(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  const groups =
+    tail === undefined ? h : [...h, ...Array<string>(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
   a = groups
     .slice(0, 4)
     .map((g) => g.replace(/^0+(?=.)/, ""))
