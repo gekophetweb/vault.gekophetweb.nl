@@ -13,7 +13,7 @@ import onepasswordCsv from "./fixtures/import/1password.csv?raw";
 import onepuxData from "./fixtures/import/1password-export.data.json?raw";
 import otpauthList from "./fixtures/import/otpauth-list.txt?raw";
 import twofas from "./fixtures/import/2fas.json?raw";
-import { migrationUri, SAMPLE_ENTRIES } from "./helpers/migration.js";
+import { migrationUri, SAMPLE_ENTRIES, uriFromBytes } from "./helpers/migration.js";
 
 const NOTE = "Recovery: 1234, 5678\nsecond line";
 const CAFE_TOTP = "JBSWY3DPEHPK3PXP";
@@ -127,7 +127,7 @@ describe("1password-1pux", () => {
   it("maps vaults to folders and imports logins, urls, totp, custom fields", async () => {
     const r = await parse("1password-1pux", make1pux());
     expect(r.folders.map((f) => f.name)).toEqual(["Personal", "Shared, family"]);
-    expect(r.items.map((i) => i.payload.name)).toEqual(["Café ☕", "Bad totp", "Router password"]);
+    expect(r.items.map((i) => i.payload.name)).toEqual(["Café ☕", "Bad totp", "Safe note", "Router password"]);
     const cafe = byName(r, "Café ☕");
     expect(folderName(r, cafe.folderTempId)).toBe("Personal");
     expect(cafe.payload.username).toBe("barista");
@@ -144,7 +144,10 @@ describe("1password-1pux", () => {
     const router = byName(r, "Router password");
     expect(folderName(r, router.folderTempId)).toBe("Shared, family");
     expect(router.payload.password).toBe("legacypw");
-    expect(r.warnings).toHaveLength(2); // bad totp + unsupported category
+    expect(byName(r, "Safe note").payload).toMatchObject({ notes: "Safe, combo\n1-2-3" });
+    expect(byName(r, "Safe note").payload.password).toBeUndefined();
+    expect(r.items.some((i) => i.payload.name === "Old archived")).toBe(false);
+    expect(r.warnings).toHaveLength(3); // bad totp + unsupported category + archived
   });
 
   it("rejects a corrupt zip, a zip without export.data, and text input", async () => {
@@ -426,5 +429,85 @@ describe("bounds", () => {
     const e = new ImportError("x");
     expect(e).toBeInstanceOf(VaultError);
     expect(e.code).toBe("import");
+  });
+});
+
+describe("round 1 hardening", () => {
+  it("bitwarden: steam:// totp keeps the item with a specific warning; folders nest on /", async () => {
+    const json = JSON.stringify({
+      folders: [{ id: "a", name: "Work/Cafes" }],
+      items: [{ type: 1, name: "Steam", folderId: "a", login: { username: "u", password: "p", totp: "steam://ABCDEFGH" } }],
+    });
+    const r = await parse("bitwarden-json", json);
+    expect(r.items[0]!.payload.totp).toBeUndefined();
+    expect(r.warnings).toEqual(['"Steam": Steam Guard codes are not supported, two-factor secret skipped']);
+    expect(r.folders).toEqual([
+      { tempId: "f1", name: "Work" },
+      { tempId: "f2", name: "Cafes", parentTempId: "f1" },
+    ]);
+    expect(r.items[0]!.folderTempId).toBe("f2");
+    const csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nA/B,0,login,n,,,0,,u,p,\n";
+    const rc = await parse("bitwarden-csv", csv);
+    expect(rc.folders.map((f) => f.name)).toEqual(["A", "B"]);
+  });
+
+  it("folder cap: more than 2000 folders is an ImportError", async () => {
+    let csv = "name,folder\n";
+    for (let i = 0; i < 12; i++) csv += `n${i},f${i}\n`;
+    await expect(parse("generic-csv", csv, { limits: { maxFolders: 10 } })).rejects.toThrow(/folders/);
+  });
+
+  it("csv parsing stops early past the item cap", async () => {
+    let csv = "name,url,username,password\n";
+    for (let i = 0; i < 50; i++) csv += `n${i},https://x.example,u,p\n`;
+    await expect(parse("browser-csv", csv, { limits: { maxItems: 5 } })).rejects.toThrow(/at most 5 items/);
+  });
+
+  it("generic csv keeps name-only rows", async () => {
+    const r = await parse("generic-csv", "name,url\nJust a name,\n,\n");
+    expect(r.items.map((i) => i.payload.name)).toEqual(["Just a name"]);
+  });
+
+  it("keepass: rejects DTDs and entity declarations", async () => {
+    const evil = '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><KeePassFile><Root><Group><Name>&a;</Name></Group></Root></KeePassFile>';
+    await expect(parse("keepass-xml", evil)).rejects.toThrow(/DTD/);
+    await expect(parse("keepass-xml", "<KeePassFile><!ENTITY a 'b'></KeePassFile>")).rejects.toThrow(/DTD/);
+  });
+
+  it("keepass: deep nesting becomes an ImportError, not a crash", async () => {
+    const depth = 20_000;
+    const xml = "<KeePassFile><Root>" + "<Group><Name>g</Name>".repeat(depth) + "</Group>".repeat(depth) + "</Root></KeePassFile>";
+    await expect(parse("keepass-xml", xml)).rejects.toBeInstanceOf(ImportError);
+  });
+
+  it("keepass: maps KeePassXC TimeOtp-* attributes and expands entities in values", async () => {
+    const xml = `<KeePassFile><Root><Group><Name>R</Name><Entry>
+      <String><Key>Title</Key><Value>T &amp; Co</Value></String>
+      <String><Key>TimeOtp-Secret-Base32</Key><Value>JBSWY3DPEHPK3PXP</Value></String>
+      <String><Key>TimeOtp-Length</Key><Value>8</Value></String>
+      <String><Key>TimeOtp-Period</Key><Value>60</Value></String>
+      <String><Key>TimeOtp-Algorithm</Key><Value>HMAC-SHA-256</Value></String>
+    </Entry></Group></Root></KeePassFile>`;
+    const r = await parse("keepass-xml", xml);
+    expect(r.items[0]!.payload.name).toBe("T & Co");
+    expect(r.items[0]!.payload.totp).toMatchObject({ secret: CAFE_TOTP, digits: 8, period: 60, algorithm: "SHA256" });
+    expect(r.items[0]!.payload.fields).toEqual([]);
+  });
+
+  it("google-authenticator: unknown digits warn and skip", async () => {
+    const r = await parse("google-authenticator", migrationUri([{ ...SAMPLE_ENTRIES[0]!, digits: 7 as 2 }, SAMPLE_ENTRIES[1]!]));
+    expect(r.items).toHaveLength(1);
+    expect(r.warnings).toHaveLength(1);
+    expect(r.warnings[0]).toMatch(/digits/);
+  });
+
+  it("google-authenticator: empty secret warns; overlong varint and unknown wire type are ImportErrors", async () => {
+    const r = await parse("google-authenticator", migrationUri([{ ...SAMPLE_ENTRIES[0]!, secretBase32: "" }, SAMPLE_ENTRIES[1]!]));
+    expect(r.items).toHaveLength(1);
+    expect(r.warnings).toHaveLength(1);
+    // field 1, wire 0 (varint) with 11 continuation bytes
+    await expect(parse("google-authenticator", uriFromBytes([0x08, ...new Array(11).fill(0xff), 0x01]))).rejects.toBeInstanceOf(ImportError);
+    // field 7 with wire type 3 (start group), not supported
+    await expect(parse("google-authenticator", uriFromBytes([(7 << 3) | 3, 0x01]))).rejects.toBeInstanceOf(ImportError);
   });
 });

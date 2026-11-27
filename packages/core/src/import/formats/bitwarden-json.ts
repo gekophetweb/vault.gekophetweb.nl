@@ -27,7 +27,7 @@ export async function parseBitwardenJson(input: string | Uint8Array, opts?: Pars
     const id = str(fo?.id);
     const name = str(fo?.name);
     if (id && name) {
-      const t = b.folder([name]);
+      const t = b.folder(name.split("/")); // Bitwarden nests folders as "Parent/Child"
       if (t) folderById.set(id, t);
     }
   }

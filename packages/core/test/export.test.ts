@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   DecryptError,
+  EXPORT_KDF_MAX,
+  VaultError,
+  inspectEncryptedExport,
   DEFAULT_KDF,
   IMPORTERS,
   ImportError,
@@ -102,7 +105,7 @@ describe("plain exports", () => {
     expect(rows.some((r) => r.startsWith(",=SUM(A1),,+1,"))).toBe(true);
   });
 
-  it("exportCsv -> generic-csv import keeps every field in the CSV columns", async () => {
+  it("exportCsv -> generic-csv import keeps every CSV column (and only those)", async () => {
     const r = await IMPORTERS["generic-csv"].parse(exportCsv(data));
     expect(r.warnings).toEqual([]);
     expect(r.items).toHaveLength(2);
@@ -120,5 +123,55 @@ describe("plain exports", () => {
     expect(r.items[0]!.folderTempId).toBe("f2");
     expect(b).toMatchObject({ name: "=SUM(A1)", password: "+1", notes: "@cmd" });
     expect(r.items[1]!.folderTempId).toBeUndefined();
+    // known lossiness: not CSV columns
+    expect(a!.fields).toEqual([]);
+    expect(a!.favorite).toBe(false);
+    expect(a!.passwordHistory).toEqual([]);
+    expect(a!.urls.map((u) => u.match)).toEqual(["domain", "domain"]);
+    expect((a as Record<string, unknown>).futureKey).toBeUndefined();
+  });
+});
+
+describe("export hardening", () => {
+  const empty: ExportData = { folders: [], items: [] };
+  const kdf = (o: Partial<typeof DEFAULT_KDF>) => ({ ...DEFAULT_KDF, ...o });
+
+  it("keeps unknown keys on the top level, folders and items", async () => {
+    const withExtras = {
+      futureTop: 1,
+      folders: [{ id: "f", name: "n", parentId: null, futureFolder: "x" }],
+      items: [{ id: "i", folderId: "f", futureItem: [1], payload: newItemPayload({ name: "a" }) }],
+    } as unknown as ExportData;
+    const back = (await importEncrypted(await exportEncrypted(withExtras, "pw"), "pw")) as unknown as { futureTop: number; folders: { futureFolder: string }[]; items: { futureItem: number[] }[] };
+    expect(back.futureTop).toBe(1);
+    expect(back.folders[0]!.futureFolder).toBe("x");
+    expect(back.items[0]!.futureItem).toEqual([1]);
+  }, 30_000);
+
+  it("export refuses params outside the range import accepts, and an empty password", async () => {
+    await expect(exportEncrypted(empty, "pw", kdf({ memoryKiB: 1024 }))).rejects.toBeInstanceOf(KdfParamsError);
+    await expect(exportEncrypted(empty, "pw", kdf({ iterations: EXPORT_KDF_MAX.iterations + 1 }))).rejects.toBeInstanceOf(KdfParamsError);
+    await expect(exportEncrypted(empty, "pw", kdf({ parallelism: EXPORT_KDF_MAX.parallelism + 1 }))).rejects.toBeInstanceOf(KdfParamsError);
+    await expect(exportEncrypted(empty, "pw", kdf({ memoryKiB: EXPORT_KDF_MAX.memoryKiB + 1 }))).rejects.toBeInstanceOf(KdfParamsError);
+    const e = await exportEncrypted(empty, "", DEFAULT_KDF).catch((x) => x);
+    expect(e).toBeInstanceOf(VaultError);
+    expect(e.code).toBe("export_password");
+  });
+
+  it("import refuses iteration and parallelism caps before deriving, and inspect shows the kdf", async () => {
+    const json = JSON.parse(await exportEncrypted(empty, "x"));
+    for (const k of [kdf({ iterations: 11 }), kdf({ parallelism: 17 }), kdf({ parallelism: 0 })]) {
+      const s = JSON.stringify({ ...json, kdf: k });
+      await expect(importEncrypted(s, "x")).rejects.toBeInstanceOf(KdfParamsError);
+      expect(() => inspectEncryptedExport(s)).toThrow(KdfParamsError);
+    }
+    expect(inspectEncryptedExport(JSON.stringify(json)).kdf).toEqual(DEFAULT_KDF);
+    expect(() => inspectEncryptedExport("nope")).toThrow(ImportError);
+    expect(Object.isFrozen(EXPORT_KDF_MAX)).toBe(true);
+    expect(EXPORT_KDF_MAX).toEqual({ memoryKiB: 524_288, iterations: 10, parallelism: 16 });
+  }, 30_000);
+
+  it("importEncrypted enforces the 50 MB input cap", async () => {
+    await expect(importEncrypted("x".repeat(50 * 1024 * 1024 + 1), "x")).rejects.toThrow(/too large/);
   });
 });

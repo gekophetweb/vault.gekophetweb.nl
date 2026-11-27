@@ -9,7 +9,7 @@ import { ResultBuilder, buildPayload, hostOf, isEmptyDraft, resolveLimits, str, 
  */
 export async function parseBrowserCsv(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
-  const { headers, rows } = parseCsv(toText(input, limits));
+  const { headers, rows } = parseCsv(toText(input, limits), { maxItems: limits.maxItems });
   const lower = headers.map((h) => h.toLowerCase());
   if (!lower.includes("url") || !lower.includes("password")) throw new ImportError("This is not a browser password CSV export");
   const b = new ResultBuilder(limits);

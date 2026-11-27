@@ -58,3 +58,8 @@ export const SAMPLE_ENTRIES: MigrationEntry[] = [
   { secretBase32: "GEZDGNBVGY3TQOJQ", name: "octocat", issuer: "GitHub", algorithm: 2, digits: 2, type: 2 },
   { secretBase32: "JBSWY3DPEHPK3PXP", name: "me", issuer: "Old", algorithm: 1, digits: 1, type: 1, counter: 3 },
 ];
+
+/** A migration link around arbitrary bytes (for malformed-payload tests). */
+export function uriFromBytes(bytes: number[]): string {
+  return "otpauth-migration://offline?data=" + encodeURIComponent(btoa(String.fromCharCode(...bytes)));
+}

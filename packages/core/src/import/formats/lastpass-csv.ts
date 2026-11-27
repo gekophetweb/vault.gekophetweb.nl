@@ -6,7 +6,7 @@ import { ResultBuilder, buildPayload, parseTotpField, resolveLimits, str, toText
 /** LastPass CSV export: url, username, password, totp, extra, name, grouping, fav. Secure notes use url "http://sn". */
 export async function parseLastPassCsv(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
-  const { headers, rows } = parseCsv(toText(input, limits));
+  const { headers, rows } = parseCsv(toText(input, limits), { maxItems: limits.maxItems });
   const lower = headers.map((h) => h.toLowerCase());
   if (!lower.includes("grouping") || !lower.includes("extra")) throw new ImportError("This is not a LastPass CSV export");
   const b = new ResultBuilder(limits);

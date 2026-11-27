@@ -36,6 +36,7 @@ export type ImportLimits = {
   maxItems: number;
   maxDecompressedBytes: number;
   maxZipEntries: number;
+  maxFolders: number;
 };
 
 export const DEFAULT_IMPORT_LIMITS: Readonly<ImportLimits> = Object.freeze({
@@ -43,6 +44,7 @@ export const DEFAULT_IMPORT_LIMITS: Readonly<ImportLimits> = Object.freeze({
   maxItems: 10_000,
   maxDecompressedBytes: 100 * 1024 * 1024,
   maxZipEntries: 1000,
+  maxFolders: 2000,
 });
 
 export type ParseOptions = {

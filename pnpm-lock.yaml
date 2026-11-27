@@ -137,7 +137,7 @@ importers:
   packages/core:
     dependencies:
       fast-xml-parser:
-        specifier: ^5.12.1
+        specifier: 5.12.1
         version: 5.12.1
       fflate:
         specifier: ^0.8.3

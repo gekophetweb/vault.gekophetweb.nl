@@ -38,7 +38,7 @@ function resolveColumns(headers: string[], columnMap?: Record<string, keyof Gene
 export async function parseGenericCsv(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
   const text = toText(input, limits);
-  const { headers, rows } = parseCsv(text, { delimiter: sniffDelimiter(text) });
+  const { headers, rows } = parseCsv(text, { delimiter: sniffDelimiter(text), maxItems: limits.maxItems });
   const cols = resolveColumns(headers, opts?.columnMap);
   if (Object.keys(cols).length === 0) {
     throw new ImportError("No recognisable columns found. Map your columns to name, username, password, url, totp, notes or folder.");
@@ -59,7 +59,7 @@ export async function parseGenericCsv(input: string | Uint8Array, opts?: ParseOp
       notes: str(cell(row, "notes")),
     };
     const totp = parseTotpField(cell(row, "totp"), name ?? "Untitled", b);
-    if (isEmptyDraft({ ...draft, name: undefined, totp })) continue;
+    if (isEmptyDraft({ ...draft, totp })) continue;
     b.add(buildPayload({ ...draft, totp }), b.folder((cell(row, "folder") ?? "").split(/[\\/]/)));
   }
   return b.result;

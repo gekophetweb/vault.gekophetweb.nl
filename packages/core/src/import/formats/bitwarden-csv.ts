@@ -16,7 +16,7 @@ function parseFields(cell: string | undefined): { name: string; value: string; h
 /** Bitwarden CSV export. `login_uri` and `login_totp` hold several newline-separated entries at most. */
 export async function parseBitwardenCsv(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
-  const { headers, rows } = parseCsv(toText(input, limits));
+  const { headers, rows } = parseCsv(toText(input, limits), { maxItems: limits.maxItems });
   const lower = headers.map((h) => h.toLowerCase());
   if (!lower.includes("name") || !lower.includes("login_uri")) throw new ImportError("This is not a Bitwarden CSV export");
   const b = new ResultBuilder(limits);
@@ -41,7 +41,7 @@ export async function parseBitwardenCsv(input: string | Uint8Array, opts?: Parse
         fields: parseFields(pick(row, "fields")),
         favorite: pick(row, "favorite") === "1",
       }),
-      folder ? b.folder([folder]) : undefined,
+      folder ? b.folder(folder.split("/")) : undefined,
     );
   }
   if (skipped > 0) b.warn(`${skipped} card or identity item(s) skipped: only logins and secure notes are supported`);

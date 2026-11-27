@@ -1,4 +1,4 @@
-import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
+import { unzipSync } from "fflate";
 import { ImportError } from "../../errors.js";
 import { fromUtf8 } from "../../crypto/encoding.js";
 import type { ImportLimits, ImportResult, ParseOptions } from "../types.js";
@@ -13,69 +13,33 @@ import {
   type ItemDraft,
 } from "../util.js";
 
-/** Compressed bytes fed to fflate per step, so a bomb can't expand far past the cap inside one call. */
-const PUSH_CHUNK = 16 * 1024;
-
 /**
- * Reads `export.data` out of a 1PUX zip while counting every decompressed byte of every entry
- * (not just the one we keep). Aborts over the byte cap or the entry cap.
+ * Reads `export.data` out of a 1PUX zip. The central directory is checked first: entry count, the declared
+ * uncompressed size of every entry (summed, capped) and of export.data, all before anything is inflated.
+ * Only export.data is ever inflated, into a buffer sized by its declared length.
  */
 function readExportData(zip: Uint8Array, limits: ImportLimits): Uint8Array {
-  let total = 0;
   let entries = 0;
-  let found: Uint8Array | undefined;
-  // Callbacks only record the failure (fflate may swallow or re-route what they throw); it is thrown between pushes.
-  let failure: ImportError | undefined;
-
-  const unzip = new Unzip();
-  unzip.register(UnzipInflate);
-  unzip.register(UnzipPassThrough);
-  unzip.onfile = (file) => {
-    if (failure) return;
-    entries++;
-    if (entries > limits.maxZipEntries) {
-      failure = new ImportError("The archive has too many entries");
-      return;
-    }
-    const keep = file.name === "export.data";
-    const parts: Uint8Array[] = [];
-    file.ondata = (err, chunk, final) => {
-      if (failure) return;
-      if (err) {
-        failure = new ImportError("The archive is corrupt");
-        return;
-      }
-      total += chunk.length;
-      if (total > limits.maxDecompressedBytes) {
-        failure = new ImportError("The archive is too large when decompressed (possible zip bomb)");
-        file.terminate();
-        return;
-      }
-      if (keep) parts.push(chunk);
-      if (final && keep) {
-        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-        let o = 0;
-        for (const p of parts) {
-          out.set(p, o);
-          o += p.length;
-        }
-        found = out;
-      }
-    };
-    file.start();
-  };
-
+  let declared = 0;
+  let files: Record<string, Uint8Array>;
   try {
-    for (let i = 0; i < zip.length; i += PUSH_CHUNK) {
-      unzip.push(zip.subarray(i, Math.min(i + PUSH_CHUNK, zip.length)), i + PUSH_CHUNK >= zip.length);
-      if (failure) throw failure;
-    }
-  } catch {
-    if (failure) throw failure;
+    files = unzipSync(zip, {
+      filter: (f) => {
+        entries++;
+        if (entries > limits.maxZipEntries) throw new ImportError("The archive has too many entries");
+        declared += f.originalSize;
+        if (declared > limits.maxDecompressedBytes) {
+          throw new ImportError("The archive is too large when decompressed (possible zip bomb)");
+        }
+        return f.name === "export.data";
+      },
+    });
+  } catch (e) {
+    if (e instanceof ImportError) throw e;
     throw new ImportError("The file is not a valid 1Password export archive");
   }
-  if (failure) throw failure;
   if (entries === 0) throw new ImportError("The file is not a valid 1Password export archive");
+  const found = files["export.data"];
   if (!found) throw new ImportError("This 1Password archive has no export.data (is it a .1pux file?)");
   return found;
 }
@@ -107,6 +71,7 @@ export async function parseOnePassword1pux(input: string | Uint8Array, opts?: Pa
 
   const b = new ResultBuilder(limits);
   let unsupported = 0;
+  let inactive = 0;
   for (const acc of root.accounts) {
     for (const vault of asArray(asObject(acc)?.vaults)) {
       const v = asObject(vault);
@@ -115,7 +80,11 @@ export async function parseOnePassword1pux(input: string | Uint8Array, opts?: Pa
         const item = asObject(asObject(entry)?.item);
         if (!item) continue;
         const category = item.categoryUuid;
-        if (category !== "001" && category !== "005") {
+        if (typeof item.state === "string" && item.state !== "active") {
+          inactive++;
+          continue;
+        }
+        if (category !== "001" && category !== "003" && category !== "005") {
           unsupported++;
           continue;
         }
@@ -150,6 +119,7 @@ export async function parseOnePassword1pux(input: string | Uint8Array, opts?: Pa
       }
     }
   }
-  if (unsupported > 0) b.warn(`${unsupported} item(s) skipped: only logins and passwords are supported`);
+  if (unsupported > 0) b.warn(`${unsupported} item(s) skipped: only logins, secure notes and passwords are supported`);
+  if (inactive > 0) b.warn(`${inactive} archived or trashed item(s) skipped`);
   return b.result;
 }

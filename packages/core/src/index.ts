@@ -70,5 +70,13 @@ export { estimateStrength, type StrengthLabel } from "./generator/strength.js";
 export { EFF_LARGE_WORDLIST } from "./generator/eff-large-wordlist.js";
 export { IMPORTERS } from "./import/index.js";
 export type { GenericColumns, ImportFormatId, ImportResult, Importer, ParseOptions } from "./import/index.js";
-export { exportEncrypted, importEncrypted, exportPlainJson, type ExportData } from "./export/vault-export.js";
+export {
+  EXPORT_KDF_MAX,
+  assertExportKdf,
+  exportEncrypted,
+  importEncrypted,
+  inspectEncryptedExport,
+  exportPlainJson,
+  type ExportData,
+} from "./export/vault-export.js";
 export { exportCsv } from "./export/csv-export.js";

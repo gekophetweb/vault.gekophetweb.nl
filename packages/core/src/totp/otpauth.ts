@@ -33,7 +33,7 @@ function splitLabel(rawPath: string): { issuer?: string; label?: string } {
 
 function decodeQueryPart(v: string): string {
   try {
-    return decodeURIComponent(v.replaceAll("+", " "));
+    return decodeURIComponent(v.replace(/\+/g, " "));
   } catch {
     throw new TotpSecretError("Invalid otpauth query encoding");
   }

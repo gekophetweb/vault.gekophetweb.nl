@@ -7,12 +7,14 @@ export type CsvTable = { headers: string[]; rows: Record<string, string>[] };
  * Parses CSV text: BOM stripped, CRLF or LF, quoted commas and newlines kept exactly, blank lines skipped.
  * Header names are trimmed; a duplicate header keeps its first column.
  */
-export function parseCsv(text: string, opts: { delimiter?: string } = {}): CsvTable {
+export function parseCsv(text: string, opts: { delimiter?: string; maxItems?: number } = {}): CsvTable {
   const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const res = Papa.parse<string[]>(src, {
     delimiter: opts.delimiter ?? ",",
     skipEmptyLines: true,
     header: false,
+    // stop early on huge files: the header, maxItems rows, and one more so the cap check still fires
+    ...(opts.maxItems !== undefined ? { preview: opts.maxItems + 2 } : {}),
   });
   if (res.errors.some((e) => e.type === "Quotes")) throw new ImportError("The file is not valid CSV (unbalanced quotes)");
   const [head, ...body] = res.data;

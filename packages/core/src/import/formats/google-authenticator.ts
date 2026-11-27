@@ -147,6 +147,10 @@ export async function parseGoogleAuthenticator(input: string | Uint8Array, opts?
         b.warn(`"${shown}": skipped (unsupported hash algorithm)`);
         continue;
       }
+      if (p.digits > 2) {
+        b.warn(`"${shown}": skipped (unsupported number of digits)`);
+        continue;
+      }
       try {
         const totp = totpFromParts({
           secret: base32Encode(p.secret),

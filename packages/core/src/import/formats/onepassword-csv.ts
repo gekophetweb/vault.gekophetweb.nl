@@ -6,7 +6,7 @@ import { ResultBuilder, buildPayload, isEmptyDraft, parseTotpField, resolveLimit
 /** 1Password CSV export (Title, Website/Url, Username, Password, OTPAuth, Notes, ...). No folders. */
 export async function parseOnePasswordCsv(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
-  const { headers, rows } = parseCsv(toText(input, limits));
+  const { headers, rows } = parseCsv(toText(input, limits), { maxItems: limits.maxItems });
   if (!headers.some((h) => h.toLowerCase() === "title")) throw new ImportError("This is not a 1Password CSV export");
   const b = new ResultBuilder(limits);
   for (const row of rows) {

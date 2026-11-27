@@ -20,7 +20,15 @@ const parser = new XMLParser({
   parseTagValue: false,
   parseAttributeValue: false,
   trimValues: false,
-  processEntities: true,
+  // DTDs are rejected before parsing, so only the five predefined entities occur; limits are generous but finite.
+  processEntities: {
+    enabled: true,
+    maxEntitySize: 1000,
+    maxEntityCount: 10,
+    maxExpansionDepth: 1,
+    maxTotalExpansions: 5_000_000,
+    maxExpandedLength: 50 * 1024 * 1024,
+  },
   isArray: (name) => name === "Group" || name === "Entry" || name === "String",
 });
 
@@ -36,7 +44,10 @@ function isProtected(v: unknown): boolean {
   return o?.["@_ProtectInMemory"] === "True" || o?.["@_Protected"] === "True";
 }
 
-const STANDARD = new Set(["title", "username", "password", "url", "notes", "otp", "totp seed", "totp settings"]);
+const STANDARD = new Set([
+  "title", "username", "password", "url", "notes", "otp", "totp seed", "totp settings",
+  "timeotp-secret-base32", "timeotp-length", "timeotp-period", "timeotp-algorithm",
+]);
 const EXTRA_URL = /^(kp2a_url(_\d+)?|url_?\d+)$/i;
 
 /** KeePassXC's older "key=SECRET&step=30&size=6" otp attribute, or a KeeTrayTOTP seed, as something parseTotpInput accepts. */
@@ -48,6 +59,11 @@ function totpInput(entry: Map<string, { value: string }>): string | undefined {
       return `otpauth://totp/x?secret=${q.get("key") ?? ""}&period=${q.get("step") ?? "30"}&digits=${q.get("size") ?? "6"}`;
     }
     return otp;
+  }
+  const timeSecret = entry.get("timeotp-secret-base32")?.value.trim();
+  if (timeSecret) {
+    const alg = (entry.get("timeotp-algorithm")?.value ?? "").replace(/^hmac-?/i, "").replace(/-/g, "") || "SHA1";
+    return `otpauth://totp/x?secret=${timeSecret}&period=${entry.get("timeotp-period")?.value || "30"}&digits=${entry.get("timeotp-length")?.value || "6"}&algorithm=${alg}`;
   }
   const seed = entry.get("totp seed")?.value.trim();
   if (!seed) return undefined;
@@ -63,6 +79,7 @@ function countEntries(group: Node): number {
 export async function parseKeepassXml(input: string | Uint8Array, opts?: ParseOptions): Promise<ImportResult> {
   const limits = resolveLimits(opts);
   const xml = toText(input, limits);
+  if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new ImportError("DTDs are not allowed in this file");
   if (XMLValidator.validate(xml) !== true) throw new ImportError("The file is not valid XML");
   let doc: Node;
   try {
@@ -123,9 +140,14 @@ export async function parseKeepassXml(input: string | Uint8Array, opts?: ParseOp
     }
   };
 
-  for (const rootGroup of asArray(rootNode.Group)) {
-    const g = asObject(rootGroup);
-    if (g) visit(g, []);
+  try {
+    for (const rootGroup of asArray(rootNode.Group)) {
+      const g = asObject(rootGroup);
+      if (g) visit(g, []);
+    }
+  } catch (e) {
+    if (e instanceof RangeError) throw new ImportError("The file is nested too deeply");
+    throw e;
   }
   return b.result;
 }

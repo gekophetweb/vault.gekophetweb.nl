@@ -2,23 +2,34 @@ import { z } from "zod";
 import { decrypt, encrypt, randomBytes } from "../crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "../crypto/encoding.js";
 import { DEFAULT_KDF, assertKdfParams, deriveMasterKey, type KdfParams } from "../crypto/kdf.js";
-import { ImportError, KdfParamsError } from "../errors.js";
+import { ImportError, KdfParamsError, VaultError } from "../errors.js";
 import { ItemPayloadSchema, type ItemPayload } from "../item.js";
+import { DEFAULT_IMPORT_LIMITS } from "../import/types.js";
 
 const AAD = utf8("vault-export");
 const SALT_BYTES = 16;
-/** Ceilings so a hostile file can't make the client allocate gigabytes or spin for hours. */
-const KDF_MAX = { memoryKiB: 1024 * 1024, iterations: 64, parallelism: 16 };
+
+/** Ceilings for the KDF in an export file: a hostile file can't make the client allocate gigabytes or spin for hours. */
+export const EXPORT_KDF_MAX: Readonly<{ memoryKiB: number; iterations: number; parallelism: number }> = Object.freeze({
+  memoryKiB: 524_288,
+  iterations: 10,
+  parallelism: 16,
+});
 
 export type ExportData = {
   folders: { id: string; name: string; parentId: string | null }[];
   items: { id: string; folderId: string | null; payload: ItemPayload }[];
 };
 
-const ExportDataSchema = z.object({
-  folders: z.array(z.object({ id: z.string(), name: z.string(), parentId: z.string().nullable() })),
-  items: z.array(z.object({ id: z.string(), folderId: z.string().nullable(), payload: ItemPayloadSchema })),
-});
+// passthrough everywhere: a newer client's extra keys survive an import/export round trip in an older one.
+const ExportDataSchema = z
+  .object({
+    folders: z.array(z.object({ id: z.string(), name: z.string(), parentId: z.string().nullable() }).passthrough()),
+    items: z.array(
+      z.object({ id: z.string(), folderId: z.string().nullable(), payload: ItemPayloadSchema }).passthrough(),
+    ),
+  })
+  .passthrough();
 
 const EnvelopeSchema = z.object({
   format: z.literal("vault-export"),
@@ -27,29 +38,43 @@ const EnvelopeSchema = z.object({
     alg: z.string(),
     memoryKiB: z.number().int(),
     iterations: z.number().int(),
-    parallelism: z.number().int().min(1),
+    parallelism: z.number().int(),
   }),
   salt: z.string(),
   data: z.string(),
 });
 
 /**
+ * The one KDF check for both directions: Argon2id at or above the account minimums (assertKdfParams)
+ * and at or below EXPORT_KDF_MAX. Export never writes a file import would refuse.
+ */
+export function assertExportKdf(kdf: KdfParams): void {
+  assertKdfParams(kdf);
+  if (
+    kdf.memoryKiB > EXPORT_KDF_MAX.memoryKiB ||
+    kdf.iterations > EXPORT_KDF_MAX.iterations ||
+    !(kdf.parallelism >= 1 && kdf.parallelism <= EXPORT_KDF_MAX.parallelism)
+  ) {
+    throw new KdfParamsError("KDF parameters are outside the range supported for exports");
+  }
+}
+
+/**
  * Password-encrypted export: JSON envelope `{ format, version, kdf, salt, data }`.
  * The Argon2id output (via deriveMasterKey, so setArgon2id is honoured) is the AES-256-GCM key directly; AAD "vault-export".
+ * Throws KdfParamsError for params import would refuse, and VaultError "export_password" for an empty password.
  */
 export async function exportEncrypted(data: ExportData, password: string, kdf: KdfParams = DEFAULT_KDF): Promise<string> {
+  if (password === "") throw new VaultError("export_password", "An export needs a password");
+  assertExportKdf(kdf);
   const salt = randomBytes(SALT_BYTES);
   const key = await deriveMasterKey(password, salt, kdf);
   const enc = await encrypt(key, utf8(JSON.stringify(data)), AAD);
   return JSON.stringify({ format: "vault-export", version: 1, kdf, salt: toB64url(salt), data: enc });
 }
 
-/**
- * Reads an encrypted export. Throws ImportError for a file that is not one, KdfParamsError for embedded
- * KDF params below the minimum or above sane ceilings (checked before any key derivation),
- * and DecryptError for a wrong password or tampered data.
- */
-export async function importEncrypted(json: string, password: string): Promise<ExportData> {
+function parseEnvelope(json: string): z.infer<typeof EnvelopeSchema> {
+  if (json.length > DEFAULT_IMPORT_LIMITS.maxInputBytes) throw new ImportError("The file is too large to import (over 50 MB)");
   let raw: unknown;
   try {
     raw = JSON.parse(json);
@@ -58,19 +83,29 @@ export async function importEncrypted(json: string, password: string): Promise<E
   }
   const env = EnvelopeSchema.safeParse(raw);
   if (!env.success) throw new ImportError("This is not a supported vault export (wrong format or version)");
-  const { kdf: k, salt: saltB64, data: enc } = env.data;
-  const kdf = k as KdfParams;
-  assertKdfParams(kdf);
-  if (kdf.memoryKiB > KDF_MAX.memoryKiB || kdf.iterations > KDF_MAX.iterations || kdf.parallelism > KDF_MAX.parallelism) {
-    throw new KdfParamsError("KDF parameters in this file are unreasonably high");
-  }
+  assertExportKdf(env.data.kdf as KdfParams);
+  return env.data;
+}
+
+/** Parses and validates the envelope (including the KDF bounds) without deriving a key, so the UI can show what a file asks for. */
+export function inspectEncryptedExport(json: string): { kdf: KdfParams } {
+  return { kdf: parseEnvelope(json).kdf as KdfParams };
+}
+
+/**
+ * Reads an encrypted export. Throws ImportError for a file that is not one, KdfParamsError for embedded
+ * KDF params outside the allowed range (checked before any key derivation),
+ * and DecryptError for a wrong password or tampered data.
+ */
+export async function importEncrypted(json: string, password: string): Promise<ExportData> {
+  const { kdf, salt: saltB64, data: enc } = parseEnvelope(json);
   let salt: Uint8Array;
   try {
     salt = fromB64url(saltB64);
   } catch {
     throw new ImportError("This is not a valid export file");
   }
-  const key = await deriveMasterKey(password, salt, kdf);
+  const key = await deriveMasterKey(password, salt, kdf as KdfParams);
   const plain = await decrypt(key, enc, AAD);
   let parsed: unknown;
   try {

@@ -67,6 +67,9 @@ export class ResultBuilder {
       key += "\u0000" + name;
       let id = this.folderKeys.get(key);
       if (id === undefined) {
+        if (this.result.folders.length >= this.limits.maxFolders) {
+          throw new ImportError(`Too many folders: an import can hold at most ${this.limits.maxFolders} folders`);
+        }
         id = `f${this.nextFolder++}`;
         this.folderKeys.set(key, id);
         this.result.folders.push({ tempId: id, name, ...(parent ? { parentTempId: parent } : {}) });
@@ -124,6 +127,10 @@ export function buildPayload(d: ItemDraft): ItemPayload {
  */
 export function parseTotpField(raw: string | undefined, itemName: string, b: ResultBuilder): TotpConfig | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
+  if (raw.trim().toLowerCase().startsWith("steam://")) {
+    b.warn(`"${itemName}": Steam Guard codes are not supported, two-factor secret skipped`);
+    return undefined;
+  }
   try {
     return parseTotpInput(raw);
   } catch (e) {
@@ -149,7 +156,7 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /** Standard or URL-safe base64, padded or not. Returns undefined on invalid input. */
 export function fromBase64(s: string): Uint8Array | undefined {
-  const clean = s.replace(/=+$/, "").replaceAll("-", "+").replaceAll("_", "/");
+  const clean = s.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
   if (clean.length % 4 === 1) return undefined;
   const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
   let acc = 0;

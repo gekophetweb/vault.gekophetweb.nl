@@ -1,6 +1,10 @@
-import Papa from "papaparse";
 import { toOtpauthUri } from "../totp/otpauth.js";
 import type { ExportData } from "./vault-export.js";
+
+const HEADER = ["folder", "name", "username", "password", "url", "totp", "notes"];
+
+/** RFC 4180 quoting only (no formula defusing): quote when a cell has a comma, quote, CR/LF or edge whitespace. */
+const cell = (v: string): string => (/[",\r\n]|^\s|\s$/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
 
 /**
  * Plain, UNENCRYPTED CSV with the columns `folder,name,username,password,url,totp,notes`.
@@ -32,5 +36,5 @@ export function exportCsv(data: ExportData): string {
     p.totp ? toOtpauthUri(p.totp) : "",
     p.notes ?? "",
   ]);
-  return Papa.unparse({ fields: ["folder", "name", "username", "password", "url", "totp", "notes"], data: rows }, { newline: "\n" });
+  return [HEADER, ...rows].map((r) => r.map(cell).join(",")).join("\n");
 }
