@@ -1158,3 +1158,71 @@ describe("batch", () => {
     expect(v.items()).toHaveLength(1);
   });
 });
+
+describe("batch keeps the view current", () => {
+  it("a sync decrypting in the background does not hide rows saved in the batch", async () => {
+    const api = new FakeApi();
+    const seed = await open(api);
+    for (let i = 0; i < 5; i++) await seed.saveItem(null, login(`Seed ${i}`), null);
+    await seed.sync();
+    const v = await open(api, new MemoryStorage());
+    const syncing = v.sync();
+    await v.batch(async () => {
+      for (let i = 0; i < 40; i++) await v.saveItem(null, login(`Batch ${i}`), null);
+    });
+    expect(v.items().filter((i) => i.payload.name.startsWith("Batch"))).toHaveLength(40);
+    await syncing;
+    await v.sync();
+    expect(v.items()).toHaveLength(45);
+  });
+
+  it("an edit of an existing item during a batch is visible at once and survives a decryptAll", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const id = await v.saveItem(null, login("Old", { password: "p1" }), null);
+    await v.batch(async () => {
+      await v.saveItem(null, login("Other"), null);
+      await v.saveItem(id, login("New", { password: "p2" }), null);
+      expect(byName(v, "New")?.id).toBe(id);
+      expect(byName(v, "Old")).toBeUndefined();
+      await v.sync(); // runs decryptAll mid-batch
+      expect(byName(v, "New")?.id).toBe(id);
+    });
+    expect(byName(v, "New")?.payload.passwordHistory.map((h) => h.password)).toEqual(["p1"]);
+  });
+
+  it("two saves of the same row inside one batch keep the intermediate password in the history", async () => {
+    const v = await open(new FakeApi());
+    let id = "";
+    await v.batch(async () => {
+      id = await v.saveItem(null, login("Row", { password: "p1" }), null);
+      await v.saveItem(id, login("Row", { password: "p2" }), null);
+      await v.saveItem(id, login("Row", { password: "p3" }), null);
+    });
+    expect(v.items().find((i) => i.id === id)?.payload.passwordHistory.map((h) => h.password)).toEqual(["p2", "p1"]);
+  });
+
+  it("a row created inside the batch can be deleted inside it", async () => {
+    const v = await open(new FakeApi());
+    await v.batch(async () => {
+      const id = await v.saveItem(null, login("Temp"), null);
+      await v.deleteItem(id);
+    });
+    expect(byName(v, "Temp")?.deletedAt).not.toBeNull();
+  });
+
+  it("a storage failure while flushing does not mask the batch's own error, and is recorded", async () => {
+    const storage = new MemoryStorage();
+    const v = await open(new FakeApi(), storage);
+    await expect(
+      v.batch(async () => {
+        await v.saveItem(null, login("One"), null);
+        storage.save = async () => {
+          throw new Error("disk full");
+        };
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(v.status().lastError).toMatchObject({ code: "storage_error" });
+  });
+});

@@ -333,6 +333,12 @@ export class Vault {
     return this.snapUnsupported;
   }
 
+  /** Resolves once a running sync and every queued cache save have finished (never rejects). */
+  async idle(): Promise<void> {
+    await this.running?.catch(() => undefined);
+    await this.saving;
+  }
+
   /** Works while locked (holds no secrets). */
   status(): VaultStatus {
     return {
@@ -974,7 +980,12 @@ export class Vault {
     }
     this.pending.push(w);
     if (this.batchDepth > 0) {
-      // Deferred: one rebuild, notification and save per checkpoint instead of per write.
+      // The view stays current (the write is applied to it now, as a full rebuild would); only the
+      // notification and the cache save wait for the checkpoint or the end of the batch.
+      this.applyLocal(w, this.viewItems, this.viewFolders);
+      this.snapItems = null;
+      this.snapFolders = null;
+      this.snapUnsupported = null;
       this.batchDirty = true;
       if (++this.batchQueued % BATCH_CHECKPOINT === 0) await this.flushBatch();
       return;
@@ -985,27 +996,47 @@ export class Vault {
   }
 
   /**
-   * Runs `fn` with the view rebuild, change notification and cache save deferred: they run once
-   * when it ends (also when it throws) and once every 200 queued writes, so a crash
-   * loses at most one chunk of optimistic state. Queued writes themselves are never dropped.
+   * Runs `fn` with the change notification and cache save deferred: they run once when it ends
+   * (also when it throws) and once every 200 queued writes, so a crash loses at most one chunk of
+   * optimistic state. The view itself is always current. Queued writes are never dropped.
+   *
+   * The nesting counter is shared by the whole vault: two independent batches running at once
+   * defer together, and the last one to end flushes for both.
+   * If the final save fails while `fn` already threw, `fn`'s error wins and the storage error is
+   * recorded in `status().lastError`.
    */
   async batch<T>(fn: () => Promise<T>): Promise<T> {
     this.batchDepth++;
+    let result: T | undefined;
+    let failure: { error: unknown } | null = null;
     try {
-      return await fn();
-    } finally {
-      this.batchDepth--;
-      if (this.batchDepth === 0) {
-        this.batchQueued = 0;
+      result = await fn();
+    } catch (error) {
+      failure = { error };
+    }
+    this.batchDepth--;
+    let flushFailure: { error: unknown } | null = null;
+    if (this.batchDepth === 0) {
+      this.batchQueued = 0;
+      try {
         await this.flushBatch();
+      } catch (error) {
+        flushFailure = { error };
       }
     }
+    if (failure) {
+      if (flushFailure) {
+        this.lastError = { code: "storage_error", message: errMessage(flushFailure.error), at: this.clock().toISOString() };
+      }
+      throw failure.error;
+    }
+    if (flushFailure) throw flushFailure.error;
+    return result as T;
   }
 
   private async flushBatch(): Promise<void> {
     if (!this.batchDirty) return;
     this.batchDirty = false;
-    this.rebuildView();
     this.changed();
     await this.persist();
   }
@@ -1212,8 +1243,15 @@ export class Vault {
       this.plainFolders.set(dto.id, entry);
       changed = true;
     }
-    for (const id of this.plainItems.keys()) if (!this.viewItems.has(id)) this.plainItems.delete(id);
-    for (const id of this.plainFolders.keys()) if (!this.viewFolders.has(id)) this.plainFolders.delete(id);
+    // Forget plaintext only for rows nothing refers to any more: not in the view, the server rows,
+    // the queue or the refused writes.
+    const kept = new Set<string>([...this.pending.map((w) => w.id), ...this.rejectedEntries.map((r) => r.id)]);
+    for (const id of this.plainItems.keys()) {
+      if (!this.viewItems.has(id) && !this.srvItems.has(id) && !kept.has(id)) this.plainItems.delete(id);
+    }
+    for (const id of this.plainFolders.keys()) {
+      if (!this.viewFolders.has(id) && !this.srvFolders.has(id) && !kept.has(id)) this.plainFolders.delete(id);
+    }
     if (changed) this.changed();
   }
 
