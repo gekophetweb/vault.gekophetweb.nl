@@ -1,8 +1,26 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { BASE, TOTP_SECRET, expectTotpCode, registerVerifyLogin } from "./helpers";
 
 const ITEM = "Acme VPN";
 const B_NOTE = "edited by the second member";
+const A_NOTE = "edited by the admin after the rotation";
+
+let ctxB: BrowserContext | undefined;
+test.afterEach(async () => {
+  await ctxB?.close();
+  ctxB = undefined;
+});
+
+/** Opens the Teams page and returns the team list the app fetched for it (GET /api/teams, A's own session). */
+async function fetchedTeams(page: Page): Promise<{ keyVersion: number; rotationPending: boolean }[]> {
+  await page.getByRole("link", { name: "Vault home" }).click();
+  const [res] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === "/api/teams" && r.request().method() === "GET"),
+    topNav(page, "Teams").click(),
+  ]);
+  const body = (await res.json()) as { teams: { keyVersion: number; rotationPending: boolean }[] };
+  return body.teams;
+}
 
 /** Fires the sync a focused tab would run (the app also syncs every 60 s). */
 const sync = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -27,7 +45,7 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
   const emailA = `e2e-a-${stamp}@example.test`;
   const emailB = `e2e-b-${stamp}@example.test`;
 
-  const ctxB = await browser.newContext({ baseURL: BASE });
+  ctxB = await browser.newContext({ baseURL: BASE });
   const pageB = await ctxB.newPage();
 
   await test.step("admin A registers and creates the team Acme", async () => {
@@ -139,15 +157,31 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
       await expect(page.getByText("Team key changed")).toBeVisible({ timeout: 2_000 });
     }).toPass({ timeout: 90_000 });
 
+    // Directly: the server's own answer for A says the team is on key version 2 and no longer pending.
+    await expect(async () => {
+      const [acme] = await fetchedTeams(page);
+      expect(acme?.keyVersion).toBe(2);
+      expect(acme?.rotationPending).toBe(false);
+    }).toPass({ timeout: 30_000 });
+
     await expect(async () => {
       await sync(pageB);
       await topNav(pageB, "Teams").click();
       await expect(pageB.getByText("You are not in a team yet.")).toBeVisible({ timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
     await expect(pageB.getByText("Acme")).toHaveCount(0);
+    // B's vault holds nothing of the team any more: no item, no space to pick.
+    await expect(async () => {
+      await sync(pageB);
+      await pageB.getByRole("link", { name: "Vault home" }).click();
+      await expect(pageB.getByRole("heading", { name: "All items" })).toBeVisible({ timeout: 2_000 });
+      await expect(pageB.getByRole("link", { name: new RegExp(ITEM) })).toHaveCount(0);
+      await expect(pageB.getByRole("option", { name: "Acme" })).toHaveCount(0);
+    }).toPass({ timeout: 30_000 });
   });
 
   await test.step("A sees the passwords to change", async () => {
+    await openAcmeSettings(page);
     await expect(page.getByRole("heading", { name: "Passwords to change" })).toBeVisible();
     await expect(
       page.getByText(
@@ -157,5 +191,18 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
     await expect(page.getByRole("button", { name: `Mark ${ITEM} as changed` })).toBeVisible();
   });
 
-  await ctxB.close();
+  await test.step("A can still edit the item under the new key", async () => {
+    await expect(async () => {
+      await openAcme(page);
+      await page.getByRole("link", { name: new RegExp(ITEM) }).click();
+      await expect(page.getByLabel("Notes", { exact: true })).toHaveValue(B_NOTE, { timeout: 2_000 });
+    }).toPass({ timeout: 30_000 });
+    await page.getByLabel("Notes", { exact: true }).fill(A_NOTE);
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Synced" })).toBeVisible();
+    await openAcme(page);
+    await page.getByRole("link", { name: new RegExp(ITEM) }).click();
+    await expect(page.getByLabel("Notes", { exact: true })).toHaveValue(A_NOTE);
+    await expectTotpCode(page);
+  });
 });

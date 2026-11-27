@@ -165,8 +165,6 @@ own at this step. With it, it can't. The UI says this in one plain line.
    cleared once the rotation is applied.
 5. **Cached keys across a lock.** The client keeps the sealed team keys of every version it has seen, so a lock
    in the middle of a rotation doesn't strand cached rows that are still under an older key.
-6. **Offline edits of moved items.** An edit made offline to an item that has meanwhile moved into a team
-   becomes a personal conflict copy; the team's copy is untouched.
 
 The UI says plainly that rotation stops future access, but whatever the person already saw or copied can only
 be fixed by changing those passwords.
@@ -177,7 +175,7 @@ New tables:
 
 ```
 teams          id, name_enc, key_version, rotation_pending (bool), revision, purged_revision,
-               sync_epoch, notes_enc NULL, pending_removals, created_at, deleted_at
+               sync_epoch, notes_enc NULL, pending_removals (jsonb), created_at, deleted_at
 team_members   team_id, user_id, role ('admin'|'member'), status ('accepted'|'confirmed'),
                wrapped_team_key NULL, key_version NULL, confirmed_at NULL, created_at
                PRIMARY KEY (team_id, user_id)
@@ -263,6 +261,8 @@ POST   /api/items/:id/move-to-team        teamId, new wrappedItemKey, payloadEnc
   `name_enc`, role, `key_version`, the member's `wrapped_team_key`, `rotation_pending`, revision, epoch,
   `reset`, and its changed folders and items. A team the user is no longer in is listed in `removed`, and the
   client deletes everything it cached for it.
+- **Offline edits of moved items.** An edit made offline to an item that has meanwhile moved into a team
+  becomes a personal conflict copy; the team's copy is untouched.
 - Request and response shapes are Zod schemas in `packages/api-client`, as today.
 
 ## 9. Clients
