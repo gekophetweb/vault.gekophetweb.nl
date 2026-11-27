@@ -5,11 +5,12 @@ import { CONFLICT_FIELD, type DecryptedItem } from "@vault/vault-client";
 import { CopyButton } from "../components/CopyButton";
 import { folderOptions } from "../components/FolderTree";
 import { itemPath } from "../components/ItemList";
+import { MoveToTeam } from "../components/MoveToTeam";
 import { PasswordField } from "../components/PasswordField";
 import { SecretInput } from "../components/SecretInput";
 import { TotpCode } from "../components/TotpCode";
 import { describeError } from "../errors";
-import { useSession, useVaultView } from "../session-context";
+import { PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
 
 type Url = ItemPayload["urls"][number];
 type Field = ItemPayload["fields"][number];
@@ -157,9 +158,24 @@ export function ItemEditorRoute() {
   return <ItemEditor key={id ?? "new"} id={id ?? null} />;
 }
 
+/**
+ * The space an item lives in (ids are unique across spaces, so it is found wherever the list
+ * was); a new item goes to the `?space=` team, else to the personal vault.
+ */
+function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string): SpaceView | null {
+  if (!spaces) return null;
+  if (id) {
+    const owner = spaces.find((s) => s.items.some((i) => i.id === id) || s.unsupported.some((u) => u.id === id));
+    if (owner) return owner;
+  }
+  return spaces.find((s) => s.id === spaceParam) ?? spaces[0] ?? null;
+}
+
 function ItemEditor({ id }: { id: string | null }) {
   const session = useSession();
-  const view = useVaultView();
+  const spaces = useSpaces();
+  const spaceParam = useSpaceParam();
+  const view = ownerOf(spaces, id, spaceParam);
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
@@ -176,9 +192,13 @@ function ItemEditor({ id }: { id: string | null }) {
   const [start, setStart] = useState<DecryptedItem | null>(item);
   const options = useMemo(() => folderOptions(view?.folders ?? []), [view?.folders]);
   const uid = useId();
+  const [moving, setMoving] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
 
-  if (!view) return null;
+  if (!view || !spaces) return null;
   const vault = view.vault;
+  const teams = spaces.flatMap((s) => (s.team ? [s.team] : []));
+  const account = session.account;
 
   if (id && !item) {
     const unsupported = view.unsupported.find((u) => u.id === id);
@@ -311,6 +331,58 @@ function ItemEditor({ id }: { id: string | null }) {
             Restore it
           </button>
         </p>
+      )}
+
+      {item && !inTrash && account && (
+        <div className="item-share">
+          {view.id === PERSONAL ? (
+            teams.length > 0 &&
+            !moving && (
+              <button type="button" className="btn btn-small" disabled={dirty} onClick={() => setMoving(true)}>
+                Move to team…
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={async () => {
+                setError(null);
+                try {
+                  setCopied(await account.copyToPersonal(item.id, view.id));
+                  session.noteWrite();
+                } catch (err) {
+                  setError(describeError(err));
+                }
+              }}
+            >
+              Copy to my vault
+            </button>
+          )}
+          {view.id === PERSONAL && dirty && teams.length > 0 && !moving && (
+            <span className="hint">Save or discard your changes before moving the item.</span>
+          )}
+          {copied && (
+            <p className="notice" role="status">
+              <span>Copied to your vault.</span> <Link to={{ pathname: itemPath(copied), search: "" }}>Open the copy</Link>
+            </p>
+          )}
+          {moving && (
+            <MoveToTeam
+              account={account}
+              itemId={item.id}
+              teams={teams}
+              onCancel={() => setMoving(false)}
+              onMoved={(teamId) => {
+                setMoving(false);
+                session.noteWrite();
+                const moved = spaces.find((s) => s.id === teamId)?.vault.items().find((i) => i.id === item.id) ?? null;
+                if (moved) setStart(moved);
+                navigate({ pathname: itemPath(item.id), search: spaceSearch(teamId) }, { replace: true });
+              }}
+            />
+          )}
+        </div>
       )}
 
       <form onSubmit={save} className="editor" noValidate>

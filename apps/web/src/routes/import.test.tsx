@@ -7,6 +7,7 @@ import genericCsv from "../../../../packages/core/test/fixtures/import/generic.c
 import { CHUNK, guessColumnMap, quotaProblem, readImportFile, runImport } from "../import-flow";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
+import { sharedTeam, teamWorld } from "../test/teams";
 
 vi.setConfig({ testTimeout: 20_000 });
 configure({ asyncUtilTimeout: 5000 });
@@ -289,5 +290,26 @@ describe("import-flow helpers", () => {
 
   it("guessColumnMap fills each target once", () => {
     expect(guessColumnMap(["Name", "Title", "Login", "URL"])).toEqual({ Name: "name", Login: "username", URL: "url" });
+  });
+});
+
+describe("import page: target space", () => {
+  it("offers a target space and imports into the chosen team", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault/import");
+    const target = (await screen.findByLabelText("Import into")) as HTMLSelectElement;
+    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Ops"]);
+    await user.selectOptions(target, "Ops");
+    await user.selectOptions(screen.getByLabelText("Format"), "bitwarden-json");
+    await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
+    await screen.findByText(/\d+ items?, 2 folders, \d+ warnings?/, {}, { timeout: 5000 });
+    await user.click(screen.getByRole("button", { name: "Import" }));
+    expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 5000 })).toBeTruthy();
+    const team = w.session.account!.team(teamId)!.vault;
+    expect(team.items().map((i) => i.payload.name)).toContain("Café ☕");
+    expect(w.session.account!.personal.items()).toEqual([]);
+    w.session.dispose();
   });
 });

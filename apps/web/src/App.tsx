@@ -11,6 +11,8 @@ import { LoginPage } from "./routes/login";
 import { RecoverPage } from "./routes/recover";
 import { RegisterPage } from "./routes/register";
 import { SettingsPage } from "./routes/settings";
+import { TeamSettingsPage } from "./routes/team-settings";
+import { TeamsPage } from "./routes/teams";
 import { TrashPage } from "./routes/trash";
 import { UnlockPage } from "./routes/unlock";
 import { VaultLayout } from "./routes/vault";
@@ -101,6 +103,17 @@ export function AppRoutes() {
         <Route path="import" element={<ImportPage />} />
         <Route path="export" element={<ExportPage />} />
         <Route path="settings" element={<SettingsPage />} />
+      </Route>
+      <Route
+        path="/teams"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route index element={<TeamsPage />} />
+        <Route path=":id/settings" element={<TeamSettingsPage />} />
       </Route>
       <Route path="*" element={<Home />} />
     </Routes>

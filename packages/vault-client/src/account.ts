@@ -224,6 +224,19 @@ export class VaultAccount {
     return this.teams().find((t) => t.id === teamId);
   }
 
+  /** Ids of teams this user accepted an invite to that no admin confirmed yet (their names are unknown). */
+  waitingTeams(): string[] {
+    return [...this.spaces.values()].filter((s) => !s.confirmed).map((s) => s.id);
+  }
+
+  /**
+   * The keypair upload in use (public key and the account-key-encrypted private key, no secret):
+   * the one passed in, or the one created on open. Cache it to open the account offline later.
+   */
+  userKeysDto(): UserKeysDto {
+    return { ...this.keysDto };
+  }
+
   /** Called when the team list or a team's state changes (not for changes inside a vault). */
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);

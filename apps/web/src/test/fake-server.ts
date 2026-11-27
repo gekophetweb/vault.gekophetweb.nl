@@ -63,6 +63,12 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     keys: (acct.registration.keys ?? null) as Json | null,
     /** The keypair each email registered with (or null without one), as the real server stores it. */
     registeredKeys: new Map<string, Json | null>(),
+    /** When true, a keypair upload answers 409 (another device uploaded one first). */
+    keysConflict: false,
+    /** When true, an account delete answers 409 last_admin (the user is a team's only admin). */
+    lastAdmin: false,
+    /** What GET /api/teams/:id/audit answers. */
+    teamAudit: [] as Json[],
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
@@ -93,6 +99,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         state.registeredKeys.set(String(body.email), (body.keys as Json | undefined) ?? null);
         return json(201, {});
       case "/api/account/keys":
+        if (state.keysConflict) return json(409, { code: "conflict", message: "Keys exist" });
         state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
         return json(200, {});
       case "/api/auth/logout":
@@ -111,6 +118,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
             if (body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
             if (body.totpCode !== state.setupCode) return json(401, { code: "totp_invalid", message: "bad code" });
           }
+          if (state.lastAdmin) return json(409, { code: "last_admin", message: "Hand over the admin role of your teams first" });
           return json(204, null);
         }
         return json(200, { email: "a@example.com", twoFactorEnabled: state.twoFactorEnabled, createdAt: "2026-01-01T00:00:00.000Z" });
@@ -146,6 +154,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         return json(204, null);
       default: {
+        if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) return json(200, { events: state.teamAudit });
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
         if (sm && init?.method === "DELETE") {
           state.sessions = state.sessions.filter((x) => x.id !== sm[1]);

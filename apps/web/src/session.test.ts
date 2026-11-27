@@ -85,6 +85,67 @@ describe("Session login", () => {
     s2.dispose();
   });
 
+  it("opens the account with the login's keys and caches them for an offline unlock", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    expect(s1.account).not.toBeNull();
+    expect(s1.vault).toBe(s1.account!.personal);
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(server.state.keys);
+    expect(server.paths()).not.toContain("/api/account/keys");
+    s1.dispose();
+  });
+
+  it("an account without keys gets one on login; it is cached, so the next unlock uploads nothing", async () => {
+    const server = await fakeServer();
+    server.state.keys = null;
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    expect(server.paths().filter((p) => p === "/api/account/keys")).toHaveLength(1);
+    const uploaded = server.state.keys;
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(uploaded);
+    const fp = await s1.account!.myFingerprint();
+    s1.lock();
+    await s1.unlock(server.password);
+    expect(server.paths().filter((p) => p === "/api/account/keys")).toHaveLength(1);
+    expect(await s1.account!.myFingerprint()).toBe(fp);
+    s1.dispose();
+  });
+
+  it("a keypair upload that loses to another device ends the login with the sign-in-again message", async () => {
+    const server = await fakeServer();
+    server.state.keys = null;
+    server.state.keysConflict = true;
+    const s = newSession(server);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toThrow(
+      "Your account keys changed on another device. Sign in again.",
+    );
+    expect(s.state().phase).toBe("anon");
+    expect(s.account).toBeNull();
+    s.dispose();
+  });
+
+  it("an unlock that hits changed keys signs out to sign in again, with the message for the login page", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    s1.dispose();
+    // A cache written before keypairs existed: no keys in it, and the server already has some.
+    const { keys: _keys, ...legacy } = (await storage.getAccount(USER_ID))!;
+    void _keys;
+    await storage.putAccount(legacy);
+    server.state.keysConflict = true;
+    const s2 = newSession(server, storage);
+    await s2.ready;
+    await expect(s2.unlock(server.password)).rejects.toThrow("Your account keys changed on another device. Sign in again.");
+    expect(s2.state().phase).toBe("anon");
+    expect(s2.signInNotice()).toBe("Your account keys changed on another device. Sign in again.");
+    s2.dispose();
+  });
+
   it("lock() drops the vault's key and goes to the locked phase", async () => {
     const server = await fakeServer();
     const s = newSession(server);

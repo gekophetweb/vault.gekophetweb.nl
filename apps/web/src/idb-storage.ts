@@ -1,10 +1,12 @@
 import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from "idb";
+import type { UserKeysDto } from "@vault/api-client";
 import type { KdfParams } from "@vault/core";
 import { PERSONAL_SPACE, type CachedTeams, type CachedVault, type VaultStorage } from "@vault/vault-client";
 
 /**
  * What this device remembers about a signed-in user so the vault can be unlocked offline:
- * public KDF parameters and the password-wrapped account key (ciphertext). No key material.
+ * public KDF parameters, the password-wrapped account key and the keypair upload (public key and
+ * the account-key-encrypted private key). Ciphertext and public values only, no key material.
  */
 export type AccountRecord = {
   userId: string;
@@ -12,6 +14,8 @@ export type AccountRecord = {
   kdf: KdfParams;
   salt: string;
   wrappedAccountKey: string;
+  /** Null: the account had no keypair at login. Absent: a record written before keypairs existed. */
+  keys?: UserKeysDto | null;
 };
 
 export interface AccountCache {

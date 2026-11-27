@@ -1,0 +1,160 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { generateKey, newItemPayload } from "@vault/core";
+import { MemoryStorage, VaultAccount } from "@vault/vault-client";
+import { USER_ID, installFastArgon2 } from "../test/fake-server";
+import { renderAt } from "../test/render";
+import { B_EMAIL, B_ID, sharedTeam, teamWorld, type TeamWorld } from "../test/teams";
+
+beforeEach(() => {
+  installFastArgon2();
+});
+
+const C_ID = "0190a000-0000-7000-8000-0000000000c3";
+const C_EMAIL = "c@example.com";
+
+/** A third user C with their own account, who accepted an invite to `teamId` (not confirmed). */
+async function acceptedC(w: TeamWorld, teamId: string, inviter: VaultAccount) {
+  w.world.addUser(C_ID, C_EMAIL);
+  const c = await VaultAccount.open({
+    api: w.world.client(C_ID),
+    storage: new MemoryStorage(),
+    userId: C_ID,
+    accountKey: generateKey(),
+    userKeys: null,
+  });
+  await inviter.invite(teamId, C_EMAIL);
+  const inv = (await c.invites()).find((i) => i.teamId === teamId)!;
+  await c.acceptInvite(inv.id);
+  return c;
+}
+
+const region = (name: string) => within(screen.getByRole("region", { name }));
+
+describe("team settings as an admin", () => {
+  it("lists members and invites; Confirm shows the fingerprint and the exact text, then confirms", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const c = await acceptedC(w, teamId, w.session.account!);
+    await w.session.account!.invite(teamId, "pending@example.com");
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Ops" })).toBeTruthy();
+    const members = region("Members");
+    expect(await members.findByText(C_EMAIL)).toBeTruthy();
+    expect(members.getByText("a@example.com")).toBeTruthy();
+    expect(region("Invites").getByText("pending@example.com")).toBeTruthy();
+
+    await user.click(members.getByRole("button", { name: `Confirm ${C_EMAIL}` }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(
+      dialog.getByText(
+        `Compare this code with the one ${C_EMAIL} sees under Settings → Security. If they match, nobody can read the team's items in their place.`,
+      ),
+    ).toBeTruthy();
+    expect(await dialog.findByText(await c.myFingerprint())).toBeTruthy();
+    await user.click(dialog.getByRole("button", { name: "They match, confirm" }));
+    await waitFor(() => expect(w.world.team(teamId).members.get(C_ID)?.status).toBe("confirmed"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await c.sync();
+    expect(c.teams().map((t) => t.name)).toEqual(["Ops"]);
+    w.session.dispose();
+  });
+
+  it("invites by email", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.type(await screen.findByLabelText("Email address"), "new@example.com");
+    await user.click(screen.getByRole("button", { name: "Send invite" }));
+    expect(await region("Invites").findByText("new@example.com")).toBeTruthy();
+    expect(w.world.invites.map((i) => i.email)).toEqual(["new@example.com"]);
+    w.session.dispose();
+  });
+
+  it("removing a member shows the passwords to change, with the exact notice", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    await w.session.account!.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Router" }), null);
+    await w.session.syncAndWait();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const members = region("Members");
+    await user.click(await members.findByRole("button", { name: `Remove ${B_EMAIL}` }));
+    await waitFor(() => expect(w.world.team(teamId).members.has(B_ID)).toBe(false));
+    await waitFor(() => expect(w.session.account!.team(teamId)!.rotationPending).toBe(false));
+    const notice = `${B_EMAIL} no longer has access. They may have seen or copied these passwords before. Change them to be safe.`;
+    const list = within(await screen.findByRole("region", { name: "Passwords to change" }));
+    expect(await list.findByText(notice)).toBeTruthy();
+    expect(await list.findByText("Router")).toBeTruthy();
+    await user.click(list.getByRole("button", { name: "Mark Router as changed" }));
+    await waitFor(() => expect(screen.queryByText("Router")).toBeNull());
+    const notes = await w.session.account!.notes(teamId);
+    expect(notes.removals[0]!.done).toHaveLength(1);
+    w.session.dispose();
+  });
+
+  it("renames the team and shows the activity log", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.teamAudit = [{ event: "team_created", actorEmail: "a@example.com", createdAt: "2026-11-27T10:00:00.000Z" }];
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await within(await screen.findByRole("region", { name: "Activity" })).findByText(/team_created|Team created/)).toBeTruthy();
+    const name = region("Team name").getByLabelText("Name");
+    await user.clear(name);
+    await user.type(name, "Platform");
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Platform" })).toBeTruthy();
+    expect(w.session.account!.team(teamId)!.name).toBe("Platform");
+    w.session.dispose();
+  });
+
+  it("deletes the team after the master password", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const del = within(await screen.findByRole("region", { name: "Delete team" }));
+    await user.type(del.getByLabelText("Master password"), w.server.password);
+    await user.click(del.getByRole("button", { name: "Delete team" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Teams" })).toBeTruthy();
+    expect(w.world.teams.has(teamId)).toBe(false);
+    expect(w.session.account!.teams()).toEqual([]);
+    expect(JSON.stringify(w.world.calls)).not.toContain(w.server.password);
+    w.session.dispose();
+  });
+});
+
+describe("team settings as a member", () => {
+  it("shows members (emails, roles) and Leave team, and no admin controls", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const members = region("Members");
+    const bRow = within((await members.findByText(B_EMAIL)).closest("li")!);
+    expect(bRow.getByText("Admin")).toBeTruthy();
+    const aRow = within(members.getByText("a@example.com").closest("li")!);
+    expect(aRow.getByText("Member")).toBeTruthy();
+
+    for (const name of [/^Confirm/, /^Remove/, "Send invite", "Rename", "Delete team"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    // No role selects (the space switcher in the sidebar is the only one on the page).
+    expect(within(screen.getByRole("main")).queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Invites" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Leave team" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Teams" })).toBeTruthy();
+    expect(w.world.team(teamId).members.has(USER_ID)).toBe(false);
+    expect(w.session.account!.teams()).toEqual([]);
+    w.session.dispose();
+  });
+});

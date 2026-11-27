@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { AUTO_LOCK_KEY } from "../session";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
+import { B_EMAIL, B_ID, teamWorld } from "../test/teams";
 
 beforeEach(() => {
   installFastArgon2();
@@ -311,5 +312,36 @@ describe("settings: delete account", () => {
     const [req] = calls(server, "/api/account").filter((c) => "authKey" in c.body);
     expect(req!.body.totpCode).toBe("123456");
     session.dispose();
+  });
+});
+
+describe("settings: teams", () => {
+  it("Security shows the user's key fingerprint", async () => {
+    const { session, region } = await setup();
+    const fp = await session.account!.myFingerprint();
+    const r = region("Security");
+    expect(r.getByText("Your key fingerprint")).toBeTruthy();
+    expect(await r.findByText(fp)).toBeTruthy();
+    session.dispose();
+  });
+
+  it("an account delete answered 409 last_admin names the team to hand over", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    await w.session.account!.invite(teamId, B_EMAIL);
+    const inv = (await w.b.invites()).find((i) => i.teamId === teamId)!;
+    await w.b.acceptInvite(inv.id);
+    await (await w.session.account!.confirm(teamId, B_ID)).commit();
+    await w.session.syncAndWait();
+    w.server.state.lastAdmin = true;
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault/settings");
+    const r = within(await screen.findByRole("region", { name: "Delete account" }));
+    await user.type(r.getByLabelText("Type your email address to confirm"), "a@example.com");
+    await user.type(r.getByLabelText("Master password"), w.server.password);
+    await user.click(r.getByRole("button", { name: "Delete account permanently" }));
+    expect((await r.findByRole("alert")).textContent).toBe("Make someone else an admin of Ops or delete the team first.");
+    expect(w.session.state().phase).toBe("unlocked");
+    w.session.dispose();
   });
 });

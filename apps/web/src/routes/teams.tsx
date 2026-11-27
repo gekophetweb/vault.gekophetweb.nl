@@ -1,0 +1,163 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import type { InviteForMeDto } from "@vault/api-client";
+import { describeError } from "../errors";
+import { spaceSearch, useAccount, useTeams } from "../session-context";
+import { Block } from "./settings-security";
+
+export const roleLabel = (role: string) => (role === "admin" ? "Admin" : "Member");
+
+/** My teams, invites addressed to me, teams waiting for an admin to confirm me, and creating a team. */
+export function TeamsPage() {
+  const account = useAccount();
+  const teams = useTeams();
+  const navigate = useNavigate();
+  const [invites, setInvites] = useState<InviteForMeDto[] | null>(null);
+  const [waiting, setWaiting] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!account) return;
+    try {
+      setInvites(await account.invites()); // also refreshes the team list
+      setWaiting(account.waitingTeams());
+      setError(null);
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }, [account]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => account?.subscribe(() => setWaiting(account.waitingTeams())), [account]);
+
+  if (!account) return null;
+
+  const act = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const id = await account.createTeam(name.trim());
+      setName("");
+      navigate(`/teams/${id}/settings`);
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="page">
+      <h1>Teams</h1>
+      <p className="lead">
+        Share passwords with the people you work with. Team items are encrypted with a key only the team&apos;s members
+        hold.
+      </p>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+
+      {invites && invites.length > 0 && (
+        <Block title="Invites">
+          <ul className="device-list">
+            {invites.map((i) => (
+              <li key={i.id}>
+                <div>
+                  <span>
+                    {i.inviterEmail ?? "Someone"} invited you to a team. You&apos;ll see its name once an admin confirms
+                    you.
+                  </span>
+                  <span className="hint">Open until {new Date(i.expiresAt).toLocaleDateString()}.</span>
+                </div>
+                <div className="actions actions-tight">
+                  <button type="button" className="btn btn-small btn-primary" disabled={busy} onClick={() => act(() => account.acceptInvite(i.id))}>
+                    Accept
+                  </button>
+                  <button type="button" className="btn btn-small btn-quiet" disabled={busy} onClick={() => act(() => account.declineInvite(i.id))}>
+                    Decline
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
+
+      {waiting.length > 0 && (
+        <Block title="Joining">
+          <ul className="device-list">
+            {waiting.map((id) => (
+              <li key={id}>
+                <div>
+                  <strong>A team</strong>
+                  <span className="hint">Waiting for an admin to confirm you</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
+
+      <Block title="Your teams">
+        {teams.length === 0 ? (
+          <p className="hint">You are not in a team yet. Create one, or accept an invite.</p>
+        ) : (
+          <ul className="device-list">
+            {teams.map((t) => (
+              <li key={t.id}>
+                <div>
+                  <strong>{t.name}</strong>
+                  <span className="hint">
+                    {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
+                  </span>
+                </div>
+                <div className="actions actions-tight">
+                  <Link className="btn btn-small" to={{ pathname: "/vault", search: spaceSearch(t.id) }}>
+                    Open
+                  </Link>
+                  <Link className="btn btn-small btn-quiet" to={`/teams/${t.id}/settings`} aria-label={`Settings for ${t.name}`}>
+                    Settings
+                  </Link>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Block>
+
+      <Block title="Create a team">
+        <form onSubmit={create} noValidate>
+          <div className="field">
+            <label htmlFor="team-name">Team name</label>
+            <input id="team-name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
+            <p className="hint">Only the team&apos;s members can read its name. You become its admin.</p>
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
+            Create team
+          </button>
+        </form>
+      </Block>
+    </section>
+  );
+}

@@ -8,6 +8,7 @@ import { collectExport, exportFileName } from "../export-flow";
 import { SessionProvider } from "../session-context";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
 import { signedIn } from "../test/render";
+import { sharedTeam, teamWorld } from "../test/teams";
 import { ExportPage } from "./export";
 
 beforeEach(() => {
@@ -256,5 +257,48 @@ describe("export page: items from a newer app version", () => {
     );
     expect(await screen.findByText(/2 items created by a newer app version can.t be exported here/)).toBeTruthy();
     session.dispose();
+  });
+});
+
+describe("export page: teams", () => {
+  it("a team admin is offered Export this team, which exports the team's items and records it on the team", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    await w.session.account!.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Router" }), null);
+    await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Mine" }), null);
+    await w.session.syncAndWait();
+    const download = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SessionProvider session={w.session}>
+        <MemoryRouter initialEntries={[`/vault/export?space=${teamId}`]}>
+          <ExportPage download={download} />
+        </MemoryRouter>
+      </SessionProvider>,
+    );
+    await user.click(screen.getByRole("radio", { name: "Export this team" }));
+    await user.type(screen.getByLabelText("Export password"), STRONG);
+    await user.type(screen.getByLabelText("Repeat export password"), STRONG);
+    await user.click(screen.getByRole("button", { name: "Download encrypted export" }));
+    await waitFor(() => expect(audits(w.server)).toHaveLength(1));
+    const data = await importEncrypted(download.mock.calls[0]![1] as string, STRONG);
+    expect(data.items.map((i) => i.payload.name)).toEqual(["Router"]);
+    expect(audits(w.server)[0]!.body).toEqual({ kind: "encrypted", teamId });
+    w.session.dispose();
+  });
+
+  it("a plain member is not offered a team export", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    render(
+      <SessionProvider session={w.session}>
+        <MemoryRouter initialEntries={[`/vault/export?space=${teamId}`]}>
+          <ExportPage download={vi.fn()} />
+        </MemoryRouter>
+      </SessionProvider>,
+    );
+    expect(screen.getByRole("heading", { name: "Export" })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "Export this team" })).toBeNull();
+    w.session.dispose();
   });
 });

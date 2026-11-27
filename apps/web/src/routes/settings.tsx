@@ -8,6 +8,7 @@ import {
   DeleteSection,
   DevicesSection,
   PasswordSection,
+  SecuritySection,
   TwoFactorSection,
   type AccountInfo,
 } from "./settings-security";
@@ -64,6 +65,7 @@ export function SettingsPage() {
       </Block>
       <PasswordSection />
       <TwoFactorSection info={info} loadError={loadError} onChanged={load} />
+      <SecuritySection />
       <DevicesSection />
       <Block title="Account">
         <div className="setting">

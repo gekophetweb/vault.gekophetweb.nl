@@ -71,6 +71,20 @@ describe("VaultAccount", () => {
       expect(w.server.calls.filter((c) => c === `${A} putUserKeys`)).toHaveLength(1);
       expect(await again.myFingerprint()).toBe(await a.myFingerprint());
     });
+
+    it("userKeysDto is the keypair upload in use (the one it created, to cache for an offline unlock)", async () => {
+      const w = world();
+      const a = await open(w, A);
+      expect(a.userKeysDto()).toEqual(w.server.user(A).keys);
+      const again = await VaultAccount.open({
+        api: w.server.client(A),
+        storage: new MemoryStorage(),
+        userId: A,
+        accountKey: w.keys[A]!,
+        userKeys: a.userKeysDto(),
+      });
+      expect(await again.myFingerprint()).toBe(await a.myFingerprint());
+    });
   });
 
   it("a keypair upload that loses to another device uses that device's keys when it can get them", async () => {
@@ -114,6 +128,24 @@ describe("VaultAccount", () => {
       await b.sync();
       expect(b.teams().map((t) => [t.id, t.name, t.role])).toEqual([[teamId, "Ops", "member"]]);
       expect(names(b.team(teamId)!.vault.items())).toEqual(["Shared"]);
+    });
+
+    it("waitingTeams lists teams accepted but not confirmed yet, until the admin confirms", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const b = await open(w, B);
+      const teamId = await a.createTeam("Ops");
+      expect(b.waitingTeams()).toEqual([]);
+      await a.invite(teamId, EMAIL[B]!);
+      const [invite] = await b.invites();
+      expect(b.waitingTeams()).toEqual([]);
+      await b.acceptInvite(invite!.id);
+      expect(b.waitingTeams()).toEqual([teamId]);
+      expect(b.teams()).toEqual([]);
+      await (await a.confirm(teamId, B)).commit();
+      await b.sync();
+      expect(b.waitingTeams()).toEqual([]);
+      expect(b.teams().map((t) => t.id)).toEqual([teamId]);
     });
 
     it("leave wipes the team locally at once", async () => {

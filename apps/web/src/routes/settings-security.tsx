@@ -7,7 +7,7 @@ import { MasterPasswordField } from "../components/MasterPasswordField";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
-import { useSession, useSessionState } from "../session-context";
+import { useAccount, useSession, useSessionState } from "../session-context";
 
 export type AccountInfo = { email: string; twoFactorEnabled: boolean };
 
@@ -376,7 +376,57 @@ export function DevicesSection() {
   );
 }
 
+// ---- key fingerprint ----
+
+/** The fingerprint of this user's public key, which an admin compares before confirming them into a team. */
+export function SecuritySection() {
+  const account = useAccount();
+  const [fp, setFp] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    account?.myFingerprint().then(
+      (f) => live && setFp(f),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [account]);
+  return (
+    <Block title="Security">
+      <span className="label">Your key fingerprint</span>
+      <p>
+        <code className="mono fingerprint">{fp ?? "…"}</code>
+      </p>
+      <p className="hint">
+        When a team admin confirms you, they see a code for your key. Tell them this one over a call or in person: if
+        the two match, nobody else can read the team&apos;s items in your place.
+      </p>
+    </Block>
+  );
+}
+
 // ---- delete account ----
+
+/**
+ * The team that blocks an account delete (`409 last_admin`): one this user administers alone that
+ * still has other members. Null when it can't be told (offline, or the list changed).
+ */
+async function lastAdminTeam(session: ReturnType<typeof useSession>): Promise<string | null> {
+  const account = session.account;
+  const me = session.state().userId;
+  if (!account) return null;
+  const mine = account.teams().filter((t) => t.role === "admin" && t.memberCount > 1);
+  for (const t of mine) {
+    try {
+      const { members } = await account.members(t.id);
+      if (!members.some((m) => m.userId !== me && m.role === "admin" && m.status === "confirmed")) return t.name;
+    } catch {
+      // Unknown: try the next team, and fall back to the first one below.
+    }
+  }
+  return mine[0]?.name ?? null;
+}
 
 export function DeleteSection({ email, twoFactorEnabled }: { email: string | null; twoFactorEnabled: boolean }) {
   const session = useSession();
@@ -404,6 +454,14 @@ export function DeleteSection({ email, twoFactorEnabled }: { email: string | nul
       } catch (err) {
         session.resumeBackground();
         if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+        if (err instanceof ApiError && err.code === "last_admin") {
+          const team = await lastAdminTeam(session);
+          throw new Error(
+            team
+              ? `Make someone else an admin of ${team} or delete the team first.`
+              : "Make someone else an admin of your teams or delete them first.",
+          );
+        }
         throw err;
       }
       setPw("");

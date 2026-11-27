@@ -1,0 +1,111 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { newItemPayload } from "@vault/core";
+import { USER_ID, installFastArgon2 } from "../test/fake-server";
+import { renderAt } from "../test/render";
+import { B_EMAIL, sharedTeam, teamItem, teamWorld } from "../test/teams";
+
+beforeEach(() => {
+  installFastArgon2();
+});
+
+const MOVE_WARNING =
+  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+
+describe("teams page", () => {
+  it("shows an invite with the inviter's email; accepting it waits for an admin to confirm", async () => {
+    const w = await teamWorld();
+    const teamId = await w.b.createTeam("Ops");
+    await w.b.invite(teamId, "a@example.com");
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    expect(
+      await screen.findByText(`${B_EMAIL} invited you to a team. You'll see its name once an admin confirms you.`),
+    ).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    expect(await screen.findByText("Waiting for an admin to confirm you")).toBeTruthy();
+    expect(w.world.team(teamId).members.get(USER_ID)?.status).toBe("accepted");
+    // Not in the switcher yet.
+    expect(w.session.account!.teams()).toEqual([]);
+    w.session.dispose();
+  });
+
+  it("declining an invite removes it", async () => {
+    const w = await teamWorld();
+    const teamId = await w.b.createTeam("Ops");
+    await w.b.invite(teamId, "a@example.com");
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    await user.click(await screen.findByRole("button", { name: "Decline" }));
+    await waitFor(() => expect(screen.queryByText(/invited you to a team/)).toBeNull());
+    expect(w.world.invites).toEqual([]);
+    w.session.dispose();
+  });
+
+  it("lists my confirmed teams and creates a new one (the server never sees its name)", async () => {
+    const w = await teamWorld();
+    await sharedTeam(w, "Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const mine = within(await screen.findByRole("region", { name: "Your teams" }));
+    expect(mine.getByText("Ops")).toBeTruthy();
+    await user.type(screen.getByLabelText("Team name"), "Finance");
+    await user.click(screen.getByRole("button", { name: "Create team" }));
+    expect(await screen.findByRole("heading", { name: "Finance" })).toBeTruthy();
+    const created = w.session.account!.teams().find((t) => t.name === "Finance")!;
+    expect(created.role).toBe("admin");
+    expect(w.world.team(created.id).nameEnc).not.toContain("Finance");
+    w.session.dispose();
+  });
+});
+
+describe("item actions", () => {
+  it("a personal item offers Move to team… with the warning, and moves it", async () => {
+    const w = await teamWorld();
+    const ops = await sharedTeam(w, "Ops");
+    const id = await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Wifi", password: "pw" }), null);
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, `/vault/item/${id}`);
+    await screen.findByDisplayValue("Wifi");
+    expect(screen.queryByRole("button", { name: "Copy to my vault" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Move to team…" }));
+    expect(screen.getByText(MOVE_WARNING)).toBeTruthy();
+    await user.selectOptions(screen.getByLabelText("Team"), "Ops");
+    await user.click(screen.getByRole("button", { name: "Move to team" }));
+    await waitFor(() => expect(w.session.account!.team(ops)!.vault.items().map((i) => i.id)).toEqual([id]));
+    expect(w.session.account!.personal.items().map((i) => i.id)).not.toContain(id);
+    // The editor now shows the item in the team, which offers no way out.
+    expect(await screen.findByRole("button", { name: "Copy to my vault" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    w.session.dispose();
+  });
+
+  it("a team item offers Copy to my vault and no move out", async () => {
+    const w = await teamWorld();
+    const ops = await sharedTeam(w, "Ops");
+    const id = await teamItem(w, ops, "Router", "admin");
+    const user = userEvent.setup();
+    renderAt(w.session, `/vault/item/${id}?space=${ops}`);
+    await screen.findByDisplayValue("Router");
+    expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy to my vault" }));
+    await waitFor(() =>
+      expect(w.session.account!.personal.items().map((i) => i.payload.name)).toEqual(["Router"]),
+    );
+    expect(await screen.findByText("Copied to your vault.")).toBeTruthy();
+    // The team keeps its item.
+    expect(w.session.account!.team(ops)!.vault.items().map((i) => i.id)).toEqual([id]);
+    w.session.dispose();
+  });
+
+  it("no move is offered while the user has no team", async () => {
+    const w = await teamWorld();
+    const id = await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Solo" }), null);
+    renderAt(w.session, `/vault/item/${id}`);
+    await screen.findByDisplayValue("Solo");
+    expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    w.session.dispose();
+  });
+});
