@@ -6,12 +6,22 @@ export class ApiError extends Error {
   readonly status: number;
   /** Parsed JSON body of the response, when there was one (e.g. the server copy on a 409). */
   readonly body: unknown;
-  constructor(code: S.ApiErrorCode, message: string, status = 0, body?: unknown) {
+  /**
+   * True when the server itself answered with a well-formed error body. False for network failures,
+   * proxy error pages and other unparseable responses: those are not the server's verdict.
+   */
+  readonly serverBody: boolean;
+  /** The request field a `validation` error is about, when the server named one. */
+  readonly field: S.ApiErrorBody["field"];
+  constructor(code: S.ApiErrorCode, message: string, status = 0, body?: unknown, serverBody = false) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.status = status;
     this.body = body;
+    this.serverBody = serverBody;
+    const parsed = serverBody ? S.ApiErrorBody.safeParse(body) : null;
+    this.field = parsed?.success ? parsed.data.field : undefined;
   }
 }
 
@@ -61,8 +71,10 @@ export function createApiClient(opts: ApiClientOptions) {
     }
     const parsed = S.ApiErrorBody.safeParse(json);
     if (parsed.success)
-      return new ApiError(parsed.data.code, parsed.data.message, res.status, json);
-    return new ApiError("validation", res.statusText || `HTTP ${res.status}`, res.status, json);
+      return new ApiError(parsed.data.code, parsed.data.message, res.status, json, true);
+    // Not the server's own error body (a proxy page, an empty 502 ...): a 5xx is a server fault.
+    const code = res.status >= 500 ? "internal" : "validation";
+    return new ApiError(code, res.statusText || `HTTP ${res.status}`, res.status, json);
   }
 
   /**

@@ -201,9 +201,27 @@ describe("createApiClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to code validation for an unparseable error body", async () => {
+  it("maps an unparseable 5xx body (a proxy error page) to internal, not validation", async () => {
     const { client } = setup(() => new Response("<html>bad gateway</html>", { status: 502 }));
-    await expect(client.health()).rejects.toMatchObject({ code: "validation", status: 502 });
+    await expect(client.health()).rejects.toMatchObject({ code: "internal", status: 502, serverBody: false });
+  });
+
+  it("falls back to code validation for an unparseable 4xx body, without serverBody", async () => {
+    const { client } = setup(() => new Response("nope", { status: 400 }));
+    await expect(client.health()).rejects.toMatchObject({ code: "validation", status: 400, serverBody: false });
+  });
+
+  it("marks errors whose body parsed as an ApiErrorBody, keeping a structured field", async () => {
+    const { client } = setup(() => json(400, { code: "validation", message: "bad", field: "folderId" }));
+    const err = await client.health().catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "validation", status: 400, serverBody: true, field: "folderId" });
+  });
+
+  it("a fetch failure is a network error without serverBody", async () => {
+    const { client } = setup(() => {
+      throw new TypeError("fetch failed");
+    });
+    await expect(client.health()).rejects.toMatchObject({ code: "network", status: 0, serverBody: false });
   });
 });
 

@@ -25,6 +25,8 @@ export const ApiErrorBody = z.object({
   message: z.string(),
   /** Seconds until retry, on `locked` (423). */
   retryAfter: z.number().optional(),
+  /** On a `validation` error about one request field the client can fix (a folder that is gone). */
+  field: z.enum(["folderId", "parentId"]).optional(),
 });
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
 
