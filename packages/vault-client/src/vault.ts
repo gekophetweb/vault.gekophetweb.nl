@@ -199,6 +199,8 @@ export class Vault {
   private closed = false;
 
   private revision: number;
+  /** The server's sync epoch at the last pull; sent with `since` so a restore forces a reset. */
+  private epoch: string | undefined;
   /** The server's copies, as last seen. */
   private readonly srvItems = new Map<string, ItemDto>();
   private readonly srvFolders = new Map<string, FolderDto>();
@@ -235,6 +237,7 @@ export class Vault {
     // Our own copy: lock() wipes it, so the caller may wipe theirs as soon as open() returns.
     this.key = o.accountKey.slice();
     this.revision = cache.revision;
+    this.epoch = cache.epoch;
     for (const f of cache.folders) this.srvFolders.set(f.id, f);
     for (const i of cache.items) this.srvItems.set(i.id, i);
     this.pending = cache.pending;
@@ -879,9 +882,14 @@ export class Vault {
   }
 
   private async pull(): Promise<void> {
-    const res = await this.api.sync(this.forceFull ? 0 : this.revision);
-    // The server went back in time (a restored backup): it may have lost rows we hold.
-    const rolledBack = res.reset && res.revision < this.revision;
+    const res = await this.api.sync(this.forceFull ? 0 : this.revision, this.epoch);
+    // The server was restored from a backup (another epoch, or a revision behind ours): it may
+    // have lost rows we hold. requeueAfterRollback re-queues only live rows the server is missing
+    // or holds older; tombstones and rows it holds at an equal or higher revision are left alone.
+    // A reset for a purge alone (same epoch, revision not behind) re-queues nothing: a row missing
+    // then was deleted and purged on the server, and must not come back.
+    const epochChanged = this.epoch !== undefined && res.epoch !== this.epoch;
+    const rolledBack = res.reset && (epochChanged || res.revision < this.revision);
     // Compare server rows + pending only: refused writes stay refused (and discardable).
     const seen = rolledBack ? this.computeView(false) : null;
     const before = seen ? { items: [...seen.items.values()], folders: [...seen.folders.values()] } : null;
@@ -898,6 +906,7 @@ export class Vault {
       if (!cur || i.revision > cur.revision) this.srvItems.set(i.id, i);
     }
     this.revision = res.revision;
+    this.epoch = res.epoch;
     this.forceFull = false;
     if (before) this.requeueAfterRollback(before.items, before.folders);
     this.rebuildView();
@@ -1297,6 +1306,7 @@ export class Vault {
     const snapshot: CachedVault = {
       userId: this.userId,
       revision: this.revision,
+      ...(this.epoch !== undefined ? { epoch: this.epoch } : {}),
       folders: [...this.srvFolders.values()],
       items: [...this.srvItems.values()],
       pending: this.pending.map((w) => ({ ...w })),

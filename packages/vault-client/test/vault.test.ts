@@ -1299,3 +1299,57 @@ describe("close()", () => {
     expect(storage.snapshot(USER)).toEqual(before);
   });
 });
+
+describe("restore epoch (final review F4)", () => {
+  it("the second device after a restore gets reset and re-queues its own lost rows, without duplicates", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const x = await a.saveItem(null, login("X"), null);
+    await a.sync();
+    const bStorage = new MemoryStorage();
+    const b0 = await open(api, bStorage);
+    await b0.sync();
+    const backup = api.backup();
+    const y = await b0.saveItem(null, login("Y by B"), null);
+    await b0.sync();
+    expect(api.revision).toBe(2);
+
+    api.restore(backup); // revision 1 again, new epoch
+    for (let i = 0; i < 3; i++) await a.saveItem(null, login(`A ${i}`), null);
+    await a.sync(); // the server is now past B's revision: a plain delta would hide B's loss
+    expect(api.revision).toBeGreaterThan(2);
+    expect(api.itemRows.has(y)).toBe(false);
+
+    const b = await open(api, reloaded(bStorage)); // B restarts: the epoch comes from its cache
+    const before = api.calls.length;
+    await b.sync();
+    expect(api.itemRows.has(y)).toBe(true);
+    const after = api.calls.slice(before);
+    expect(after).not.toContain("putItem " + x); // the server holds X at the same revision
+    expect(after.filter((c) => c === "putItem " + y)).toHaveLength(1);
+    expect(conflictCopies(b)).toHaveLength(0);
+    expect(b.status()).toMatchObject({ pending: 0, rejected: 0 });
+    const names = (v: Vault) => v.items().map((i) => i.payload.name).sort();
+    expect(names(b)).toEqual(["A 0", "A 1", "A 2", "X", "Y by B"]);
+    await a.sync();
+    expect(names(a)).toEqual(["A 0", "A 1", "A 2", "X", "Y by B"]);
+  });
+
+  it("stores the epoch in the cache and sends it on the next sync", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const v = await open(api, storage);
+    await v.saveItem(null, login("One"), null);
+    await v.sync();
+    expect(storage.snapshot(USER)?.epoch).toBe(api.epoch);
+    let seen: string | undefined;
+    const real = api.sync.bind(api);
+    api.sync = async (since?: number, epoch?: string) => {
+      seen = epoch;
+      return real(since, epoch);
+    };
+    const again = await open(api, reloaded(storage));
+    await again.sync();
+    expect(seen).toBe("epoch-0");
+  });
+});

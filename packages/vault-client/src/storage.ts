@@ -45,6 +45,8 @@ export type CachedVault = {
   userId: string;
   /** Server revision of the last pull. */
   revision: number;
+  /** The server's sync epoch at the last pull (absent in caches written before epochs existed). */
+  epoch?: string;
   folders: FolderDto[];
   items: ItemDto[];
   pending: PendingWrite[];

@@ -8,8 +8,8 @@
  * - item/folder count limits and a per-user total quota;
  * - `field` on folderId / parentId validation errors;
  * - idempotent deletes and restores, and folder deletes that move children up;
- * - unpurged tombstones in full syncs, and `reset: true` when `since` is below the purge mark or
- *   ahead of the server.
+ * - unpurged tombstones in full syncs, and `reset: true` when `since` is below the purge mark,
+ *   ahead of the server, or sent under another sync epoch (a restored backup).
  * Server verdicts are thrown as ApiErrors with `serverBody: true`, like the real client does.
  */
 import {
@@ -40,6 +40,9 @@ type State = {
 export class FakeApi implements VaultApi {
   revision = 0;
   purgedRevision = 0;
+  /** The sync epoch; `restore` changes it, like the UPDATE deploy.md runs after pg_restore. */
+  epoch = "epoch-0";
+  private epochs = 0;
   readonly itemRows = new Map<string, ItemDto>();
   readonly folderRows = new Map<string, FolderDto>();
   /** Ids that belong to another user: invisible here, and a create over them is a 404. */
@@ -146,8 +149,9 @@ export class FakeApi implements VaultApi {
     });
   }
 
-  /** Rolls the server back to a backup (its revision goes back too). */
-  restore(s: State): void {
+  /** Rolls the server back to a backup (its revision goes back too) and starts a new sync epoch. */
+  restore(s: State, o: { newEpoch?: boolean } = {}): void {
+    if (o.newEpoch !== false) this.epoch = `epoch-${++this.epochs}`;
     const c = clone(s);
     this.revision = c.revision;
     this.purgedRevision = c.purgedRevision;
@@ -159,10 +163,11 @@ export class FakeApi implements VaultApi {
 
   // ---- api ----
 
-  async sync(since?: number): Promise<SyncResult> {
+  async sync(since?: number, epoch?: string): Promise<SyncResult> {
     await this.enter("sync");
+    const sameEpoch = epoch === undefined || epoch === this.epoch;
     const base =
-      since !== undefined && since >= this.purgedRevision && since <= this.revision ? since : null;
+      since !== undefined && sameEpoch && since >= this.purgedRevision && since <= this.revision ? since : null;
     const pick = <T extends { revision: number }>(rows: Iterable<T>) =>
       [...rows]
         .filter((r) => base === null || r.revision > base)
@@ -170,6 +175,7 @@ export class FakeApi implements VaultApi {
         .map(clone);
     const out: SyncResult = {
       revision: this.revision,
+      epoch: this.epoch,
       reset: since !== undefined && base === null,
       folders: pick(this.folderRows.values()),
       items: pick(this.itemRows.values()),

@@ -92,7 +92,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(200, { accessToken: "access-2", refreshToken: "refresh-2" });
       case "/api/sync":
         if (state.syncGate) await state.syncGate;
-        return json(200, { revision: state.revision, reset: false, folders: [...state.folders.values()], items: [...state.items.values()] });
+        return json(200, { revision: state.revision, epoch: "epoch-0", reset: false, folders: [...state.folders.values()], items: [...state.items.values()] });
       case "/api/audit/export":
         return json(204, null);
       case "/api/account":
