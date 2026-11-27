@@ -81,7 +81,7 @@ export const WrappedKeyIn = z
 export const SealedIn = z
   .string()
   .max(512)
-  .regex(/^s1.[A-Za-z0-9_-]{43}.[A-Za-z0-9_-]{16}.[A-Za-z0-9_-]+$/);
+  .regex(/^s1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);

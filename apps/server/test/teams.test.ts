@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { v7 } from "uuid";
-import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, sealTeamKey } from "@vault/core";
+import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, generateTotp, sealTeamKey } from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
+import { purgeDeleted } from "../src/vault/purge.js";
 import { withTestDb } from "./helpers/db.js";
 
 const { db } = withTestDb();
@@ -190,8 +191,7 @@ describe("teams", () => {
     expect(await rows("team_created")).toEqual([{ team_id: t.id }]);
     expect(await rows("team_renamed")).toEqual([{ team_id: t.id }]);
     expect((await call(s, "DELETE", `/api/teams/${t.id}`, u.auth, { authKey: u.authKey })).status).toBe(204);
-    // audit_log.team_id is ON DELETE SET NULL, so the deletion event survives with the id cleared.
-    expect(await rows("team_deleted")).toHaveLength(1);
+    expect(await rows("team_deleted")).toEqual([{ team_id: t.id }]);
   });
 
   it("team rows stay out of the personal sync", async () => {
@@ -201,5 +201,78 @@ describe("teams", () => {
     await db.sql`insert into items (id, team_id, wrapped_item_key, payload_enc, revision) values (${v7()}, ${t.id}, 'v1.x.y', 'v1.x.y', 1)`;
     const res = await call(s, "GET", "/api/sync", u.auth);
     expect(((await res.json()) as { items: unknown[] }).items).toEqual([]);
+  });
+  it("an accepted member is 404 on PATCH and DELETE and sees the team without name or key", async () => {
+    const s = setup(db);
+    const a = await newUser(s, "a@example.com");
+    const b = await newUser(s, "b@example.com");
+    const t = await makeTeam(s, a);
+    await db.sql`insert into team_members (team_id, user_id, role, status) values (${t.id}, ${b.userId}, 'member', 'accepted')`;
+    expect((await call(s, "PATCH", `/api/teams/${t.id}`, b.auth, { nameEnc: t.body.nameEnc, keyVersion: 1 })).status).toBe(404);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}`, b.auth, { authKey: b.authKey })).status).toBe(404);
+    const list = (await (await call(s, "GET", "/api/teams", b.auth)).json()) as { teams: Record<string, unknown>[] };
+    expect(list.teams).toHaveLength(1);
+    expect(list.teams[0]).toMatchObject({ id: t.id, status: "accepted", nameEnc: null, wrappedTeamKey: null, memberCount: 2 });
+  });
+
+  it("the 404 is identical for a non-member, a plain member, an accepted member and a missing team", async () => {
+    const s = setup(db);
+    const a = await newUser(s, "a@example.com");
+    const stranger = await newUser(s, "s@example.com");
+    const member = await newUser(s, "m@example.com");
+    const accepted = await newUser(s, "x@example.com");
+    const t = await makeTeam(s, a);
+    await db.sql`insert into team_members (team_id, user_id, role, status, wrapped_team_key, key_version)
+      values (${t.id}, ${member.userId}, 'member', 'confirmed', ${t.body.wrappedTeamKey}, 1)`;
+    await db.sql`insert into team_members (team_id, user_id, role, status) values (${t.id}, ${accepted.userId}, 'member', 'accepted')`;
+    const seen = async (u: U, id: string, method: string) => {
+      const body = method === "PATCH" ? { nameEnc: t.body.nameEnc, keyVersion: 1 } : { authKey: u.authKey };
+      const r = await call(s, method, `/api/teams/${id}`, u.auth, body);
+      return { status: r.status, body: await r.text() };
+    };
+    for (const method of ["PATCH", "DELETE"]) {
+      const results = [
+        await seen(stranger, t.id, method),
+        await seen(member, t.id, method),
+        await seen(accepted, t.id, method),
+        await seen(a, v7(), method),
+      ];
+      expect(results[0]!.status).toBe(404);
+      for (const r of results) expect(r).toEqual(results[0]);
+    }
+  });
+
+  it("delete with 2FA: missing code is totp_required, a wrong one totp_invalid, the right one 204", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const t = await makeTeam(s, u);
+    const setupRes = await s.post("/api/account/2fa/setup", { authKey: u.authKey }, u.auth);
+    const { secret } = (await setupRes.json()) as { secret: string };
+    const cfg = { secret, algorithm: "SHA1", digits: 6, period: 30 } as const;
+    expect((await s.post("/api/account/2fa/enable", { code: await generateTotp(cfg, s.now.t) }, u.auth)).status).toBe(204);
+    s.now.t += 31_000;
+    const del = (body: unknown) => call(s, "DELETE", `/api/teams/${t.id}`, u.auth, body);
+    const missing = await del({ authKey: u.authKey });
+    expect(missing.status).toBe(401);
+    expect(await code(missing)).toBe("totp_required");
+    const wrong = await del({ authKey: u.authKey, totpCode: "d3JvbmcK" });
+    expect(wrong.status).toBe(401);
+    expect(await code(wrong)).toBe("totp_invalid");
+    expect(await db.sql`select 1 from teams where id = ${t.id}`).toHaveLength(1);
+    expect((await del({ authKey: u.authKey, totpCode: await generateTotp(cfg, s.now.t) })).status).toBe(204);
+  });
+
+  it("purgeDeleted leaves team rows alone", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const t = await makeTeam(s, u);
+    const old = "2025-01-01T00:00:00Z";
+    await db.sql`insert into items (id, team_id, wrapped_item_key, payload_enc, revision, deleted_at)
+      values (${v7()}, ${t.id}, 'v1.x.y', 'v1.x.y', 1, ${old}::timestamptz)`;
+    await db.sql`insert into folders (id, team_id, name_enc, revision, deleted_at)
+      values (${v7()}, ${t.id}, 'v1.x.y', 1, ${old}::timestamptz)`;
+    expect(await purgeDeleted(db, new Date(s.now.t))).toBe(0);
+    expect(await db.sql`select 1 from items where team_id = ${t.id}`).toHaveLength(1);
+    expect(await db.sql`select 1 from folders where team_id = ${t.id}`).toHaveLength(1);
   });
 });

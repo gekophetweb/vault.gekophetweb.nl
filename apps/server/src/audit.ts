@@ -42,6 +42,9 @@ export const auditReq = (c: Context, secret: string): AuditReq => ({
 });
 
 /** Stores an IP hash (SHA-256 of the IP with the server secret), never the raw IP. */
+type Insertable = Pick<Db["orm"], "insert">;
+
+/** Stores an IP hash (SHA-256 of the IP with the server secret), never the raw IP. */
 export async function audit(
   db: Db,
   userId: string,
@@ -49,6 +52,17 @@ export async function audit(
   req: AuditReq,
   teamId?: string,
 ): Promise<void> {
+  await auditIn(db.orm, userId, event, req, teamId);
+}
+
+/** Same as audit, on any executor (e.g. inside a transaction). */
+export async function auditIn(
+  x: Insertable,
+  userId: string,
+  event: AuditEvent,
+  req: AuditReq,
+  teamId?: string,
+): Promise<void> {
   const ipHash = req.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
-  await db.orm.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req.userAgent ?? null });
+  await x.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req.userAgent ?? null });
 }

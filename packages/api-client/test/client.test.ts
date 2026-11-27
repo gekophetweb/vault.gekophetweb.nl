@@ -11,6 +11,7 @@ import {
   TwoFactorSetupRequest,
   TwoFactorSetupResponse,
   SyncResponse,
+  SealedIn,
   WrappedKeyIn,
   MAX_PAYLOAD_CHARS,
   MAX_NAME_CHARS,
@@ -482,5 +483,15 @@ describe("putUserKeys", () => {
     expect(String(url)).toBe("https://vault.test/api/account/keys");
     expect(init?.method).toBe("PUT");
     expect(JSON.parse(String(init?.body))).toEqual(keys);
+  });
+});
+
+describe("SealedIn", () => {
+  const ok = `s1.${"A".repeat(43)}.${"B".repeat(16)}.${"C".repeat(64)}`;
+  it("accepts the sealed shape and rejects look-alikes", () => {
+    expect(SealedIn.safeParse(ok).success).toBe(true);
+    expect(SealedIn.safeParse(ok.replace("s1.", "s1x")).success).toBe(false);
+    expect(SealedIn.safeParse(ok.replace(".B", "xB")).success).toBe(false);
+    expect(SealedIn.safeParse("v1.AAAAAAAAAAAAAAAA.xx").success).toBe(false);
   });
 });

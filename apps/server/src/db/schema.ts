@@ -193,7 +193,8 @@ export const spaceMoves = pgTable(
 export const auditLog = pgTable("audit_log", {
   id: id(),
   userId: userRef(),
-  teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+  /** No foreign key: the id must survive the team (team_deleted rows). */
+  teamId: uuid("team_id"),
   event: text("event").notNull(),
   ipHash: text("ip_hash"),
   userAgent: text("user_agent"),

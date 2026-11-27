@@ -5,7 +5,7 @@ import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import { totpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
@@ -177,7 +177,9 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       const access = await teamAccess(t, userId, teamId);
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
-      if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      // Re-read under the team row lock taken by the bump: a concurrent rotation may have changed it.
+      const [cur] = await t.select({ keyVersion: teams.keyVersion }).from(teams).where(eq(teams.id, teamId));
+      if (b.keyVersion !== cur?.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       return teamDto(t, userId, teamId);
     });
@@ -202,9 +204,11 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const gate = await totpGate(deps, c, u, totpCode);
       if (gate) return gate;
-      // Audited first: audit_log.team_id is SET NULL by the delete, so the id is cleared afterwards.
-      await audit(db, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
-      await db.orm.delete(teams).where(eq(teams.id, teamId));
+      // Audited in the same transaction, so a failed delete leaves no row (audit_log.team_id has no FK).
+      await db.orm.transaction(async (t) => {
+        await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
+        await t.delete(teams).where(eq(teams.id, teamId));
+      });
       return { res: c.body(null, 204), failed: false };
     });
   });
