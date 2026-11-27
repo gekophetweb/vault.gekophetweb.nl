@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { generateKey, newItemPayload } from "@vault/core";
 import { MemoryStorage, VaultAccount } from "@vault/vault-client";
@@ -95,6 +95,28 @@ describe("team settings as an admin", () => {
     await waitFor(() => expect(screen.queryByText("Router")).toBeNull());
     const notes = await w.session.account!.notes(teamId);
     expect(notes.removals[0]!.done).toHaveLength(1);
+    w.session.dispose();
+  });
+
+  it("two quick Changed clicks both reach the server (saves are serialised)", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    const vault = w.session.account!.team(teamId)!.vault;
+    await vault.saveItem(null, newItemPayload({ name: "Router" }), null);
+    await vault.saveItem(null, newItemPayload({ name: "Wifi" }), null);
+    await w.session.syncAndWait();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await region("Members").findByRole("button", { name: `Remove ${B_EMAIL}` }));
+    await waitFor(() => expect(w.session.account!.team(teamId)!.rotationPending).toBe(false));
+    const router = await screen.findByRole("button", { name: "Mark Router as changed" });
+    const wifi = await screen.findByRole("button", { name: "Mark Wifi as changed" });
+    fireEvent.click(router);
+    fireEvent.click(wifi);
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Passwords to change" })).toBeNull());
+    const notes = await w.session.account!.notes(teamId);
+    expect(notes.removals[0]!.done).toHaveLength(2);
     w.session.dispose();
   });
 

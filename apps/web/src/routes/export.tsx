@@ -34,6 +34,13 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
     setDone(null);
     setKind(k);
   };
+  /** Like a format change: typed passwords never carry over to another vault's export. */
+  const changeWhat = (w: "personal" | "team") => {
+    clearSecrets();
+    setError(null);
+    setDone(null);
+    setWhat(w);
+  };
   const personal = spaces?.[0];
   if (!spaces || !personal) return null;
   // Only an admin may export a team (the server records it on the team's log), and only from that team.
@@ -115,11 +122,11 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
           <fieldset className="field">
             <legend className="label">What to export</legend>
             <label className="check">
-              <input type="radio" name={`${id}-what`} checked={what === "personal"} onChange={() => setWhat("personal")} />
+              <input type="radio" name={`${id}-what`} checked={what === "personal"} onChange={() => changeWhat("personal")} />
               My vault
             </label>
             <label className="check">
-              <input type="radio" name={`${id}-what`} checked={what === "team"} onChange={() => setWhat("team")} />
+              <input type="radio" name={`${id}-what`} checked={what === "team"} onChange={() => changeWhat("team")} />
               Export this team
             </label>
             {what === "team" && <p className="hint">Every item and folder of {adminTeam.name}. The export is recorded on the team&apos;s activity log.</p>}

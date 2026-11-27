@@ -345,3 +345,15 @@ describe("settings: teams", () => {
     w.session.dispose();
   });
 });
+
+describe("settings: fingerprint failure", () => {
+  it("says so instead of waiting forever", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    vi.spyOn(session.account!, "myFingerprint").mockRejectedValue(new Error("broken key"));
+    renderAt(session, "/vault/settings");
+    const r = within(await screen.findByRole("region", { name: "Security" }));
+    expect((await r.findByRole("alert")).textContent).toMatch(/couldn't show your key fingerprint/i);
+    session.dispose();
+  });
+});

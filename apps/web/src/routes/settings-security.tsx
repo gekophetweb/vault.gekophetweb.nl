@@ -382,11 +382,12 @@ export function DevicesSection() {
 export function SecuritySection() {
   const account = useAccount();
   const [fp, setFp] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
     account?.myFingerprint().then(
       (f) => live && setFp(f),
-      () => {},
+      () => live && setFailed(true),
     );
     return () => {
       live = false;
@@ -395,9 +396,13 @@ export function SecuritySection() {
   return (
     <Block title="Security">
       <span className="label">Your key fingerprint</span>
-      <p>
-        <code className="mono fingerprint">{fp ?? "…"}</code>
-      </p>
+      {failed ? (
+        <Alert error="Couldn't show your key fingerprint. Reload the page and try again." />
+      ) : (
+        <p>
+          <code className="mono fingerprint">{fp ?? "…"}</code>
+        </p>
+      )}
       <p className="hint">
         When a team admin confirms you, they see a code for your key. Tell them this one over a call or in person: if
         the two match, nobody else can read the team&apos;s items in your place.

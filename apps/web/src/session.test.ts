@@ -4,6 +4,7 @@ import { KdfParamsError, deriveLoginKeys, newItemPayload } from "@vault/core";
 import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
+import { teamWorld } from "./test/teams";
 
 let dbCounter = 0;
 const freshStorage = () => new IdbStorage(`vault-test-${++dbCounter}`);
@@ -436,5 +437,82 @@ describe("signed out by the server (final review F3)", () => {
     await s.syncAndWait();
     expect(s.state().phase).toBe("anon");
     expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+  });
+});
+
+describe("Session and team spaces", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /** A signed-in session with one team (its admin) holding an item, and a personal item. */
+  async function withTeam() {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await account.createTeam("Ops");
+    await account.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Shared" }), null);
+    await account.personal.saveItem(null, newItemPayload({ name: "Mine" }), null);
+    await w.session.syncAndWait();
+    return { ...w, teamId };
+  }
+
+  it("lock() locks the team vaults too, not only the personal one; unlock opens them again", async () => {
+    const { session, server, teamId } = await withTeam();
+    const team = session.account!.team(teamId)!.vault;
+    session.lock();
+    expect(() => session.vault!.items()).toThrow();
+    expect(() => team.items()).toThrow();
+    await session.unlock(server.password);
+    expect(session.account!.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
+    session.dispose();
+  });
+
+  it("sign-out closes and locks every team vault", async () => {
+    const { session, teamId } = await withTeam();
+    const account = session.account!;
+    const team = account.team(teamId)!.vault;
+    expect(await session.logout(() => true)).toBe(true);
+    expect(session.account).toBeNull();
+    expect(team.isClosed()).toBe(true);
+    expect(() => team.items()).toThrow();
+    expect(() => account.personal.items()).toThrow();
+  });
+
+  it("a failing key-cache write does not fail the login (best effort)", async () => {
+    const server = await fakeServer();
+    server.state.keys = null; // the login creates a keypair, which the session then caches
+    const storage = freshStorage();
+    const put = storage.putAccount.bind(storage);
+    let calls = 0;
+    vi.spyOn(storage, "putAccount").mockImplementation(async (rec) => {
+      if (++calls > 1) throw new Error("idb broke");
+      return put(rec);
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    expect(s.state().phase).toBe("unlocked");
+    expect(calls).toBe(2);
+    expect((await storage.getAccount(USER_ID))!.keys).toBeNull();
+    s.dispose();
+  });
+
+  it("a failure after the account opened on unlock leaves every space locked, not unlocked behind the lock screen", async () => {
+    const { session, server, teamId } = await withTeam();
+    session.lock();
+    const spy = vi
+      .spyOn(session as unknown as { cacheKeys(): Promise<void> }, "cacheKeys")
+      .mockRejectedValueOnce(new Error("late failure"));
+    await expect(session.unlock(server.password)).rejects.toThrow("late failure");
+    expect(spy).toHaveBeenCalled();
+    expect(session.state().phase).toBe("locked");
+    const account = session.account!;
+    expect(() => account.personal.items()).toThrow();
+    expect(() => account.team(teamId)!.vault.items()).toThrow();
+    // A later unlock works.
+    await session.unlock(server.password);
+    expect(session.state().phase).toBe("unlocked");
+    expect(session.account!.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
+    session.dispose();
   });
 });

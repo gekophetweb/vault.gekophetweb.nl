@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { newItemPayload } from "@vault/core";
 import { USER_ID, installFastArgon2 } from "../test/fake-server";
@@ -97,6 +97,20 @@ describe("item actions", () => {
     expect(await screen.findByText("Copied to your vault.")).toBeTruthy();
     // The team keeps its item.
     expect(w.session.account!.team(ops)!.vault.items().map((i) => i.id)).toEqual([id]);
+    w.session.dispose();
+  });
+
+  it("a double click on Copy to my vault makes one copy", async () => {
+    const w = await teamWorld();
+    const ops = await sharedTeam(w, "Ops");
+    const id = await teamItem(w, ops, "Router", "admin");
+    renderAt(w.session, `/vault/item/${id}?space=${ops}`);
+    await screen.findByDisplayValue("Router");
+    const copy = screen.getByRole("button", { name: "Copy to my vault" });
+    fireEvent.click(copy);
+    fireEvent.click(copy);
+    expect(await screen.findByText("Copied to your vault.")).toBeTruthy();
+    expect(w.session.account!.personal.items().map((i) => i.payload.name)).toEqual(["Router"]);
     w.session.dispose();
   });
 

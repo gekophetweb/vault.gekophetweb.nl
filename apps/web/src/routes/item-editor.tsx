@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type FormEvent } from "react";
+import { useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { newItemPayload, parseTotpInput, type ItemPayload, type TotpConfig } from "@vault/core";
 import { CONFLICT_FIELD, type DecryptedItem } from "@vault/vault-client";
@@ -194,6 +194,8 @@ function ItemEditor({ id }: { id: string | null }) {
   const uid = useId();
   const [moving, setMoving] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [copying, setCopying] = useState(false);
+  const copyBusy = useRef(false); // a double click must make one copy (state lags a render)
 
   if (!view || !spaces) return null;
   const vault = view.vault;
@@ -346,13 +348,20 @@ function ItemEditor({ id }: { id: string | null }) {
             <button
               type="button"
               className="btn btn-small"
+              disabled={copying}
               onClick={async () => {
+                if (copyBusy.current) return;
+                copyBusy.current = true;
+                setCopying(true);
                 setError(null);
                 try {
                   setCopied(await account.copyToPersonal(item.id, view.id));
                   session.noteWrite();
                 } catch (err) {
                   setError(describeError(err));
+                } finally {
+                  copyBusy.current = false;
+                  setCopying(false);
                 }
               }}
             >

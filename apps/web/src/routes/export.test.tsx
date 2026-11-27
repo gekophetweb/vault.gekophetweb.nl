@@ -302,3 +302,22 @@ describe("export page: teams", () => {
     w.session.dispose();
   });
 });
+
+describe("export page: switching what to export", () => {
+  it("clears the typed passwords, like a format change", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const user = userEvent.setup();
+    render(
+      <SessionProvider session={w.session}>
+        <MemoryRouter initialEntries={[`/vault/export?space=${teamId}`]}>
+          <ExportPage download={vi.fn()} />
+        </MemoryRouter>
+      </SessionProvider>,
+    );
+    await user.type(screen.getByLabelText("Export password"), STRONG);
+    await user.click(screen.getByRole("radio", { name: "Export this team" }));
+    expect((screen.getByLabelText("Export password") as HTMLInputElement).value).toBe("");
+    w.session.dispose();
+  });
+});

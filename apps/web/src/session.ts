@@ -645,7 +645,15 @@ export class Session {
           await this.cacheKeys(userId, account.userKeysDto());
         }
       } catch (e) {
-        if (!this.openAccountOrNull()) this.releaseWriter();
+        // Whatever got opened or unlocked must not stay unlocked behind a "locked" phase (lock()
+        // returns early then): wipe its keys and end it, which also releases the writer lock.
+        const account = this.account;
+        if (account) {
+          account.lock();
+          this.retire(account);
+        } else {
+          this.releaseWriter();
+        }
         throw e;
       }
     } finally {
@@ -685,9 +693,15 @@ export class Session {
 
   /** Keeps the keypair upload (public key, encrypted private key) in the account record for offline unlocks. */
   private async cacheKeys(userId: string, keys: UserKeysDto): Promise<void> {
-    const rec = await this.deps.storage.getAccount(userId);
-    if (rec && JSON.stringify(rec.keys ?? null) !== JSON.stringify(keys)) {
-      await this.deps.storage.putAccount({ ...rec, keys });
+    // Best effort: without it a later unlock from this cache may end in "sign in again" (it holds
+    // no keys to open). It must never fail an open that already succeeded.
+    try {
+      const rec = await this.deps.storage.getAccount(userId);
+      if (rec && JSON.stringify(rec.keys ?? null) !== JSON.stringify(keys)) {
+        await this.deps.storage.putAccount({ ...rec, keys });
+      }
+    } catch {
+      console.warn("Could not cache the account keys on this device");
     }
   }
 

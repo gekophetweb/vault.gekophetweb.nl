@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { TeamNotes } from "@vault/core";
 import type { TeamView, VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
@@ -90,16 +90,27 @@ export function PasswordsToChange({ account, team, pending }: { account: VaultAc
   const view = useVaultView(team.id);
   const [notes, setNotes] = useState<TeamNotes | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Saves run one at a time, each built on the notes the previous one left (no lost ticks).
+  const latest = useRef<TeamNotes | null>(null);
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const saves = useRef(0);
+  // Reloaded when the team or its key changes (a rotation rewrites the notes), not on every emit.
   useEffect(() => {
     let live = true;
+    const before = saves.current;
     account.notes(team.id).then(
-      (n) => live && setNotes(n),
+      (n) => {
+        // A save that started after this fetch has newer notes: keep those.
+        if (!live || saves.current !== before) return;
+        latest.current = n;
+        setNotes(n);
+      },
       (e: unknown) => live && setError(describeError(e)),
     );
     return () => {
       live = false;
     };
-  }, [account, team]);
+  }, [account, team.id, team.keyVersion]);
   if (!notes || !view) return error ? <Alert error={error} /> : null;
   const live = new Map(view.items.filter((i) => i.deletedAt === null).map((i) => [i.id, i]));
   const removals = notes.removals
@@ -108,17 +119,26 @@ export function PasswordsToChange({ account, team, pending }: { account: VaultAc
   const waiting = pending.filter((p) => !notes.removals.some((r) => r.email === p.email));
   if (removals.length === 0 && waiting.length === 0) return null;
 
-  const markChanged = async (at: string, email: string, itemId: string) => {
+  const markChanged = (at: string, email: string, itemId: string) => {
     setError(null);
-    const next: TeamNotes = {
-      removals: notes.removals.map((r) => (r.email === email && r.at === at ? { ...r, done: [...r.done, itemId] } : r)),
-    };
-    try {
-      await account.saveNotes(team.id, next);
-      setNotes(next);
-    } catch (e) {
-      setError(describeError(e));
-    }
+    saves.current++;
+    const run = queue.current.then(async () => {
+      const base = latest.current ?? notes;
+      const next: TeamNotes = {
+        removals: base.removals.map((r) =>
+          r.email === email && r.at === at && !r.done.includes(itemId) ? { ...r, done: [...r.done, itemId] } : r,
+        ),
+      };
+      try {
+        await account.saveNotes(team.id, next);
+        latest.current = next;
+        setNotes(next);
+      } catch (e) {
+        setError(describeError(e));
+      }
+    });
+    queue.current = run;
+    return run;
   };
 
   return (
