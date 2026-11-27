@@ -14,6 +14,7 @@ function item(id: string, name: string, extra: Partial<DecryptedItem> = {}, favo
     id,
     folderId: null,
     revision: 1,
+    version: id,
     updatedAt: "2026-11-27T10:00:00Z",
     deletedAt: null,
     payload: newItemPayload({ name, username: "me", favorite }),

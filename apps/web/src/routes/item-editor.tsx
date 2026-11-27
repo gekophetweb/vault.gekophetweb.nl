@@ -171,6 +171,9 @@ function ItemEditor({ id }: { id: string | null }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<Draft>(() => toDraft(item, startFolder));
+  // The version of the item this draft was built from. Saves pass it as `builtOn`, so a change
+  // made elsewhere while the editor was open becomes a conflict copy instead of being overwritten.
+  const [start, setStart] = useState<DecryptedItem | null>(item);
   const options = useMemo(() => folderOptions(view?.folders ?? []), [view?.folders]);
   const uid = useId();
 
@@ -198,6 +201,8 @@ function ItemEditor({ id }: { id: string | null }) {
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const inTrash = item?.deletedAt != null;
   const rejection = item?.localOnly ? vault.rejected().find((r) => r.id === item.id) : undefined;
+  const changedElsewhere = !!(item && start && item.version !== start.version);
+  const current = (itemId: string) => vault.items().find((i) => i.id === itemId) ?? null;
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -208,9 +213,15 @@ function ItemEditor({ id }: { id: string | null }) {
     setSaving(true);
     setError(null);
     try {
-      const newId = await vault.saveItem(id, toPayload(draft, item?.payload), draft.folderId);
+      const newId = await vault.saveItem(
+        id,
+        toPayload(draft, item?.payload),
+        draft.folderId,
+        start ? { builtOn: start } : {},
+      );
       session.noteWrite();
       setSaved(draft);
+      setStart(current(newId));
       if (!id) navigate({ pathname: itemPath(newId), search: location.search }, { replace: true });
     } catch (err) {
       setError(describeError(err));
@@ -224,9 +235,12 @@ function ItemEditor({ id }: { id: string | null }) {
       set({ folderId });
       return;
     }
+    // A move saves the stored payload as it is now; the draft keeps its own base unless it was current.
+    const draftWasCurrent = start?.version === item.version;
     try {
       await vault.saveItem(item.id, item.payload, folderId);
       session.noteWrite();
+      if (draftWasCurrent) setStart(current(item.id));
       setDraft((d) => ({ ...d, folderId }));
       setSaved((s) => ({ ...s, folderId }));
     } catch (err) {
@@ -273,6 +287,11 @@ function ItemEditor({ id }: { id: string | null }) {
         </button>
       </div>
 
+      {changedElsewhere && (
+        <p className="notice notice-warn" role="status">
+          This item was changed on another device. Saving will keep both versions.
+        </p>
+      )}
       {item?.conflictOf && (
         <p className="notice notice-warn">
           This is a conflict copy. It keeps your edit that clashed with a change made on another device.{" "}
@@ -419,8 +438,18 @@ function ItemEditor({ id }: { id: string | null }) {
             <button type="submit" className="btn btn-primary" disabled={saving || (!!id && !dirty)}>
               {saving ? "Saving…" : id ? "Save changes" : "Save item"}
             </button>
-            {dirty && id && (
-              <button type="button" className="btn btn-quiet" onClick={() => setDraft(saved)}>
+            {(dirty || changedElsewhere) && id && (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                onClick={() => {
+                  // Start over from the item as it is now (including changes made elsewhere).
+                  const fresh = toDraft(item, startFolder);
+                  setDraft(fresh);
+                  setSaved(fresh);
+                  setStart(item);
+                }}
+              >
                 Discard changes
               </button>
             )}

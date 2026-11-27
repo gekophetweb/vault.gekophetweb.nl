@@ -1,21 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyWithAutoClear } from "./clipboard";
+import { ClipboardGuard } from "./clipboard";
 
-function fakeClipboard(opts: { readable?: boolean } = {}) {
+function setup(opts: { focused?: boolean } = {}) {
   const box = { value: "" };
-  return {
-    box,
+  const state = { focused: opts.focused ?? true, visibility: "visible" as DocumentVisibilityState };
+  const clipboard = {
     writeText: vi.fn(async (t: string) => {
+      // Browsers reject clipboard writes from a page without focus.
+      if (!state.focused) throw new DOMException("Document is not focused", "NotAllowedError");
       box.value = t;
     }),
-    readText: vi.fn(async () => {
-      if (opts.readable === false) throw new DOMException("denied", "NotAllowedError");
-      return box.value;
-    }),
   };
+  const doc = Object.assign(new EventTarget(), {
+    hasFocus: () => state.focused,
+    get visibilityState() {
+      return state.visibility;
+    },
+  });
+  const win = new EventTarget();
+  const guard = new ClipboardGuard({ clipboard: () => clipboard, doc, win });
+  return { box, state, clipboard, doc, win, guard };
 }
 
-describe("copyWithAutoClear", () => {
+describe("ClipboardGuard", () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -23,28 +30,70 @@ describe("copyWithAutoClear", () => {
     vi.useRealTimers();
   });
 
-  it("clears the clipboard after 30 s when it still holds our value", async () => {
-    const cb = fakeClipboard();
-    await copyWithAutoClear("s3cret", cb);
-    expect(cb.box.value).toBe("s3cret");
+  it("clears the clipboard 30 s after a copy", async () => {
+    const { guard, box } = setup();
+    await guard.copy("s3cret");
+    expect(box.value).toBe("s3cret");
     await vi.advanceTimersByTimeAsync(29_000);
-    expect(cb.box.value).toBe("s3cret");
+    expect(box.value).toBe("s3cret");
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(cb.box.value).toBe("");
+    expect(box.value).toBe("");
+    expect(guard.hasPending()).toBe(false);
   });
 
-  it("leaves the clipboard alone when the user copied something else", async () => {
-    const cb = fakeClipboard();
-    await copyWithAutoClear("s3cret", cb);
-    cb.box.value = "other";
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(cb.box.value).toBe("other");
+  it("a newer copy owns the clear: the older timer doesn't wipe it early", async () => {
+    const { guard, box } = setup();
+    await guard.copy("first");
+    await vi.advanceTimersByTimeAsync(20_000);
+    await guard.copy("second");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(box.value).toBe("second");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(box.value).toBe("");
   });
 
-  it("writes an empty string when reading is not permitted", async () => {
-    const cb = fakeClipboard({ readable: false });
-    await copyWithAutoClear("s3cret", cb);
+  it("when the page is unfocused at the deadline, clears on the next focus", async () => {
+    const { guard, box, state, win } = setup();
+    await guard.copy("s3cret");
+    state.focused = false;
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(box.value).toBe("s3cret");
+    expect(guard.hasPending()).toBe(true);
+    state.focused = true;
+    win.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(box.value).toBe("");
+  });
+
+  it("when the write itself fails, retries when the tab becomes visible again", async () => {
+    const { guard, box, state, doc, clipboard } = setup();
+    await guard.copy("s3cret");
+    clipboard.writeText.mockRejectedValueOnce(new DOMException("no", "NotAllowedError"));
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(cb.writeText).toHaveBeenLastCalledWith("");
+    expect(box.value).toBe("s3cret");
+    state.visibility = "visible";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(box.value).toBe("");
+  });
+
+  it("clearNow (lock, sign-out) clears before the deadline", async () => {
+    const { guard, box } = setup();
+    await guard.copy("s3cret");
+    await guard.clearNow();
+    expect(box.value).toBe("");
+    expect(guard.hasPending()).toBe(false);
+  });
+
+  it("clearNow while unfocused is retried on focus", async () => {
+    const { guard, box, state, win } = setup();
+    await guard.copy("s3cret");
+    state.focused = false;
+    await guard.clearNow();
+    expect(box.value).toBe("s3cret");
+    state.focused = true;
+    win.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(box.value).toBe("");
   });
 });

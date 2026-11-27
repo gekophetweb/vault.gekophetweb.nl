@@ -36,45 +36,52 @@ export function App({ session, queryClient = defaultQueryClient }: { session: Se
     <QueryClientProvider client={queryClient}>
       <SessionProvider session={session}>
         <BrowserRouter>
-          <Routes>
-            <Route path="/" element={<Home />} />
-            <Route path="/register" element={<RegisterPage />} />
-            <Route path="/verify" element={<VerifyPage />} />
-            <Route path="/recover" element={<RecoverPage />} />
-            <Route
-              path="/login"
-              element={
-                <Gate allow={["anon"]}>
-                  <LoginPage />
-                </Gate>
-              }
-            />
-            <Route
-              path="/unlock"
-              element={
-                <Gate allow={["locked"]}>
-                  <UnlockPage />
-                </Gate>
-              }
-            />
-            <Route
-              path="/vault"
-              element={
-                <Gate allow={["unlocked"]}>
-                  <VaultLayout />
-                </Gate>
-              }
-            >
-              <Route index element={null} />
-              <Route path="item/:id" element={<ItemEditorRoute />} />
-              <Route path="new" element={<ItemEditorRoute />} />
-              <Route path="trash" element={<TrashPage />} />
-              <Route path="settings" element={<SettingsPage />} />
-            </Route>
-            <Route path="*" element={<Home />} />
-          </Routes>
+          <AppRoutes />
         </BrowserRouter>
       </SessionProvider>
     </QueryClientProvider>
+  );
+}
+
+/** The route table (tests render it inside a MemoryRouter). */
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/" element={<Home />} />
+      <Route path="/register" element={<RegisterPage />} />
+      <Route path="/verify" element={<VerifyPage />} />
+      <Route path="/recover" element={<RecoverPage />} />
+      <Route
+        path="/login"
+        element={
+          <Gate allow={["anon"]}>
+            <LoginPage />
+          </Gate>
+        }
+      />
+      <Route
+        path="/unlock"
+        element={
+          <Gate allow={["locked"]}>
+            <UnlockPage />
+          </Gate>
+        }
+      />
+      <Route
+        path="/vault"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+            >
+        <Route index element={null} />
+        <Route path="item/:id" element={<ItemEditorRoute />} />
+        <Route path="new" element={<ItemEditorRoute />} />
+        <Route path="trash" element={<TrashPage />} />
+        <Route path="settings" element={<SettingsPage />} />
+      </Route>
+      <Route path="*" element={<Home />} />
+    </Routes>
   );
 }

@@ -38,10 +38,17 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     totp: opts.totp,
     requests: [] as { path: string; body: Json }[],
     offline: false,
+    /** Paths whose next request fails with a network error. */
+    failOnce: new Set<string>(),
+    /** While set, /api/sync waits for it before answering (a slow sync). */
+    syncGate: null as Promise<void> | null,
+    items: new Map<string, Json>(),
+    revision: 0,
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
     const url = new URL(String(input), "http://x");
+    if (state.failOnce.delete(url.pathname)) throw new TypeError("Failed to fetch");
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Json;
     state.requests.push({ path: url.pathname, body });
     const r = state.acct.registration;
@@ -69,15 +76,31 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
       case "/api/auth/refresh":
         return json(200, { accessToken: "access-2", refreshToken: "refresh-2" });
       case "/api/sync":
-        return json(200, { revision: 0, reset: false, folders: [], items: [] });
+        if (state.syncGate) await state.syncGate;
+        return json(200, { revision: state.revision, reset: false, folders: [], items: [...state.items.values()] });
       case "/api/auth/recover/challenge":
         if (body.recoveryAuth !== state.recoveryAuth) return json(401, { code: "invalid_credentials", message: "bad" });
         return json(200, { wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery });
       case "/api/auth/recover":
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         return json(204, null);
-      default:
+      default: {
+        const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
+        if (m && init?.method === "PUT") {
+          const row = {
+            id: m[1]!,
+            folderId: body.folderId ?? null,
+            wrappedItemKey: body.wrappedItemKey,
+            payloadEnc: body.payloadEnc,
+            revision: ++state.revision,
+            updatedAt: new Date().toISOString(),
+            deletedAt: null,
+          };
+          state.items.set(row.id, row);
+          return json(200, row);
+        }
         return json(404, { code: "not_found", message: "nope" });
+      }
     }
   });
   return { state, fetch, password, paths: () => state.requests.map((q) => q.path) };

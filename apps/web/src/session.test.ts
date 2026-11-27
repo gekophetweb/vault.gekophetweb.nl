@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
-import { KdfParamsError, newItemPayload } from "@vault/core";
+import { KdfParamsError, deriveLoginKeys, newItemPayload } from "@vault/core";
 import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -166,6 +166,89 @@ describe("Session recover", () => {
   });
 });
 
+describe("fix round 1: session hardening", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("recovery: a network failure, then a changed password, sends keys for the second password", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.failOnce.add("/api/auth/recover");
+    await expect(s.finishRecovery(rec, "first new master password")).rejects.toMatchObject({ code: "network" });
+    await s.finishRecovery(rec, "second new master password");
+    const sent = server.state.requests.filter((r) => r.path === "/api/auth/recover").at(-1)!.body;
+    const expected = await deriveLoginKeys("second new master password", String(sent.salt), sent.kdf as never);
+    expect(sent.authKey).toBe(expected.authKey);
+    const stale = await deriveLoginKeys("first new master password", String(sent.salt), sent.kdf as never);
+    expect(sent.authKey).not.toBe(stale.authKey);
+  });
+
+  it("recovery: the same password re-sent after totp_required re-uses its keys, a new password does not", async () => {
+    const server = await fakeServer({ totp: "111111" });
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    await expect(s.finishRecovery(rec, "pw number one is long")).rejects.toMatchObject({ code: "totp_required" });
+    await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
+    const [a, b] = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
+    expect(a!.authKey).not.toBe(b!.authKey);
+  });
+
+  it("a failure after the server accepted the login revokes that session and resets to anon", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    storage.putAccount = async () => {
+      throw new Error("disk full");
+    };
+    const s = newSession(server, storage);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toThrow("disk full");
+    expect(server.paths()).toContain("/api/auth/logout");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(s.state()).toEqual({ phase: "anon", userId: null, email: null });
+    expect(s.vault).toBeNull();
+  });
+
+  it("wipes the wrap key once the login completes", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await s.completeLogin(attempt);
+    expect(attempt.wrapKey.every((b) => b === 0)).toBe(true);
+    s.dispose();
+  });
+
+  it("logout waits for a running sync, so the cleared slot is not written back", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    await s.vault!.sync();
+    let release!: () => void;
+    server.state.syncGate = new Promise((r) => (release = r));
+    s.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(s.vault!.status().syncing).toBe(true);
+    const out = s.logout(() => true);
+    setTimeout(release, 20);
+    expect(await out).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await storage.load(USER_ID)).toBeNull();
+  });
+
+  it("lock and logout clear a copied secret", async () => {
+    const server = await fakeServer();
+    const clipboard = { clearNow: vi.fn() };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", clipboard });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.lock();
+    expect(clipboard.clearNow).toHaveBeenCalledTimes(1);
+    await s.logout(() => true);
+    expect(clipboard.clearNow).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("auto-lock", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -194,6 +277,40 @@ describe("auto-lock", () => {
     createIdleLock({ timeoutMs: 1_000, onIdle, target })();
     vi.advanceTimersByTime(5_000);
     expect(onIdle).not.toHaveBeenCalled();
+  });
+
+  it("a tab hidden for longer than the timeout locks the moment it is shown (timers throttled)", () => {
+    const target = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    target.visibilityState = "hidden";
+    target.dispatchEvent(new Event("visibilitychange"));
+    // Hidden tabs barely run timers: move the clock without letting any timer fire.
+    vi.setSystemTime(Date.now() + 120_000);
+    expect(onIdle).not.toHaveBeenCalled();
+    target.visibilityState = "visible";
+    target.dispatchEvent(new Event("visibilitychange"));
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("hiding the tab is not activity", () => {
+    const target = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    vi.advanceTimersByTime(50_000);
+    target.visibilityState = "hidden";
+    target.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(10_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("the 15 s tick catches a deadline a delayed timer missed", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    vi.setSystemTime(Date.now() + 61_000);
+    vi.advanceTimersByTime(15_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
   });
 
   it("never fires when the timeout is 0 (never)", () => {

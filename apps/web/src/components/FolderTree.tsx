@@ -12,13 +12,26 @@ export function buildTree(folders: readonly DecryptedFolder[]): FolderNode[] {
     const p = f.parentId !== null && ids.has(f.parentId) ? f.parentId : null;
     byParent.set(p, [...(byParent.get(p) ?? []), f]);
   }
+  const byName = (a: DecryptedFolder, b: DecryptedFolder) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   const seen = new Set<string>();
+  const node = (f: DecryptedFolder, depth: number): FolderNode => {
+    seen.add(f.id);
+    return { ...f, depth, children: walk(f.id, depth + 1) };
+  };
   const walk = (parent: string | null, depth: number): FolderNode[] =>
     (byParent.get(parent) ?? [])
-      .filter((f) => !seen.has(f.id) && (seen.add(f.id), true))
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
-      .map((f) => ({ ...f, depth, children: walk(f.id, depth + 1) }));
-  return walk(null, 0);
+      .filter((f) => !seen.has(f.id))
+      .sort(byName)
+      .map((f) => (seen.has(f.id) ? null : node(f, depth)))
+      .filter((n): n is FolderNode => n !== null);
+  const roots = walk(null, 0);
+  // Folders whose parents form a cycle (possible with concurrent moves) never reach the root:
+  // show them at the top level instead of losing them.
+  for (const f of [...live].sort(byName)) {
+    if (!seen.has(f.id)) roots.push(node(f, 0));
+  }
+  return roots.sort(byName);
 }
 
 /** Flattened, indented options for a "Move to" select. */

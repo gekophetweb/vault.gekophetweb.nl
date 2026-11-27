@@ -25,19 +25,29 @@ export function installArgon2Worker(): boolean {
   let nextId = 1;
   type Waiting = { args: Args; resolve: (h: Uint8Array) => void; reject: (e: unknown) => void };
   const waiting = new Map<number, Waiting>();
-  worker.onmessage = (e: MessageEvent<Argon2Response>) => {
-    const w = waiting.get(e.data.id);
-    if (!w) return;
-    waiting.delete(e.data.id);
-    if ("hash" in e.data) w.resolve(e.data.hash);
-    else w.reject(new Error(e.data.error));
-  };
-  worker.onerror = () => {
+  const fallBack = () => {
     worker.terminate();
     setArgon2id(mainThread);
     for (const w of waiting.values()) mainThread(w.args).then(w.resolve, w.reject);
     waiting.clear();
   };
+  worker.onmessage = (e: MessageEvent<Argon2Response>) => {
+    const data = e.data as Partial<Argon2Response> | null;
+    const w = typeof data?.id === "number" ? waiting.get(data.id) : undefined;
+    if (!w || !data) return;
+    waiting.delete(data.id!);
+    if ("hash" in data) {
+      // A key is only as good as its length: never hand core anything but the bytes it asked for.
+      const ok = data.hash instanceof Uint8Array && data.hash.length === w.args.hashLength;
+      if (ok) w.resolve(data.hash as Uint8Array);
+      else w.reject(new Error("argon2 worker returned a malformed hash"));
+    } else {
+      w.reject(new Error("error" in data && typeof data.error === "string" ? data.error : "argon2 failed"));
+    }
+  };
+  worker.onerror = fallBack;
+  // A reply that can't be deserialized: we can't tell which request it was, so restart them all.
+  worker.onmessageerror = fallBack;
   setArgon2id(
     (args) =>
       new Promise((resolve, reject) => {

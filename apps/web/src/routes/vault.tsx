@@ -92,7 +92,9 @@ export function VaultLayout() {
   const view = useVaultView();
   const navigate = useNavigate();
   const location = useLocation();
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
+  // The search text stays in memory: a URL would put it in history (and in screen shares).
+  const [q, setQ] = useState("");
   const online = useOnline();
   const [showRejected, setShowRejected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -116,13 +118,6 @@ export function VaultLayout() {
   if (!view) return null;
   const { vault } = view;
   const folder = params.get("folder") ?? "all";
-  const q = params.get("q") ?? "";
-  const setParam = (k: string, v: string | null) => {
-    const next = new URLSearchParams(params);
-    if (v === null || v === "") next.delete(k);
-    else next.set(k, v);
-    setParams(next, { replace: k === "q" });
-  };
 
   const matching = filterItems(view.items, q).filter((i) =>
     folder === "all" ? true : folder === "fav" ? i.payload.favorite : i.folderId === folder,
@@ -165,8 +160,8 @@ export function VaultLayout() {
             placeholder="Search names, usernames, websites"
             value={q}
             onChange={(e) => {
-              setParam("q", e.target.value);
-              if (wide) navigate({ pathname: "/vault", search: e.target.value ? `?q=${encodeURIComponent(e.target.value)}` : "" });
+              setQ(e.target.value);
+              if (wide) navigate("/vault");
             }}
           />
         </div>

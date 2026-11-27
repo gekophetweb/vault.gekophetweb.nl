@@ -19,6 +19,10 @@ export function LoginPage() {
   const attempt = useRef<LoginAttempt | null>(null);
   const [needCode, setNeedCode] = useState(false);
   const codeRef = useRef<HTMLInputElement>(null);
+  const resetAttempt = () => {
+    attempt.current?.wrapKey.fill(0);
+    attempt.current = null;
+  };
 
   useEffect(() => {
     if (needCode) codeRef.current?.focus();
@@ -43,7 +47,7 @@ export function LoginPage() {
       setBusy("server");
       await session.completeLogin(attempt.current, needCode ? code.trim() : undefined);
       setPw("");
-      attempt.current = null;
+      attempt.current = null; // completeLogin wiped its wrap key
       navigate("/vault", { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.code === "totp_required") {
@@ -51,7 +55,7 @@ export function LoginPage() {
       } else {
         if (!(err instanceof ApiError && err.code === "totp_invalid")) {
           // Anything but a wrong code: start over (the password may be wrong).
-          attempt.current = null;
+          resetAttempt();
           setNeedCode(false);
           setCode("");
         }
@@ -107,7 +111,7 @@ export function LoginPage() {
             type="button"
             className="btn btn-quiet btn-wide"
             onClick={() => {
-              attempt.current = null;
+              resetAttempt();
               setNeedCode(false);
               setCode("");
               setError(null);
