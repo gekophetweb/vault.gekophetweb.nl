@@ -177,8 +177,16 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ChangePasswordRequest>,
     ): Promise<Out<typeof S.ChangePasswordResponse>> =>
       call("POST", "/api/account/password", b, S.ChangePasswordResponse, true),
-    twoFactor: (b: In<typeof S.TwoFactorRequest>): Promise<Out<typeof S.TwoFactorResponse>> =>
-      call("POST", "/api/account/2fa", b, S.TwoFactorResponse, true),
+    twoFactorSetup: (): Promise<Out<typeof S.TwoFactorSetupResponse>> =>
+      call("POST", "/api/account/2fa/setup", {}, S.TwoFactorSetupResponse, true),
+    twoFactorEnable: (
+      b: In<typeof S.TwoFactorEnableRequest>,
+    ): Promise<Out<typeof S.TwoFactorEnableResponse>> =>
+      call("POST", "/api/account/2fa/enable", b, S.TwoFactorEnableResponse, true),
+    twoFactorDisable: (
+      b: In<typeof S.TwoFactorDisableRequest>,
+    ): Promise<Out<typeof S.TwoFactorDisableResponse>> =>
+      call("POST", "/api/account/2fa/disable", b, S.TwoFactorDisableResponse, true),
     deleteAccount: (
       b: In<typeof S.DeleteAccountRequest>,
     ): Promise<Out<typeof S.DeleteAccountResponse>> =>

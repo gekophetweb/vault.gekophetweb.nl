@@ -2,6 +2,8 @@ import { Hono } from "hono";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
+import { twoFactorRoutes } from "./account/two-factor.js";
+import type { RateLimits } from "./security/rate-limit.js";
 import type { Mailer } from "./mail/mailer.js";
 
 export type AppDeps = {
@@ -9,6 +11,8 @@ export type AppDeps = {
   db: Db;
   mailer: Mailer;
   clock: () => Date;
+  /** Overrides for the per-IP rate limits (tests); defaults live in security/rate-limit.ts. */
+  rateLimits?: Partial<RateLimits> | undefined;
 };
 
 export function createApp(deps: AppDeps): Hono {
@@ -24,6 +28,8 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.route("/api/auth", authRoutes(deps));
+
+  app.route("/api/account", twoFactorRoutes(deps));
 
   return app;
 }

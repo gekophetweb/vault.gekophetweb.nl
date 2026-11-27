@@ -5,6 +5,9 @@ import {
   LoginResponse,
   PutItemRequest,
   RegisterRequest,
+  TwoFactorDisableRequest,
+  TwoFactorEnableRequest,
+  TwoFactorSetupResponse,
   SyncResponse,
   createApiClient,
   type Tokens,
@@ -246,6 +249,34 @@ describe("recovery challenge", () => {
       "https://vault.test/api/auth/recover/challenge",
     );
     expect(auth(fetchMock.mock.calls[0]![1]!)).toBeUndefined();
+  });
+});
+
+describe("two-factor", () => {
+  it("validates the request and response shapes", () => {
+    expect(TwoFactorSetupResponse.safeParse({ secret: "ABC", otpauthUri: "otpauth://totp/x" }).success).toBe(true);
+    expect(TwoFactorSetupResponse.safeParse({ secret: "ABC" }).success).toBe(false);
+    expect(TwoFactorEnableRequest.safeParse({ code: "123456" }).success).toBe(true);
+    expect(TwoFactorEnableRequest.safeParse({}).success).toBe(false);
+    expect(TwoFactorDisableRequest.safeParse({ authKey: "k", code: "123456" }).success).toBe(true);
+    expect(TwoFactorDisableRequest.safeParse({ code: "123456" }).success).toBe(false);
+  });
+
+  it("calls setup, enable and disable with a bearer token", async () => {
+    const { client, fetchMock } = setup((url) =>
+      url.endsWith("/setup")
+        ? json(200, { secret: "ABC", otpauthUri: "otpauth://totp/x" })
+        : new Response(null, { status: 204 }),
+    );
+    await expect(client.twoFactorSetup()).resolves.toEqual({ secret: "ABC", otpauthUri: "otpauth://totp/x" });
+    await expect(client.twoFactorEnable({ code: "123456" })).resolves.toEqual({});
+    await expect(client.twoFactorDisable({ authKey: "k", code: "123456" })).resolves.toEqual({});
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      "https://vault.test/api/account/2fa/setup",
+      "https://vault.test/api/account/2fa/enable",
+      "https://vault.test/api/account/2fa/disable",
+    ]);
+    for (const c of fetchMock.mock.calls) expect(auth(c[1]!)).toBe("Bearer old-access");
   });
 });
 

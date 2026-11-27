@@ -152,17 +152,12 @@ export const ChangePasswordRequest = z.object({
 });
 export const ChangePasswordResponse = Empty;
 
-export const TwoFactorRequest = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("begin") }),
-  z.object({ action: z.literal("enable"), code: z.string() }),
-  z.object({ action: z.literal("disable"), code: z.string() }),
-]);
-export const TwoFactorResponse = z.object({
-  enabled: z.boolean(),
-  /** Present only after `begin`. */
-  secret: z.string().optional(),
-  otpauthUri: z.string().optional(),
-});
+export const TwoFactorSetupRequest = Empty;
+export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
+export const TwoFactorEnableRequest = z.object({ code: z.string().min(1).max(16) });
+export const TwoFactorEnableResponse = Empty;
+export const TwoFactorDisableRequest = z.object({ authKey: AuthKey, code: z.string().min(1).max(16) });
+export const TwoFactorDisableResponse = Empty;
 
 export const DeleteAccountRequest = z.object({ authKey: AuthKey });
 export const DeleteAccountResponse = Empty;

@@ -35,9 +35,9 @@ export const users = pgTable(
     wrappedAccountKeyRecovery: text("wrapped_account_key_recovery").notNull(),
     recoveryAuthHash: text("recovery_auth_hash").notNull(),
     totpLoginSecretEnc: text("totp_login_secret_enc"),
+    /** Secret from 2fa/setup, not yet confirmed with a code. */
+    totpLoginPendingEnc: text("totp_login_pending_enc"),
     totpLoginLastStep: bigint("totp_login_last_step", { mode: "number" }),
-    failedLogins: integer("failed_logins").notNull().default(0),
-    lockedUntil: ts("locked_until"),
     revision: bigint("revision", { mode: "number" }).notNull().default(0),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
@@ -117,3 +117,10 @@ export const emailTokens = pgTable(
   },
   (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
 );
+
+/** Failed-login counter per email (HMAC), kept for unknown emails too so lockout reveals nothing. */
+export const loginAttempts = pgTable("login_attempts", {
+  emailHash: text("email_hash").primaryKey(),
+  failed: integer("failed").notNull().default(0),
+  lockedUntil: ts("locked_until"),
+});

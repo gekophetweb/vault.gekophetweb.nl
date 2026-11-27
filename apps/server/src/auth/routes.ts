@@ -1,13 +1,16 @@
 import { createHmac } from "node:crypto";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
-import type { z } from "zod";
 import * as S from "@vault/api-client";
 import { DEFAULT_KDF, KdfParamsError, assertKdfParams, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { emailTokens, sessions, users } from "../db/schema.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { clearFailures, emailHash, lockedFor, recordFailure } from "../security/lockout.js";
+import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
 import {
@@ -21,28 +24,6 @@ import {
   signAccessToken,
 } from "./tokens.js";
 
-type ErrCode = (typeof S.API_ERROR_CODES)[number];
-const fail = (c: Context, status: 400 | 401 | 403, code: ErrCode, message: string) =>
-  c.json({ code, message }, status);
-
-class BadBody extends Error {}
-
-/** Validates the JSON body with a shared schema. Never echoes values back (they may be secrets). */
-async function parseBody<S extends z.ZodTypeAny>(c: Context, schema: S): Promise<z.infer<S>> {
-  let raw: unknown;
-  try {
-    raw = await c.req.json();
-  } catch {
-    throw new BadBody("Invalid JSON body");
-  }
-  const r = schema.safeParse(raw);
-  if (!r.success) {
-    const paths = [...new Set(r.error.issues.map((i) => i.path.join(".") || "body"))];
-    throw new BadBody(`Invalid request: ${paths.join(", ")}`);
-  }
-  return r.data;
-}
-
 const normEmail = (e: string): string => e.trim().toLowerCase();
 const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
 const isUniqueViolation = (e: unknown): boolean =>
@@ -51,6 +32,11 @@ const isUniqueViolation = (e: unknown): boolean =>
 export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { config, db } = deps;
   const app = new Hono<AuthEnv>();
+  const limits = {
+    prelogin: { ...DEFAULT_RATE_LIMITS.prelogin, ...deps.rateLimits?.prelogin },
+    login: { ...DEFAULT_RATE_LIMITS.login, ...deps.rateLimits?.login },
+    register: { ...DEFAULT_RATE_LIMITS.register, ...deps.rateLimits?.register },
+  };
 
   app.onError((err, c) => {
     if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
@@ -83,7 +69,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     );
   }
 
-  app.post("/register", async (c) => {
+  app.post("/register", ipRateLimit("register", limits.register, deps.clock), async (c) => {
     const b = await parseBody(c, S.RegisterRequest);
     try {
       assertKdfParams(b.kdf, config.kdfMin);
@@ -183,7 +169,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
-  app.post("/prelogin", async (c) => {
+  app.post("/prelogin", ipRateLimit("prelogin", limits.prelogin, deps.clock), async (c) => {
     const { email: raw } = await parseBody(c, S.PreloginRequest);
     const email = normEmail(raw);
     const [u] = await db.orm
@@ -197,9 +183,18 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ kdf: { ...DEFAULT_KDF }, salt: salt.toString("base64url") });
   });
 
-  app.post("/login", async (c) => {
+  app.post("/login", ipRateLimit("login", limits.login, deps.clock), async (c) => {
     const b = await parseBody(c, S.LoginRequest);
     const email = normEmail(b.email);
+    const hash = emailHash(config.preloginSecret, email);
+
+    // Checked before any Argon2 work, and keyed by email (known or not) so a lock reveals nothing.
+    const locked = await lockedFor(db, hash, deps.clock());
+    if (locked !== null) {
+      c.header("Retry-After", String(locked));
+      return c.json({ code: "locked", message: "Too many failed attempts", retryAfter: locked }, 423);
+    }
+
     const [u] = await db.orm
       .select()
       .from(users)
@@ -209,10 +204,23 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const valid = await verifySecret(u ? u.authHash : await dummyHash(), b.authKey);
     const req = auditReq(c, config.preloginSecret);
     if (!u || !valid) {
+      await recordFailure(db, hash, deps.clock());
       if (u) await audit(db, u.id, "login_failed", req);
       return fail(c, 401, "invalid_credentials", "Invalid email or password");
     }
     if (!u.emailVerifiedAt) return fail(c, 403, "email_unverified", "Verify your email address first");
+
+    // Only reachable with the right authKey, so these answers do not help enumerate accounts.
+    if (u.totpLoginSecretEnc) {
+      if (b.totpCode === undefined) return fail(c, 401, "totp_required", "Two-factor code required");
+      const ok = await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.totpCode);
+      if (!ok) {
+        await recordFailure(db, hash, deps.clock());
+        await audit(db, u.id, "login_failed", req);
+        return fail(c, 401, "totp_invalid", "Invalid two-factor code");
+      }
+    }
+    await clearFailures(db, hash);
 
     const now = deps.clock();
     const sessionId = uuidv7();
