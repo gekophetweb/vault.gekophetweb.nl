@@ -1,0 +1,99 @@
+import { describe, expect, it } from "vitest";
+import { generateTotp } from "@vault/core";
+import { EMAIL, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
+import { withTestDb } from "./helpers/db.js";
+
+const { db } = withTestDb();
+const WRONG = "d3JvbmcK";
+
+const codeAt = (secret: string, ms: number) =>
+  generateTotp({ secret, algorithm: "SHA1", digits: 6, period: 30 }, ms);
+const body = async (res: Response) => (await res.json()) as { code: string };
+
+async function withAccount() {
+  const s = setup(db);
+  const { authKey } = await registerAndVerify(s);
+  const { accessToken } = await loginOk(s, authKey);
+  return { s, authKey, auth: bearer(accessToken) };
+}
+
+async function enabled(s: Setup, auth: Record<string, string>, authKey: string) {
+  const res = await s.post("/api/account/2fa/setup", { authKey }, auth);
+  const { secret } = (await res.json()) as { secret: string };
+  const en = await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, auth);
+  expect(en.status).toBe(204);
+  return { secret };
+}
+
+describe("2fa routes are lockout-guarded", () => {
+  it("5 wrong disable codes -> the 6th disable attempt is 423, and the lock also blocks login", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    for (let i = 0; i < 5; i++) {
+      const res = await s.post("/api/account/2fa/disable", { authKey, code: "000000" }, auth);
+      expect((await body(res)).code).toBe("totp_invalid");
+    }
+    const good = await codeAt(secret, s.now.t);
+    const locked = await s.post("/api/account/2fa/disable", { authKey, code: good }, auth);
+    expect(locked.status).toBe(423);
+    expect(locked.headers.get("retry-after")).toBe("60");
+    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5);
+    const login = await s.post("/api/auth/login", loginBody(authKey, EMAIL, good));
+    expect(login.status).toBe(423);
+    s.now.t += 61_000;
+    const ok = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t) }, auth);
+    expect(ok.status).toBe(204);
+  });
+
+  it("5 wrong enable codes lock the account", async () => {
+    const { s, auth, authKey } = await withAccount();
+    await s.post("/api/account/2fa/setup", { authKey }, auth);
+    for (let i = 0; i < 5; i++) {
+      expect((await s.post("/api/account/2fa/enable", { code: "000000" }, auth)).status).toBe(401);
+    }
+    expect((await s.post("/api/account/2fa/enable", { code: "000000" }, auth)).status).toBe(423);
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(423);
+  });
+
+  it("setup needs the authKey: wrong key -> 401 (counted), 5 wrong -> 423; missing key -> 400", async () => {
+    const { s, auth, authKey } = await withAccount();
+    expect((await s.post("/api/account/2fa/setup", {}, auth)).status).toBe(400);
+    for (let i = 0; i < 5; i++) {
+      const res = await s.post("/api/account/2fa/setup", { authKey: WRONG }, auth);
+      expect(res.status).toBe(401);
+      expect((await body(res)).code).toBe("invalid_credentials");
+    }
+    expect((await s.post("/api/account/2fa/setup", { authKey }, auth)).status).toBe(423);
+    const [row] = await db.sql`select totp_login_pending_enc from users`;
+    expect(row!.totp_login_pending_enc).toBeNull();
+  });
+
+  it("successful use does not accumulate failures", async () => {
+    const { s, auth, authKey } = await withAccount();
+    for (let i = 0; i < 7; i++) {
+      expect((await s.post("/api/account/2fa/setup", { authKey }, auth)).status).toBe(200);
+    }
+    expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
+  });
+
+  it("a deleted account cannot use the routes", async () => {
+    const { s, auth, authKey } = await withAccount();
+    await db.sql`update users set deleted_at = now()`;
+    expect((await s.post("/api/account/2fa/setup", { authKey }, auth)).status).toBe(401);
+  });
+});
+
+describe("login concurrency", () => {
+  it("two logins with the same TOTP code at once: exactly one succeeds", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    const c = await codeAt(secret, s.now.t);
+    const rs = await Promise.all([
+      s.post("/api/auth/login", loginBody(authKey, EMAIL, c)),
+      s.post("/api/auth/login", loginBody(authKey, EMAIL, c)),
+    ]);
+    expect(rs.map((r) => r.status).sort()).toEqual([200, 401]);
+  });
+});

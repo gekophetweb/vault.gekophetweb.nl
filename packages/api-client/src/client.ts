@@ -1,0 +1,289 @@
+import { z } from "zod";
+import * as S from "./schemas.js";
+
+export class ApiError extends Error {
+  readonly code: S.ApiErrorCode;
+  readonly status: number;
+  /** Parsed JSON body of the response, when there was one (e.g. the server copy on a 409). */
+  readonly body: unknown;
+  /**
+   * True when the server itself answered with a well-formed error body. False for network failures,
+   * proxy error pages and other unparseable responses: those are not the server's verdict.
+   */
+  readonly serverBody: boolean;
+  /** The request field a `validation` error is about, when the server named one. */
+  readonly field: S.ApiErrorBody["field"];
+  constructor(code: S.ApiErrorCode, message: string, status = 0, body?: unknown, serverBody = false) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+    this.body = body;
+    this.serverBody = serverBody;
+    const parsed = serverBody ? S.ApiErrorBody.safeParse(body) : null;
+    this.field = parsed?.success ? parsed.data.field : undefined;
+  }
+}
+
+export type Tokens = S.TokenPair;
+
+export type ApiClientOptions = {
+  baseUrl: string;
+  getTokens: () => Tokens | null | Promise<Tokens | null>;
+  setTokens: (tokens: Tokens) => void | Promise<void>;
+  /**
+   * The server ended the session. `presentedRefreshToken` is the refresh token it refused (absent
+   * when there were no tokens at all): remove it only if it is still the stored one, since another
+   * tab sharing the store may have replaced it.
+   */
+  onLoggedOut: (presentedRefreshToken?: string) => void;
+  fetch?: typeof fetch;
+};
+
+type Method = "GET" | "POST" | "PUT" | "DELETE";
+
+/** After a `refresh_superseded`, how long to wait for the other tab to store its new tokens. */
+const SUPERSEDED_WAIT_MS = 500;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export function createApiClient(opts: ApiClientOptions) {
+  const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
+  const base = opts.baseUrl.replace(/\/+$/, "");
+  let refreshing: Promise<void> | null = null;
+
+  async function send(
+    method: Method,
+    path: string,
+    body: unknown,
+    access: string | null,
+  ): Promise<Response> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (access) headers.Authorization = `Bearer ${access}`;
+    try {
+      return await doFetch(base + path, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch {
+      throw new ApiError("network", "Network error");
+    }
+  }
+
+  async function toError(res: Response): Promise<ApiError> {
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      json = undefined;
+    }
+    const parsed = S.ApiErrorBody.safeParse(json);
+    if (parsed.success)
+      return new ApiError(parsed.data.code, parsed.data.message, res.status, json, true);
+    // Not the server's own error body (a proxy page, an empty 502 ...): a 5xx is a server fault.
+    const code = res.status >= 500 ? "internal" : "validation";
+    return new ApiError(code, res.statusText || `HTTP ${res.status}`, res.status, json);
+  }
+
+  /** The server's own error code in a response body, if it has one. */
+  async function bodyCode(res: Response): Promise<string | null> {
+    const parsed = S.ApiErrorBody.safeParse(await res.json().catch(() => undefined));
+    return parsed.success ? parsed.data.code : null;
+  }
+
+  /**
+   * One refresh at a time: concurrent 401s share the same in-flight request.
+   * Resolves when fresh tokens are stored (or found stored by another tab). Only a 401/403 whose
+   * body is the server's own `unauthorized` logs the user out (once, here); anything else (a
+   * proxy's HTML 403, network errors, 5xx, 429) throws "network" and keeps the tokens.
+   *
+   * `409 refresh_superseded`: another tab sharing the token store rotated this refresh token a
+   * moment ago. Its new tokens are re-read from `getTokens()` (once more after 500 ms if they are
+   * not there yet); if they never show up it is a "network" failure, not a logout.
+   */
+  function refreshOnce(staleAccess: string | null): Promise<void> {
+    if (refreshing) return refreshing;
+    const run = (async () => {
+      const current = await opts.getTokens();
+      if (!current) {
+        opts.onLoggedOut();
+        throw new ApiError("unauthorized", "Not signed in", 401);
+      }
+      // Another call already rotated the tokens since this request was signed.
+      if (staleAccess !== null && current.accessToken !== staleAccess) return;
+      const res = await send(
+        "POST",
+        "/api/auth/refresh",
+        { refreshToken: current.refreshToken },
+        null,
+      );
+      if (res.status === 409 || res.status === 401 || res.status === 403) {
+        const code = await bodyCode(res);
+        if (res.status === 409 && code === "refresh_superseded") {
+          const changed = async () => {
+            const t = await opts.getTokens();
+            return !!t && t.refreshToken !== current.refreshToken;
+          };
+          if (await changed()) return;
+          await sleep(SUPERSEDED_WAIT_MS);
+          if (await changed()) return;
+          throw new ApiError("network", "Refresh superseded by another tab", res.status);
+        }
+        if (res.status !== 409 && code === "unauthorized") {
+          opts.onLoggedOut(current.refreshToken);
+          throw new ApiError("unauthorized", "Session expired", res.status);
+        }
+        throw new ApiError("network", `Refresh failed (HTTP ${res.status})`, res.status);
+      }
+      if (!res.ok) throw new ApiError("network", `Refresh failed (HTTP ${res.status})`, res.status);
+      const parsed = S.RefreshResponse.safeParse(await res.json().catch(() => undefined));
+      if (!parsed.success) throw new ApiError("network", "Invalid refresh response", res.status);
+      await opts.setTokens(parsed.data);
+    })().finally(() => {
+      refreshing = null;
+    });
+    refreshing = run;
+    return run;
+  }
+
+  async function isUnauthorized(response: Response): Promise<boolean> {
+    if (response.status !== 401) return false;
+    const body = S.ApiErrorBody.safeParse(
+      await response
+        .clone()
+        .json()
+        .catch(() => undefined),
+    );
+    return body.success && body.data.code === "unauthorized";
+  }
+
+  async function call<Res extends z.ZodTypeAny>(
+    method: Method,
+    path: string,
+    body: unknown,
+    res: Res,
+    authed: boolean,
+  ): Promise<z.infer<Res>> {
+    const tokens = authed ? await opts.getTokens() : null;
+    if (authed && !tokens) {
+      opts.onLoggedOut();
+      throw new ApiError("unauthorized", "Not signed in", 401);
+    }
+    let access = tokens?.accessToken ?? null;
+    let response = await send(method, path, body, access);
+
+    if (authed && (await isUnauthorized(response))) {
+      await refreshOnce(access);
+      access = (await opts.getTokens())?.accessToken ?? null;
+      response = await send(method, path, body, access);
+    }
+
+    if (!response.ok) throw await toError(response);
+    const text = await response.text();
+    let json: unknown = {};
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new ApiError("validation", "Invalid response body", response.status);
+      }
+    }
+    const parsed = res.safeParse(json);
+    if (!parsed.success)
+      throw new ApiError("validation", "Unexpected response shape", response.status, json);
+    return parsed.data;
+  }
+
+  const enc = encodeURIComponent;
+  type In<T extends z.ZodTypeAny> = z.input<T>;
+  type Out<T extends z.ZodTypeAny> = z.infer<T>;
+
+  return {
+    prelogin: (b: In<typeof S.PreloginRequest>): Promise<Out<typeof S.PreloginResponse>> =>
+      call("POST", "/api/auth/prelogin", b, S.PreloginResponse, false),
+    register: (b: In<typeof S.RegisterRequest>): Promise<Out<typeof S.RegisterResponse>> =>
+      call("POST", "/api/auth/register", b, S.RegisterResponse, false),
+    verifyEmail: (b: In<typeof S.VerifyEmailRequest>): Promise<Out<typeof S.VerifyEmailResponse>> =>
+      call("POST", "/api/auth/verify-email", b, S.VerifyEmailResponse, false),
+    login: (b: In<typeof S.LoginRequest>): Promise<Out<typeof S.LoginResponse>> =>
+      call("POST", "/api/auth/login", b, S.LoginResponse, false),
+    refresh: (b: In<typeof S.RefreshRequest>): Promise<Out<typeof S.RefreshResponse>> =>
+      call("POST", "/api/auth/refresh", b, S.RefreshResponse, false),
+    logout: (): Promise<Out<typeof S.LogoutResponse>> =>
+      call("POST", "/api/auth/logout", {}, S.LogoutResponse, true),
+    recoverChallenge: (
+      b: In<typeof S.RecoverChallengeRequest>,
+    ): Promise<Out<typeof S.RecoverChallengeResponse>> =>
+      call("POST", "/api/auth/recover/challenge", b, S.RecoverChallengeResponse, false),
+    recover: (b: In<typeof S.RecoverRequest>): Promise<Out<typeof S.RecoverResponse>> =>
+      call("POST", "/api/auth/recover", b, S.RecoverResponse, false),
+
+    getAccount: (): Promise<Out<typeof S.AccountInfoResponse>> =>
+      call("GET", "/api/account", undefined, S.AccountInfoResponse, true),
+    changePassword: (
+      b: In<typeof S.ChangePasswordRequest>,
+    ): Promise<Out<typeof S.ChangePasswordResponse>> =>
+      call("POST", "/api/account/password", b, S.ChangePasswordResponse, true),
+    twoFactorSetup: (
+      b: In<typeof S.TwoFactorSetupRequest>,
+    ): Promise<Out<typeof S.TwoFactorSetupResponse>> =>
+      call("POST", "/api/account/2fa/setup", b, S.TwoFactorSetupResponse, true),
+    twoFactorEnable: (
+      b: In<typeof S.TwoFactorEnableRequest>,
+    ): Promise<Out<typeof S.TwoFactorEnableResponse>> =>
+      call("POST", "/api/account/2fa/enable", b, S.TwoFactorEnableResponse, true),
+    twoFactorDisable: (
+      b: In<typeof S.TwoFactorDisableRequest>,
+    ): Promise<Out<typeof S.TwoFactorDisableResponse>> =>
+      call("POST", "/api/account/2fa/disable", b, S.TwoFactorDisableResponse, true),
+    deleteAccount: (
+      b: In<typeof S.DeleteAccountRequest>,
+    ): Promise<Out<typeof S.DeleteAccountResponse>> =>
+      call("DELETE", "/api/account", b, S.DeleteAccountResponse, true),
+    listSessions: (): Promise<Out<typeof S.ListSessionsResponse>> =>
+      call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
+    revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
+      call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
+
+    /** Full sync without `since`; a delta from `since` otherwise, under `epoch` (see SyncRequest). */
+    sync: (since?: number, epoch?: string): Promise<Out<typeof S.SyncResponse>> => {
+      const q = [
+        ...(since === undefined ? [] : [`since=${since}`]),
+        ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`]),
+      ];
+      return call("GET", q.length ? `/api/sync?${q.join("&")}` : "/api/sync", undefined, S.SyncResponse, true);
+    },
+    /**
+     * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
+     * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
+     */
+    putFolder: (
+      id: string,
+      b: In<typeof S.PutFolderRequest>,
+    ): Promise<Out<typeof S.PutFolderResponse>> =>
+      call("PUT", `/api/folders/${enc(id)}`, b, S.PutFolderResponse, true),
+    deleteFolder: (id: string): Promise<Out<typeof S.DeleteFolderResponse>> =>
+      call("DELETE", `/api/folders/${enc(id)}`, undefined, S.DeleteFolderResponse, true),
+    restoreFolder: (id: string): Promise<Out<typeof S.RestoreFolderResponse>> =>
+      call("POST", `/api/folders/${enc(id)}/restore`, {}, S.RestoreFolderResponse, true),
+    /**
+     * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
+     * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
+     */
+    putItem: (id: string, b: In<typeof S.PutItemRequest>): Promise<Out<typeof S.PutItemResponse>> =>
+      call("PUT", `/api/items/${enc(id)}`, b, S.PutItemResponse, true),
+    deleteItem: (id: string): Promise<Out<typeof S.DeleteItemResponse>> =>
+      call("DELETE", `/api/items/${enc(id)}`, undefined, S.DeleteItemResponse, true),
+    restoreItem: (id: string): Promise<Out<typeof S.RestoreItemResponse>> =>
+      call("POST", `/api/items/${enc(id)}/restore`, {}, S.RestoreItemResponse, true),
+
+    /** Tells the server an export happened (audit only; the file never leaves the browser). */
+    recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>
+      call("POST", "/api/audit/export", b, S.RecordExportResponse, true),
+    health: (): Promise<Out<typeof S.HealthResponse>> =>
+      call("GET", "/api/health", undefined, S.HealthResponse, false),
+  };
+}
+
+export type ApiClient = ReturnType<typeof createApiClient>;

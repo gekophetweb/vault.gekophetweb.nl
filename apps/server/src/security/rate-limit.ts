@@ -1,0 +1,102 @@
+import type { Context, MiddlewareHandler } from "hono";
+import { clientIp } from "../audit.js";
+
+export type RateLimitSpec = { limit: number; windowMs: number };
+export type RateLimits = {
+  prelogin: RateLimitSpec;
+  login: RateLimitSpec;
+  register: RateLimitSpec;
+  recover: RateLimitSpec;
+};
+
+/** Per client IP: prelogin 30/min, login 10/min, register 5/hour. */
+export const DEFAULT_RATE_LIMITS: RateLimits = {
+  prelogin: { limit: 30, windowMs: 60_000 },
+  login: { limit: 10, windowMs: 60_000 },
+  register: { limit: 5, windowMs: 3_600_000 },
+  recover: { limit: 10, windowMs: 3_600_000 },
+};
+
+export const SWEEP_INTERVAL_MS = 60_000;
+export const MAX_KEYS = 50_000;
+
+/**
+ * Bucket key for an address: IPv4 stays whole, IPv6 collapses to its /64 prefix (one subscriber
+ * can rotate through the whole /64 for free). IPv4-mapped IPv6 is treated as the IPv4 address.
+ */
+export function ipBucket(ip: string): string {
+  let a = ip.trim().toLowerCase().split("%")[0]!;
+  if (!a.includes(":")) return a;
+  const mapped = /^(?:0*:)*:?ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a);
+  if (mapped) return mapped[1]!;
+  if (a.includes(".")) return a; // some other embedded-IPv4 form: leave as is
+  const [head = "", tail] = a.split("::");
+  const h = head === "" ? [] : head.split(":");
+  const t = tail === undefined || tail === "" ? [] : tail.split(":");
+  const groups =
+    tail === undefined ? h : [...h, ...Array<string>(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  a = groups
+    .slice(0, 4)
+    .map((g) => g.replace(/^0+(?=.)/, ""))
+    .join(":");
+  return `${a}::/64`;
+}
+
+/**
+ * In-memory sliding-window limiter (single process). Every request counts, whatever the outcome.
+ * Over the limit: 429 `rate_limited` with `Retry-After` in seconds. Memory is bounded: expired
+ * keys are swept at most once per minute, and past `maxKeys` the oldest keys are evicted.
+ */
+export function rateLimit(opts: {
+  key: (c: Context) => string;
+  limit: number;
+  windowMs: number;
+  now?: () => Date;
+  maxKeys?: number;
+  /** Called on every sweep (tests). */
+  onSweep?: () => void;
+}): MiddlewareHandler {
+  const hits = new Map<string, number[]>();
+  const now = opts.now ?? (() => new Date());
+  const maxKeys = opts.maxKeys ?? MAX_KEYS;
+  let lastSweep = Number.NEGATIVE_INFINITY;
+
+  return async (c, next) => {
+    const t = now().getTime();
+    const cutoff = t - opts.windowMs;
+    const key = opts.key(c);
+
+    if (t - lastSweep >= SWEEP_INTERVAL_MS) {
+      lastSweep = t;
+      opts.onSweep?.();
+      for (const [k, ts] of hits) if ((ts.at(-1) ?? 0) <= cutoff) hits.delete(k);
+    }
+
+    const recent = (hits.get(key) ?? []).filter((x) => x > cutoff);
+    const limited = recent.length >= opts.limit;
+    if (!limited) recent.push(t);
+    // Re-insert so Map order is least-recently-used first, then evict from the front.
+    hits.delete(key);
+    while (hits.size >= maxKeys) hits.delete(hits.keys().next().value as string);
+    hits.set(key, recent);
+
+    if (limited) {
+      const retryAfter = Math.max(1, Math.ceil((recent[0]! + opts.windowMs - t) / 1000));
+      c.header("Retry-After", String(retryAfter));
+      return c.json({ code: "rate_limited", message: "Too many requests", retryAfter }, 429);
+    }
+    await next();
+  };
+}
+
+/** Limiter keyed by client IP (IPv6 by /64) and route. Without a known IP all requests share one bucket. */
+export function ipRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
+  return rateLimit({
+    key: (c) => {
+      const ip = clientIp(c);
+      return `${ip ? ipBucket(ip) : "unknown"}|${route}`;
+    },
+    ...spec,
+    now,
+  });
+}

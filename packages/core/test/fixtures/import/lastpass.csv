@@ -1,0 +1,6 @@
+url,username,password,totp,extra,name,grouping,fav
+https://cafe.example.com,barista,"p@ss,word",JBSWY3DPEHPK3PXP,"Recovery: 1234, 5678
+second line",Café ☕,Work\Cafes,1
+http://sn,,,,"ssid, key
+line2",Wifi note,Personal,0
+https://bad.example.com,u,p,not base32 !!,,Bad totp,,0

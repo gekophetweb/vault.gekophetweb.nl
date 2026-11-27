@@ -1,0 +1,28 @@
+export {
+  CONFLICT_FIELD,
+  FOLDER_DELETED_MESSAGE,
+  Vault,
+  VaultLockedError,
+  VaultStorageError,
+  filterItems,
+  urlHost,
+  type DecryptedFolder,
+  type DecryptedItem,
+  type RejectedWrite,
+  type SaveOptions,
+  type SyncError,
+  type UnsupportedItem,
+  type VaultApi,
+  type VaultOptions,
+  type VaultStatus,
+} from "./vault.js";
+export {
+  MemoryStorage,
+  type CachedVault,
+  type PendingOp,
+  type PendingWrite,
+  type PutFolderBody,
+  type PutItemBody,
+  type RejectedEntry,
+  type VaultStorage,
+} from "./storage.js";

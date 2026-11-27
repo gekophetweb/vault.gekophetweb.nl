@@ -24,3 +24,11 @@ export class KdfParamsError extends VaultError {
     this.name = "KdfParamsError";
   }
 }
+
+/** An import file is unusable as a whole (wrong format, corrupt archive, invalid JSON, over a size bound). A single bad item is a warning instead. */
+export class ImportError extends VaultError {
+  constructor(message = "Import failed") {
+    super("import", message);
+    this.name = "ImportError";
+  }
+}

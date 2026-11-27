@@ -1,0 +1,45 @@
+import { createHash } from "node:crypto";
+import { getConnInfo } from "@hono/node-server/conninfo";
+import type { Context } from "hono";
+import { auditLog } from "./db/schema.js";
+import type { Db } from "./db/client.js";
+
+export type AuditEvent =
+  | "login"
+  | "login_failed"
+  | "password_changed"
+  | "2fa_enabled"
+  | "2fa_disabled"
+  | "export_plain"
+  | "export_encrypted"
+  | "session_revoked";
+
+export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
+
+/**
+ * Client IP. Invariant: the only ingress is the Cloudflare tunnel (no host ports in production), so
+ * cf-connecting-ip is set by Cloudflare and can be trusted. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
+ * client-controlled and never used. Outside production we may fall back to the socket address.
+ */
+export function clientIp(c: Context): string | undefined {
+  const cf = c.req.header("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  if (process.env.NODE_ENV === "production") return undefined;
+  try {
+    return getConnInfo(c).remote.address;
+  } catch {
+    return undefined;
+  }
+}
+
+export const auditReq = (c: Context, secret: string): AuditReq => ({
+  ip: clientIp(c),
+  userAgent: c.req.header("user-agent")?.slice(0, 300),
+  secret,
+});
+
+/** Stores an IP hash (SHA-256 of the IP with the server secret), never the raw IP. */
+export async function audit(db: Db, userId: string, event: AuditEvent, req: AuditReq): Promise<void> {
+  const ipHash = req.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
+  await db.orm.insert(auditLog).values({ userId, event, ipHash, userAgent: req.userAgent ?? null });
+}

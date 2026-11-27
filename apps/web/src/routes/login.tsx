@@ -1,0 +1,137 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ApiError } from "@vault/api-client";
+import { AuthShell, FormError } from "../components/AuthShell";
+import { SecretInput } from "../components/SecretInput";
+import { describeError } from "../errors";
+import type { LoginAttempt } from "../session";
+import { useSession } from "../session-context";
+
+export function LoginPage() {
+  const session = useSession();
+  const navigate = useNavigate();
+  const notice = (useLocation().state as { notice?: string } | null)?.notice;
+  const [email, setEmail] = useState(() => session.lastUser()?.email ?? "");
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState<null | "keys" | "server">(null);
+  const [error, setError] = useState<string | null>(null);
+  // Kept between the first submit and the TOTP resubmit so Argon2 runs only once.
+  const attempt = useRef<LoginAttempt | null>(null);
+  const [needCode, setNeedCode] = useState(false);
+  const codeRef = useRef<HTMLInputElement>(null);
+  const resetAttempt = () => {
+    attempt.current?.wrapKey.fill(0);
+    attempt.current = null;
+  };
+
+  useEffect(() => {
+    if (needCode) codeRef.current?.focus();
+  }, [needCode]);
+  useEffect(
+    () => () => {
+      attempt.current?.wrapKey.fill(0);
+      attempt.current = null;
+    },
+    [],
+  );
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setError(null);
+    try {
+      if (!attempt.current) {
+        setBusy("keys");
+        attempt.current = await session.prepareLogin(email.trim(), pw);
+      }
+      setBusy("server");
+      await session.completeLogin(attempt.current, needCode ? code.trim() : undefined);
+      setPw("");
+      attempt.current = null; // completeLogin wiped its wrap key
+      navigate("/vault", { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "totp_required") {
+        setNeedCode(true);
+      } else {
+        if (!(err instanceof ApiError && err.code === "totp_invalid")) {
+          // Anything but a wrong code: start over (the password may be wrong).
+          resetAttempt();
+          setNeedCode(false);
+          setCode("");
+        }
+        setError(describeError(err));
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <AuthShell title={needCode ? "Two-step verification" : "Sign in"}>
+      <form onSubmit={submit} noValidate>
+        {!needCode ? (
+          <>
+            <div className="field">
+              <label htmlFor="login-email">Email</label>
+              <input
+                id="login-email"
+                type="email"
+                autoComplete="username"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="login-pw">Master password</label>
+              <SecretInput id="login-pw" value={pw} onChange={setPw} autoComplete="current-password" required />
+            </div>
+          </>
+        ) : (
+          <div className="field">
+            <label htmlFor="login-code">Code from your authenticator app</label>
+            <input
+              id="login-code"
+              ref={codeRef}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+        )}
+        {notice && (
+          <p className="notice" role="status">
+            {notice}
+          </p>
+        )}
+        <FormError error={error} />
+        <button type="submit" className="btn btn-primary btn-wide" disabled={busy !== null}>
+          {busy === "keys" ? "Deriving your keys…" : busy === "server" ? "Signing in…" : needCode ? "Verify" : "Sign in"}
+        </button>
+        {needCode && (
+          <button
+            type="button"
+            className="btn btn-quiet btn-wide"
+            onClick={() => {
+              resetAttempt();
+              setNeedCode(false);
+              setCode("");
+              setError(null);
+            }}
+          >
+            Back
+          </button>
+        )}
+      </form>
+      <p className="alt">
+        New here? <Link to="/register">Create an account</Link>
+        <br />
+        Forgot your master password? <Link to="/recover">Use your recovery key</Link>
+      </p>
+    </AuthShell>
+  );
+}

@@ -1,0 +1,146 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { newItemPayload } from "@vault/core";
+import { AppRoutes } from "../App";
+import { IdbStorage } from "../idb-storage";
+import { AUTO_LOCK_KEY, Session } from "../session";
+import { SessionProvider } from "../session-context";
+import { fakeServer, installFastArgon2 } from "../test/fake-server";
+
+type Server = Awaited<ReturnType<typeof fakeServer>>;
+
+function renderAt(session: Session, path: string) {
+  return render(
+    <QueryClientProvider client={new QueryClient()}>
+      <SessionProvider session={session}>
+        <MemoryRouter initialEntries={[path]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </SessionProvider>
+    </QueryClientProvider>,
+  );
+}
+
+async function signedIn(server: Server) {
+  const session = new Session({
+    storage: new IdbStorage(`app-${Math.random()}`),
+    local: localStorage,
+    fetch: server.fetch,
+    baseUrl: "",
+  });
+  await session.ready;
+  await session.completeLogin(await session.prepareLogin("a@example.com", server.password));
+  return session;
+}
+
+let argon: { n: number };
+beforeEach(() => {
+  argon = installFastArgon2();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("app flows", () => {
+  it("idle auto-lock in the vault lands on /unlock and no item data stays on screen", async () => {
+    localStorage.setItem(AUTO_LOCK_KEY, "1");
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const id = await session.vault!.saveItem(null, newItemPayload({ name: "Bank", username: "alice" }), null);
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderAt(session, `/vault/item/${id}`);
+    expect(await screen.findByDisplayValue("alice")).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(61_000);
+    });
+    expect(await screen.findByRole("heading", { name: "Unlock your vault" })).toBeTruthy();
+    expect(session.state().phase).toBe("locked");
+    expect(screen.queryByDisplayValue("alice")).toBeNull();
+    expect(screen.queryByText("Bank")).toBeNull();
+    expect(document.body.textContent).not.toContain("alice");
+    session.dispose();
+  });
+
+  it("the item editor saves a new item", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/new");
+    await user.type(await screen.findByLabelText("Name"), "Mail");
+    await user.type(screen.getByLabelText("Username"), "bob");
+    await user.type(screen.getByLabelText("Password"), "pw-123");
+    await user.click(screen.getByRole("button", { name: "Save item" }));
+    await waitFor(() => expect(session.vault!.items().map((i) => i.payload.name)).toEqual(["Mail"]));
+    const saved = session.vault!.items()[0]!;
+    expect(saved.payload).toMatchObject({ username: "bob", password: "pw-123" });
+    expect(await screen.findByRole("button", { name: "Save changes" })).toBeTruthy();
+    session.dispose();
+  });
+
+  it("shows a notice when the item changes elsewhere, and saves built on the version it opened", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const vault = session.vault!;
+    const id = await vault.saveItem(null, newItemPayload({ name: "Shop", username: "one" }), null);
+    const opened = vault.items().find((i) => i.id === id)!;
+    const user = userEvent.setup();
+    renderAt(session, `/vault/item/${id}`);
+    await screen.findByDisplayValue("one");
+    expect(screen.queryByText(/changed on another device/i)).toBeNull();
+
+    // Another tab (or a pull from another device) changes the item while the editor is open.
+    await act(async () => {
+      await vault.saveItem(id, newItemPayload({ name: "Shop", username: "remote" }), null);
+    });
+    expect(await screen.findByText(/changed on another device\. saving will keep both versions/i)).toBeTruthy();
+
+    const save = vi.spyOn(vault, "saveItem");
+    const username = screen.getByLabelText("Username");
+    await user.clear(username);
+    await user.type(username, "mine");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    const opts = save.mock.calls[0]![3];
+    expect(opts?.builtOn?.version).toBe(opened.version);
+    session.dispose();
+  });
+
+  it("login asks for the TOTP code and signs in with a single Argon2 run", async () => {
+    const server = await fakeServer({ totp: "246810" });
+    const session = new Session({
+      storage: new IdbStorage(`app-${Math.random()}`),
+      local: localStorage,
+      fetch: server.fetch,
+      baseUrl: "",
+    });
+    await session.ready;
+    argon.n = 0;
+    const user = userEvent.setup();
+    renderAt(session, "/login");
+    await user.type(await screen.findByLabelText("Email"), "a@example.com");
+    await user.type(screen.getByLabelText("Master password"), server.password);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+
+    const code = await screen.findByLabelText("Code from your authenticator app");
+    expect(screen.getByRole("heading", { name: "Two-step verification" })).toBeTruthy();
+    await user.type(code, "000000");
+    await user.click(screen.getByRole("button", { name: "Verify" }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    await user.clear(code);
+    await user.type(code, "246810");
+    await user.click(screen.getByRole("button", { name: "Verify" }));
+
+    expect(await screen.findByRole("heading", { name: "All items" })).toBeTruthy();
+    expect(argon.n).toBe(1);
+    const logins = server.state.requests.filter((r) => r.path === "/api/auth/login");
+    expect(logins.map((l) => l.body.totpCode)).toEqual([undefined, "000000", "246810"]);
+    expect(new Set(logins.map((l) => l.body.authKey)).size).toBe(1);
+    fireEvent.keyDown(document); // activity, harmless
+    session.dispose();
+  });
+});

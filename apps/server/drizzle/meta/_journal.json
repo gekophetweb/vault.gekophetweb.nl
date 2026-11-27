@@ -1,0 +1,55 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795734979032,
+      "tag": "0000_colorful_midnight",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795738320322,
+      "tag": "0001_auth_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795739069597,
+      "tag": "0002_refresh_rotated_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795739566806,
+      "tag": "0003_login_lockout_2fa",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795740106307,
+      "tag": "0004_login_attempts_last_failed",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795741334867,
+      "tag": "0005_vault_purged_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795792409531,
+      "tag": "0006_sync_epoch",
+      "breakpoints": true
+    }
+  ]
+}

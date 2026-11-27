@@ -1,0 +1,16 @@
+**/node_modules
+.git
+.superpowers
+**/dist
+**/coverage
+**/.env
+**/.env.*
+# Anchored on purpose: a **/ negation makes BuildKit walk into node_modules (and fail on its symlinks).
+!.env.example
+**/secrets/
+docker/.smoke-*
+.pnpm-store
+.turbo
+**/*.log
+docker/.e2e-*
+e2e/out

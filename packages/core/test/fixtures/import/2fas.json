@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 4,
+  "appVersion": "5.2.0",
+  "appOrigin": "android",
+  "servicesEncrypted": null,
+  "groups": [ { "id": "grp1", "name": "Social", "isExpanded": true } ],
+  "services": [
+    { "name": "Café ☕", "secret": "JBSWY3DPEHPK3PXP", "groupId": "grp1", "updatedAt": 1700000000000, "serviceTypeID": "x",
+      "otp": { "label": "barista", "account": "barista", "issuer": "Café ☕", "digits": 6, "period": 30, "algorithm": "SHA1", "tokenType": "TOTP", "source": "Manual" },
+      "order": { "position": 0 }, "icon": { "selected": "Label" }, "badge": { "color": "Default" } },
+    { "name": "GitHub", "secret": "GEZDGNBVGY3TQOJQ", "updatedAt": 1700000000000,
+      "otp": { "account": "octocat", "issuer": "GitHub", "digits": 8, "period": 60, "algorithm": "SHA256", "tokenType": "TOTP" }, "order": { "position": 1 } },
+    { "name": "Old", "secret": "JBSWY3DPEHPK3PXP", "otp": { "account": "me", "issuer": "Old", "digits": 6, "algorithm": "SHA1", "tokenType": "HOTP", "counter": 3 }, "order": { "position": 2 } }
+  ]
+}

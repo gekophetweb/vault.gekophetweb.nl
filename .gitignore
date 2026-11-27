@@ -5,3 +5,10 @@ coverage
 .turbo
 .superpowers/
 .pnpm-store
+docker/.smoke-env
+.smoke-run.log
+secrets/
+docker/.smoke-*
+
+e2e/out/
+docker/.e2e-*

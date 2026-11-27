@@ -1,0 +1,84 @@
+# Production stack: app (API + web), db, cloudflared (tunnel) and backup. Included by ../compose.yaml.
+# Nothing is published on host ports: the only way in is the Cloudflare Tunnel.
+# Each service gets only the variables it needs (no whole-.env env_file); `:?` stops startup when one is missing.
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+      target: runtime
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      SERVER_ENC_KEY: ${SERVER_ENC_KEY:?set SERVER_ENC_KEY in .env}
+      PRELOGIN_SECRET: ${PRELOGIN_SECRET:?set PRELOGIN_SECRET in .env}
+      SMTP_URL: ${SMTP_URL:?set SMTP_URL in .env}
+      MAIL_FROM: ${MAIL_FROM:?set MAIL_FROM in .env}
+      APP_ORIGIN: ${APP_ORIGIN:?set APP_ORIGIN in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal, edge]
+    # No `ports:`. cloudflared reaches it as http://app:3000 on the edge network.
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - backups:/backups:ro # so a restore can read the dumps from inside this container
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.11.1
+    restart: unless-stopped
+    # The token is read from a file secret, so it is not in the command line or the environment.
+    command: tunnel --no-autoupdate run --token-file /run/secrets/tunnel_token
+    secrets: [tunnel_token]
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [edge]
+
+  backup:
+    build:
+      context: ./backup
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal]
+
+networks:
+  # internal: true gives no route to the outside world: the db and the backup job cannot call out.
+  internal:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata:
+  backups:
+
+secrets:
+  # Relative to this file. Create it with: mkdir -p secrets && printf '%s' '<token>' > secrets/tunnel_token
+  tunnel_token:
+    file: ${TUNNEL_TOKEN_FILE:-../secrets/tunnel_token}

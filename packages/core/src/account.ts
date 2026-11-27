@@ -95,3 +95,8 @@ export async function rewrapForNewPassword(
     wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
   };
 }
+
+/** Auth secret for the recovery path. The server stores only its Argon2id hash, so it can check a recovery key without being able to decrypt anything. */
+export async function deriveRecoveryAuth(recoveryKey: string): Promise<string> {
+  return toB64url(await hkdf(parseRecoveryKey(recoveryKey), HKDF_INFO.recoveryAuth));
+}

@@ -1,0 +1,246 @@
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { Hono } from "hono";
+import * as S from "@vault/api-client";
+import { KdfParamsError, assertKdfParams } from "@vault/core";
+import type { AppDeps } from "../app.js";
+import { audit, auditReq } from "../audit.js";
+import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
+import { SESSION_TTL_MS } from "../auth/tokens.js";
+import { sessions, users } from "../db/schema.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { verifyLoginTotp } from "./two-factor.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import type { Context } from "hono";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const normEmail = (e: string): string => e.trim().toLowerCase();
+
+const onError = (err: unknown, c: Context) => {
+  if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
+  console.error("account route error:", err instanceof Error ? err.name : "unknown");
+  return c.json({ code: "internal", message: "Internal error" }, 500);
+};
+
+/** The new password material must meet the configured KDF minimum and carry a real salt. Returns an error message or null. */
+export function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: string }): string | null {
+  try {
+    assertKdfParams(b.kdf, deps.config.kdfMin);
+  } catch (e) {
+    if (e instanceof KdfParamsError) return e.message;
+    throw e;
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(b.salt) || Buffer.from(b.salt, "base64url").length < 16) return "Invalid request: salt";
+  return null;
+}
+
+/** Sets new password material; the recovery wrap and recovery hash stay (the account key is unchanged). */
+const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: string }, authHash: string) => ({
+  kdfParams: b.kdf,
+  kdfSalt: b.salt,
+  authHash,
+  wrappedAccountKey: b.wrappedAccountKey,
+});
+
+/** Unauthenticated recovery, step 1 and 2. Both share one 10/hour per-IP limit and the email lockout. */
+export function recoveryRoutes(deps: AppDeps): Hono {
+  const { db, config } = deps;
+  const app = new Hono();
+  app.onError(onError);
+  const limit = ipRateLimit("recover", { ...DEFAULT_RATE_LIMITS.recover, ...deps.rateLimits?.recover }, deps.clock);
+
+  const find = async (email: string) => {
+    const [u] = await db.orm
+      .select()
+      .from(users)
+      .where(and(eq(sql`lower(${users.email})`, email), isNull(users.deletedAt)))
+      .limit(1);
+    return u && u.emailVerifiedAt ? u : undefined;
+  };
+  const denied = (c: Context) => fail(c, 401, "invalid_credentials", "Invalid recovery key");
+  /** Verifies recoveryAuth; unknown and unverified accounts burn the same Argon2 work. */
+  const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
+    (await verifySecret(u ? u.recoveryAuthHash : await dummyHash(), recoveryAuth)) && !!u;
+
+  app.post("/recover/challenge", limit, async (c) => {
+    const b = await parseBody(c, S.RecoverChallengeRequest);
+    const email = normEmail(b.email);
+    const u = await find(email);
+    return guardedByEmail(deps, c, email, u?.id, async () => {
+      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      return {
+        res: c.json({ wrappedAccountKeyRecovery: u.wrappedAccountKeyRecovery }),
+        failed: false,
+      };
+    });
+  });
+
+  app.post("/recover", limit, async (c) => {
+    const b = await parseBody(c, S.RecoverRequest);
+    const bad = checkNewMaterial(deps, b);
+    if (bad) return fail(c, 400, "validation", bad);
+    const email = normEmail(b.email);
+    const u = await find(email);
+    return guardedByEmail(deps, c, email, u?.id, async () => {
+      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      const gate = await totpGate(deps, c, u, b.totpCode);
+      if (gate) return gate;
+      const authHash = await hashSecret(b.authKey);
+      await db.orm.transaction(async (tx) => {
+        await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
+        await tx
+          .update(sessions)
+          .set({ revokedAt: deps.clock() })
+          .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
+      });
+      await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
+      await notifyPasswordChanged(deps, u.email);
+      return { res: c.body(null, 204), failed: false, clear: true };
+    });
+  });
+
+  return app;
+}
+
+/** Authenticated account management: password change, sessions, deletion. */
+export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
+  const { db, config } = deps;
+  const app = new Hono<AuthEnv>();
+  const auth = requireAuth(deps);
+  app.onError(onError);
+
+  const loadUser = async (userId: string) => {
+    const [u] = await db.orm
+      .select()
+      .from(users)
+      .where(and(eq(users.id, userId), isNull(users.deletedAt)))
+      .limit(1);
+    return u;
+  };
+
+  app.get("/", auth, async (c) => {
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return c.json({ email: u.email, twoFactorEnabled: u.totpLoginSecretEnc !== null, createdAt: u.createdAt.toISOString() });
+  });
+
+  app.post("/password", auth, async (c) => {
+    const b = await parseBody(c, S.ChangePasswordRequest);
+    const bad = checkNewMaterial(deps, b);
+    if (bad) return fail(c, 400, "validation", bad);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const authHash = await hashSecret(b.authKey);
+      await db.orm.transaction(async (tx) => {
+        await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
+        await tx
+          .update(sessions)
+          .set({ revokedAt: deps.clock() })
+          .where(and(eq(sessions.userId, u.id), ne(sessions.id, c.get("sessionId")), isNull(sessions.revokedAt)));
+      });
+      await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
+      await notifyPasswordChanged(deps, u.email);
+      return { res: c.body(null, 204), failed: false };
+    });
+  });
+
+  app.get("/sessions", auth, async (c) => {
+    const now = deps.clock();
+    const rows = await db.orm
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.userId, c.get("userId")),
+          isNull(sessions.revokedAt),
+          gt(sessions.createdAt, new Date(now.getTime() - SESSION_TTL_MS)),
+        ),
+      )
+      .orderBy(desc(sessions.createdAt));
+    return c.json({
+      sessions: rows.map((r) => ({
+        id: r.id,
+        deviceName: r.deviceName,
+        deviceType: r.deviceType,
+        createdAt: r.createdAt.toISOString(),
+        lastSeenAt: r.lastSeenAt.toISOString(),
+        current: r.id === c.get("sessionId"),
+      })),
+    });
+  });
+
+  app.delete("/sessions/:id", auth, async (c) => {
+    const id = c.req.param("id");
+    const notFound = () => fail(c, 404, "not_found", "Session not found");
+    if (!UUID.test(id)) return notFound();
+    const rows = await db.orm
+      .update(sessions)
+      .set({ revokedAt: deps.clock() })
+      .where(and(eq(sessions.id, id), eq(sessions.userId, c.get("userId")), isNull(sessions.revokedAt)))
+      .returning({ id: sessions.id });
+    if (rows.length === 0) return notFound();
+    await audit(db, c.get("userId"), "session_revoked", auditReq(c, config.preloginSecret));
+    return c.body(null, 204);
+  });
+
+  app.delete("/", auth, async (c) => {
+    const { authKey, totpCode } = await parseBody(c, S.DeleteAccountRequest);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await totpGate(deps, c, u, totpCode);
+      if (gate) return gate;
+      await db.orm.delete(users).where(eq(users.id, u.id));
+      try {
+        await deps.mailer.send(
+          u.email,
+          "Your account was deleted",
+          "Your vault account and all its data have been permanently deleted.\n\nIf this was not you, contact support right away.",
+        );
+      } catch (err) {
+        console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+      }
+      return { res: c.body(null, 204), failed: false, clear: true };
+    });
+  });
+
+  return app;
+}
+
+type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: number | null };
+
+/**
+ * Second factor for sensitive account actions on 2FA accounts, checked only after the password-level
+ * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
+ * (counted). Returns null when the action may proceed.
+ */
+async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+  const enc = u.totpLoginSecretEnc;
+  if (!enc) return null;
+  if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };
+  if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: enc }, code))) {
+    return { res: fail(c, 401, "totp_invalid", "Invalid two-factor code"), failed: true };
+  }
+  return null;
+}
+
+/** Tells the owner their password changed. Mail errors never change the response. */
+async function notifyPasswordChanged(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your master password was changed",
+      "Your vault master password was just changed. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}

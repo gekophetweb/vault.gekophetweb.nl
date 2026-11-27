@@ -1,0 +1,195 @@
+import { VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
+import type { Vault } from "@vault/vault-client";
+// The server's per-user caps (rows that are not purged yet, trash included).
+import { MAX_FOLDERS_PER_USER, MAX_ITEMS_PER_USER } from "@vault/api-client";
+
+/** Formats that are binary files (a zip); everything else is read as text. */
+const BINARY_FORMATS: ReadonlySet<string> = new Set<ImportFormatId>(["1password-1pux"]);
+
+export const isBinaryFormat = (id: string): boolean => BINARY_FORMATS.has(id);
+
+/** FileReader instead of Blob.text(): it exists in every browser and in the jsdom test environment. */
+function read<T extends string | ArrayBuffer>(file: Blob, how: "readAsText" | "readAsArrayBuffer"): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result as T);
+    r.onerror = () => reject(new Error("Could not read that file."));
+    r[how](file);
+  });
+}
+
+/** The file's contents in the shape the format's parser wants: bytes for binary formats, text otherwise. */
+export async function readImportFile(formatId: string, file: Blob): Promise<string | Uint8Array> {
+  if (isBinaryFormat(formatId)) return new Uint8Array(await read<ArrayBuffer>(file, "readAsArrayBuffer"));
+  return read<string>(file, "readAsText");
+}
+
+/** True when the text is a vault encrypted export (its envelope says so). */
+export function isVaultExport(text: string): boolean {
+  if (!text.includes("vault-export")) return false;
+  try {
+    const v = JSON.parse(text) as unknown;
+    return typeof v === "object" && v !== null && (v as { format?: unknown }).format === "vault-export";
+  } catch {
+    return false;
+  }
+}
+
+/** An export's folders and items as an import result (ids become temp ids; new ids are made on import). */
+export function exportDataToImport(data: ExportData): ImportResult {
+  return {
+    folders: data.folders.map((f) => ({
+      tempId: f.id,
+      name: f.name,
+      ...(f.parentId !== null ? { parentTempId: f.parentId } : {}),
+    })),
+    items: data.items.map((i) => ({
+      ...(i.folderId !== null ? { folderTempId: i.folderId } : {}),
+      payload: i.payload,
+    })),
+    warnings: [],
+  };
+}
+
+// ---- generic CSV column mapping ----
+
+export const TARGET_FIELDS: { id: keyof GenericColumns; label: string }[] = [
+  { id: "name", label: "Name" },
+  { id: "username", label: "Username" },
+  { id: "password", label: "Password" },
+  { id: "url", label: "URL" },
+  { id: "totp", label: "One-time password (TOTP)" },
+  { id: "notes", label: "Notes" },
+  { id: "folder", label: "Folder" },
+];
+
+const GUESS: Record<keyof GenericColumns, string[]> = {
+  name: ["name", "title"],
+  username: ["username", "login", "user", "email"],
+  password: ["password"],
+  url: ["url", "uri", "website"],
+  totp: ["totp", "otp", "2fa"],
+  notes: ["notes", "note", "extra"],
+  folder: ["folder", "group", "grouping"],
+};
+
+/** header -> target, guessed from common names; each target is used by at most one header. */
+export function guessColumnMap(headers: string[]): Record<string, keyof GenericColumns> {
+  const map: Record<string, keyof GenericColumns> = {};
+  for (const t of Object.keys(GUESS) as (keyof GenericColumns)[]) {
+    const hit = headers.find((h) => GUESS[t].includes(h.toLowerCase()) && !(h in map));
+    if (hit !== undefined) map[hit] = t;
+  }
+  return map;
+}
+
+// ---- limits ----
+
+
+/** A message when the import would go over the server's limits, else null. */
+export function quotaProblem(existing: { items: number; folders: number }, result: ImportResult): string | null {
+  const n = (v: number) => v.toLocaleString("en-US");
+  const parts: string[] = [];
+  const items = existing.items + result.items.length;
+  const folders = existing.folders + result.folders.length;
+  if (items > MAX_ITEMS_PER_USER) {
+    parts.push(
+      `An account can hold ${n(MAX_ITEMS_PER_USER)} items. You have ${n(existing.items)} (including the trash) and this file adds ${n(result.items.length)}, which makes ${n(items)}.`,
+    );
+  }
+  if (folders > MAX_FOLDERS_PER_USER) {
+    parts.push(
+      `An account can hold ${n(MAX_FOLDERS_PER_USER)} folders. You have ${n(existing.folders)} and this file adds ${n(result.folders.length)}, which makes ${n(folders)}.`,
+    );
+  }
+  return parts.length ? `${parts.join(" ")} Remove some items first, or import a smaller file.` : null;
+}
+
+// ---- writing into the vault ----
+
+export type ImportProgress = { done: number; total: number; folders: number; items: number };
+export type ImportOutcome = {
+  folders: number;
+  items: number;
+  totalItems: number;
+  cancelled: boolean;
+  /** Items the vault refused to encrypt (failed payload validation); the run went on without them. */
+  skipped: string[];
+  /** Ids of every folder and item created, to find the ones the server later refuses. */
+  ids: string[];
+};
+
+export const CHUNK = 50;
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+type ImportVault = Pick<Vault, "saveFolder" | "saveItem"> & { batch?: Vault["batch"] };
+
+/**
+ * Creates the folders (parents first), then the items, through the vault, in chunks of 50 inside
+ * `vault.batch` (one save per chunk instead of per write) with a yield to the event loop between
+ * chunks. Items whose folder is unknown go to the top level; an item that fails payload validation
+ * is skipped and reported. When `signal` aborts, what is created stays and the outcome says how many.
+ */
+export async function runImport(
+  vault: ImportVault,
+  result: ImportResult,
+  o: { signal?: AbortSignal; onProgress?: (p: ImportProgress) => void } = {},
+): Promise<ImportOutcome> {
+  const total = result.folders.length + result.items.length;
+  const outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false, skipped: [], ids: [] };
+  const batch = <T,>(fn: () => Promise<T>): Promise<T> => (vault.batch ? vault.batch(fn) : fn());
+  let done = 0;
+  const step = () => {
+    done++;
+    o.onProgress?.({ done, total, folders: outcome.folders, items: outcome.items });
+  };
+  const aborted = () => !!o.signal?.aborted;
+
+  const ids = new Map<string, string>();
+  const byTemp = new Map(result.folders.map((f) => [f.tempId, f]));
+  const state = new Map<string, "busy" | "done">();
+  const create = async (tempId: string): Promise<void> => {
+    if (state.has(tempId)) return;
+    state.set(tempId, "busy");
+    const f = byTemp.get(tempId)!;
+    // A parent that is missing, or part of a cycle, is dropped: the folder goes to the top level.
+    const p = f.parentTempId;
+    if (p !== undefined && p !== tempId && byTemp.has(p) && state.get(p) !== "busy") await create(p);
+    if (aborted()) return;
+    const parentId = p !== undefined ? (ids.get(p) ?? null) : null;
+    const id = await vault.saveFolder(null, f.name, parentId);
+    ids.set(tempId, id);
+    outcome.ids.push(id);
+    state.set(tempId, "done");
+    outcome.folders++;
+    step();
+  };
+  if (result.folders.length > 0) {
+    await batch(async () => {
+      for (const f of result.folders) {
+        if (aborted()) break;
+        await create(f.tempId);
+      }
+    });
+  }
+
+  for (let i = 0; i < result.items.length && !aborted(); i += CHUNK) {
+    if (i > 0) await tick();
+    await batch(async () => {
+      for (const it of result.items.slice(i, i + CHUNK)) {
+        if (aborted()) break;
+        const folderId = it.folderTempId !== undefined ? (ids.get(it.folderTempId) ?? null) : null;
+        try {
+          outcome.ids.push(await vault.saveItem(null, it.payload, folderId));
+          outcome.items++;
+        } catch (e) {
+          if (!(e instanceof VaultError && e.code === "invalid_payload")) throw e;
+          outcome.skipped.push(`"${it.payload?.name || "Untitled"}" was skipped because its data is not valid.`);
+        }
+        step();
+      }
+    });
+  }
+  outcome.cancelled = aborted() && outcome.items + outcome.skipped.length < result.items.length;
+  return outcome;
+}

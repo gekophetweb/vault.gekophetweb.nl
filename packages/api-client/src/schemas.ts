@@ -1,0 +1,274 @@
+import { z } from "zod";
+
+// ---- server limits (the server enforces them; clients check them up front) ----
+
+/** Max length of an item's payloadEnc. */
+export const MAX_PAYLOAD_CHARS = 65_536;
+/** Max length of a folder's nameEnc. */
+export const MAX_NAME_CHARS = 4_096;
+/** Items per user, trash included (rows not purged yet). */
+export const MAX_ITEMS_PER_USER = 10_000;
+/** Folders per user, deleted ones included (rows not purged yet). */
+export const MAX_FOLDERS_PER_USER = 2_000;
+
+// ---- shared pieces ----
+
+export const API_ERROR_CODES = [
+  "invalid_credentials",
+  "email_unverified",
+  "totp_required",
+  "totp_invalid",
+  "locked",
+  "conflict",
+  "not_found",
+  "rate_limited",
+  "validation",
+  "unauthorized",
+  /** 409 on refresh: the presented token was rotated moments ago by a concurrent request (another tab). */
+  "refresh_superseded",
+  "network",
+  "internal",
+] as const;
+export const ApiErrorCode = z.enum(API_ERROR_CODES);
+export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
+
+/** Wire shape of every non-2xx body. */
+export const ApiErrorBody = z.object({
+  code: ApiErrorCode,
+  message: z.string(),
+  /** Seconds until retry, on `locked` (423). */
+  retryAfter: z.number().optional(),
+  /** On a `validation` error about one request field the client can fix (a folder that is gone). */
+  field: z.enum(["folderId", "parentId"]).optional(),
+});
+export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
+
+export const KdfParamsDto = z.object({
+  alg: z.literal("argon2id"),
+  memoryKiB: z.number().int().positive().max(1_048_576),
+  iterations: z.number().int().positive().max(20),
+  parallelism: z.number().int().positive(),
+});
+export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
+
+export const DeviceType = z.enum(["web", "extension", "ios", "android"]);
+export type DeviceType = z.infer<typeof DeviceType>;
+
+/** Request-side: strict v1 shape (12-byte IV = 16 b64url chars), bounded size. */
+export const EncStringIn = z
+  .string()
+  .max(90_000)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A wrapped item key: same strict v1 shape as EncStringIn but at most 512 chars. */
+export const WrappedKeyIn = z
+  .string()
+  .max(512)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** Response-side: any versioned EncString. */
+const EncString = z.string().regex(/^v\d+\./);
+const AuthKey = z.string().min(1).max(64);
+const Salt = z.string().min(1).max(64);
+const Uuid = z.string().uuid();
+const Iso = z.string();
+
+export const Empty = z.object({});
+export type Empty = z.infer<typeof Empty>;
+
+export const TokenPair = z.object({ accessToken: z.string(), refreshToken: z.string() });
+export type TokenPair = z.infer<typeof TokenPair>;
+
+export const ItemDto = z.object({
+  id: Uuid,
+  folderId: Uuid.nullable(),
+  wrappedItemKey: EncString,
+  payloadEnc: EncString,
+  revision: z.number().int(),
+  updatedAt: Iso,
+  deletedAt: Iso.nullable(),
+});
+export type ItemDto = z.infer<typeof ItemDto>;
+
+export const FolderDto = z.object({
+  id: Uuid,
+  parentId: Uuid.nullable(),
+  nameEnc: EncString,
+  revision: z.number().int(),
+  updatedAt: Iso,
+  deletedAt: Iso.nullable(),
+});
+export type FolderDto = z.infer<typeof FolderDto>;
+
+export const SessionDto = z.object({
+  id: Uuid,
+  deviceName: z.string(),
+  deviceType: DeviceType,
+  createdAt: Iso,
+  lastSeenAt: Iso,
+  current: z.boolean(),
+});
+export type SessionDto = z.infer<typeof SessionDto>;
+
+// ---- auth ----
+
+export const PreloginRequest = z.object({ email: z.string().email() });
+export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
+
+export const RegisterRequest = z.object({
+  email: z.string().email(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+  wrappedAccountKeyRecovery: EncStringIn,
+  /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
+  recoveryAuth: AuthKey,
+});
+export const RegisterResponse = Empty;
+
+export const VerifyEmailRequest = z.object({ token: z.string().min(1) });
+export const VerifyEmailResponse = Empty;
+
+export const LoginRequest = z.object({
+  email: z.string().email(),
+  authKey: AuthKey,
+  totpCode: z.string().max(16).optional(),
+  deviceName: z.string().min(1).max(100),
+  deviceType: DeviceType,
+});
+export const LoginResponse = z.object({
+  accessToken: z.string(),
+  refreshToken: z.string(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  wrappedAccountKey: EncString,
+  userId: Uuid,
+});
+
+export const RefreshRequest = z.object({ refreshToken: z.string() });
+export const RefreshResponse = TokenPair;
+
+export const LogoutRequest = Empty;
+export const LogoutResponse = Empty;
+
+export const RecoverChallengeRequest = z.object({
+  email: z.string().email(),
+  recoveryAuth: AuthKey,
+});
+export const RecoverChallengeResponse = z.object({ wrappedAccountKeyRecovery: EncString });
+
+export const RecoverRequest = z.object({
+  email: z.string().email(),
+  recoveryAuth: AuthKey,
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+  totpCode: z.string().max(16).optional(),
+});
+export const RecoverResponse = Empty;
+
+// ---- account ----
+
+export const ChangePasswordRequest = z.object({
+  currentAuthKey: AuthKey,
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+});
+export const ChangePasswordResponse = Empty;
+
+export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
+export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
+export const TwoFactorEnableRequest = z.object({ code: z.string().min(1).max(16) });
+export const TwoFactorEnableResponse = Empty;
+export const TwoFactorDisableRequest = z.object({ authKey: AuthKey, code: z.string().min(1).max(16) });
+export const TwoFactorDisableResponse = Empty;
+
+export const DeleteAccountRequest = z.object({ authKey: AuthKey, totpCode: z.string().max(16).optional() });
+export const DeleteAccountResponse = Empty;
+
+export const ListSessionsRequest = Empty;
+export const ListSessionsResponse = z.object({ sessions: z.array(SessionDto) });
+
+export const RevokeSessionRequest = Empty;
+export const RevokeSessionResponse = Empty;
+
+// ---- sync / vault ----
+
+/** Sync epoch: changes when the server's data is restored from a backup. Opaque to clients. */
+const Epoch = z.string().min(1).max(64);
+
+export const SyncRequest = z.object({
+  since: z.number().int().nonnegative().optional(),
+  /** The epoch of the client's last sync; a different current epoch forces a full sync with reset. */
+  epoch: Epoch.optional(),
+});
+export const SyncResponse = z.object({
+  revision: z.number().int(),
+  /** The user's current sync epoch: send it back with the next `since`. */
+  epoch: Epoch,
+  /**
+   * True when the client must replace its whole cache: a full sync after a purge, a server
+   * rollback, or a restore from a backup (the epoch the client sent is not the current one).
+   */
+  reset: z.boolean(),
+  folders: z.array(FolderDto),
+  items: z.array(ItemDto),
+});
+
+export const PutFolderRequest = z.object({
+  parentId: Uuid.nullable(),
+  nameEnc: EncStringIn,
+  baseRevision: z.number().int().nullable(),
+});
+export const PutFolderResponse = FolderDto;
+
+export const DeleteFolderRequest = Empty;
+export const DeleteFolderResponse = FolderDto;
+
+export const RestoreFolderRequest = Empty;
+export const RestoreFolderResponse = FolderDto;
+
+export const PutItemRequest = z.object({
+  folderId: Uuid.nullable(),
+  wrappedItemKey: WrappedKeyIn,
+  payloadEnc: EncStringIn,
+  baseRevision: z.number().int().nullable(),
+});
+export const PutItemResponse = ItemDto;
+
+export const DeleteItemRequest = Empty;
+export const DeleteItemResponse = ItemDto;
+
+export const RestoreItemRequest = Empty;
+export const RestoreItemResponse = ItemDto;
+
+/** Body of a `409 conflict` on a PUT: the server's current copy. */
+export const ItemConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: ItemDto.optional(),
+});
+
+/** Body of a `409 conflict` on a folder PUT: the server's current copy. */
+export const FolderConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: FolderDto.optional(),
+});
+
+// ---- audit / health ----
+
+export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]) });
+export const RecordExportResponse = Empty;
+
+export const AccountInfoRequest = Empty;
+export const AccountInfoResponse = z.object({
+  email: z.string(),
+  twoFactorEnabled: z.boolean(),
+  createdAt: Iso,
+});
+
+export const HealthRequest = Empty;
+export const HealthResponse = z.object({ status: z.string(), db: z.string() });

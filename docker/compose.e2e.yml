@@ -1,0 +1,67 @@
+# End-to-end override, layered on the production stack. Used only by docker/e2e.sh:
+#
+#   docker compose -p vault-e2e -f compose.yaml -f docker/compose.local.yml -f docker/compose.e2e.yml ...
+#
+# The app is the real production image. Mailpit catches its email and the Playwright runner
+# drives Chromium from inside the Docker network, so NOTHING is published on the host.
+services:
+  app:
+    # compose.local.yml publishes a port for the smoke test; the e2e stack publishes none.
+    ports: !reset []
+    # Chromium force-upgrades the host "app" to https (the .app TLD is on the HSTS preload list),
+    # so the browser reaches the app under another name on the edge network.
+    networks:
+      internal: {}
+      edge:
+        aliases: [vault.test]
+    environment:
+      SMTP_URL: smtp://mailpit:1025
+      # The URL the browser (and so the verification link) uses.
+      APP_ORIGIN: http://vault.test:3000
+
+  # Only on `edge` (with app and the runner): the app sends mail over it and the runner reads the
+  # Mailpit API on it. Not on `internal`, so the db network gains no new member.
+  mailpit:
+    image: axllent/mailpit:v1.29.0
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [edge]
+
+  e2e:
+    profiles: ["e2e"]
+    # Must equal the installed @playwright/test version (e2e/package.json).
+    image: mcr.microsoft.com/playwright:v1.65.1-jammy
+    working_dir: /work
+    environment:
+      CI: "true"
+      E2E_BASE_URL: http://vault.test:3000
+      E2E_MAILPIT_URL: http://mailpit:8025
+      E2E_OUT: /out
+    volumes:
+      # The repo, read-only: it is copied to /work so node_modules are built for Linux and the
+      # host checkout stays untouched.
+      - ./:/src:ro
+      # Playwright report, traces and screenshots (uploaded by CI on failure).
+      - ./e2e/out:/out
+    # Needs vault.test:3000 and mailpit:8025 (both on edge), and internet access for `pnpm install`.
+    networks: [edge]
+    depends_on:
+      app:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /work
+        tar -C /src --exclude=node_modules --exclude=.git --exclude=.pnpm-store --exclude=.superpowers --exclude=dist --exclude=coverage --exclude=e2e/out --exclude=secrets --exclude=.env --exclude=.env.* --exclude=docker/.e2e-* -cf - . | tar -C /work -xf -
+        # The image ships Node without corepack. This version MUST match "packageManager" in the root
+        # package.json (docker/e2e.sh fails when they differ).
+        npm install -g pnpm@9.15.0 --silent
+        pnpm install --frozen-lockfile --filter '@vault/e2e...'
+        exec pnpm --filter @vault/e2e e2e
