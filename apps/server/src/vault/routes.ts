@@ -51,7 +51,8 @@ class Reply {
 }
 const err = (status: 400 | 401 | 404, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
 const notFound = () => err(404, "not_found", "Not found");
-const invalid = (message: string) => err(400, "validation", message);
+const invalid = (message: string, field?: "folderId" | "parentId") =>
+  new Reply(400, { code: "validation", message, ...(field ? { field } : {}) });
 const conflict = (current: S.ItemDto | S.FolderDto) =>
   new Reply(409, { code: "conflict", message: "The server has a different version", current });
 
@@ -203,7 +204,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         b.payloadEnc.length +
         b.wrappedItemKey.length;
       if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
-      if (b.folderId !== null && !(await liveFolder(tx, userId, b.folderId))) return invalid("Invalid request: folderId");
+      if (b.folderId !== null && !(await liveFolder(tx, userId, b.folderId))) return invalid("Invalid request: folderId", "folderId");
       const values = {
         folderId: b.folderId,
         wrappedItemKey: b.wrappedItemKey,
@@ -285,8 +286,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         if ((n?.n ?? 0) >= MAX_FOLDERS_PER_USER) return invalid("Folder limit reached");
       }
       if (b.parentId !== null) {
-        if (!(await liveFolder(tx, userId, b.parentId))) return invalid("Invalid request: parentId");
-        if (cur && (await wouldCycle(tx, userId, id, b.parentId))) return invalid("Invalid request: parentId");
+        if (!(await liveFolder(tx, userId, b.parentId))) return invalid("Invalid request: parentId", "parentId");
+        if (cur && (await wouldCycle(tx, userId, id, b.parentId))) return invalid("Invalid request: parentId", "parentId");
       }
       const values = { parentId: b.parentId, nameEnc: b.nameEnc, revision: rev, updatedAt: now };
       if (cur) {

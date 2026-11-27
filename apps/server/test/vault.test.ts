@@ -108,6 +108,16 @@ describe("items", () => {
     expect((await A.sync()).body.items).toEqual([]);
   });
 
+  it("names the field in a folderId / parentId 400 so clients need not parse messages", async () => {
+    const { A } = await world();
+    const gone = uuid();
+    expect(await json(await A.putItem(uuid(), { folderId: gone }))).toMatchObject({ code: "validation", field: "folderId" });
+    expect(await json(await A.putFolder(uuid(), { parentId: gone }))).toMatchObject({ code: "validation", field: "parentId" });
+    const x = uuid();
+    const fx = await json(await A.putFolder(x));
+    expect(await json(await A.putFolder(x, { parentId: x, baseRevision: fx.revision }))).toMatchObject({ field: "parentId" });
+  });
+
   it("delete is a soft delete visible in a delta sync, idempotent, and PUT on it is 409", async () => {
     const { A, a, s } = await world();
     const id = uuid();
