@@ -119,6 +119,18 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
   The payload keeps the AAD `"item:<itemId>"`. The team id in the AAD means the server can't pass off a
   team's item as personal, or as another team's.
 - **Team folder names** are encrypted with the team key, AAD `"team-folder:<teamId>:<keyVersion>:<folderId>"`.
+- **The roster** (the verified members) is encrypted with the team key, AAD `"team-roster:<teamId>:<keyVersion>"`:
+  `{ members: { userId, publicKey }[] }`, each the exact public key the team key was sealed to. The creator's
+  client writes it with itself in it; each confirm adds the confirmed key (below); each rotation rewrites it
+  under the new key with exactly the members it sealed to. The server stores it (`teams.roster_enc`) but can
+  neither read nor forge it.
+- **The key chain:** every rotation also sends `wrapKey(K_N, K_N+1)` with AAD `"team-key-chain:<teamId>:<N+1>"`
+  (`team_key_links`). A member that holds `K_N` takes a newly sealed `K_N+k` only if walking the links from `N`
+  unwraps to exactly the same key; otherwise it keeps its key and reports an error. It also never takes a key
+  version lower than the highest it has seen, nor a different sealed key for a version it already holds.
+  *Residual risk:* a member with no earlier key for the team (just confirmed, or on a new device) takes its
+  first sealed key on trust (trust on first use), so a hostile server could hand a newly confirmed member a
+  key of its own. The fingerprint check covers the admin's side only.
 - **The team name** is encrypted with the team key. *(my call, to check: it keeps the name zero-knowledge, but
   the invite email and the accept screen can only show who invited you, not the team name. The name appears
   once an admin confirms you.)*
@@ -134,7 +146,15 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
    `accepted`: they can see the team in a list but get no keys or items.
 3. **Confirm.** An admin's client fetches the invitee's public key and shows its fingerprint. The admin
    can compare it with the one the invitee sees in their settings (in person, by phone). Then the client
-   seals the team key to it and sends that. Only now is the member `confirmed`.
+   seals the team key to it and, in the same request, sends the roster with exactly that key added (built on
+   the current roster: a confirm built on an older one answers `409`, and the client reloads and retries).
+   Only now is the member `confirmed`.
+
+**Teams this device never saw an invite for.** A team shows in the switcher and as a move target only when
+this device created it, saw an invite for it, or saw the membership as `accepted`. A team that shows up
+already confirmed (which only the server, or another device of the same user, could arrange) is listed apart
+on the Teams page as "Added without an invite you accepted", with an "I know this team" button; until then
+it is no space and no move target. The flag is per device.
 
 The comparison is offered, not forced. Without it, a hostile server could still hand the admin a key of its
 own at this step. With it, it can't. The UI says this in one plain line.
@@ -145,7 +165,13 @@ own at this step. With it, it can't. The UI says this in one plain line.
    membership row is deleted, and every team endpoint and sync answer for them stops in the same transaction.
 2. The team is marked **rotation pending**. The next time an admin's client is unlocked, or right away if one
    is, it rotates:
-   - a new team key at `key_version + 1`, sealed to each remaining confirmed member;
+   - first it checks the members the server lists as confirmed against the roster: each must be in it with
+     exactly the listed public key, else the rotation stops ("A member's key doesn't match the one confirmed —
+     rotation stopped"), nothing is sent and the team stays pending. A roster member no longer listed is the
+     removed one and is left out (the server never edits the roster). A team without a roster (made before
+     rosters) can't rotate until its members are confirmed again;
+   - a new team key at `key_version + 1`, sealed to each remaining confirmed member's **roster** key, with the
+     new roster and the key-chain link;
    - **a new item key for every team item**, with the payload re-encrypted. *(my call: re-wrapping alone isn't
      enough, because the removed member's client may have kept the old item keys)*;
    - every team folder name and the team name, re-encrypted.
@@ -175,12 +201,15 @@ New tables:
 
 ```
 teams          id, name_enc, key_version, rotation_pending (bool), revision, purged_revision,
-               sync_epoch, notes_enc NULL, pending_removals (jsonb), created_at, deleted_at
+               sync_epoch, notes_enc NULL, roster_enc NULL, pending_removals (jsonb), created_at
+               (no deleted_at: deleting a team is immediate, §8)
 team_members   team_id, user_id, role ('admin'|'member'), status ('accepted'|'confirmed'),
                wrapped_team_key NULL, key_version NULL, confirmed_at NULL, created_at
-               PRIMARY KEY (team_id, user_id)
-team_invites   id, team_id, email (lowercased), invited_by, expires_at,
-               accepted_by NULL, created_at      (accepted by id: no token)
+               PRIMARY KEY (team_id, user_id), CHECKs on role and status, index on user_id
+team_invites   id, team_id, email (lowercased), invited_by, expires_at, mailed_at NULL,
+               created_at        (accepted by id: no token; the row is deleted on accept)
+team_key_links team_id -> teams ON DELETE CASCADE, key_version, link_enc
+               PRIMARY KEY (team_id, key_version)
 user_keys      user_id PK, public_key, private_key_enc, created_at
 ```
 
@@ -202,9 +231,11 @@ space_moves  item_id, user_id, revision, created_at
 ```
 
 - A row is a team row when `team_id` is set, else personal. Team rows have `user_id` NULL, so deleting the
-  user who created them never cascades into the team. A check constraint keeps the folder and its
-  items in the same space: a team item's `folder_id` must be a folder of the same team, and a team
-  folder's `parent_id` too.
+  user who created them never cascades into the team. Composite foreign keys keep the folder and its
+  items in the same space: `(folder_id, team_id)` and `(parent_id, team_id)` reference `folders(id, team_id)`,
+  and `(folder_id, user_id)` and `(parent_id, user_id)` reference `folders(id, user_id)` (unique indexes on
+  both pairs). With MATCH SIMPLE a NULL in either column skips a key, so each covers exactly one kind of space;
+  the write paths still check that the folder is live and in the space.
 - **Revisions per space.** A team has its own `revision`, `purged_revision` and `sync_epoch`, exactly like
   `users` today. A write to a team row bumps the team's revision (and so serializes that team's writes),
   not the user's.
@@ -224,18 +255,20 @@ GET    /api/teams                         my teams, role, status, pending invite
 PATCH  /api/teams/:id                     rename (admin)
 DELETE /api/teams/:id                     delete the team and all its items, after re-entering the
                                           master password; gone for everyone at once (admin)
-POST   /api/teams/:id/invites             invite by email (admin)
+POST   /api/teams/:id/invites             invite by email (admin); re-mails an address at most every
+                                          12 hours (same answer), rate-limited per IP (30/hour)
 DELETE /api/teams/:id/invites/:inviteId   cancel an invite (admin)
 POST   /api/team-invites/:id/accept       accept, by invite id (logged in; email must match)
 DELETE /api/team-invites/:id              decline an invite (the invitee)
 GET    /api/teams/:id/sync                one team's space (members only)
+GET    /api/teams/:id/key-links?since=v   the key chain above version v (confirmed members only)
 GET    /api/teams/:id/members             members with role and status; for admins also the confirmed
                                           members' public keys (needed to re-seal the key on rotation)
                                           and the pending removals
-POST   /api/teams/:id/members/:userId/confirm   sealed team key (admin)
+POST   /api/teams/:id/members/:userId/confirm   sealed team key + new roster, built on baseRosterEnc (admin)
 PATCH  /api/teams/:id/members/:userId     change role (admin)
 DELETE /api/teams/:id/members/:userId     remove (admin) or leave (self)
-POST   /api/teams/:id/rotate              new key version + all re-wrapped rows (admin)
+POST   /api/teams/:id/rotate              new key version + all re-wrapped rows, roster and key link (admin)
 PUT    /api/teams/:id/notes               the "passwords to change" list (admin)
 GET    /api/teams/:id/audit               team log (admin)
 
@@ -255,12 +288,13 @@ POST   /api/items/:id/move-to-team        teamId, new wrappedItemKey, payloadEnc
   current one answers `409` with the current row, so the client syncs, gets the new team key and redoes the
   write.
 - **Sync:** each space syncs on its own. `GET /api/sync` stays the personal sync (`since`, `epoch`) and adds a
-  `teams` array (per team: id, role, status and key version, enough to know which teams to fetch, with
-  `removed` for teams the user is no longer in) and `moved` (ids that left the personal space for a team). The
-  client then calls `GET /api/teams/:id/sync?since&epoch` per confirmed team. That answer carries the team's
-  `name_enc`, role, `key_version`, the member's `wrapped_team_key`, `rotation_pending`, revision, epoch,
-  `reset`, and its changed folders and items. A team the user is no longer in is listed in `removed`, and the
-  client deletes everything it cached for it.
+  `teams` array and `moved` (ids that left the personal space for a team). The `teams` array is the whole team
+  metadata, the same as `GET /api/teams`: per team its id, role and status, and for confirmed members also
+  `name_enc`, `key_version`, the member's `wrapped_team_key`, `rotation_pending`, the member count,
+  `roster_enc`, and (admins) `notes_enc`. An `accepted` member gets only the id, role and status. There is no
+  `removed` array: a team missing from the list is gone, and the client deletes everything it cached for it
+  before anything else. The client then calls `GET /api/teams/:id/sync?since&epoch` per confirmed team, which
+  carries only the space: revision, epoch, `reset`, and its changed folders and items.
 - **Offline edits of moved items.** An edit made offline to an item that has meanwhile moved into a team
   becomes a personal conflict copy; the team's copy is untouched.
 - Request and response shapes are Zod schemas in `packages/api-client`, as today.
