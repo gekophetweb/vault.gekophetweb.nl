@@ -11,7 +11,7 @@ import {
 } from "@vault/core";
 import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
-import { call, fullMember, makeTeam, teamWorld, type Team, type U } from "./helpers/team.js";
+import { call, confirmBody, fullMember, makeTeam, teamWorld, type Team, type U } from "./helpers/team.js";
 
 const { db } = withTestDb();
 const enc = (n = 8) => "v1.AAAAAAAAAAAAAAAA." + "x".repeat(n);
@@ -143,6 +143,8 @@ const ROWS: Row[] = [
     },
   },
   { name: "members list", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/members`, u.auth) },
+  { name: "key links", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/key-links?since=0`, u.auth) },
+  { name: "key links (no since)", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/key-links`, u.auth) },
   {
     name: "public-key",
     adminOnly: true,
@@ -155,8 +157,8 @@ const ROWS: Row[] = [
     adminStatus: 204,
     run: async (w, u, t) =>
       call(w.s, "POST", `/api/teams/${t}/members/${w.accepted.userId}/confirm`, u.auth, {
+        ...(await confirmBody(w.s, w.admin, w.team, w.accepted.userId, w.accepted.keys.publicKey)),
         wrappedTeamKey: await sealTeamKey(w.team.key, w.accepted.keys.publicKey, w.team.ref, w.accepted.userId),
-        keyVersion: 1,
       }),
   },
   { name: "role", adminOnly: true, adminStatus: 409, run: (w, u, t) => call(w.s, "PATCH", `/api/teams/${t}/members/${w.admin.userId}`, u.auth, { role: "member" }) },
@@ -186,6 +188,7 @@ const ROWS: Row[] = [
       const { body } = await rotateTeam({
         teamId: t,
         fromVersion: 1,
+        fromKey: w.team.key,
         name: "Team",
         notes: { removals: [] },
         members: [w.admin, w.member].map((m) => ({ userId: m.userId, publicKey: m.keys.publicKey })),
@@ -240,7 +243,8 @@ const actors = (w: World, adminOnly: boolean): [string, U][] => [
 const snapshot = async () => ({
   items: await db.sql`select id, user_id, team_id, revision, deleted_at, folder_id, wrapped_item_key, payload_enc, key_version from items where team_id is not null order by id`,
   folders: await db.sql`select id, revision, deleted_at, parent_id, name_enc, key_version from folders order by id`,
-  team: await db.sql`select id, revision, key_version, name_enc, notes_enc, rotation_pending, pending_removals from teams order by id`,
+  team: await db.sql`select id, revision, key_version, name_enc, notes_enc, roster_enc, rotation_pending, pending_removals from teams order by id`,
+  links: await db.sql`select team_id, key_version, link_enc from team_key_links order by team_id, key_version`,
   members: await db.sql`select team_id, user_id, role, status, wrapped_team_key, key_version from team_members order by team_id, user_id`,
   invites: await db.sql`select id from team_invites order by id`,
 });

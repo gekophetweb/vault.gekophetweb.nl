@@ -5,6 +5,7 @@ import {
   decryptTeamItem,
   decryptTeamName,
   decryptTeamNotes,
+  decryptTeamRoster,
   encryptTeamFolderName,
   encryptTeamItem,
   encryptTeamNotes,
@@ -12,6 +13,8 @@ import {
   fromB64url,
   openTeamKey,
   rotateTeam,
+  toB64url,
+  unwrapTeamKeyLink,
   type TeamNotes,
 } from "@vault/core";
 import { setup } from "./helpers/auth.js";
@@ -23,7 +26,16 @@ const { db } = withTestDb();
 type Row = { id: string; revision: number; deletedAt: string | null; wrappedItemKey: string; payloadEnc: string };
 type FolderRow = { id: string; revision: number; deletedAt: string | null; nameEnc: string };
 type Sync = { revision: number; items: Row[]; folders: FolderRow[] };
-type TeamDto = { id: string; keyVersion: number; wrappedTeamKey: string | null; rotationPending: boolean; nameEnc: string | null; notesEnc: string | null };
+type TeamDto = {
+  id: string;
+  keyVersion: number;
+  wrappedTeamKey: string | null;
+  rotationPending: boolean;
+  nameEnc: string | null;
+  notesEnc: string | null;
+  rosterEnc: string | null;
+};
+type Links = { links: { keyVersion: number; linkEnc: string }[] };
 const json = async <T>(r: Response) => (await r.json()) as T;
 const NOT_FOUND = { code: "not_found", message: "Not found" };
 
@@ -78,6 +90,7 @@ async function build(w: W, by: U, t: Team, o: { notes?: TeamNotes; skip?: string
   const { teamKey, body } = await rotateTeam({
     teamId: t.id,
     fromVersion: t.ref.keyVersion,
+    fromKey: t.key,
     name: "Team",
     notes: o.notes ?? { removals: [] },
     members,
@@ -155,6 +168,49 @@ describe("team key rotation", () => {
 
     const audit = await json<{ events: { event: string }[] }>(await call(w.s, "GET", `/api/teams/${w.team.id}/audit`, w.admin.auth));
     expect(audit.events.map((e) => e.event)).toContain("team_rotated");
+  });
+
+  it("a rotation stores its roster and key link; confirmed members read the links since a version", async () => {
+    const w = await world();
+    const links = (u: U, since?: number) =>
+      call(w.s, "GET", `/api/teams/${w.team.id}/key-links${since === undefined ? "" : `?since=${since}`}`, u.auth);
+    expect(await json<Links>(await links(w.member))).toEqual({ links: [] });
+    const one = await build(w, w.admin, w.team);
+    expect((await w.rotate(w.admin, one.body)).status).toBe(200);
+    const [row] = await db.sql`select roster_enc from teams where id = ${w.team.id}`;
+    expect(row!.roster_enc).toBe(one.body.rosterEnc);
+    for (const u of [w.admin, w.member]) {
+      const dto = (await w.teamOf(u))!;
+      expect(dto.rosterEnc).toBe(one.body.rosterEnc);
+      // The roster is the members sealed to, without the removed one.
+      const roster = await decryptTeamRoster(one.next.key, one.next.ref, dto.rosterEnc!);
+      expect(roster.members.map((m) => m.userId).sort()).toEqual([w.admin.userId, w.member.userId].sort());
+      expect(roster.members.find((m) => m.userId === w.member.userId)!.publicKey).toBe(toB64url(w.member.keys.publicKey));
+    }
+    // A second rotation: a member at version 1 walks both links to the current key.
+    const two = await build(w, w.admin, one.next);
+    expect((await w.rotate(w.admin, two.body)).status).toBe(200);
+    const all = await json<Links>(await links(w.member, 1));
+    expect(all.links.map((l) => l.keyVersion)).toEqual([2, 3]);
+    let k = w.team.key;
+    for (const l of all.links) k = await unwrapTeamKeyLink(k, l.linkEnc, { teamId: w.team.id, keyVersion: l.keyVersion });
+    expect(k).toEqual(two.next.key);
+    expect((await json<Links>(await links(w.member, 2))).links.map((l) => l.keyVersion)).toEqual([3]);
+    expect((await json<Links>(await links(w.member))).links.map((l) => l.keyVersion)).toEqual([2, 3]);
+    expect((await links(w.member, -1)).status).toBe(400);
+    expect((await links(w.member, 1.5)).status).toBe(400);
+  });
+
+  it("a rotation without a roster or key link, or with malformed ones, answers 400 and changes nothing", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const { rosterEnc: _r, ...noRoster } = body;
+    const { keyLink: _l, ...noLink } = body;
+    for (const b of [noRoster, noLink, { ...body, keyLink: "s1.x" }, { ...body, rosterEnc: "x" }]) {
+      expect((await w.rotate(w.admin, b)).status).toBe(400);
+    }
+    expect((await w.teamOf(w.admin))!.keyVersion).toBe(1);
+    expect(await db.sql`select 1 from team_key_links`).toHaveLength(0);
   });
 
   it("a member confirmed during rotation pending holds the old key and must be in the rotation", async () => {

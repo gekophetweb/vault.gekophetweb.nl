@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import type * as S from "@vault/api-client";
 import type { z } from "zod";
-import { folders, items, teamMembers, teams } from "../db/schema.js";
+import { folders, items, teamKeyLinks, teamMembers, teams } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
@@ -27,7 +27,9 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * transaction (any outcome but "ok" must roll it back). Under the team row lock it checks that the
  * body was built from the current revision, moves the key one version up, and covers exactly the
  * confirmed members and every item and folder of the team (trash included); then it writes every
- * row at one new team revision. Members still `accepted` hold no key and are left alone.
+ * row at one new team revision. Members still `accepted` hold no key and are left alone. The new
+ * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
+ * neither, they are ciphertext under team keys.
  */
 export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
@@ -83,7 +85,9 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
     where ${teamMembers.userId} = v.id and ${teamMembers.teamId} = ${teamId} and ${teamMembers.status} = 'confirmed'`);
   await tx
     .update(teams)
-    .set({ keyVersion: kv, nameEnc: b.nameEnc, notesEnc: b.notesEnc, rotationPending: false, pendingRemovals: [] })
+    .set({ keyVersion: kv, nameEnc: b.nameEnc, notesEnc: b.notesEnc, rosterEnc: b.rosterEnc, rotationPending: false, pendingRemovals: [] })
     .where(eq(teams.id, teamId));
+  // A link for this version can only be left over if versions were reused; the PK refuses that.
+  await tx.insert(teamKeyLinks).values({ teamId, keyVersion: kv, linkEnc: b.keyLink });
   return "ok";
 }

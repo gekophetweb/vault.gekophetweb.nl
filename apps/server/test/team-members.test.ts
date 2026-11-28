@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { v7 } from "uuid";
 import { eq } from "drizzle-orm";
-import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, fromB64url, openTeamKey, sealTeamKey, toB64url } from "@vault/core";
+import {
+  createAccount,
+  createTeamKey,
+  decryptTeamRoster,
+  deriveRecoveryAuth,
+  encryptTeamName,
+  encryptTeamRoster,
+  fromB64url,
+  openTeamKey,
+  sealTeamKey,
+  toB64url,
+} from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
+import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInvites, teamMembers, teams } from "../src/db/schema.js";
 
@@ -26,6 +38,7 @@ async function makeTeam(s: Setup, u: U) {
     id,
     nameEnc: await encryptTeamName(key, ref, "Secret Team Name"),
     wrappedTeamKey: await sealTeamKey(key, u.keys.publicKey, ref, u.userId),
+    rosterEnc: await encryptTeamRoster(key, ref, { members: [{ userId: u.userId, publicKey: toB64url(u.keys.publicKey) }] }),
   });
   expect(res.status).toBe(201);
   return { id, key, ref };
@@ -49,10 +62,7 @@ async function confirm(s: Setup, admin: U, t: Awaited<ReturnType<typeof makeTeam
   const pk = await call(s, "GET", `/api/teams/${t.id}/members/${u.userId}/public-key`, admin.auth);
   expect(pk.status).toBe(200);
   const { publicKey } = (await pk.json()) as { publicKey: string };
-  const res = await call(s, "POST", `/api/teams/${t.id}/members/${u.userId}/confirm`, admin.auth, {
-    wrappedTeamKey: await sealTeamKey(t.key, fromB64url(publicKey), t.ref, u.userId),
-    keyVersion: 1,
-  });
+  const res = await call(s, "POST", `/api/teams/${t.id}/members/${u.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, u.userId, fromB64url(publicKey)));
   expect(res.status).toBe(204);
 }
 async function fullMember(s: Setup, admin: U, t: Awaited<ReturnType<typeof makeTeam>>, email: string) {
@@ -103,20 +113,93 @@ describe("team members", () => {
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key`, admin.auth)).status).toBe(404);
     await join(s, admin, t.id, bob, "bob@example.com");
     const sealed = await sealTeamKey(t.key, bob.keys.publicKey, t.ref, bob.userId);
-    const stale = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, {
-      wrappedTeamKey: sealed,
-      keyVersion: 2,
-    });
+    const good = await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey);
+    const stale = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, { ...good, wrappedTeamKey: sealed, keyVersion: 2 });
     expect(stale.status).toBe(409);
     await confirm(s, admin, t, bob);
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key`, admin.auth)).status).toBe(404);
     const again = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, {
+      ...(await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey)),
       wrappedTeamKey: sealed,
-      keyVersion: 1,
     });
     expect(again.status).toBe(404);
     // A plain member cannot confirm or fetch keys.
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${admin.userId}/public-key`, bob.auth)).status).toBe(404);
+  });
+
+  it("confirm stores the roster it carries, in the same request, only when built on the current roster", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const carol = await newUser(s, "carol@example.com");
+    const t = await makeTeam(s, admin);
+    await join(s, admin, t.id, bob, "bob@example.com");
+    await join(s, admin, t.id, carol, "carol@example.com");
+    const forBob = await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey);
+    const forCarol = await confirmBody(s, admin, t, carol.userId, carol.keys.publicKey);
+    // Missing or malformed roster: 400, nothing confirmed.
+    const { rosterEnc: _, ...noRoster } = forBob;
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, noRoster)).status).toBe(400);
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, { ...forBob, rosterEnc: "x" })).status).toBe(400);
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, forBob)).status).toBe(204);
+    const stored = await rosterOf(s, admin, t.id);
+    expect(stored).toBe(forBob.rosterEnc);
+    expect(await decryptTeamRoster(t.key, t.ref, stored!)).toEqual({
+      members: [
+        { userId: admin.userId, publicKey: toB64url(admin.keys.publicKey) },
+        { userId: bob.userId, publicKey: toB64url(bob.keys.publicKey) },
+      ],
+    });
+    // Carol's body was built on the roster before Bob: it would drop him, so it is a 409 and changes nothing.
+    const stale = await call(s, "POST", `/api/teams/${t.id}/members/${carol.userId}/confirm`, admin.auth, forCarol);
+    expect(stale.status).toBe(409);
+    expect(await code(stale)).toBe("conflict");
+    expect(await rosterOf(s, admin, t.id)).toBe(forBob.rosterEnc);
+    expect((await listTeams(s, carol)).teams[0]!.status).toBe("accepted");
+    // Rebuilt on the current roster it goes through.
+    await confirm(s, admin, t, carol);
+    const roster = await decryptTeamRoster(t.key, t.ref, (await rosterOf(s, admin, t.id))!);
+    expect(roster.members.map((m) => m.userId)).toEqual([admin.userId, bob.userId, carol.userId]);
+    // Bob, a confirmed member, gets the roster; the server never sees it in plain.
+    const bobsView = (await (await call(s, "GET", "/api/teams", bob.auth)).json()) as { teams: { rosterEnc: string | null }[] };
+    expect(bobsView.teams[0]!.rosterEnc).toBe(await rosterOf(s, admin, t.id));
+  });
+
+  it("re-inviting the same address mails at most once per 12 hours, with the same 204", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const mails = () => s.mailer.sent.filter((m) => m.to === "target@example.com").length;
+    const answers: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await invite(s, admin, t.id, "target@example.com");
+      answers.push(`${r.status}:${await r.text()}`);
+    }
+    expect(answers).toEqual(Array(5).fill("204:"));
+    expect(mails()).toBe(1);
+    const [row] = await db.orm.select().from(teamInvites);
+    expect(row!.mailedAt?.getTime()).toBe(s.now.t);
+    // The last mail went out just under 12 hours ago: still no new one.
+    const ago = (ms: number) => db.orm.update(teamInvites).set({ mailedAt: new Date(s.now.t - ms) });
+    await ago(12 * 3600 * 1000 - 1000);
+    expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
+    expect(mails()).toBe(1);
+    // Twelve hours ago: the next re-invite mails again, and the clock restarts.
+    await ago(12 * 3600 * 1000);
+    expect((await invite(s, admin, t.id, "Target@example.com")).status).toBe(204);
+    expect(mails()).toBe(2);
+    expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
+    expect(mails()).toBe(2);
+  });
+
+  it("the invite route is rate-limited per IP", async () => {
+    const s = setup(db, { rateLimits: { invite: { limit: 3, windowMs: 3_600_000 } } });
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    for (let i = 0; i < 3; i++) expect((await invite(s, admin, t.id, `x${i}@example.com`)).status).toBe(204);
+    const r = await invite(s, admin, t.id, "x9@example.com");
+    expect(r.status).toBe(429);
+    expect(await code(r)).toBe("rate_limited");
   });
 
   it("probing: inviting an unregistered and a registered email answer alike and mail without the team name", async () => {

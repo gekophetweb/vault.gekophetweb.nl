@@ -1,4 +1,4 @@
-import { and, count, eq, gt, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
@@ -8,7 +8,7 @@ import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -38,6 +38,7 @@ type DtoRow = {
   status: string;
   wrappedTeamKey: string | null;
   notesEnc: string | null;
+  rosterEnc: string | null;
   memberCount: number;
 };
 
@@ -51,6 +52,7 @@ const dtoColumns = {
   status: teamMembers.status,
   wrappedTeamKey: teamMembers.wrappedTeamKey,
   notesEnc: teams.notesEnc,
+  rosterEnc: teams.rosterEnc,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
@@ -62,12 +64,14 @@ function toDto(r: DtoRow): S.TeamDto {
     nameEnc: confirmed ? r.nameEnc : null,
     role: r.role === "admin" ? "admin" : "member",
     status: confirmed ? "confirmed" : "accepted",
-    keyVersion: r.keyVersion,
+    // An accepted member learns nothing about the team beyond its id and their own role.
+    keyVersion: confirmed ? r.keyVersion : null,
     wrappedTeamKey: confirmed ? r.wrappedTeamKey : null,
-    rotationPending: r.rotationPending,
-    memberCount: r.memberCount,
+    rotationPending: confirmed ? r.rotationPending : null,
+    memberCount: confirmed ? r.memberCount : null,
     // The "passwords to change" list is for admins only.
     notesEnc: admin ? r.notesEnc : null,
+    rosterEnc: confirmed ? r.rosterEnc : null,
   };
 }
 
@@ -191,7 +195,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
         const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
-        await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc });
+        await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });
         await t.insert(teamMembers).values({
           teamId: b.id,
           userId,
@@ -259,6 +263,31 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json(out);
   });
 
+  /** The key chain above `since` (default 0: all of it), for a member checking a newly sealed key. */
+  app.get("/:id/key-links", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const raw = c.req.query("since");
+    const since = raw === undefined ? 0 : /^\d{1,9}$/.test(raw) ? Number(raw) : null;
+    const userId = c.get("userId");
+    // Access first, so an outsider gets the unknown-team 404 whatever the query.
+    const out = await db.orm.transaction(
+      async (tx) => {
+        if (!(await teamAccess(tx, userId, teamId))) return null;
+        if (since === null) return "invalid" as const;
+        return tx
+          .select({ keyVersion: teamKeyLinks.keyVersion, linkEnc: teamKeyLinks.linkEnc })
+          .from(teamKeyLinks)
+          .where(and(eq(teamKeyLinks.teamId, teamId), gt(teamKeyLinks.keyVersion, since)))
+          .orderBy(asc(teamKeyLinks.keyVersion));
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return notFound(c);
+    if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
+    return c.json({ links: out });
+  });
+
   app.patch("/:id", async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
@@ -297,11 +326,16 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       const gate = await totpGate(deps, c, u, totpCode);
       if (gate) return gate;
       // Audited in the same transaction, so a failed delete leaves no row (audit_log.team_id has no FK).
-      await db.orm.transaction(async (t) => {
+      // The admin role is checked again under the team row lock: a demotion or removal that
+      // committed while the password was checked wins, and the answer is the unknown-team 404.
+      const deleted = await db.orm.transaction(async (t) => {
+        const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+        if (locked.length === 0 || (await teamAccess(t, userId, teamId))?.role !== "admin") return false;
         await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
         await t.delete(teams).where(eq(teams.id, teamId));
+        return true;
       });
-      return { res: c.body(null, 204), failed: false };
+      return { res: deleted ? c.body(null, 204) : notFound(c), failed: false };
     });
   });
 

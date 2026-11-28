@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { v7 } from "uuid";
-import { createAccount, createTeamKey, deriveRecoveryAuth, encryptTeamName, generateTotp, sealTeamKey } from "@vault/core";
+import {
+  createAccount,
+  createTeamKey,
+  decryptTeamRoster,
+  deriveRecoveryAuth,
+  encryptTeamName,
+  encryptTeamRoster,
+  generateTotp,
+  sealTeamKey,
+  toB64url,
+} from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { purgeDeleted } from "../src/vault/purge.js";
 import { withTestDb } from "./helpers/db.js";
@@ -26,6 +36,7 @@ async function createBody(u: U, name = "Team") {
       id,
       nameEnc: await encryptTeamName(key, ref, name),
       wrappedTeamKey: await sealTeamKey(key, u.keys.publicKey, ref, u.userId),
+      rosterEnc: await encryptTeamRoster(key, ref, { members: [{ userId: u.userId, publicKey: toB64url(u.keys.publicKey) }] }),
     },
   };
 }
@@ -57,8 +68,25 @@ describe("teams", () => {
         rotationPending: false,
         memberCount: 1,
         notesEnc: null,
+        rosterEnc: t.body.rosterEnc,
       },
     ]);
+    // The roster is stored as sent: ciphertext the creator alone could have built.
+    const [row] = await db.sql`select roster_enc from teams where id = ${t.id}`;
+    expect(row!.roster_enc).toBe(t.body.rosterEnc);
+    expect(await decryptTeamRoster(t.key, { teamId: t.id, keyVersion: 1 }, t.body.rosterEnc)).toEqual({
+      members: [{ userId: u.userId, publicKey: toB64url(u.keys.publicKey) }],
+    });
+  });
+
+  it("create without a roster, or with a malformed one, answers 400", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const t = await createBody(u);
+    const { rosterEnc: _, ...without } = t.body;
+    expect((await call(s, "POST", "/api/teams", u.auth, without)).status).toBe(400);
+    expect((await call(s, "POST", "/api/teams", u.auth, { ...t.body, rosterEnc: "s1.nope" })).status).toBe(400);
+    expect(await db.sql`select 1 from teams where id = ${t.id}`).toHaveLength(0);
   });
 
   it("rejects a malformed sealed key", async () => {
@@ -180,6 +208,68 @@ describe("teams", () => {
     ).rejects.toThrow();
   });
 
+  describe("database constraints (migration 0011)", () => {
+    const enc = "v1.x.y";
+    async function twoTeams() {
+      const s = setup(db);
+      const u = await newUser(s, "a@example.com");
+      const v = await newUser(s, "b@example.com");
+      const t1 = await makeTeam(s, u);
+      const t2 = await makeTeam(s, u);
+      const f1 = v7();
+      const pf = v7();
+      await db.sql`insert into folders (id, team_id, name_enc, revision) values (${f1}, ${t1.id}, ${enc}, 1)`;
+      await db.sql`insert into folders (id, user_id, name_enc, revision) values (${pf}, ${u.userId}, ${enc}, 1)`;
+      return { u, v, t1, t2, f1, pf };
+    }
+
+    it("a team item or folder can only sit in a folder of the same team", async () => {
+      const { t1, t2, f1, pf } = await twoTeams();
+      // Same team: fine.
+      await db.sql`insert into items (id, team_id, folder_id, wrapped_item_key, payload_enc, revision) values (${v7()}, ${t1.id}, ${f1}, ${enc}, ${enc}, 1)`;
+      await db.sql`insert into folders (id, team_id, parent_id, name_enc, revision) values (${v7()}, ${t1.id}, ${f1}, ${enc}, 1)`;
+      // Another team's folder, or a personal one: refused.
+      for (const folder of [f1, pf]) {
+        const team = folder === f1 ? t2.id : t1.id;
+        await expect(
+          db.sql`insert into items (id, team_id, folder_id, wrapped_item_key, payload_enc, revision) values (${v7()}, ${team}, ${folder}, ${enc}, ${enc}, 1)`,
+        ).rejects.toThrow(/foreign key/);
+        await expect(
+          db.sql`insert into folders (id, team_id, parent_id, name_enc, revision) values (${v7()}, ${team}, ${folder}, ${enc}, 1)`,
+        ).rejects.toThrow(/foreign key/);
+      }
+      // Moving an existing team item under another team's folder is refused too.
+      const it1 = v7();
+      await db.sql`insert into items (id, team_id, wrapped_item_key, payload_enc, revision) values (${it1}, ${t2.id}, ${enc}, ${enc}, 1)`;
+      await expect(db.sql`update items set folder_id = ${f1} where id = ${it1}`).rejects.toThrow(/foreign key/);
+    });
+
+    it("a personal item or folder can only sit in a folder of the same user", async () => {
+      const { u, v, f1, pf } = await twoTeams();
+      await db.sql`insert into items (id, user_id, folder_id, wrapped_item_key, payload_enc, revision) values (${v7()}, ${u.userId}, ${pf}, ${enc}, ${enc}, 1)`;
+      for (const [owner, folder] of [[v.userId, pf], [u.userId, f1]] as const) {
+        await expect(
+          db.sql`insert into items (id, user_id, folder_id, wrapped_item_key, payload_enc, revision) values (${v7()}, ${owner}, ${folder}, ${enc}, ${enc}, 1)`,
+        ).rejects.toThrow(/foreign key/);
+        await expect(
+          db.sql`insert into folders (id, user_id, parent_id, name_enc, revision) values (${v7()}, ${owner}, ${folder}, ${enc}, 1)`,
+        ).rejects.toThrow(/foreign key/);
+      }
+    });
+
+    it("team_members.role and status only take the known values; user_id is indexed", async () => {
+      const { v, t1 } = await twoTeams();
+      await expect(
+        db.sql`insert into team_members (team_id, user_id, role, status) values (${t1.id}, ${v.userId}, ${"owner"}, ${"accepted"})`,
+      ).rejects.toThrow(/check constraint/);
+      await expect(
+        db.sql`insert into team_members (team_id, user_id, role, status) values (${t1.id}, ${v.userId}, ${"member"}, ${"invited"})`,
+      ).rejects.toThrow(/check constraint/);
+      const idx = await db.sql`select indexdef from pg_indexes where tablename = 'team_members'`;
+      expect(idx.map((r) => String(r.indexdef))).toContainEqual(expect.stringMatching(/\(user_id\)$/));
+    });
+  });
+
   it("audits team_created, team_renamed and team_deleted", async () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");
@@ -212,7 +302,18 @@ describe("teams", () => {
     expect((await call(s, "DELETE", `/api/teams/${t.id}`, b.auth, { authKey: b.authKey })).status).toBe(404);
     const list = (await (await call(s, "GET", "/api/teams", b.auth)).json()) as { teams: Record<string, unknown>[] };
     expect(list.teams).toHaveLength(1);
-    expect(list.teams[0]).toMatchObject({ id: t.id, status: "accepted", nameEnc: null, wrappedTeamKey: null, memberCount: 2 });
+    // An accepted member learns nothing about the team beyond its id and their own role.
+    expect(list.teams[0]).toMatchObject({
+      id: t.id,
+      status: "accepted",
+      nameEnc: null,
+      wrappedTeamKey: null,
+      memberCount: null,
+      rotationPending: null,
+      keyVersion: null,
+      rosterEnc: null,
+      notesEnc: null,
+    });
   });
 
   it("the 404 is identical for a non-member, a plain member, an accepted member and a missing team", async () => {

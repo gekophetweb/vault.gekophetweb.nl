@@ -346,14 +346,22 @@ export const TeamDto = z.object({
   nameEnc: EncString.nullable(),
   role: TeamRole,
   status: TeamMemberStatus,
-  keyVersion: z.number().int(),
+  /** Null until confirmed (an accepted member learns nothing about the team). */
+  keyVersion: z.number().int().nullable(),
   /** The team key sealed to me; null until confirmed. */
   wrappedTeamKey: z.string().nullable(),
-  rotationPending: z.boolean(),
-  /** Accepted and confirmed members. */
-  memberCount: z.number().int(),
+  /** Null until confirmed. */
+  rotationPending: z.boolean().nullable(),
+  /** Accepted and confirmed members; null until confirmed. */
+  memberCount: z.number().int().nullable(),
   /** Admin-only encrypted notes; null for everyone else. */
   notesEnc: EncString.nullable(),
+  /**
+   * The verified members (user id and public key), encrypted with the team key; null until
+   * confirmed, and for a team made before rosters existed. A rotation seals only to these keys.
+   * Absent in team lists cached before rosters existed.
+   */
+  rosterEnc: EncString.nullable().optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
@@ -365,6 +373,8 @@ export const CreateTeamRequest = z.object({
   id: Uuid,
   nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
   wrappedTeamKey: SealedIn,
+  /** The roster with the creator alone, under the new team key. */
+  rosterEnc: EncStringIn,
 });
 export const CreateTeamResponse = TeamDto;
 
@@ -401,6 +411,10 @@ export const RotateTeamRequest = z.object({
   keyVersion: z.number().int().positive(),
   nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
   notesEnc: EncStringIn,
+  /** The new roster (exactly `members`), under the new key. */
+  rosterEnc: EncStringIn,
+  /** The new key wrapped by the current one (the key chain). */
+  keyLink: WrappedKeyIn,
   members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
   items: z
     .array(
@@ -458,8 +472,17 @@ export const MemberPublicKeyResponse = z.object({ publicKey: z.string() });
 export const ConfirmMemberRequest = z.object({
   wrappedTeamKey: SealedIn,
   keyVersion: z.number().int().positive(),
+  /** The roster with this member's verified public key added, under the current key. */
+  rosterEnc: EncStringIn,
+  /** The roster it was built on (null: the team had none); another one answers 409 conflict. */
+  baseRosterEnc: EncStringIn.nullable(),
 });
 export const ConfirmMemberResponse = Empty;
+
+/** `GET /api/teams/:id/key-links?since=<v>` (confirmed members): the key links above version `since`, oldest first. */
+export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive(), linkEnc: EncString });
+export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
+export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
 
 export const SetMemberRoleRequest = z.object({ role: TeamRole });
 export const SetMemberRoleResponse = Empty;

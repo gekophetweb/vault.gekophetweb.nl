@@ -9,12 +9,15 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { teamAccess } from "./access.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const INVITE_TTL_MS = 7 * 24 * 3600 * 1000;
+/** A re-invite mails the address again only once this long has passed since the last mail. */
+const INVITE_REMAIL_MS = 12 * 3600 * 1000;
 const AUDIT_CAP = 500;
 const normEmail = (e: string): string => e.trim().toLowerCase();
 
@@ -151,7 +154,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
   };
 
-  app.post("/:id/invites", async (c) => {
+  const inviteLimit = ipRateLimit("invite", { ...DEFAULT_RATE_LIMITS.invite, ...deps.rateLimits?.invite }, deps.clock);
+
+  app.post("/:id/invites", inviteLimit, async (c) => {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
     const b = await parseBody(c, S.InviteMemberRequest);
@@ -181,12 +186,20 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(and(eq(teamInvites.teamId, teamId), ne(teamInvites.email, email)));
       if ((open?.n ?? 0) >= S.MAX_OPEN_INVITES) throw new Stop(fail(c, 400, "limit", "Too many open invites"));
       const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
+      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS, so the route
+      // cannot be used to flood an address. The answer is the same either way.
+      const [prev] = await t
+        .select({ mailedAt: teamInvites.mailedAt })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.email, email)));
+      const mail = !prev?.mailedAt || now.getTime() - prev.mailedAt.getTime() >= INVITE_REMAIL_MS;
+      const mailedAt = mail ? now : prev!.mailedAt;
       await t
         .insert(teamInvites)
-        .values({ teamId, email, invitedBy: userId, expiresAt })
-        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId } });
+        .values({ teamId, email, invitedBy: userId, expiresAt, mailedAt })
+        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId, mailedAt } });
       await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId);
-      return me.email;
+      return mail ? me.email : null;
     });
     if (out instanceof Response) return out;
     // The mail goes to the invited address whether or not an account exists, and names no team.
@@ -285,13 +298,17 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const out = await inTx(deps, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
-        .select({ email: users.email, status: teamMembers.status, keyVersion: teams.keyVersion })
+        .select({ email: users.email, status: teamMembers.status, keyVersion: teams.keyVersion, rosterEnc: teams.rosterEnc })
         .from(teamMembers)
         .innerJoin(users, eq(users.id, teamMembers.userId))
         .innerJoin(teams, eq(teams.id, teamMembers.teamId))
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
       if (b.keyVersion !== m.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      // The roster is replaced only by one built on the current one, so two confirms cannot drop
+      // each other's member. Read under the team row lock taken by lockAsAdmin.
+      if (b.baseRosterEnc !== m.rosterEnc) throw new Stop(fail(c, 409, "conflict", "The team's members changed"));
+      await t.update(teams).set({ rosterEnc: b.rosterEnc }).where(eq(teams.id, teamId));
       await t
         .update(teamMembers)
         .set({ status: "confirmed", wrappedTeamKey: b.wrappedTeamKey, keyVersion: b.keyVersion, confirmedAt: now })

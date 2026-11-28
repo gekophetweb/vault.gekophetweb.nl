@@ -326,6 +326,9 @@ export function createApiClient(opts: ApiClientOptions) {
     /** Removes a member (admin) or, with your own id, leaves the team. */
     removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
+    /** The key chain links above `since` (oldest first), to check a newly sealed team key. */
+    teamKeyLinks: (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
     teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
       call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
 
