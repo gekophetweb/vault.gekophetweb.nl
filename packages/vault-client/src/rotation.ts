@@ -3,6 +3,7 @@ import {
   VaultError,
   decryptTeamName,
   decryptTeamNotes,
+  decryptTeamRoster,
   fromB64url,
   rotateTeam,
   type TeamNotes,
@@ -12,6 +13,21 @@ import type { AccountApi } from "./account.js";
 import type { Vault } from "./vault.js";
 
 export type RotateOutcome = "done" | "conflict";
+
+/** VaultError code: a confirmed member's key is not the one an admin confirmed (or not confirmed at all). */
+export const MEMBER_KEY_MISMATCH = "member_key_mismatch";
+/** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
+export const ROSTER_MISSING = "roster_missing";
+
+const sameKey = (a: string, b: string): boolean => {
+  try {
+    const x = fromB64url(a);
+    const y = fromB64url(b);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  } catch {
+    return false;
+  }
+};
 
 export type RotateInput = {
   api: Pick<AccountApi, "listMembers" | "rotateTeam">;
@@ -30,10 +46,16 @@ export type RotateInput = {
  * One attempt at re-keying a team (admin):
  * 1. sync the team's vault;
  * 2. fetch the members (admin view): the confirmed ones' public keys, and the pending removals;
- * 3. decrypt every server row of the team, live and trashed (`Vault.serverRows`);
- * 4. merge the pending removals into the notes, each with every live item id;
- * 5. `rotateTeam` (a fresh team key, fresh item keys, everything re-encrypted, sealed to each member);
- * 6. post it, built on the synced revision.
+ * 3. check them against the team's roster (the keys admins confirmed, encrypted under the team key,
+ *    so the server can't forge it): every member the server lists as confirmed must be in it with
+ *    exactly that key, else nothing is sent (MEMBER_KEY_MISMATCH; a team without a roster is
+ *    ROSTER_MISSING). The new key is sealed to the roster's keys only; a roster member the server no
+ *    longer lists as confirmed is left out (removed);
+ * 4. decrypt every server row of the team, live and trashed (`Vault.serverRows`);
+ * 5. merge the pending removals into the notes, each with every live item id;
+ * 6. `rotateTeam` (a fresh team key, fresh item keys, everything re-encrypted, sealed to each member,
+ *    the new roster and the key chain link);
+ * 7. post it, built on the synced revision.
  * "conflict" when the server answers 409 (the team changed since the sync); the new key is wiped.
  * Anything else that goes wrong throws.
  */
@@ -46,19 +68,33 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   }
   const key = i.teamKey;
   if (!key) throw new VaultError("team_key", "The team key is not available");
-  const ref: TeamRef = { teamId, keyVersion: dto.keyVersion };
+  const fromVersion = dto.keyVersion ?? 0;
+  const ref: TeamRef = { teamId, keyVersion: fromVersion };
+  if (!dto.rosterEnc) {
+    throw new VaultError(
+      ROSTER_MISSING,
+      "This team has no list of confirmed member keys yet, so its key can't be rotated safely. Re-confirm its members.",
+    );
+  }
+  const roster = await decryptTeamRoster(key, ref, dto.rosterEnc);
+  const verified = new Map(roster.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
 
   const members = await api.listMembers(teamId);
   const recipients: { userId: string; publicKey: Uint8Array }[] = [];
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
-    if (!m.userId || !m.publicKey) throw new VaultError("missing_public_key", `No public key for ${m.email}`);
-    recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
+    const confirmedKey = m.userId ? verified.get(m.userId.toLowerCase()) : undefined;
+    if (!m.userId || !m.publicKey || confirmedKey === undefined || !sameKey(confirmedKey, m.publicKey)) {
+      throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
+    }
+    recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
   }
 
   const rows = await vault.serverRows();
   const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc) : "";
   const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc) : { removals: [] };
+  // Deliberately over-reports: every live item, not just those the removed person opened (which
+  // can't be known), so nothing they could have seen is missed.
   const live = rows.items.filter((r) => r.deletedAt === null).map((r) => r.id);
   for (const r of members.pendingRemovals ?? []) {
     if (notes.removals.some((x) => x.email === r.email && x.at === r.at)) continue;
@@ -67,7 +103,8 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
 
   const { teamKey, body } = await rotateTeam({
     teamId,
-    fromVersion: dto.keyVersion,
+    fromVersion,
+    fromKey: key,
     name,
     notes,
     members: recipients,

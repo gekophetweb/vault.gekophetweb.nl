@@ -31,4 +31,6 @@ export {
   type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";
-export { USER_KEYS_CHANGED, VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";
+export { TEAM_UNVERIFIED, USER_KEYS_CHANGED, VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";
+export { MEMBER_KEY_MISMATCH, ROSTER_MISSING } from "./rotation.js";
+export { TEAM_KEY_UNTRUSTED } from "./team-space.js";

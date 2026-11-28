@@ -72,6 +72,11 @@ export type CachedTeams = {
   userId: string;
   teams: TeamDto[];
   sealedKeys: { teamId: string; keyVersion: number; wrappedTeamKey: string }[];
+  /**
+   * Teams this device created, saw an invite for or an accepted membership of, or the user
+   * acknowledged. Any other team is shown as unverified. Absent in caches written before it.
+   */
+  known?: string[];
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */

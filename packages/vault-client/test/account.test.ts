@@ -1,20 +1,29 @@
 import { describe, expect, it } from "vitest";
 import {
+  createTeamKey,
   decryptTeamItem,
+  decryptTeamRoster,
+  encryptTeamName,
   fingerprint,
+  fromB64url,
   generateKey,
+  generateKeyPair,
   newItemPayload,
   openTeamKey,
   openUserKeys,
+  sealTeamKey,
+  toB64url,
+  wrapTeamKeyLink,
   type ItemPayload,
 } from "@vault/core";
 import { CONFLICT_FIELD, MemoryStorage, USER_KEYS_CHANGED, VaultAccount, VaultLockedError } from "../src/index.js";
-import { FakeServer } from "./fake-api.js";
+import { FakeApi, FakeServer } from "./fake-api.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
 const B = "0190a0a0-0000-7000-8000-0000000000b2";
 const C = "0190a0a0-0000-7000-8000-0000000000c3";
-const EMAIL: Record<string, string> = { [A]: "a@example.com", [B]: "b@example.com", [C]: "c@example.com" };
+const D = "0190a0a0-0000-7000-8000-0000000000d4";
+const EMAIL: Record<string, string> = { [A]: "a@example.com", [B]: "b@example.com", [C]: "c@example.com", [D]: "d@example.com" };
 
 const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]> = {}): ItemPayload =>
   newItemPayload({ name, ...extra });
@@ -24,7 +33,7 @@ type World = { server: FakeServer; keys: Record<string, Uint8Array> };
 function world(): World {
   const server = new FakeServer();
   const keys: Record<string, Uint8Array> = {};
-  for (const u of [A, B, C]) {
+  for (const u of [A, B, C, D]) {
     server.addUser(u, EMAIL[u]!);
     keys[u] = generateKey();
   }
@@ -56,6 +65,36 @@ const names = (items: readonly { payload: ItemPayload; deletedAt?: string | null
   items.map((i) => i.payload.name).sort();
 
 const rotateCalls = (w: World, userId: string) => w.server.calls.filter((c) => c.startsWith(`${userId} rotateTeam`)).length;
+
+/** The team key of `version` as `userId` opens it from what the server holds for them. */
+async function serverKey(w: World, teamId: string, userId: string, version: number): Promise<Uint8Array> {
+  const keys = await openUserKeys(w.keys[userId]!, w.server.user(userId).keys!);
+  return openTeamKey(keys, w.server.team(teamId).members.get(userId)!.wrappedTeamKey!, { teamId, keyVersion: version }, userId);
+}
+
+/**
+ * What a hostile server can do on its own: a team key of its own at `version`, sealed to every
+ * confirmed member's real public key, posing as the next rotation.
+ */
+async function forgeKey(w: World, teamId: string, version: number): Promise<Uint8Array> {
+  const t = w.server.team(teamId);
+  const key = createTeamKey();
+  for (const [id, m] of t.members) {
+    if (m.status !== "confirmed") continue;
+    m.wrappedTeamKey = await sealTeamKey(key, fromB64url(w.server.user(id).keys!.publicKey), { teamId, keyVersion: version }, id);
+  }
+  t.space.keyVersion = version;
+  return key;
+}
+
+const sealedVersions = (s: MemoryStorage, userId: string, teamId: string) =>
+  s
+    .teamsSnapshot(userId)!
+    .sealedKeys.filter((k) => k.teamId === teamId)
+    .map((k) => k.keyVersion)
+    .sort();
+
+const MISMATCH = "A member's key doesn't match the one confirmed — rotation stopped";
 
 describe("VaultAccount", () => {
   describe("keys", () => {
@@ -374,6 +413,246 @@ describe("VaultAccount", () => {
       expect(v2.items().find((i) => i.id === one)!.payload.name).toBe("C offline edit");
       await a.sync();
       expect(a.team(teamId)!.vault.items().find((i) => i.id === one)!.payload.name).toBe("C offline edit");
+    });
+  });
+
+  describe("hostile server: rotation seals only to the confirmed keys (roster)", () => {
+    async function team3() {
+      const w = world();
+      const a = await open(w, A);
+      const b = await open(w, B);
+      const c = await open(w, C);
+      const teamId = await a.createTeam("Ops");
+      await join(a, b, B, teamId);
+      await join(a, c, C, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+      await a.sync();
+      return { w, a, b, c, teamId };
+    }
+
+    it("confirm writes the exact key whose fingerprint was shown into the roster", async () => {
+      const { w, teamId } = await team3();
+      const key = await serverKey(w, teamId, A, 1);
+      const roster = await decryptTeamRoster(key, { teamId, keyVersion: 1 }, w.server.team(teamId).rosterEnc!);
+      expect(roster.members).toEqual([
+        { userId: A, publicKey: w.server.user(A).keys!.publicKey },
+        { userId: B, publicKey: w.server.user(B).keys!.publicKey },
+        { userId: C, publicKey: w.server.user(C).keys!.publicKey },
+      ]);
+    });
+
+    it("two admins confirming at once both end up in the roster (the stale one reloads and retries)", async () => {
+      const { w, a, c, teamId } = await team3();
+      await a.setRole(teamId, C, "admin");
+      await c.sync();
+      const d = await open(w, D);
+      await a.invite(teamId, EMAIL[D]!);
+      await d.acceptInvite((await d.invites())[0]!.id);
+      const e = "0190a0a0-0000-7000-8000-0000000000e5";
+      w.server.addUser(e, "e@example.com");
+      w.keys[e] = generateKey();
+      const eAcct = await open(w, e);
+      await a.invite(teamId, "e@example.com");
+      await eAcct.acceptInvite((await eAcct.invites())[0]!.id);
+      const confirms = () => w.server.calls.filter((x) => x === `${A} confirmMember ${teamId}`).length;
+      const byA = await a.confirm(teamId, D);
+      await (await c.confirm(teamId, e)).commit();
+      const before = confirms();
+      await byA.commit(); // built on the roster before C's confirm: 409, then rebuilt
+      expect(confirms() - before).toBe(2);
+      const roster = await decryptTeamRoster(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }, w.server.team(teamId).rosterEnc!);
+      expect(roster.members.map((m) => m.userId).sort()).toEqual([A, B, C, D, e].sort());
+    });
+
+    it("a public key the server substituted stops the rotation: no rotate call, a SyncError, still pending", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.memberKeyOverride.set(C, toB64url(generateKeyPair().publicKey));
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError).toMatchObject({ code: "member_key_mismatch", message: MISMATCH });
+      expect(a.team(teamId)!.rotationPending).toBe(true);
+      expect(w.server.team(teamId).rotationPending).toBe(true);
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+    });
+
+    it("a confirmed member the server injected stops the rotation", async () => {
+      const { w, a, teamId } = await team3();
+      await open(w, D); // D has a keypair, but no admin ever confirmed them
+      w.server.team(teamId).members.set(D, { role: "member", status: "confirmed", wrappedTeamKey: null });
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError).toMatchObject({ code: "member_key_mismatch", message: MISMATCH });
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+    });
+
+    it("a team without a roster refuses to rotate and asks to re-confirm", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.team(teamId).rosterEnc = null;
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError?.code).toBe("roster_missing");
+      expect(a.team(teamId)!.lastError?.message).toMatch(/confirm/i);
+    });
+
+    it("the honest rotation seals to the roster's keys and its new roster drops the removed member", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(1);
+      expect(a.team(teamId)!.lastError).toBeNull();
+      const key2 = await serverKey(w, teamId, C, 2);
+      const roster = await decryptTeamRoster(key2, { teamId, keyVersion: 2 }, w.server.team(teamId).rosterEnc!);
+      expect(roster.members.map((m) => m.userId).sort()).toEqual([A, C].sort());
+      expect(roster.members.find((m) => m.userId === C)!.publicKey).toBe(w.server.user(C).keys!.publicKey);
+    });
+  });
+
+  describe("hostile server: a member only takes a new team key it can verify", () => {
+    /** A (admin) and C (member) in a team with one item, both synced at key version 1. */
+    async function pair() {
+      const w = world();
+      const a = await open(w, A);
+      const storageC = new MemoryStorage();
+      const c = await open(w, C, storageC);
+      const teamId = await a.createTeam("Ops");
+      await join(a, c, C, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+      await a.sync();
+      await c.sync();
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+      return { w, a, c, storageC, teamId };
+    }
+
+    it("a key the server sealed at N+1 without a valid chain link is refused; the old key stays", async () => {
+      const { w, c, storageC, teamId } = await pair();
+      await forgeKey(w, teamId, 2);
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(1);
+      expect(c.team(teamId)!.lastError?.code).toBe("team_key_untrusted");
+      expect(sealedVersions(storageC, C, teamId)).toEqual([1]);
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+      // A link made with some other key does not help either.
+      const forged = await forgeKey(w, teamId, 2);
+      w.server.team(teamId).keyLinks.set(2, await wrapTeamKeyLink(createTeamKey(), forged, { teamId, keyVersion: 2 }));
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(1);
+      expect(c.team(teamId)!.lastError?.code).toBe("team_key_untrusted");
+      expect(sealedVersions(storageC, C, teamId)).toEqual([1]);
+    });
+
+    it("the honest rotation is accepted through its chain link", async () => {
+      const { w, a, c, storageC, teamId } = await pair();
+      w.server.team(teamId).rotationPending = true;
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      await c.sync();
+      expect(w.server.calls).toContain(`${C} teamKeyLinks ${teamId}`);
+      expect(c.team(teamId)!.keyVersion).toBe(2);
+      expect(c.team(teamId)!.lastError).toBeNull();
+      expect(sealedVersions(storageC, C, teamId)).toEqual([1, 2]);
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+
+    it("a member offline across two rotations walks both links", async () => {
+      const { w, a, c, teamId } = await pair();
+      for (const v of [2, 3]) {
+        w.server.team(teamId).rotationPending = true;
+        await a.sync();
+        expect(w.server.team(teamId).space.keyVersion).toBe(v);
+      }
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(3);
+      expect(c.team(teamId)!.lastError).toBeNull();
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+
+    it("a key version lower than one already seen is refused", async () => {
+      const { w, a, c, teamId } = await pair();
+      const v1 = w.server.team(teamId).members.get(C)!.wrappedTeamKey;
+      w.server.team(teamId).rotationPending = true;
+      await a.sync();
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(2);
+      // The server rolls the team back to version 1, with C's genuine old sealed key.
+      w.server.team(teamId).space.keyVersion = 1;
+      w.server.team(teamId).members.get(C)!.wrappedTeamKey = v1;
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(2);
+      expect(c.team(teamId)!.lastError?.code).toBe("team_key_untrusted");
+    });
+
+    it("a different sealed key for a version already held is refused; the cached one stays", async () => {
+      const { w, c, storageC, teamId } = await pair();
+      const mine = storageC.teamsSnapshot(C)!.sealedKeys.find((k) => k.teamId === teamId)!.wrappedTeamKey;
+      w.server.team(teamId).members.get(C)!.wrappedTeamKey = await sealTeamKey(
+        createTeamKey(),
+        fromB64url(w.server.user(C).keys!.publicKey),
+        { teamId, keyVersion: 1 },
+        C,
+      );
+      await c.sync();
+      expect(c.team(teamId)!.lastError?.code).toBe("team_key_untrusted");
+      const cached = storageC.teamsSnapshot(C)!.sealedKeys.filter((k) => k.teamId === teamId);
+      expect(cached.map((k) => k.wrappedTeamKey)).toEqual([mine]);
+      // Still the real key, across a lock and a reload too.
+      c.lock();
+      const c2 = await open(w, C, storageC);
+      await c2.sync();
+      expect(names(c2.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+  });
+
+  describe("hostile server: teams this device never saw an invite for", () => {
+    it("a team that shows up confirmed without an accepted invite is unverified until acknowledged", async () => {
+      const w = world();
+      const storageC = new MemoryStorage();
+      const c = await open(w, C, storageC);
+      // The server makes a team with a key of its own and lists C as a confirmed member.
+      const teamId = "0190a0a0-0000-7000-8000-00000000eeee";
+      const ref = { teamId, keyVersion: 1 };
+      const key = createTeamKey();
+      const space = new FakeApi();
+      space.teamId = teamId;
+      const sealed = await sealTeamKey(key, fromB64url(w.server.user(C).keys!.publicKey), ref, C);
+      w.server.teams.set(teamId, {
+        id: teamId,
+        nameEnc: await encryptTeamName(key, ref, "Totally legit"),
+        rotationPending: false,
+        notesEnc: null,
+        rosterEnc: null,
+        keyLinks: new Map(),
+        pendingRemovals: [],
+        members: new Map([[C, { role: "member", status: "confirmed", wrappedTeamKey: sealed }]]),
+        space,
+      });
+      const item = await c.personal.saveItem(null, login("Mine"), null);
+      await c.sync();
+      expect(c.team(teamId)?.unverified).toBe(true);
+      await expect(c.moveToTeam(item, teamId, null)).rejects.toMatchObject({ code: "team_unverified" });
+      expect(w.server.calls.some((x) => x.startsWith(`${C} moveItemToTeam`))).toBe(false);
+
+      await c.acknowledgeTeam(teamId);
+      expect(c.team(teamId)?.unverified).toBe(false);
+      // Remembered on this device.
+      c.lock();
+      const c2 = await open(w, C, storageC);
+      expect(c2.team(teamId)?.unverified).toBe(false);
+    });
+
+    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const c = await open(w, C);
+      const teamId = await a.createTeam("Ops");
+      expect(a.team(teamId)!.unverified).toBe(false);
+      await join(a, c, C, teamId);
+      expect(c.team(teamId)!.unverified).toBe(false);
+      const a2 = await open(w, A);
+      await a2.sync();
+      expect(a2.team(teamId)!.unverified).toBe(true);
     });
   });
 

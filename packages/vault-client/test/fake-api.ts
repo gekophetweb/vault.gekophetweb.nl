@@ -395,6 +395,10 @@ export type FakeTeam = {
   nameEnc: string;
   rotationPending: boolean;
   notesEnc: string | null;
+  /** The roster ciphertext as the clients last wrote it (null: none). */
+  rosterEnc: string | null;
+  /** The key chain: link per key version (written by rotations). */
+  keyLinks: Map<number, string>;
   pendingRemovals: { email: string; at: string }[];
   members: Map<string, Member>;
   space: FakeApi;
@@ -416,7 +420,10 @@ type FakeUser = {
  * apps/server/src/teams: access needs a confirmed membership (else 404), admin routes answer a
  * member 404, a write naming an old key version 409s, removing a confirmed member marks the team
  * rotation pending, and a rotation must be built from the current revision and cover exactly the
- * confirmed members and every row (else 409).
+ * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
+ * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
+ * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
+ * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
  */
 export class FakeServer {
   readonly users = new Map<string, FakeUser>();
@@ -428,6 +435,8 @@ export class FakeServer {
   rotateGate: ((teamId: string) => Promise<void>) | null = null;
   /** When > 0, that many rotateTeam calls answer 409 whatever their body. */
   failRotations = 0;
+  /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
+  readonly memberKeyOverride = new Map<string, string>();
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -479,11 +488,12 @@ export class FakeServer {
       nameEnc: confirmed ? t.nameEnc : null,
       role: m.role,
       status: m.status,
-      keyVersion: t.space.keyVersion,
+      keyVersion: confirmed ? t.space.keyVersion : null,
       wrappedTeamKey: confirmed ? m.wrappedTeamKey : null,
-      rotationPending: t.rotationPending,
-      memberCount: t.members.size,
+      rotationPending: confirmed ? t.rotationPending : null,
+      memberCount: confirmed ? t.members.size : null,
       notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
+      rosterEnc: confirmed ? t.rosterEnc : null,
     };
   }
 
@@ -587,6 +597,8 @@ export class FakeServer {
           nameEnc: b.nameEnc,
           rotationPending: false,
           notesEnc: null,
+          rosterEnc: b.rosterEnc,
+          keyLinks: new Map(),
           pendingRemovals: [],
           members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
           space,
@@ -647,6 +659,8 @@ export class FakeServer {
         for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
         t.nameEnc = b.nameEnc;
         t.notesEnc = b.notesEnc;
+        t.rosterEnc = b.rosterEnc;
+        t.keyLinks.set(b.keyVersion, b.keyLink);
         t.rotationPending = false;
         t.pendingRemovals = [];
         return this.dto(t, userId);
@@ -685,13 +699,22 @@ export class FakeServer {
             email: r.user.email,
             role: r.m.role,
             status: r.m.status,
-            publicKey: r.m.status === "confirmed" ? (r.user.keys?.publicKey ?? null) : null,
+            publicKey: r.m.status === "confirmed" ? (this.memberKeyOverride.get(r.id) ?? r.user.keys?.publicKey ?? null) : null,
           })),
           invites: this.invites
             .filter((i) => i.teamId === teamId)
             .map(({ id, email, expiresAt }) => ({ id, email, expiresAt })),
           pendingRemovals: clone(t.pendingRemovals),
         };
+      },
+      teamKeyLinks: async (teamId, since) => {
+        log("teamKeyLinks " + teamId);
+        const t = this.access(userId, teamId);
+        const links = [...t.keyLinks]
+          .filter(([v]) => v > since)
+          .sort(([a], [b]) => a - b)
+          .map(([keyVersion, linkEnc]) => ({ keyVersion, linkEnc }));
+        return { links };
       },
       revokeInvite: async (teamId, inviteId) => {
         log("revokeInvite " + teamId);
@@ -726,6 +749,8 @@ export class FakeServer {
         const m = t.members.get(target);
         if (!m || m.status !== "accepted") this.notFound();
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
+        t.rosterEnc = b.rosterEnc;
         m.status = "confirmed";
         m.wrappedTeamKey = b.wrappedTeamKey;
         return {};

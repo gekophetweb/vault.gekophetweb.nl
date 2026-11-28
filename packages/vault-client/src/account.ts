@@ -12,14 +12,18 @@ import {
   createTeamKey,
   createUserKeys,
   decryptTeamNotes,
+  decryptTeamRoster,
   encryptTeamItem,
   encryptTeamName,
   encryptTeamNotes,
+  encryptTeamRoster,
   fingerprint,
   fromB64url,
   openUserKeys,
   sealTeamKey,
+  toB64url,
   type TeamNotes,
+  type TeamRoster,
   type TeamRef,
   type UserKeys,
 } from "@vault/core";
@@ -58,6 +62,7 @@ export type AccountApi = Pick<
   | "confirmMember"
   | "setMemberRole"
   | "removeMember"
+  | "teamKeyLinks"
 >;
 
 export type AccountOptions = {
@@ -79,6 +84,8 @@ export type AccountOptions = {
 
 /** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
 export const USER_KEYS_CHANGED = "user_keys_changed";
+/** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
+export const TEAM_UNVERIFIED = "team_unverified";
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -89,8 +96,14 @@ export type TeamView = {
   keyVersion: number;
   memberCount: number;
   vault: Vault;
-  /** Why the last key rotation of this team (or opening its key) failed; null after a success. */
+  /** Why the last key rotation of this team (or opening or verifying its key) failed; null after a success. */
   lastError: SyncError | null;
+  /**
+   * True when this device never saw the team as an invite or an accepted (unconfirmed) membership,
+   * and did not create it: it showed up already confirmed, which the server alone could arrange.
+   * Not a move target until the user says they know it (`acknowledgeTeam`).
+   */
+  unverified: boolean;
 };
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
@@ -106,10 +119,14 @@ const MAX_ROTATE_ATTEMPTS = 3;
  * - every personal sync carries the team list; teams no longer listed (removed, left, deleted) are
  *   wiped (vault, keys, cached space and sealed keys) before anything else happens, and before any
  *   listener of the account or of a vault hears about that sync;
- * - a new key version is handed to that team's Vault (unlock) as soon as it is seen, with the older
+ * - a new key version is handed to that team's Vault (unlock) once it is verified against the key
+ *   chain (TeamSpace: no rollback, no replaced sealed key, the first key on trust), with the older
  *   versions as `previous`, so edits queued and rows cached before a rotation stay readable; the
  *   sealed keys are kept in storage for that (CachedTeams), across reloads;
- * - an unlocked admin rotates a team marked rotation pending (see `rotate`).
+ * - a team that shows up confirmed without this device having seen an invite for it (or created
+ *   it) is `unverified` until the user acknowledges it, and is no move target until then;
+ * - an unlocked admin rotates a team marked rotation pending (see `rotate`), sealing only to the
+ *   keys in the team's roster.
  *
  * The server only ever receives ciphertext and sealed keys. The account key is not kept here: the
  * personal Vault holds its own copy. The private key is held in memory until `lock()`.
@@ -132,6 +149,11 @@ export class VaultAccount {
   private lockGen = 0;
   /** The rotation running per team: a second trigger joins it instead of rotating twice. */
   private readonly rotating = new Map<string, Promise<void>>();
+  /**
+   * Teams this device created, saw as an invite or an accepted membership, or the user acknowledged
+   * (persisted in CachedTeams.known). Any other team is `unverified`.
+   */
+  private readonly known = new Set<string>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
@@ -207,11 +229,12 @@ export class VaultAccount {
             id: s.id,
             name: s.name,
             role: s.dto.role,
-            rotationPending: s.dto.rotationPending,
-            keyVersion: s.dto.keyVersion,
-            memberCount: s.dto.memberCount,
+            rotationPending: s.dto.rotationPending ?? false,
+            keyVersion: s.version,
+            memberCount: s.dto.memberCount ?? 0,
             vault: s.vault,
             lastError: s.lastError ? { ...s.lastError } : null,
+            unverified: !this.known.has(s.id),
           }),
         );
       }
@@ -284,7 +307,8 @@ export class VaultAccount {
 
   /**
    * The server's current team list: wipes teams no longer listed (or no longer confirmed) first,
-   * stores new sealed keys, hands each team vault its current key, then tells listeners.
+   * offers each entry to its team (a new key is only taken once verified, see TeamSpace), hands
+   * each team vault its current key, then tells listeners.
    */
   private async applyTeams(list: TeamDto[]): Promise<void> {
     const listed = new Map(list.map((d) => [d.id, d]));
@@ -292,14 +316,18 @@ export class VaultAccount {
       const d = listed.get(id);
       if (!d || (d.status !== "confirmed" && (s.vault || s.sealed.size > 0))) await this.dropTeam(id);
     }
+    const at = this.clock().toISOString();
     for (const d of list) {
       let s = this.spaces.get(d.id);
       if (!s) this.spaces.set(d.id, (s = new TeamSpace(d)));
-      s.dto = d;
-      if (s.confirmed && d.wrappedTeamKey) s.sealed.set(d.keyVersion, d.wrappedTeamKey);
+      // Seen waiting for an admin: this user did accept an invite to it.
+      if (d.status === "accepted") this.known.add(d.id);
+      s.offer(d, at);
     }
     await this.saveCache();
     for (const s of this.spaces.values()) await this.activate(s);
+    // Activation may have taken a verified new key.
+    await this.saveCache();
     this.emit();
   }
 
@@ -307,6 +335,7 @@ export class VaultAccount {
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
     this.spaces.delete(teamId);
+    this.known.delete(teamId);
     this.view = null;
     await this.saveCache();
     if (s) await s.wipe(this.storage, this.userId);
@@ -329,6 +358,7 @@ export class VaultAccount {
       api: this.api,
       storage: this.storage,
       clock: this.clock,
+      keyLinks: async (teamId, since) => (await this.api.teamKeyLinks(teamId, since)).links,
       stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
     };
   }
@@ -399,13 +429,14 @@ export class VaultAccount {
       r.teamKey.fill(0);
       return;
     }
-    const v = r.dto.keyVersion;
+    const v = r.dto.keyVersion ?? 0;
     // Locked meanwhile: the key is wiped, but its sealed copy is kept for the next unlock.
     if (this.userKeys) s.addKey(v, r.teamKey);
     else r.teamKey.fill(0);
     const sealed = r.sealed ?? r.dto.wrappedTeamKey;
     if (sealed) s.sealed.set(v, sealed);
     s.dto = r.dto;
+    s.pending = null;
     await this.saveCache();
     await this.activate(s);
     this.emit();
@@ -429,7 +460,8 @@ export class VaultAccount {
     try {
       const nameEnc = await encryptTeamName(teamKey, ref, name);
       sealed = await sealTeamKey(teamKey, me.publicKey, ref, this.userId);
-      dto = await this.api.createTeam({ id, nameEnc, wrappedTeamKey: sealed });
+      const rosterEnc = await encryptTeamRoster(teamKey, ref, { members: [this.selfInRoster()] });
+      dto = await this.api.createTeam({ id, nameEnc, wrappedTeamKey: sealed, rosterEnc });
     } catch (err) {
       teamKey.fill(0);
       throw err;
@@ -439,6 +471,7 @@ export class VaultAccount {
       if (this.userKeys) s.addKey(1, teamKey);
       else teamKey.fill(0);
       this.spaces.set(id, s);
+      this.known.add(id);
       await this.saveCache();
       await this.activate(s);
       this.emit();
@@ -463,17 +496,41 @@ export class VaultAccount {
   /**
    * Confirming an accepted member (admin): fetches their public key and returns its fingerprint, to
    * compare with what the member sees (`myFingerprint`) over another channel. `commit()` seals the
-   * current team key to that key and confirms them.
+   * current team key to exactly that key and adds it to the team's roster (the keys a rotation seals
+   * to), in the same request. When the roster or the key changed meanwhile (409), it reloads the
+   * team list and tries once more.
    */
   async confirm(teamId: string, userId: string): Promise<{ fingerprint: string; commit(): Promise<void> }> {
     const { publicKey } = await this.api.memberPublicKey(teamId, userId);
     const pub = fromB64url(publicKey);
+    const entry = { userId, publicKey: toB64url(pub) };
     return {
       fingerprint: await fingerprint(pub),
       commit: async () => {
-        const { key, ref } = this.currentKey(teamId);
-        const wrappedTeamKey = await sealTeamKey(key, pub, ref, userId);
-        await this.api.confirmMember(teamId, userId, { wrappedTeamKey, keyVersion: ref.keyVersion });
+        for (let attempt = 1; ; attempt++) {
+          const { key, ref } = this.currentKey(teamId);
+          const baseRosterEnc = this.spaces.get(teamId)?.dto.rosterEnc ?? null;
+          // A team without a roster (made before rosters) starts one with this admin, whose key is known here.
+          const roster: TeamRoster = baseRosterEnc
+            ? await decryptTeamRoster(key, ref, baseRosterEnc)
+            : { members: [this.selfInRoster()] };
+          roster.members = [...roster.members.filter((m) => m.userId !== userId), entry];
+          const body = {
+            wrappedTeamKey: await sealTeamKey(key, pub, ref, userId),
+            keyVersion: ref.keyVersion,
+            rosterEnc: await encryptTeamRoster(key, ref, roster),
+            baseRosterEnc,
+          };
+          try {
+            await this.api.confirmMember(teamId, userId, body);
+            break;
+          } catch (err) {
+            if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
+            await this.refreshTeams();
+          }
+        }
+        // The new roster is the team's now: pick it up.
+        await this.refreshTeams();
       },
     };
   }
@@ -517,9 +574,27 @@ export class VaultAccount {
     await this.forget(teamId);
   }
 
-  /** My open invites (also refreshes the team list). */
+  /** My open invites (also refreshes the team list). Their teams count as known on this device. */
   async invites(): Promise<InviteForMeDto[]> {
-    return (await this.refreshTeams()).invites;
+    const res = await this.refreshTeams();
+    if (res.invites.some((i) => !this.known.has(i.teamId))) {
+      await this.exclusive(async () => {
+        for (const i of res.invites) this.known.add(i.teamId);
+        await this.saveCache();
+        this.emit();
+      });
+    }
+    return res.invites;
+  }
+
+  /** The user knows this unverified team (see TeamView.unverified): it is shown and used like any other. */
+  async acknowledgeTeam(teamId: string): Promise<void> {
+    await this.exclusive(async () => {
+      if (!this.spaces.has(teamId)) return;
+      this.known.add(teamId);
+      await this.saveCache();
+      this.emit();
+    });
   }
 
   /** Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet). */
@@ -577,6 +652,9 @@ export class VaultAccount {
     const { key, ref } = this.currentKey(teamId);
     const vault = this.spaces.get(teamId)?.vault;
     if (!vault) throw new VaultError("not_found", "No such team");
+    if (!this.known.has(teamId)) {
+      throw new VaultError(TEAM_UNVERIFIED, "This team was added without an invite you accepted; confirm you know it first");
+    }
     const hasLocal = () =>
       this.personal.pendingWrites().some((w) => w.id === itemId) || this.personal.rejected().some((r) => r.id === itemId);
     if (hasLocal()) await this.personal.sync();
@@ -641,6 +719,7 @@ export class VaultAccount {
     }
     await this.exclusive(async () => {
       for (const s of this.spaces.values()) await this.activate(s);
+      await this.saveCache();
       this.emit();
     });
   }
@@ -660,6 +739,11 @@ export class VaultAccount {
     return this.userKeys;
   }
 
+  /** This user as a roster entry: their own public key, known on this device. */
+  private selfInRoster(): { userId: string; publicKey: string } {
+    return { userId: this.userId, publicKey: this.keysDto.publicKey };
+  }
+
   /** The current key of a confirmed team (VaultLockedError while locked). */
   private currentKey(teamId: string): { key: Uint8Array; ref: TeamRef } {
     this.requireUnlocked();
@@ -677,6 +761,7 @@ export class VaultAccount {
   private async loadCache(): Promise<void> {
     const cached = await this.storage.loadTeams(this.userId);
     if (cached && cached.userId === this.userId) {
+      for (const id of cached.known ?? []) this.known.add(id);
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
         this.spaces.set(d.id, new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey]))));
@@ -695,6 +780,7 @@ export class VaultAccount {
       userId: this.userId,
       teams: [...this.spaces.values()].map((s) => s.dto),
       sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+      known: [...this.known],
     };
     return this.storage.saveTeams(this.userId, v);
   }
@@ -719,5 +805,5 @@ export class VaultAccount {
 
 /** A team this user administers that waits for a key rotation, with an open vault. */
 function isRotator(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
-  return !!s && !!s.vault && s.confirmed && s.dto.role === "admin" && s.dto.rotationPending;
+  return !!s && !!s.vault && s.confirmed && s.dto.role === "admin" && s.dto.rotationPending === true;
 }
