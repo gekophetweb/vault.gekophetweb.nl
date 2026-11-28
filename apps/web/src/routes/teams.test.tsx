@@ -60,6 +60,49 @@ describe("teams page", () => {
   });
 });
 
+describe("teams added without an invite accepted here", () => {
+  /** B's team, with the signed-in user made a confirmed member without this device seeing an invite. */
+  async function strangerTeam(w: Awaited<ReturnType<typeof teamWorld>>): Promise<string> {
+    const id = await w.b.createTeam("Stranger");
+    w.world.team(id).members.set(USER_ID, { role: "member", status: "accepted", wrappedTeamKey: null });
+    await (await w.b.confirm(id, USER_ID)).commit();
+    await w.session.syncAndWait();
+    return id;
+  }
+
+  it("are listed apart, with an acknowledge button, and join the user's teams once acknowledged", async () => {
+    const w = await teamWorld();
+    const id = await strangerTeam(w);
+    expect(w.session.account!.team(id)!.unverified).toBe(true);
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const odd = within(await screen.findByRole("region", { name: "Added without an invite you accepted" }));
+    expect(odd.getByText("Stranger")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Your teams" })).queryByText("Stranger")).toBeNull();
+    await user.click(odd.getByRole("button", { name: "I know this team" }));
+    expect(await within(screen.getByRole("region", { name: "Your teams" })).findByText("Stranger")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Added without an invite you accepted" })).toBeNull();
+    expect(w.session.account!.team(id)!.unverified).toBe(false);
+    w.session.dispose();
+  });
+
+  it("are no move target and no space until acknowledged", async () => {
+    const w = await teamWorld();
+    const id = await strangerTeam(w);
+    const item = await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Wifi" }), null);
+    await w.session.syncAndWait();
+    const first = renderAt(w.session, `/vault/item/${item}`);
+    await screen.findByDisplayValue("Wifi");
+    expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    first.unmount();
+    await w.session.account!.acknowledgeTeam(id);
+    renderAt(w.session, `/vault/item/${item}`);
+    await screen.findByDisplayValue("Wifi");
+    expect(screen.getByRole("button", { name: "Move to team…" })).toBeTruthy();
+    w.session.dispose();
+  });
+});
+
 describe("item actions", () => {
   it("a personal item offers Move to team… with the warning, and moves it", async () => {
     const w = await teamWorld();

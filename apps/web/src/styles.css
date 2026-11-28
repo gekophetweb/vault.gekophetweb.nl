@@ -314,6 +314,11 @@ fieldset {
   background: var(--danger-soft);
   color: var(--danger);
 }
+.storage-notice {
+  margin: 0;
+  border-radius: 0;
+  text-align: center;
+}
 
 /* ---- auth screens ---- */
 

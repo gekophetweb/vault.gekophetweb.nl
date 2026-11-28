@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { openDB } from "idb";
 import type { CachedVault } from "@vault/vault-client";
-import { IdbStorage } from "./idb-storage";
+import { BLOCKED_NOTICE, IdbStorage, RELOAD_NOTICE } from "./idb-storage";
 
 const slot = (userId: string, revision: number): CachedVault => ({
   userId,
@@ -111,5 +111,51 @@ describe("IdbStorage", () => {
     const s = new IdbStorage("idb-test-7");
     expect(await s.load("A", "personal")).toEqual(slot("A", 4));
     expect(await s.loadTeams("A")).toBeNull();
+  });
+
+  it("an upgrade held up by an old tab says so, and finishes once that tab lets go", async () => {
+    // An old tab with the version 2 database open, ignoring versionchange (as old builds did).
+    const old = await openDB("idb-test-8", 2, {
+      upgrade(db) {
+        db.createObjectStore("vaults");
+        db.createObjectStore("accounts");
+      },
+    });
+    const s = new IdbStorage("idb-test-8");
+    const seen: (string | null)[] = [];
+    s.subscribeNotice(() => seen.push(s.notice()));
+    const loading = s.load("A", "personal");
+    await vi.waitFor(() => expect(s.notice()).toBe("blocked"));
+    expect(BLOCKED_NOTICE).toBe("Close other Vault tabs to finish the update.");
+    old.close();
+    expect(await loading).toBeNull();
+    expect(s.notice()).toBeNull();
+    expect(seen).toEqual(["blocked", null]);
+  });
+
+  it("a newer tab's upgrade closes this tab's database and asks for a reload", async () => {
+    const s = new IdbStorage("idb-test-9");
+    await s.save("A", "personal", slot("A", 1));
+    // A newer build in another tab opens the next version: this tab must not hold it up.
+    const newer = await openDB("idb-test-9", 4);
+    expect(s.notice()).toBe("reload");
+    expect(RELOAD_NOTICE).toMatch(/reload/i);
+    newer.close();
+    // This tab's code is out of date for the database now: it stops using it.
+    await expect(s.load("A", "personal")).rejects.toThrow(/reload/i);
+  });
+
+  it("a failed open is not cached: the next call opens again", async () => {
+    const newer = await openDB("idb-test-10", 9);
+    newer.close();
+    const s = new IdbStorage("idb-test-10");
+    // The database is at a later version than this build knows.
+    await expect(s.load("A", "personal")).rejects.toThrow();
+    await new Promise<void>((resolve, reject) => {
+      const r = indexedDB.deleteDatabase("idb-test-10");
+      r.onsuccess = () => resolve();
+      r.onerror = () => reject(r.error);
+    });
+    expect(await s.load("A", "personal")).toBeNull();
   });
 });

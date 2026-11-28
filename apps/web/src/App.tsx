@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
 import type { Phase, Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
@@ -36,12 +37,50 @@ function Home() {
 
 const defaultQueryClient = new QueryClient();
 
-export function App({ session, queryClient = defaultQueryClient }: { session: Session; queryClient?: QueryClient }) {
+/** What App needs to show storage upgrade notices (IdbStorage). */
+export type StorageNotices = { notice(): StorageNotice | null; subscribeNotice(fn: () => void): () => void };
+
+const NO_NOTICES: StorageNotices = { notice: () => null, subscribeNotice: () => () => {} };
+
+/** A banner while the offline storage is held up by another tab, or out of date after an update in one. */
+export function StorageNoticeBanner({ storage }: { storage: StorageNotices }) {
+  const notice = useSyncExternalStore(
+    (fn) => storage.subscribeNotice(fn),
+    () => storage.notice(),
+  );
+  if (!notice) return null;
+  return (
+    <div className="notice notice-warn storage-notice" role="alert">
+      {notice === "blocked" ? (
+        BLOCKED_NOTICE
+      ) : (
+        <>
+          {RELOAD_NOTICE}{" "}
+          <button type="button" className="btn btn-small" onClick={() => window.location.reload()}>
+            Reload
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function App({
+  session,
+  queryClient = defaultQueryClient,
+  storage = NO_NOTICES,
+}: {
+  session: Session;
+  queryClient?: QueryClient;
+  /** The offline storage, for its upgrade notices (IdbStorage). */
+  storage?: StorageNotices;
+}) {
   // Unmount ends the vault and releases the single-writer lock (a page unload releases it anyway).
   useEffect(() => () => session.dispose(), [session]);
   return (
     <QueryClientProvider client={queryClient}>
       <SessionProvider session={session}>
+        <StorageNoticeBanner storage={storage} />
         <BrowserRouter>
           <AppRoutes />
         </BrowserRouter>

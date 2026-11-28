@@ -70,7 +70,9 @@ export function useTeams(): readonly TeamView[] {
 /**
  * Every space of the unlocked account, personal first, re-read on every change of the account (the
  * team list) or of any of its vaults. Null while locked or signed out. The snapshot only changes
- * identity when something reports a change.
+ * identity when something reports a change. Unverified teams (added without an invite accepted on
+ * this device) are left out until the user acknowledges them on the Teams page: they are no space
+ * to switch to, search or move items into.
  */
 export function useSpaces(): readonly SpaceView[] | null {
   const account = useAccount();
@@ -115,7 +117,10 @@ export function useSpaces(): readonly SpaceView[] | null {
       try {
         view = [
           spaceView(PERSONAL, "My vault", null, account.personal),
-          ...account.teams().map((t) => spaceView(t.id, t.name, t, t.vault)),
+          ...account
+            .teams()
+            .filter((t) => !t.unverified)
+            .map((t) => spaceView(t.id, t.name, t, t.vault)),
         ];
       } catch {
         view = null; // locked between the notification and this read

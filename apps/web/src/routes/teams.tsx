@@ -34,8 +34,11 @@ export function TeamsPage() {
   useEffect(() => account?.subscribe(() => setWaiting(account.waitingTeams())), [account]);
 
   if (!account) return null;
+  // A team that showed up already confirmed, without an invite seen here, is set apart (TeamView.unverified).
+  const verified = teams.filter((t) => !t.unverified);
+  const unverified = teams.filter((t) => t.unverified);
 
-  const act = async (fn: () => Promise<void>) => {
+  const act =async (fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
     setError(null);
@@ -119,12 +122,43 @@ export function TeamsPage() {
         </Block>
       )}
 
+      {unverified.length > 0 && (
+        <Block title="Added without an invite you accepted">
+          <p className="hint">
+            This device never saw an invite to these teams. If you don&apos;t know a team, don&apos;t use it: anything
+            you put in it could be read by whoever added you. Its items stay out of your vault until you say you know it.
+          </p>
+          <ul className="device-list">
+            {unverified.map((t) => (
+              <li key={t.id}>
+                <div>
+                  <strong>{t.name}</strong>
+                  <span className="hint">
+                    {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
+                  </span>
+                </div>
+                <div className="actions actions-tight">
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={busy}
+                    onClick={() => act(() => account.acknowledgeTeam(t.id))}
+                  >
+                    I know this team
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
+
       <Block title="Your teams">
-        {teams.length === 0 ? (
+        {verified.length === 0 ? (
           <p className="hint">You are not in a team yet. Create one, or accept an invite.</p>
         ) : (
           <ul className="device-list">
-            {teams.map((t) => (
+            {verified.map((t) => (
               <li key={t.id}>
                 <div>
                   <strong>{t.name}</strong>

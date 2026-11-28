@@ -182,3 +182,32 @@ describe("app flows", () => {
     session.dispose();
   });
 });
+
+describe("storage notices", () => {
+  it("the banner tells the user to close other tabs while an upgrade is blocked, and to reload after one elsewhere", async () => {
+    const { StorageNoticeBanner } = await import("../App");
+    const { BLOCKED_NOTICE, RELOAD_NOTICE } = await import("../idb-storage");
+    let notice: "blocked" | "reload" | null = null;
+    const fns = new Set<() => void>();
+    const storage = {
+      notice: () => notice,
+      subscribeNotice: (fn: () => void) => {
+        fns.add(fn);
+        return () => fns.delete(fn);
+      },
+    };
+    const set = (n: typeof notice) => {
+      notice = n;
+      act(() => fns.forEach((fn) => fn()));
+    };
+    render(<StorageNoticeBanner storage={storage} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    set("blocked");
+    expect(screen.getByRole("alert").textContent).toBe(BLOCKED_NOTICE);
+    set("reload");
+    expect(screen.getByRole("alert").textContent).toContain(RELOAD_NOTICE);
+    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+    set(null);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

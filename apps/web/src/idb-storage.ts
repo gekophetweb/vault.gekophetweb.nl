@@ -32,6 +32,15 @@ interface VaultDb extends DBSchema {
   teams: { key: string; value: CachedTeams };
 }
 
+/**
+ * Why this tab's storage is held up: `blocked` while an older tab keeps the database open at the
+ * old version (the upgrade waits for it); `reload` once a newer tab upgraded it (this tab's code
+ * is out of date and has closed its connection).
+ */
+export type StorageNotice = "blocked" | "reload";
+export const BLOCKED_NOTICE = "Close other Vault tabs to finish the update.";
+export const RELOAD_NOTICE = "Vault was updated in another tab. Reload this tab to keep using it.";
+
 /** Every slot of one user: array keys sort after `[userId]` and before `[userId, []]`. */
 const userSlots = (userId: string) => IDBKeyRange.bound([userId], [userId, []]);
 
@@ -57,11 +66,39 @@ async function migrateV1Slots(tx: IDBPTransaction<VaultDb, ("vaults" | "accounts
  */
 export class IdbStorage implements VaultStorage, AccountCache {
   private db: Promise<IDBPDatabase<VaultDb>> | null = null;
+  private current: StorageNotice | null = null;
+  private readonly listeners = new Set<() => void>();
 
   constructor(private readonly name = "vault") {}
 
+  /** What the UI should tell the user about this storage (see StorageNotice); null when all is well. */
+  notice(): StorageNotice | null {
+    return this.current;
+  }
+
+  subscribeNotice(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private setNotice(n: StorageNotice | null): void {
+    if (this.current === n) return;
+    this.current = n;
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch {
+        // A listener's failure must not break the storage.
+      }
+    }
+  }
+
   private open(): Promise<IDBPDatabase<VaultDb>> {
-    this.db ??= openDB<VaultDb>(this.name, 3, {
+    if (this.current === "reload") return Promise.reject(new Error(RELOAD_NOTICE));
+    if (this.db) return this.db;
+    const opening = openDB<VaultDb>(this.name, 3, {
       upgrade(db, oldVersion, _newVersion, tx) {
         if (oldVersion < 1) {
           db.createObjectStore("vaults");
@@ -71,8 +108,30 @@ export class IdbStorage implements VaultStorage, AccountCache {
         }
         if (oldVersion < 3) db.createObjectStore("teams");
       },
+      // An older tab still has the database open: the upgrade waits until it closes.
+      blocked: () => this.setNotice("blocked"),
+      // A newer tab wants to upgrade: let it, so it never waits on this one, and stop using the
+      // database (this tab's code no longer matches it).
+      blocking: () => {
+        void opening.then((db) => db.close()).catch(() => {});
+        if (this.db === guarded) this.db = null;
+        this.setNotice("reload");
+      },
     });
-    return this.db;
+    const guarded = opening.then(
+      (db) => {
+        if (this.current === "blocked") this.setNotice(null);
+        return db;
+      },
+      (err: unknown) => {
+        // Not cached: the next call tries again.
+        if (this.db === guarded) this.db = null;
+        if (this.current === "blocked") this.setNotice(null);
+        throw err;
+      },
+    );
+    this.db = guarded;
+    return guarded;
   }
 
   async load(userId: string, spaceId: string = PERSONAL_SPACE): Promise<CachedVault | null> {
