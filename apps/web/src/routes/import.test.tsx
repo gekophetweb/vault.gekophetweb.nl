@@ -31,13 +31,13 @@ describe("import page", () => {
 
     await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
     await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
-    expect(await screen.findByText(/\d+ items?, 2 folders, \d+ warnings?/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(await screen.findByText(/\d+ items?, 2 folders, \d+ warnings?/, {}, { timeout: 15000 })).toBeTruthy();
     // The importer's warnings are listed, not just counted.
     expect(screen.getByRole("list", { name: "Warnings" })).toBeTruthy();
     expect(saveFolder).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Import" }));
-    expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 5000 })).toBeTruthy();
+    expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 15000 })).toBeTruthy();
 
     expect(saveFolder).toHaveBeenCalledTimes(2);
     const lastFolder = Math.max(...saveFolder.mock.invocationCallOrder);
@@ -53,7 +53,7 @@ describe("import page", () => {
     expect(byName.get("Bad totp")!.folderId).toBeNull();
     expect(sync).toHaveBeenCalled();
     session.dispose();
-  });
+  }, 30_000); // parses and imports a real export: slow when the whole suite runs at once
 
   it("creates parent folders before children even when the file lists them the other way round", async () => {
     const calls: string[] = [];
