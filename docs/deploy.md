@@ -178,6 +178,7 @@ every run).
 - [ ] No host ports are published: `docker compose config | grep -c 'ports:'` prints `0`, and `docker ps` shows no `0.0.0.0:` mappings for this project. Never run production with `docker/compose.local.yml`.
 - [ ] Host firewall allows only SSH (ideally key-only, or reachable only over a VPN); inbound 80/443 are not needed because the tunnel is outbound.
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
+- [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
 - [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.
