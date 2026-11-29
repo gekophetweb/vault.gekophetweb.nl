@@ -16,6 +16,8 @@ export type RotateOutcome = "done" | "conflict";
 
 /** VaultError code: a confirmed member's key is not the one an admin confirmed (or not confirmed at all). */
 export const MEMBER_KEY_MISMATCH = "member_key_mismatch";
+/** VaultError code: the rotating admin is not a confirmed member in the roster with their own key. */
+export const SELF_NOT_IN_ROTATION = "self_not_in_rotation";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 
@@ -32,6 +34,8 @@ const sameKey = (a: string, b: string): boolean => {
 export type RotateInput = {
   api: Pick<AccountApi, "listMembers" | "rotateTeam">;
   userId: string;
+  /** This user's own public key (b64url), as held on this device. */
+  selfPublicKey: string;
   teamId: string;
   vault: Vault;
   /** The team as last seen (its current key version, name and notes). */
@@ -39,7 +43,7 @@ export type RotateInput = {
   /** The team key of `dto.keyVersion`. */
   teamKey: Uint8Array | undefined;
   /** Called with the server's answer and the new key once the rotation is accepted. */
-  apply(r: { dto: TeamDto; teamKey: Uint8Array; sealed: string | undefined }): Promise<void>;
+  apply(r: { dto: TeamDto; teamKey: Uint8Array; sealed: string }): Promise<void>;
 };
 
 /**
@@ -89,6 +93,13 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     }
     recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
   }
+  // The admin must be in their own rotation, with their own key: a server that leaves them out (of
+  // the members view or the roster) would otherwise get them to hand the team to the others only.
+  const mine = verified.get(i.userId.toLowerCase());
+  const listed = recipients.some((r) => r.userId.toLowerCase() === i.userId.toLowerCase());
+  if (!listed || mine === undefined || !sameKey(mine, i.selfPublicKey)) {
+    throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
+  }
 
   const rows = await vault.serverRows();
   const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc) : "";
@@ -111,6 +122,12 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     items: rows.items.map((r) => ({ id: r.id, payload: r.payload })),
     folders: rows.folders,
   });
+  // The key sealed to us is the one we build here, never whatever the server hands back.
+  const sealed = body.members.find((m) => m.userId.toLowerCase() === i.userId.toLowerCase())?.wrappedTeamKey;
+  if (!sealed) {
+    teamKey.fill(0);
+    throw new VaultError(SELF_NOT_IN_ROTATION, "The rotation has no key for you — rotation stopped");
+  }
   let res: TeamDto;
   try {
     res = await api.rotateTeam(teamId, { ...body, baseRevision: rows.revision });
@@ -119,9 +136,7 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     if (e instanceof ApiError && e.code === "conflict") return "conflict";
     throw e;
   }
-  // The key sealed to us is the one we built, not whatever the server hands back, and its version
-  // is the one we built it for.
-  const sealed = body.members.find((m) => m.userId === i.userId)?.wrappedTeamKey;
+  // Its version and roster are the ones we built, too.
   await i.apply({ dto: { ...res, keyVersion: body.keyVersion, rosterEnc: body.rosterEnc }, teamKey, sealed });
   return "done";
 }

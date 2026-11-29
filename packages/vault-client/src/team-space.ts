@@ -47,6 +47,11 @@ export class TeamSpace {
   readonly keys = new Map<number, Uint8Array>();
   /** A team list entry with a newer key version, waiting to be verified against the key chain. */
   pending: TeamDto | null = null;
+  /**
+   * The team was dropped from this device before (VaultAccount's tombstones): no key is taken on
+   * trust, and the team stays closed, until the user acknowledges it.
+   */
+  rejoin = false;
   vault: Vault | null = null;
   /** The key version the vault was last handed (null: not since it was opened or unlocked). */
   vaultVersion: number | null = null;
@@ -73,6 +78,10 @@ export class TeamSpace {
   }
 
   /** The highest key version this device has accepted. */
+  highestVersion(): number {
+    return this.highest();
+  }
+
   private highest(): number {
     return Math.max(this.confirmed ? this.version : 0, ...this.sealed.keys());
   }
@@ -124,6 +133,12 @@ export class TeamSpace {
       return;
     }
     if (this.sealed.size === 0) {
+      this.pending = null;
+      if (this.rejoin) {
+        // Dropped from this device before: its key is not taken until the user acknowledges it.
+        this.dto = d;
+        return;
+      }
       // The first key of this team on this device: trust on first use.
       this.dto = d;
       this.pending = null;
@@ -139,7 +154,7 @@ export class TeamSpace {
    * vault already has it. Failures are recorded in `lastError`.
    */
   async activate(ctx: ActivateContext): Promise<void> {
-    if (!this.confirmed) return;
+    if (!this.confirmed || this.rejoin) return;
     try {
       await this.openKeys(ctx);
       await this.verifyPending(ctx);

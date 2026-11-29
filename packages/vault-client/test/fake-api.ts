@@ -437,6 +437,10 @@ export class FakeServer {
   failRotations = 0;
   /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
   readonly memberKeyOverride = new Map<string, string>();
+  /** A hostile server: users left out of the admin members view. */
+  readonly hideFromMembers = new Set<string>();
+  /** A hostile server: the wrappedTeamKey a rotate answer hands back, instead of the stored one. */
+  rotateResponseKey: string | null = null;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -663,7 +667,8 @@ export class FakeServer {
         t.keyLinks.set(b.keyVersion, b.keyLink);
         t.rotationPending = false;
         t.pendingRemovals = [];
-        return this.dto(t, userId);
+        const answer = this.dto(t, userId);
+        return this.rotateResponseKey ? { ...answer, wrappedTeamKey: this.rotateResponseKey } : answer;
       },
       putTeamNotes: async (teamId, b) => {
         log("putTeamNotes " + teamId);
@@ -687,7 +692,7 @@ export class FakeServer {
         log("listMembers " + teamId);
         const t = this.access(userId, teamId);
         const admin = t.members.get(userId)!.role === "admin";
-        const rows = [...t.members].map(([id, m]) => ({ id, m, user: this.user(id) }));
+        const rows = [...t.members].filter(([id]) => !this.hideFromMembers.has(id)).map(([id, m]) => ({ id, m, user: this.user(id) }));
         if (!admin) {
           return {
             members: rows.filter((r) => r.m.status === "confirmed").map((r) => ({ email: r.user.email, role: r.m.role })),

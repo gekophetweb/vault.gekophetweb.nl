@@ -77,6 +77,11 @@ export type CachedTeams = {
    * acknowledged. Any other team is shown as unverified. Absent in caches written before it.
    */
   known?: string[];
+  /**
+   * Teams dropped from this device, with the highest key version held. A team that comes back is not
+   * taken on trust until the user acknowledges it. Absent in caches written before it.
+   */
+  dropped?: { teamId: string; highestVersion: number }[];
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */

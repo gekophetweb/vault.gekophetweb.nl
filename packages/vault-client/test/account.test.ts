@@ -419,7 +419,8 @@ describe("VaultAccount", () => {
   describe("hostile server: rotation seals only to the confirmed keys (roster)", () => {
     async function team3() {
       const w = world();
-      const a = await open(w, A);
+      const storageA = new MemoryStorage();
+      const a = await open(w, A, storageA);
       const b = await open(w, B);
       const c = await open(w, C);
       const teamId = await a.createTeam("Ops");
@@ -427,7 +428,7 @@ describe("VaultAccount", () => {
       await join(a, c, C, teamId);
       await a.team(teamId)!.vault.saveItem(null, login("One"), null);
       await a.sync();
-      return { w, a, b, c, teamId };
+      return { w, a, b, c, teamId, storageA };
     }
 
     it("confirm writes the exact key whose fingerprint was shown into the roster", async () => {
@@ -495,6 +496,39 @@ describe("VaultAccount", () => {
       expect(rotateCalls(w, A)).toBe(0);
       expect(a.team(teamId)!.lastError?.code).toBe("roster_missing");
       expect(a.team(teamId)!.lastError?.message).toMatch(/confirm/i);
+    });
+
+    it("a rotation that would leave the admin out of their own team is refused before anything is sent", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.hideFromMembers.add(A);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError?.code).toBe("self_not_in_rotation");
+      expect(a.team(teamId)!.rotationPending).toBe(true);
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+    });
+
+    it("after a rotation the admin keeps the sealed key it built, not the one the server answers with", async () => {
+      const { w, a, teamId, storageA } = await team3();
+      // The server hands back some other sealed key (here: C's), which A could never open.
+      w.server.rotateGate = async () => {
+        w.server.rotateGate = null;
+        w.server.rotateResponseKey = w.server.team(teamId).members.get(C)!.wrappedTeamKey;
+      };
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      const built = w.server.team(teamId).members.get(A)!.wrappedTeamKey!;
+      const cached = storageA.teamsSnapshot(A)!.sealedKeys.find((k) => k.teamId === teamId && k.keyVersion === 2);
+      expect(cached?.wrappedTeamKey).toBe(built);
+      expect(cached?.wrappedTeamKey).not.toBe(w.server.rotateResponseKey);
+      // A lock and unlock opens the admin's own sealed key from the cache.
+      a.lock();
+      await a.unlock(w.keys[A]!, w.server.user(A).keys);
+      expect(a.team(teamId)!.keyVersion).toBe(2);
+      expect(a.team(teamId)!.lastError).toBeNull();
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One"]);
     });
 
     it("the honest rotation seals to the roster's keys and its new roster drops the removed member", async () => {
@@ -602,6 +636,81 @@ describe("VaultAccount", () => {
       const c2 = await open(w, C, storageC);
       await c2.sync();
       expect(names(c2.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+  });
+
+  describe("hostile server: a dropped team can't come back on trust", () => {
+    /** A (admin) and C (member) with one item; C synced, then dropped from the team by the server. */
+    async function dropped() {
+      const w = world();
+      const a = await open(w, A);
+      const storageC = new MemoryStorage();
+      const c = await open(w, C, storageC);
+      const teamId = await a.createTeam("Ops");
+      await join(a, c, C, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+      await a.sync();
+      await c.sync();
+      return { w, a, c, storageC, teamId };
+    }
+
+    it("missing, then accepted, then confirmed with a server-made key: unverified, no key, no space, no move target", async () => {
+      const { w, c, storageC, teamId } = await dropped();
+      const t = w.server.team(teamId);
+      const real = t.members.get(C)!;
+      // 1. The server leaves the team out of C's list: C drops it.
+      t.members.delete(C);
+      await c.sync();
+      expect(c.team(teamId)).toBeUndefined();
+      // 2. It lists C as accepted (no invite was seen on this device).
+      t.members.set(C, { role: "member", status: "accepted", wrappedTeamKey: null });
+      await c.sync();
+      expect(c.waitingTeams()).toEqual([teamId]);
+      // 3. And as confirmed, with a key of its own sealed to C, at version 1 and at a fresh one.
+      for (const version of [1, 7]) {
+        t.space.keyVersion = version;
+        t.members.set(C, { ...real, wrappedTeamKey: null });
+        const forged = createTeamKey();
+        t.members.get(C)!.wrappedTeamKey = await sealTeamKey(forged, fromB64url(w.server.user(C).keys!.publicKey), { teamId, keyVersion: version }, C);
+        await c.sync();
+        // No vault (so no writes under that key), nothing to switch to or move into.
+        expect(c.team(teamId)).toBeUndefined();
+        expect(c.rejoinedTeams()).toEqual([teamId]);
+        expect(sealedVersions(storageC, C, teamId)).toEqual([]);
+        const item = await c.personal.saveItem(null, login("Mine " + version), null);
+        await expect(c.moveToTeam(item, teamId, null)).rejects.toThrow();
+        expect(w.server.calls.some((x) => x.startsWith(`${C} moveItemToTeam`))).toBe(false);
+      }
+      // A reload on this device remembers it.
+      c.lock();
+      const c2 = await open(w, C, storageC);
+      await c2.sync();
+      expect(c2.team(teamId)).toBeUndefined();
+      expect(c2.rejoinedTeams()).toEqual([teamId]);
+    });
+
+    it("a genuine re-invite after a removal works once the user acknowledges the team", async () => {
+      const { w, a, c, teamId } = await dropped();
+      await a.remove(teamId, C);
+      await c.sync();
+      expect(c.team(teamId)).toBeUndefined();
+      await a.invite(teamId, EMAIL[C]!);
+      const invite = (await c.invites()).find((i) => i.teamId === teamId)!;
+      await c.acceptInvite(invite.id);
+      await (await a.confirm(teamId, C)).commit();
+      await c.sync();
+      // Seen before on this device: not taken on trust, even through a real invite.
+      expect(c.team(teamId)).toBeUndefined();
+      expect(c.rejoinedTeams()).toEqual([teamId]);
+      await c.acknowledgeTeam(teamId);
+      expect(c.rejoinedTeams()).toEqual([]);
+      const view = c.team(teamId)!;
+      expect(view.unverified).toBe(false);
+      expect(view.keyVersion).toBe(w.server.team(teamId).space.keyVersion);
+      expect(names(view.vault.items())).toEqual(["One"]);
+      const item = await c.personal.saveItem(null, login("Mine"), null);
+      await c.moveToTeam(item, teamId, null);
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["Mine", "One"]);
     });
   });
 

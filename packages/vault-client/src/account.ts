@@ -154,6 +154,13 @@ export class VaultAccount {
    * (persisted in CachedTeams.known). Any other team is `unverified`.
    */
   private readonly known = new Set<string>();
+  /**
+   * Teams dropped from this device (removed, left, deleted, or just missing from a list), with the
+   * highest key version held: persisted as CachedTeams.dropped, they survive the drop. A team that
+   * comes back is never taken on trust, not even through an invite: it waits (`rejoinedTeams`) until
+   * the user acknowledges it.
+   */
+  private readonly tombstones = new Map<string, number>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
@@ -247,6 +254,15 @@ export class VaultAccount {
     return this.teams().find((t) => t.id === teamId);
   }
 
+  /**
+   * Ids of teams that were dropped from this device and are listed as confirmed again. Their key is
+   * not taken (no vault, no space) until the user acknowledges the team (`acknowledgeTeam`), as a
+   * genuine re-invite after a removal looks the same as a server re-adding them.
+   */
+  rejoinedTeams(): string[] {
+    return [...this.spaces.values()].filter((s) => s.rejoin && s.confirmed).map((s) => s.id);
+  }
+
   /** Ids of teams this user accepted an invite to that no admin confirmed yet (their names are unknown). */
   waitingTeams(): string[] {
     return [...this.spaces.values()].filter((s) => !s.confirmed).map((s) => s.id);
@@ -319,9 +335,13 @@ export class VaultAccount {
     const at = this.clock().toISOString();
     for (const d of list) {
       let s = this.spaces.get(d.id);
-      if (!s) this.spaces.set(d.id, (s = new TeamSpace(d)));
-      // Seen waiting for an admin: this user did accept an invite to it.
-      if (d.status === "accepted") this.known.add(d.id);
+      if (!s) {
+        this.spaces.set(d.id, (s = new TeamSpace(d)));
+        s.rejoin = this.tombstones.has(d.id);
+      }
+      // Seen waiting for an admin: this user did accept an invite to it (a dropped team excepted:
+      // only the user's acknowledgement brings that one back).
+      if (d.status === "accepted" && !this.tombstones.has(d.id)) this.known.add(d.id);
       s.offer(d, at);
     }
     await this.saveCache();
@@ -336,6 +356,7 @@ export class VaultAccount {
     const s = this.spaces.get(teamId);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
+    this.tombstones.set(teamId, Math.max(this.tombstones.get(teamId) ?? 0, s?.highestVersion() ?? 0));
     this.view = null;
     await this.saveCache();
     if (s) await s.wipe(this.storage, this.userId);
@@ -391,6 +412,7 @@ export class VaultAccount {
         outcome = await rotateOnce({
           api: this.api,
           userId: this.userId,
+          selfPublicKey: this.keysDto.publicKey,
           teamId,
           vault: s.vault,
           dto: s.dto,
@@ -423,7 +445,7 @@ export class VaultAccount {
   /** A rotation the server accepted: keep the new key (and its sealed copy) and hand it over. */
   private async applyRotation(
     s: TeamSpace,
-    r: { dto: TeamDto; teamKey: Uint8Array; sealed: string | undefined },
+    r: { dto: TeamDto; teamKey: Uint8Array; sealed: string },
   ): Promise<void> {
     if (this.spaces.get(r.dto.id) !== s) {
       r.teamKey.fill(0);
@@ -433,9 +455,9 @@ export class VaultAccount {
     // Locked meanwhile: the key is wiped, but its sealed copy is kept for the next unlock.
     if (this.userKeys) s.addKey(v, r.teamKey);
     else r.teamKey.fill(0);
-    const sealed = r.sealed ?? r.dto.wrappedTeamKey;
-    if (sealed) s.sealed.set(v, sealed);
-    s.dto = r.dto;
+    // Only the sealed copy this client built: never the server's answer.
+    s.sealed.set(v, r.sealed);
+    s.dto = { ...r.dto, wrappedTeamKey: r.sealed };
     s.pending = null;
     await this.saveCache();
     await this.activate(s);
@@ -577,9 +599,10 @@ export class VaultAccount {
   /** My open invites (also refreshes the team list). Their teams count as known on this device. */
   async invites(): Promise<InviteForMeDto[]> {
     const res = await this.refreshTeams();
-    if (res.invites.some((i) => !this.known.has(i.teamId))) {
+    const fresh = res.invites.filter((i) => !this.known.has(i.teamId) && !this.tombstones.has(i.teamId));
+    if (fresh.length > 0) {
       await this.exclusive(async () => {
-        for (const i of res.invites) this.known.add(i.teamId);
+        for (const i of fresh) this.known.add(i.teamId);
         await this.saveCache();
         this.emit();
       });
@@ -587,14 +610,26 @@ export class VaultAccount {
     return res.invites;
   }
 
-  /** The user knows this unverified team (see TeamView.unverified): it is shown and used like any other. */
+  /**
+   * The user knows this team: an unverified one (TeamView.unverified) is shown and used like any
+   * other, and a rejoined one (`rejoinedTeams`) takes the key it is listed with, on trust.
+   */
   async acknowledgeTeam(teamId: string): Promise<void> {
     await this.exclusive(async () => {
-      if (!this.spaces.has(teamId)) return;
+      const s = this.spaces.get(teamId);
+      if (!s) return;
       this.known.add(teamId);
+      this.tombstones.delete(teamId);
+      if (s.rejoin) {
+        s.rejoin = false;
+        s.offer(s.dto, this.clock().toISOString());
+        await this.activate(s);
+      }
       await this.saveCache();
       this.emit();
     });
+    // A rejoined team's space opens empty: fetch it now.
+    await this.spaces.get(teamId)?.vault?.sync();
   }
 
   /** Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet). */
@@ -762,9 +797,12 @@ export class VaultAccount {
     const cached = await this.storage.loadTeams(this.userId);
     if (cached && cached.userId === this.userId) {
       for (const id of cached.known ?? []) this.known.add(id);
+      for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
-        this.spaces.set(d.id, new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey]))));
+        const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])));
+        s.rejoin = this.tombstones.has(d.id);
+        this.spaces.set(d.id, s);
       }
     }
     for (const space of await this.storage.listSpaces(this.userId)) {
@@ -781,6 +819,7 @@ export class VaultAccount {
       teams: [...this.spaces.values()].map((s) => s.dto),
       sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
       known: [...this.known],
+      dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
     };
     return this.storage.saveTeams(this.userId, v);
   }
