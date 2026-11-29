@@ -124,9 +124,11 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
   client writes it with itself in it; each confirm adds the confirmed key (below); each rotation rewrites it
   under the new key with exactly the members it sealed to. The server stores it (`teams.roster_enc`) but can
   neither read nor forge it.
-- **The key chain:** every rotation also sends `wrapKey(K_N, K_N+1)` with AAD `"team-key-chain:<teamId>:<N+1>"`
-  (`team_key_links`). A member that holds `K_N` takes a newly sealed `K_N+k` only if walking the links from `N`
-  unwraps to exactly the same key; otherwise it keeps its key and reports an error. It also never takes a key
+- **The key chain:** every rotation also sends `wrapKey(K_N+1, K_N)` with AAD `"team-key-back:<teamId>:<N+1>"`
+  (`team_key_links`): the new key wraps the old one, never the other way round. A forward link (the old key
+  wrapping the new one) would hand every later key to a removed member who kept an old key and ever sees the
+  database (a backup, a compromised server), undoing the rotation. A member that holds `K_N` takes a newly
+  sealed `K_N+k` only if walking the links back down from `K_N+k` unwraps to exactly the `K_N` it holds; otherwise it keeps its key and reports an error. It also never takes a key
   version lower than the highest it has seen, nor a different sealed key for a version it already holds.
   *Residual risk:* a member with no earlier key for the team (just confirmed, or on a new device) takes its
   first sealed key on trust (trust on first use), so a hostile server could hand a newly confirmed member a

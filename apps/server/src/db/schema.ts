@@ -110,8 +110,8 @@ export const teams = pgTable("teams", {
 });
 
 /**
- * The team key chain: key `key_version` wrapped by key `key_version - 1` (AAD
- * team-key-chain:<teamId>:<keyVersion>), written by each rotation. A member holding an older key
+ * The team key chain, pointing backwards: key `key_version - 1` wrapped by key `key_version` (AAD
+ * team-key-back:<teamId>:<keyVersion>), written by each rotation. A member holding an older key
  * checks a newly sealed key against it.
  */
 export const teamKeyLinks = pgTable(

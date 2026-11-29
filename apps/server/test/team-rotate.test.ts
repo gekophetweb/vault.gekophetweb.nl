@@ -187,14 +187,16 @@ describe("team key rotation", () => {
       expect(roster.members.map((m) => m.userId).sort()).toEqual([w.admin.userId, w.member.userId].sort());
       expect(roster.members.find((m) => m.userId === w.member.userId)!.publicKey).toBe(toB64url(w.member.keys.publicKey));
     }
-    // A second rotation: a member at version 1 walks both links to the current key.
+    // A second rotation: a member at version 1 walks both links back from the current key to theirs.
     const two = await build(w, w.admin, one.next);
     expect((await w.rotate(w.admin, two.body)).status).toBe(200);
     const all = await json<Links>(await links(w.member, 1));
     expect(all.links.map((l) => l.keyVersion)).toEqual([2, 3]);
-    let k = w.team.key;
-    for (const l of all.links) k = await unwrapTeamKeyLink(k, l.linkEnc, { teamId: w.team.id, keyVersion: l.keyVersion });
-    expect(k).toEqual(two.next.key);
+    let k = two.next.key;
+    for (const l of [...all.links].reverse()) k = await unwrapTeamKeyLink(k, l.linkEnc, { teamId: w.team.id, keyVersion: l.keyVersion });
+    expect(k).toEqual(w.team.key);
+    // The stored links give nothing to someone holding only the old key (a removed member).
+    await expect(unwrapTeamKeyLink(w.team.key, all.links[0]!.linkEnc, { teamId: w.team.id, keyVersion: 2 })).rejects.toThrow();
     expect((await json<Links>(await links(w.member, 2))).links.map((l) => l.keyVersion)).toEqual([3]);
     expect((await json<Links>(await links(w.member))).links.map((l) => l.keyVersion)).toEqual([2, 3]);
     expect((await links(w.member, -1)).status).toBe(400);
