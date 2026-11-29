@@ -103,6 +103,30 @@ describe("teams added without an invite accepted here", () => {
   });
 });
 
+describe("teams this device was dropped from", () => {
+  it("a genuine re-invite after a removal waits for the user to say they know the team, then opens", async () => {
+    const w = await teamWorld();
+    const id = await sharedTeam(w, "Ops");
+    await teamItem(w, id, "Router");
+    await w.b.remove(id, USER_ID);
+    await w.session.syncAndWait();
+    expect(w.session.account!.team(id)).toBeUndefined();
+    await w.b.invite(id, "a@example.com");
+    const account = w.session.account!;
+    await account.acceptInvite((await account.invites()).find((i) => i.teamId === id)!.id);
+    await (await w.b.confirm(id, USER_ID)).commit();
+    await w.session.syncAndWait();
+    expect(account.team(id)).toBeUndefined();
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const back = within(await screen.findByRole("region", { name: "Teams you were in before" }));
+    await user.click(back.getByRole("button", { name: "I know this team" }));
+    expect(await within(screen.getByRole("region", { name: "Your teams" })).findByText("Ops")).toBeTruthy();
+    await waitFor(() => expect(account.team(id)!.vault.items().map((i) => i.payload.name)).toEqual(["Router"]));
+    w.session.dispose();
+  });
+});
+
 describe("item actions", () => {
   it("a personal item offers Move to team… with the warning, and moves it", async () => {
     const w = await teamWorld();

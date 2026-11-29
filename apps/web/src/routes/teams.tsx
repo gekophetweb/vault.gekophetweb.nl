@@ -14,6 +14,7 @@ export function TeamsPage() {
   const navigate = useNavigate();
   const [invites, setInvites] = useState<InviteForMeDto[] | null>(null);
   const [waiting, setWaiting] = useState<string[]>([]);
+  const [rejoined, setRejoined] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -23,6 +24,7 @@ export function TeamsPage() {
     try {
       setInvites(await account.invites()); // also refreshes the team list
       setWaiting(account.waitingTeams());
+      setRejoined(account.rejoinedTeams());
       setError(null);
     } catch (e) {
       setError(describeError(e));
@@ -31,14 +33,21 @@ export function TeamsPage() {
   useEffect(() => {
     void load();
   }, [load]);
-  useEffect(() => account?.subscribe(() => setWaiting(account.waitingTeams())), [account]);
+  useEffect(
+    () =>
+      account?.subscribe(() => {
+        setWaiting(account.waitingTeams());
+        setRejoined(account.rejoinedTeams());
+      }),
+    [account],
+  );
 
   if (!account) return null;
   // A team that showed up already confirmed, without an invite seen here, is set apart (TeamView.unverified).
   const verified = teams.filter((t) => !t.unverified);
   const unverified = teams.filter((t) => t.unverified);
 
-  const act =async (fn: () => Promise<void>) => {
+  const act = async (fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
     setError(null);
@@ -99,6 +108,31 @@ export function TeamsPage() {
                   </button>
                   <button type="button" className="btn btn-small btn-quiet" disabled={busy} onClick={() => act(() => account.declineInvite(i.id))}>
                     Decline
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
+
+      {rejoined.length > 0 && (
+        <Block title="Teams you were in before">
+          <p className="notice notice-warn">
+            You were removed from these teams, or left them, on this device, and they list you again. If an admin
+            re-invited you, say you know the team to open it. If you don&apos;t expect this, leave it: anything you put in
+            it could be read by whoever added you.
+          </p>
+          <ul className="device-list">
+            {rejoined.map((id) => (
+              <li key={id}>
+                <div>
+                  <strong>A team you were in before</strong>
+                  <span className="hint">Its name shows once you open it</span>
+                </div>
+                <div className="actions actions-tight">
+                  <button type="button" className="btn btn-small" disabled={busy} onClick={() => act(() => account.acknowledgeTeam(id))}>
+                    I know this team
                   </button>
                 </div>
               </li>

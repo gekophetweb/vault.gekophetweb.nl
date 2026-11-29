@@ -130,7 +130,15 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
   version lower than the highest it has seen, nor a different sealed key for a version it already holds.
   *Residual risk:* a member with no earlier key for the team (just confirmed, or on a new device) takes its
   first sealed key on trust (trust on first use), so a hostile server could hand a newly confirmed member a
-  key of its own. The fingerprint check covers the admin's side only.
+  key of its own. The fingerprint check covers the admin's side only. Trust on first use happens once per
+  team per device: a team dropped from a device (removed, left, deleted, or just missing from a list) leaves
+  a tombstone there with the highest key version held. If the team is listed again, even after a genuine
+  re-invite, its key is not taken and the team stays closed under "Teams you were in before". It opens only
+  when the user says they know it, with a notice that says why. An `accepted` listing or an invite does not
+  clear the tombstone; only that acknowledgement does. After it, the key is again taken on trust.
+- **The rotating admin is in their own rotation.** A rotation is built only if the admin is listed as a
+  confirmed member and is in the roster with their own public key. The admin keeps the sealed copy it built
+  for itself, never the one the server answers with.
 - **The team name** is encrypted with the team key. *(my call, to check: it keeps the name zero-knowledge, but
   the invite email and the accept screen can only show who invited you, not the team name. The name appears
   once an admin confirms you.)*
