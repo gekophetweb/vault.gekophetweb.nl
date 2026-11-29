@@ -1,68 +1,8 @@
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { generateTotp, parseTotpInput } from "@vault/core";
+import { expect, test } from "@playwright/test";
+import { BASE, MASTER, TOTP_SECRET, expectTotpCode, login, verificationLink } from "./helpers";
 
-const BASE = process.env.E2E_BASE_URL ?? "http://vault.test:3000";
-const MAILPIT = process.env.E2E_MAILPIT_URL ?? "http://mailpit:8025";
-
-const TOTP_SECRET = "JBSWY3DPEHPK3PXP";
-const MASTER = "violet-anchor-granite-lantern-meadow-42";
 const B_NOTE = "edited on the second browser";
 const EXPORT_PW = "copper-willow-harbor-mosaic-river-77";
-
-/** Polls the Mailpit API for the verification mail sent to `to` and returns the link, on the app origin. */
-async function verificationLink(request: APIRequestContext, to: string): Promise<string> {
-  let link = "";
-  await expect
-    .poll(
-      async () => {
-        const list = await request.get(`${MAILPIT}/api/v1/messages`);
-        if (!list.ok()) return "";
-        const { messages } = (await list.json()) as { messages: { ID: string; To: { Address: string }[] }[] };
-        const msg = messages.find((m) => m.To.some((t) => t.Address.toLowerCase() === to.toLowerCase()));
-        if (!msg) return "";
-        const full = await request.get(`${MAILPIT}/api/v1/message/${msg.ID}`);
-        const { Text } = (await full.json()) as { Text: string };
-        const m = /(https?:\/\/[^\s/]+)\/verify\?token=([A-Za-z0-9_-]+)/.exec(Text);
-        if (!m) return "";
-        // The mailed link must already point at the app origin: no rewriting.
-        expect(m[1], "origin of the mailed verification link").toBe(new URL(BASE).origin);
-        link = `${m[1]}/verify?token=${m[2]}`;
-        return link;
-      },
-      { message: `no verification email for ${to} in Mailpit`, timeout: 30_000 },
-    )
-    .not.toBe("");
-  return link;
-}
-
-async function login(page: Page, email: string) {
-  await page.goto("/login");
-  await page.getByLabel("Email", { exact: true }).fill(email);
-  await page.getByLabel("Master password", { exact: true }).fill(MASTER);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("heading", { name: "All items" })).toBeVisible();
-}
-
-/** The shown code must be the code of the current 30 s step (or the neighbour right at a boundary). */
-async function expectTotpCode(page: Page) {
-  const config = parseTotpInput(TOTP_SECRET);
-  const code = page.getByTestId("totp-code");
-  await expect(code).toHaveText(/^\d{6}$/);
-  for (let attempt = 0; ; attempt++) {
-    const before = Date.now();
-    const shown = (await code.textContent()) ?? "";
-    const after = Date.now();
-    const accepted = new Set([
-      await generateTotp(config, before),
-      await generateTotp(config, after),
-      // a re-render may lag the step boundary by up to one tick
-      await generateTotp(config, before - 1000),
-    ]);
-    if (accepted.has(shown)) return;
-    if (attempt >= 1) expect(shown, "TOTP code differs from generateTotp").toBe(await generateTotp(config, after));
-    await page.waitForTimeout(1500);
-  }
-}
 
 test("register, sync, conflict, export/import, auto-lock", async ({ page, browser, request }, testInfo) => {
   const email = `e2e-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.test`;

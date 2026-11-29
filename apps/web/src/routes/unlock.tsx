@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
+import { VaultError } from "@vault/core";
+import { USER_KEYS_CHANGED, VaultLockedError } from "@vault/vault-client";
 import { AuthShell, FormError } from "../components/AuthShell";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
@@ -31,6 +33,13 @@ export function UnlockPage() {
       setPw("");
       navigate("/vault", { replace: true });
     } catch (err) {
+      // A lock that landed while unlocking wins: stay here, nothing went wrong.
+      if (err instanceof VaultLockedError) return;
+      // The keys changed on another device: the session signed out; the login page says why.
+      if (err instanceof VaultError && err.code === USER_KEYS_CHANGED) {
+        navigate("/login", { replace: true });
+        return;
+      }
       setError(describeError(err));
     } finally {
       setBusy(false);

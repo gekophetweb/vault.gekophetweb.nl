@@ -24,7 +24,7 @@ import {
   type ImportOutcome,
   type ImportProgress,
 } from "../import-flow";
-import { useSession, useVaultView } from "../session-context";
+import { useSession, useSpaceParam, useSpaces } from "../session-context";
 
 const VAULT_EXPORT = "vault-export";
 type FormatChoice = ImportFormatId | typeof VAULT_EXPORT;
@@ -44,7 +44,10 @@ const mb = (kib: number) => Math.round(kib / 1024);
 
 export function ImportPage() {
   const session = useSession();
-  const view = useVaultView();
+  const spaces = useSpaces();
+  const [target, setTarget] = useState(useSpaceParam());
+  // The space the import writes into; a team that is gone falls back to the personal vault.
+  const view = spaces ? (spaces.find((s) => s.id === target) ?? spaces[0] ?? null) : null;
   const [format, setFormat] = useState<FormatChoice>(VAULT_EXPORT);
   const [stage, setStage] = useState<Stage>({ s: "pick" });
   const [error, setError] = useState<string | null>(null);
@@ -154,6 +157,17 @@ export function ImportPage() {
 
       {stage.s === "pick" && (
         <div>
+          <div className="field">
+            <label htmlFor="import-target">Import into</label>
+            <select id="import-target" value={view.id} onChange={(e) => setTarget(e.target.value)}>
+              {(spaces ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            {view.team && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
+          </div>
           <div className="field">
             <label htmlFor="import-format">Format</label>
             <select
@@ -347,7 +361,9 @@ export function ImportPage() {
             {!stage.unsynced && stage.rejected > 0 && (
               <>
                 {" "}
-                <Link to="/vault?rejected=1">Review the refused changes</Link>
+                <Link to={`/vault?rejected=1${view.team ? `&space=${encodeURIComponent(view.id)}` : ""}`}>
+                  Review the refused changes
+                </Link>
               </>
             )}
           </p>

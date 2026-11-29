@@ -23,11 +23,17 @@ export function ItemList({
   unsupported,
   selectedId,
   empty,
+  search = "",
+  spaceOf,
 }: {
   items: readonly DecryptedItem[];
   unsupported: readonly UnsupportedItem[];
   selectedId: string | null;
   empty?: string;
+  /** The list's search string, kept on item links (space and folder stay selected). */
+  search?: string;
+  /** With items from several spaces: the name of each item's space, shown on its row. */
+  spaceOf?: (itemId: string) => string | undefined;
 }) {
   if (items.length === 0 && unsupported.length === 0) {
     return <p className="empty">{empty ?? "No items here yet."}</p>;
@@ -36,7 +42,11 @@ export function ItemList({
     <ul className="item-list">
       {sortItems(items).map((i) => (
         <li key={i.id} className={i.id === selectedId ? "selected" : ""}>
-          <Link to={itemPath(i.id)} className="item-row" aria-current={i.id === selectedId ? "page" : undefined}>
+          <Link
+            to={{ pathname: itemPath(i.id), search }}
+            className="item-row"
+            aria-current={i.id === selectedId ? "page" : undefined}
+          >
             <span className="item-mark" aria-hidden="true">
               {(i.payload.name.trim()[0] ?? "?").toUpperCase()}
             </span>
@@ -51,6 +61,7 @@ export function ItemList({
               </span>
               <span className="item-sub">{subtitle(i)}</span>
             </span>
+            {spaceOf && <span className="badge badge-space">{spaceOf(i.id) ?? ""}</span>}
             {i.payload.totp && <span className="tag">2FA</span>}
           </Link>
           {(i.conflictOf || i.localOnly) && (

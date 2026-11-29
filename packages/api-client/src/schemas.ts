@@ -11,6 +11,13 @@ export const MAX_ITEMS_PER_USER = 10_000;
 /** Folders per user, deleted ones included (rows not purged yet). */
 export const MAX_FOLDERS_PER_USER = 2_000;
 
+/** Members of a team, accepted and confirmed. */
+export const MAX_TEAM_MEMBERS = 50;
+/** Teams per user, memberships of any status. */
+export const MAX_TEAMS_PER_USER = 20;
+/** Open (unaccepted) invites per team. */
+export const MAX_OPEN_INVITES = 20;
+
 // ---- shared pieces ----
 
 export const API_ERROR_CODES = [
@@ -28,6 +35,12 @@ export const API_ERROR_CODES = [
   "refresh_superseded",
   "network",
   "internal",
+  /** 409: the action would leave a team without an admin. */
+  "last_admin",
+  /** 409: the user has no keypair yet (an account created before keypairs existed). */
+  "no_keys",
+  /** 400: a count limit (teams per user, members per team, open invites) is reached. */
+  "limit",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -64,6 +77,11 @@ export const WrappedKeyIn = z
   .string()
   .max(512)
   .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A sealed-box string (s1.<ephemeral pub>.<iv>.<ct||tag>), such as a team key sealed to a member's public key. */
+export const SealedIn = z
+  .string()
+  .max(512)
+  .regex(/^s1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
@@ -113,6 +131,13 @@ export type SessionDto = z.infer<typeof SessionDto>;
 export const PreloginRequest = z.object({ email: z.string().email() });
 export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 
+/** An X25519 public key: exactly 32 bytes as unpadded base64url (43 chars). */
+const B64url32 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const UserKeysDto = z.object({ publicKey: B64url32, privateKeyEnc: EncStringIn });
+export type UserKeysDto = z.infer<typeof UserKeysDto>;
+export const PutUserKeysRequest = UserKeysDto;
+export const PutUserKeysResponse = Empty;
+
 export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
@@ -122,6 +147,8 @@ export const RegisterRequest = z.object({
   wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
   recoveryAuth: AuthKey,
+  /** Optional while older web builds still register without a keypair. */
+  keys: UserKeysDto.optional(),
 });
 export const RegisterResponse = Empty;
 
@@ -142,6 +169,7 @@ export const LoginResponse = z.object({
   salt: Salt,
   wrappedAccountKey: EncString,
   userId: Uuid,
+  keys: UserKeysDto.nullable(),
 });
 
 export const RefreshRequest = z.object({ refreshToken: z.string() });
@@ -217,32 +245,63 @@ export const SyncResponse = z.object({
   items: z.array(ItemDto),
 });
 
-export const PutFolderRequest = z.object({
-  parentId: Uuid.nullable(),
-  nameEnc: EncStringIn,
-  baseRevision: z.number().int().nullable(),
-});
+/**
+ * A write into a team's space: the team and the key version the body was encrypted under (both or
+ * neither; without them the write goes to the personal vault). A keyVersion that is not the team's
+ * current one answers `409 conflict`.
+ */
+const TeamTarget = { teamId: Uuid.optional(), keyVersion: z.number().int().positive().optional() };
+const bothOrNeither = (b: { teamId?: string; keyVersion?: number }) => (b.teamId === undefined) === (b.keyVersion === undefined);
+/** Delete and restore name only the space (no key material is written). */
+const SpaceOnly = z.object({ teamId: Uuid.optional() });
+
+export const PutFolderRequest = z
+  .object({
+    parentId: Uuid.nullable(),
+    nameEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutFolderResponse = FolderDto;
 
-export const DeleteFolderRequest = Empty;
+export const DeleteFolderRequest = SpaceOnly;
 export const DeleteFolderResponse = FolderDto;
 
-export const RestoreFolderRequest = Empty;
+export const RestoreFolderRequest = SpaceOnly;
 export const RestoreFolderResponse = FolderDto;
 
-export const PutItemRequest = z.object({
+export const PutItemRequest = z
+  .object({
+    folderId: Uuid.nullable(),
+    wrappedItemKey: WrappedKeyIn,
+    payloadEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
+export const PutItemResponse = ItemDto;
+
+export const DeleteItemRequest = SpaceOnly;
+export const DeleteItemResponse = ItemDto;
+
+export const RestoreItemRequest = SpaceOnly;
+export const RestoreItemResponse = ItemDto;
+
+/**
+ * Moves a personal item into a team: the client decrypted it and re-encrypted it with a fresh item
+ * key wrapped by the team key. The row keeps its id and leaves the personal space.
+ */
+export const MoveItemToTeamRequest = z.object({
+  teamId: Uuid,
+  keyVersion: z.number().int().positive(),
   folderId: Uuid.nullable(),
   wrappedItemKey: WrappedKeyIn,
   payloadEnc: EncStringIn,
-  baseRevision: z.number().int().nullable(),
+  /** The personal row's revision; anything else answers 409 with the personal `current`. */
+  baseRevision: z.number().int(),
 });
-export const PutItemResponse = ItemDto;
-
-export const DeleteItemRequest = Empty;
-export const DeleteItemResponse = ItemDto;
-
-export const RestoreItemRequest = Empty;
-export const RestoreItemResponse = ItemDto;
+export const MoveItemToTeamResponse = ItemDto;
 
 /** Body of a `409 conflict` on a PUT: the server's current copy. */
 export const ItemConflictBody = z.object({
@@ -260,7 +319,8 @@ export const FolderConflictBody = z.object({
 
 // ---- audit / health ----
 
-export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]) });
+/** With `teamId` it is a team export (admins only; anyone else gets 404), recorded on the team's log. */
+export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]), teamId: Uuid.optional() });
 export const RecordExportResponse = Empty;
 
 export const AccountInfoRequest = Empty;
@@ -272,3 +332,166 @@ export const AccountInfoResponse = z.object({
 
 export const HealthRequest = Empty;
 export const HealthResponse = z.object({ status: z.string(), db: z.string() });
+
+// ---- teams ----
+
+export const TeamRole = z.enum(["admin", "member"]);
+export type TeamRole = z.infer<typeof TeamRole>;
+export const TeamMemberStatus = z.enum(["accepted", "confirmed"]);
+export type TeamMemberStatus = z.infer<typeof TeamMemberStatus>;
+
+export const TeamDto = z.object({
+  id: Uuid,
+  /** Null until the member is confirmed. */
+  nameEnc: EncString.nullable(),
+  role: TeamRole,
+  status: TeamMemberStatus,
+  /** Null until confirmed (an accepted member learns nothing about the team). */
+  keyVersion: z.number().int().nullable(),
+  /** The team key sealed to me; null until confirmed. */
+  wrappedTeamKey: z.string().nullable(),
+  /** Null until confirmed. */
+  rotationPending: z.boolean().nullable(),
+  /** Accepted and confirmed members; null until confirmed. */
+  memberCount: z.number().int().nullable(),
+  /** Admin-only encrypted notes; null for everyone else. */
+  notesEnc: EncString.nullable(),
+  /**
+   * The verified members (user id and public key), encrypted with the team key; null until
+   * confirmed, and for a team made before rosters existed. A rotation seals only to these keys.
+   * Absent in team lists cached before rosters existed.
+   */
+  rosterEnc: EncString.nullable().optional(),
+});
+export type TeamDto = z.infer<typeof TeamDto>;
+
+/** An open invite for me; inviterEmail is the inviter's current email, null if that account is gone. */
+export const InviteForMeDto = z.object({ id: Uuid, teamId: Uuid, inviterEmail: z.string().nullable(), expiresAt: Iso });
+export type InviteForMeDto = z.infer<typeof InviteForMeDto>;
+
+export const CreateTeamRequest = z.object({
+  id: Uuid,
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  wrappedTeamKey: SealedIn,
+  /** The roster with the creator alone, under the new team key. */
+  rosterEnc: EncStringIn,
+});
+export const CreateTeamResponse = TeamDto;
+
+export const ListTeamsRequest = Empty;
+export const ListTeamsResponse = z.object({ teams: z.array(TeamDto), invites: z.array(InviteForMeDto) });
+
+/**
+ * `GET /api/sync`: the personal space, plus my teams (metadata only, as in ListTeamsResponse) and
+ * `moved`, the ids of personal items that moved into a team since `since` (drop the personal copy;
+ * always empty on a full sync). Optional for older servers.
+ */
+export const PersonalSyncResponse = SyncResponse.extend({
+  teams: z.array(TeamDto).optional(),
+  moved: z.array(Uuid).optional(),
+});
+export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
+
+/** `GET /api/teams/:id/sync`: one team's space, with the team's revision, epoch and reset rules. */
+export const TeamSyncResponse = SyncResponse;
+
+export const RenameTeamRequest = z.object({
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  keyVersion: z.number().int().positive(),
+});
+export const RenameTeamResponse = TeamDto;
+
+/**
+ * `POST /api/teams/:id/rotate` (admin): the team re-keyed at `keyVersion` (current + 1). It must
+ * cover exactly the confirmed members and every item and folder of the team, trash included, as of
+ * `baseRevision` (the team revision it was built from); anything else answers `409 conflict`.
+ */
+export const RotateTeamRequest = z.object({
+  baseRevision: z.number().int().nonnegative(),
+  keyVersion: z.number().int().positive(),
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  notesEnc: EncStringIn,
+  /** The new roster (exactly `members`), under the new key. */
+  rosterEnc: EncStringIn,
+  /** The new key wrapped by the current one (the key chain). */
+  keyLink: WrappedKeyIn,
+  members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
+  items: z
+    .array(
+      z.object({
+        id: Uuid,
+        wrappedItemKey: WrappedKeyIn,
+        payloadEnc: EncStringIn.refine((s) => s.length <= MAX_PAYLOAD_CHARS),
+      }),
+    )
+    .max(MAX_ITEMS_PER_USER),
+  folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(MAX_FOLDERS_PER_USER),
+});
+export const RotateTeamResponse = TeamDto;
+
+/** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
+export const PutTeamNotesRequest = z.object({ notesEnc: EncStringIn, keyVersion: z.number().int().positive() });
+export const PutTeamNotesResponse = Empty;
+
+export const DeleteTeamRequest = DeleteAccountRequest;
+export const DeleteTeamResponse = Empty;
+
+// ---- team members and invites ----
+
+export const InviteMemberRequest = z.object({ email: z.string().email().max(254) });
+export const InviteMemberResponse = Empty;
+
+/** Admins get userId, status, invites and pendingRemovals; plain members only email and role. */
+export const TeamMemberDto = z.object({
+  userId: Uuid.optional(),
+  email: z.string(),
+  role: TeamRole,
+  status: TeamMemberStatus.optional(),
+  /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
+  publicKey: z.string().nullable().optional(),
+});
+export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
+export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
+export type TeamInviteDto = z.infer<typeof TeamInviteDto>;
+export const PendingRemovalDto = z.object({ email: z.string(), at: Iso });
+export type PendingRemovalDto = z.infer<typeof PendingRemovalDto>;
+
+export const ListMembersRequest = Empty;
+export const ListMembersResponse = z.object({
+  members: z.array(TeamMemberDto),
+  invites: z.array(TeamInviteDto).optional(),
+  pendingRemovals: z.array(PendingRemovalDto).optional(),
+});
+
+export const RevokeInviteResponse = Empty;
+export const AcceptInviteResponse = Empty;
+export const DeclineInviteResponse = Empty;
+
+export const MemberPublicKeyResponse = z.object({ publicKey: z.string() });
+
+export const ConfirmMemberRequest = z.object({
+  wrappedTeamKey: SealedIn,
+  keyVersion: z.number().int().positive(),
+  /** The roster with this member's verified public key added, under the current key. */
+  rosterEnc: EncStringIn,
+  /** The roster it was built on (null: the team had none); another one answers 409 conflict. */
+  baseRosterEnc: EncStringIn.nullable(),
+});
+export const ConfirmMemberResponse = Empty;
+
+/** `GET /api/teams/:id/key-links?since=<v>` (confirmed members): the key links above version `since`, oldest first. */
+export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive(), linkEnc: EncString });
+export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
+export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
+
+export const SetMemberRoleRequest = z.object({ role: TeamRole });
+export const SetMemberRoleResponse = Empty;
+
+export const RemoveMemberResponse = Empty;
+
+export const TeamAuditEventDto = z.object({
+  event: z.string(),
+  actorEmail: z.string().nullable(),
+  createdAt: Iso,
+});
+export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });

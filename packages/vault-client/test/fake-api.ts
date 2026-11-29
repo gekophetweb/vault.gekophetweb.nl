@@ -11,6 +11,11 @@
  * - unpurged tombstones in full syncs, and `reset: true` when `since` is below the purge mark,
  *   ahead of the server, or sent under another sync epoch (a restored backup).
  * Server verdicts are thrown as ApiErrors with `serverBody: true`, like the real client does.
+ *
+ * With `teamId` set it stands in for that team's space instead (the same routes with a team
+ * target): `teamSync` answers, every write must name the team (else 404), and a put whose
+ * `keyVersion` is not `keyVersion` answers 409, with `current` for an existing id and without it
+ * for a new one, checked after the base revision like the server does.
  */
 import {
   ApiError,
@@ -20,12 +25,17 @@ import {
   PutItemRequest,
   type FolderDto,
   type ItemDto,
+  type TeamDto,
+  type TeamMemberStatus,
+  type TeamRole,
+  type UserKeysDto,
 } from "@vault/api-client";
-import type { VaultApi } from "../src/index.js";
+import type { AccountApi, VaultApi } from "../src/index.js";
 
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
 type SyncResult = Awaited<ReturnType<VaultApi["sync"]>>;
+type SpaceBody = { teamId?: string; keyVersion?: number };
 
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -38,6 +48,14 @@ type State = {
 };
 
 export class FakeApi implements VaultApi {
+  /** The team this fake is the space of; null for the personal vault. */
+  teamId: string | null = null;
+  /** The team's current key version (team mode). */
+  keyVersion = 1;
+  /** The space each write named (`teamId` and, for puts, `keyVersion`), in call order. */
+  readonly writeSpaces: { call: string; teamId: string | null; keyVersion: number | null }[] = [];
+  /** The `since` of every sync / teamSync call, in order. */
+  readonly syncSince: (number | undefined)[] = [];
   revision = 0;
   purgedRevision = 0;
   /** The sync epoch; `restore` changes it, like the UPDATE deploy.md runs after pg_restore. */
@@ -77,7 +95,7 @@ export class FakeApi implements VaultApi {
   }
 
   get syncCalls(): number {
-    return this.calls.filter((c) => c === "sync").length;
+    return this.calls.filter((c) => c === "sync" || c === "teamSync").length;
   }
 
   private async enter(call: string): Promise<void> {
@@ -89,7 +107,7 @@ export class FakeApi implements VaultApi {
     if (this.offline) throw new ApiError("network", "Network error");
     if (this.badGateway) throw new ApiError("validation", "Bad Gateway", 502);
     if (this.unauthorized) throw this.verdict("unauthorized", "Authentication required", 401);
-    if (call !== "sync") {
+    if (call !== "sync" && call !== "teamSync") {
       if (this.writeGate) await this.writeGate(call);
       if (this.writesFail) throw this.verdict("internal", "Internal error", 500);
     }
@@ -116,6 +134,18 @@ export class FakeApi implements VaultApi {
   private conflict(current: ItemDto | FolderDto): never {
     throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
   }
+  /** A 409 without `current` (the server's answer to a stale keyVersion on a new id). */
+  private conflictNoCurrent(): never {
+    throw this.verdict("conflict", "The server has a different version", 409);
+  }
+  /** Records the space a write named; a write naming another space sees nothing here (404). */
+  private space(call: string, b: SpaceBody | undefined): void {
+    this.writeSpaces.push({ call, teamId: b?.teamId ?? null, keyVersion: b?.keyVersion ?? null });
+    if ((b?.teamId ?? null) !== this.teamId) this.notFound();
+  }
+  private staleKey(b: SpaceBody): boolean {
+    return this.teamId !== null && b.keyVersion !== this.keyVersion;
+  }
   private liveFolder(id: string): boolean {
     const f = this.folderRows.get(id);
     return !!f && f.deletedAt === null;
@@ -137,6 +167,32 @@ export class FakeApi implements VaultApi {
     this.itemRows.delete(id);
     this.folderRows.delete(id);
     this.purgedRevision = Math.max(this.purgedRevision, row.revision);
+  }
+
+  /**
+   * A team key rotation (team mode): the key version goes up and every given row is replaced by
+   * its re-encrypted copy, all at one new revision (like POST /api/teams/:id/rotate).
+   */
+  rotate(
+    keyVersion: number,
+    rows: {
+      items?: { id: string; wrappedItemKey: string; payloadEnc: string }[];
+      folders?: { id: string; nameEnc: string }[];
+    },
+  ): void {
+    this.keyVersion = keyVersion;
+    const rev = ++this.revision;
+    const now = this.now();
+    for (const r of rows.items ?? []) {
+      const cur = this.itemRows.get(r.id);
+      if (!cur) throw new Error("rotate: unknown item " + r.id);
+      this.itemRows.set(r.id, { ...cur, ...r, revision: rev, updatedAt: now });
+    }
+    for (const r of rows.folders ?? []) {
+      const cur = this.folderRows.get(r.id);
+      if (!cur) throw new Error("rotate: unknown folder " + r.id);
+      this.folderRows.set(r.id, { ...cur, ...r, revision: rev, updatedAt: now });
+    }
   }
 
   /** The whole server state, for `restore` (a database backup). */
@@ -165,6 +221,17 @@ export class FakeApi implements VaultApi {
 
   async sync(since?: number, epoch?: string): Promise<SyncResult> {
     await this.enter("sync");
+    return this.answerSync(since, epoch);
+  }
+
+  async teamSync(teamId: string, since?: number, epoch?: string): Promise<SyncResult> {
+    await this.enter("teamSync");
+    if (teamId !== this.teamId) this.notFound();
+    return this.answerSync(since, epoch);
+  }
+
+  private async answerSync(since: number | undefined, epoch: string | undefined): Promise<SyncResult> {
+    this.syncSince.push(since);
     const sameEpoch = epoch === undefined || epoch === this.epoch;
     const base =
       since !== undefined && sameEpoch && since >= this.purgedRevision && since <= this.revision ? since : null;
@@ -190,12 +257,15 @@ export class FakeApi implements VaultApi {
     if (!parsed.success) this.invalid("Invalid request: body");
     const b = parsed.data;
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) this.invalid("Invalid request: payloadEnc");
+    this.space("putItem " + id, b);
     const cur = this.itemRows.get(id);
     if (cur) {
       if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+      if (this.staleKey(b)) this.conflict(cur);
     } else {
       if (b.baseRevision !== null) this.notFound();
       if (this.foreignIds.has(id)) this.notFound();
+      if (this.staleKey(b)) this.conflictNoCurrent();
       if (this.itemRows.size >= this.maxItems) this.invalid("Item limit reached");
     }
     let used = 0;
@@ -221,8 +291,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async deleteItem(id: string): Promise<ItemDto> {
+  async deleteItem(id: string, b?: SpaceBody): Promise<ItemDto> {
     await this.enter("deleteItem " + id);
+    this.space("deleteItem " + id, b);
     const cur = this.itemRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt !== null) return this.reply(cur);
@@ -232,8 +303,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async restoreItem(id: string): Promise<ItemDto> {
+  async restoreItem(id: string, b?: SpaceBody): Promise<ItemDto> {
     await this.enter("restoreItem " + id);
+    this.space("restoreItem " + id, b);
     const cur = this.itemRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt === null) return this.reply(cur);
@@ -249,12 +321,15 @@ export class FakeApi implements VaultApi {
     if (!parsed.success) this.invalid("Invalid request: body");
     const b = parsed.data;
     if (b.nameEnc.length > MAX_NAME_CHARS) this.invalid("Invalid request: nameEnc");
+    this.space("putFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (cur) {
       if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+      if (this.staleKey(b)) this.conflict(cur);
     } else {
       if (b.baseRevision !== null) this.notFound();
       if (this.foreignIds.has(id)) this.notFound();
+      if (this.staleKey(b)) this.conflictNoCurrent();
       if (this.folderRows.size >= this.maxFolders) this.invalid("Folder limit reached");
     }
     if (b.parentId !== null) {
@@ -274,8 +349,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async deleteFolder(id: string): Promise<FolderDto> {
+  async deleteFolder(id: string, b?: SpaceBody): Promise<FolderDto> {
     await this.enter("deleteFolder " + id);
+    this.space("deleteFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt !== null) return this.reply(cur);
@@ -292,8 +368,9 @@ export class FakeApi implements VaultApi {
     return this.reply(row);
   }
 
-  async restoreFolder(id: string): Promise<FolderDto> {
+  async restoreFolder(id: string, b?: SpaceBody): Promise<FolderDto> {
     await this.enter("restoreFolder " + id);
+    this.space("restoreFolder " + id, b);
     const cur = this.folderRows.get(id);
     if (!cur) this.notFound();
     if (cur.deletedAt === null) return this.reply(cur);
@@ -301,5 +378,405 @@ export class FakeApi implements VaultApi {
     const row = { ...cur, deletedAt: null, parentId, updatedAt: this.now(), revision: ++this.revision };
     this.folderRows.set(id, row);
     return this.reply(row);
+  }
+}
+
+// ---- the whole server: users, their personal spaces and teams ----
+
+type Member = {
+  role: TeamRole;
+  status: TeamMemberStatus;
+  wrappedTeamKey: string | null;
+};
+
+/** One team on the FakeServer: its metadata, members and space (a FakeApi in team mode). */
+export type FakeTeam = {
+  id: string;
+  nameEnc: string;
+  rotationPending: boolean;
+  notesEnc: string | null;
+  /** The roster ciphertext as the clients last wrote it (null: none). */
+  rosterEnc: string | null;
+  /** The key chain: link per key version (written by rotations). */
+  keyLinks: Map<number, string>;
+  pendingRemovals: { email: string; at: string }[];
+  members: Map<string, Member>;
+  space: FakeApi;
+};
+
+type FakeUser = {
+  email: string;
+  keys: UserKeysDto | null;
+  /** Devices of one user share this personal space. */
+  personal: FakeApi;
+  /** Items that moved out of the personal space into a team, at the personal revision of the move. */
+  moves: { id: string; revision: number }[];
+};
+
+/**
+ * In-memory stand-in for the account, sync and team routes of apps/server, for several users.
+ * `client(userId)` is what that user's api client would be. Each user's personal space and each
+ * team's space are FakeApi instances, so the vault rules are the ones above. Team rules follow
+ * apps/server/src/teams: access needs a confirmed membership (else 404), admin routes answer a
+ * member 404, a write naming an old key version 409s, removing a confirmed member marks the team
+ * rotation pending, and a rotation must be built from the current revision and cover exactly the
+ * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
+ * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
+ * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
+ * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
+ */
+export class FakeServer {
+  readonly users = new Map<string, FakeUser>();
+  readonly teams = new Map<string, FakeTeam>();
+  readonly invites: { id: string; teamId: string; email: string; expiresAt: string }[] = [];
+  /** Every call, as "userId method" strings. */
+  readonly calls: string[] = [];
+  /** Awaited inside rotateTeam before its checks (to land an edit between sync and rotate). */
+  rotateGate: ((teamId: string) => Promise<void>) | null = null;
+  /** When > 0, that many rotateTeam calls answer 409 whatever their body. */
+  failRotations = 0;
+  /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
+  readonly memberKeyOverride = new Map<string, string>();
+  /** A hostile server: users left out of the admin members view. */
+  readonly hideFromMembers = new Set<string>();
+  /** A hostile server: the wrappedTeamKey a rotate answer hands back, instead of the stored one. */
+  rotateResponseKey: string | null = null;
+  private ids = 0;
+
+  addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
+    const personal = new FakeApi();
+    this.users.set(userId, { email, keys, personal, moves: [] });
+    return personal;
+  }
+
+  user(userId: string): FakeUser {
+    const u = this.users.get(userId);
+    if (!u) throw new Error("no user " + userId);
+    return u;
+  }
+
+  team(teamId: string): FakeTeam {
+    const t = this.teams.get(teamId);
+    if (!t) throw new Error("no team " + teamId);
+    return t;
+  }
+
+  /** Removes a member as another admin's device would (a confirmed one marks the team rotation pending). */
+  removeMember(teamId: string, userId: string): void {
+    const t = this.team(teamId);
+    const m = t.members.get(userId);
+    if (!m) throw new Error("not a member");
+    t.members.delete(userId);
+    t.space.revision++;
+    if (m.status === "confirmed") {
+      t.rotationPending = true;
+      t.pendingRemovals.push({ email: this.user(userId).email, at: new Date(Date.UTC(2026, 10, 27)).toISOString() });
+    }
+  }
+
+  private verdict(code: ApiError["code"], message: string, status: number, extra: object = {}): ApiError {
+    return new ApiError(code, message, status, { code, message, ...extra }, true);
+  }
+  private notFound(): never {
+    throw this.verdict("not_found", "Not found", 404);
+  }
+  private conflict(current?: ItemDto): never {
+    throw this.verdict("conflict", "Conflict", 409, current ? { current: clone(current) } : {});
+  }
+
+  private dto(t: FakeTeam, userId: string): TeamDto {
+    const m = t.members.get(userId)!;
+    const confirmed = m.status === "confirmed";
+    return {
+      id: t.id,
+      nameEnc: confirmed ? t.nameEnc : null,
+      role: m.role,
+      status: m.status,
+      keyVersion: confirmed ? t.space.keyVersion : null,
+      wrappedTeamKey: confirmed ? m.wrappedTeamKey : null,
+      rotationPending: confirmed ? t.rotationPending : null,
+      memberCount: confirmed ? t.members.size : null,
+      notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
+      rosterEnc: confirmed ? t.rosterEnc : null,
+    };
+  }
+
+  private myTeams(userId: string): TeamDto[] {
+    return [...this.teams.values()].filter((t) => t.members.has(userId)).map((t) => this.dto(t, userId));
+  }
+
+  /** The team, if `userId` is a confirmed member (an admin, with `admin`); else 404. */
+  private access(userId: string, teamId: string, admin = false): FakeTeam {
+    const t = this.teams.get(teamId);
+    const m = t?.members.get(userId);
+    if (!t || !m || m.status !== "confirmed" || (admin && m.role !== "admin")) this.notFound();
+    return t;
+  }
+
+  /** The space a vault write names: a team (confirmed members only) or the personal one. */
+  private spaceOf(userId: string, teamId: string | undefined): FakeApi {
+    return teamId === undefined ? this.user(userId).personal : this.access(userId, teamId).space;
+  }
+
+  private findInvite(userId: string, inviteId: string): number {
+    const email = this.user(userId).email.toLowerCase();
+    const i = this.invites.findIndex((x) => x.id === inviteId && x.email.toLowerCase() === email);
+    if (i < 0) this.notFound();
+    return i;
+  }
+
+  client(userId: string): AccountApi {
+    const log = (call: string) => this.calls.push(`${userId} ${call}`);
+    const u = () => this.user(userId);
+    return {
+      putUserKeys: async (b) => {
+        log("putUserKeys");
+        if (u().keys) throw this.verdict("conflict", "Keys exist", 409);
+        u().keys = { publicKey: b.publicKey, privateKeyEnc: b.privateKeyEnc };
+        return {};
+      },
+      sync: async (since, epoch) => {
+        log("sync");
+        const r = await u().personal.sync(since, epoch);
+        const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
+        return { ...r, teams: this.myTeams(userId), moved };
+      },
+      teamSync: async (teamId, since, epoch) => {
+        log("teamSync " + teamId);
+        return this.access(userId, teamId).space.teamSync(teamId, since, epoch);
+      },
+      putItem: async (id, b) => {
+        log("putItem " + id);
+        return this.spaceOf(userId, b.teamId).putItem(id, b);
+      },
+      deleteItem: async (id, b) => {
+        log("deleteItem " + id);
+        return this.spaceOf(userId, b?.teamId).deleteItem(id, b);
+      },
+      restoreItem: async (id, b) => {
+        log("restoreItem " + id);
+        return this.spaceOf(userId, b?.teamId).restoreItem(id, b);
+      },
+      putFolder: async (id, b) => {
+        log("putFolder " + id);
+        return this.spaceOf(userId, b.teamId).putFolder(id, b);
+      },
+      deleteFolder: async (id, b) => {
+        log("deleteFolder " + id);
+        return this.spaceOf(userId, b?.teamId).deleteFolder(id, b);
+      },
+      restoreFolder: async (id, b) => {
+        log("restoreFolder " + id);
+        return this.spaceOf(userId, b?.teamId).restoreFolder(id, b);
+      },
+      moveItemToTeam: async (id, b) => {
+        log("moveItemToTeam " + id);
+        const me = u();
+        const t = this.access(userId, b.teamId);
+        const cur = me.personal.itemRows.get(id);
+        if (!cur) return me.moves.some((m) => m.id === id) ? this.conflict() : this.notFound();
+        if (cur.deletedAt !== null || b.baseRevision !== cur.revision) this.conflict(cur);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        me.personal.itemRows.delete(id);
+        me.personal.foreignIds.add(id);
+        me.moves.push({ id, revision: ++me.personal.revision });
+        const row: ItemDto = {
+          id,
+          folderId: b.folderId,
+          wrappedItemKey: b.wrappedItemKey,
+          payloadEnc: b.payloadEnc,
+          revision: ++t.space.revision,
+          updatedAt: cur.updatedAt,
+          deletedAt: null,
+        };
+        t.space.itemRows.set(id, row);
+        return clone(row);
+      },
+      createTeam: async (b) => {
+        log("createTeam");
+        const space = new FakeApi();
+        space.teamId = b.id;
+        const t: FakeTeam = {
+          id: b.id,
+          nameEnc: b.nameEnc,
+          rotationPending: false,
+          notesEnc: null,
+          rosterEnc: b.rosterEnc,
+          keyLinks: new Map(),
+          pendingRemovals: [],
+          members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
+          space,
+        };
+        this.teams.set(b.id, t);
+        return this.dto(t, userId);
+      },
+      listTeams: async () => {
+        log("listTeams");
+        const email = u().email.toLowerCase();
+        return {
+          teams: this.myTeams(userId),
+          invites: this.invites
+            .filter((i) => i.email.toLowerCase() === email)
+            .map((i) => ({ id: i.id, teamId: i.teamId, inviterEmail: null, expiresAt: i.expiresAt })),
+        };
+      },
+      renameTeam: async (teamId, b) => {
+        log("renameTeam " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        t.nameEnc = b.nameEnc;
+        t.space.revision++;
+        return this.dto(t, userId);
+      },
+      deleteTeam: async (teamId) => {
+        log("deleteTeam " + teamId);
+        this.access(userId, teamId, true);
+        this.teams.delete(teamId);
+        return {};
+      },
+      rotateTeam: async (teamId, b) => {
+        log("rotateTeam " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (this.rotateGate) await this.rotateGate(teamId);
+        if (this.failRotations > 0) {
+          this.failRotations--;
+          this.conflict();
+        }
+        const confirmed = [...t.members].filter(([, m]) => m.status === "confirmed").map(([id]) => id);
+        const same = (got: string[], want: string[]) =>
+          got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));
+        const covers =
+          same(
+            b.members.map((m) => m.userId),
+            confirmed,
+          ) &&
+          same(
+            b.items.map((i) => i.id),
+            [...t.space.itemRows.keys()],
+          ) &&
+          same(
+            b.folders.map((f) => f.id),
+            [...t.space.folderRows.keys()],
+          );
+        if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
+        t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
+        for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
+        t.nameEnc = b.nameEnc;
+        t.notesEnc = b.notesEnc;
+        t.rosterEnc = b.rosterEnc;
+        t.keyLinks.set(b.keyVersion, b.keyLink);
+        t.rotationPending = false;
+        t.pendingRemovals = [];
+        const answer = this.dto(t, userId);
+        return this.rotateResponseKey ? { ...answer, wrappedTeamKey: this.rotateResponseKey } : answer;
+      },
+      putTeamNotes: async (teamId, b) => {
+        log("putTeamNotes " + teamId);
+        const t = this.access(userId, teamId, true);
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        t.notesEnc = b.notesEnc;
+        return {};
+      },
+      inviteMember: async (teamId, b) => {
+        log("inviteMember " + teamId);
+        this.access(userId, teamId, true);
+        this.invites.push({
+          id: `0190a0a0-0000-7000-8000-${String(++this.ids).padStart(12, "0")}`,
+          teamId,
+          email: b.email,
+          expiresAt: new Date(Date.UTC(2026, 11, 4)).toISOString(),
+        });
+        return {};
+      },
+      listMembers: async (teamId) => {
+        log("listMembers " + teamId);
+        const t = this.access(userId, teamId);
+        const admin = t.members.get(userId)!.role === "admin";
+        const rows = [...t.members].filter(([id]) => !this.hideFromMembers.has(id)).map(([id, m]) => ({ id, m, user: this.user(id) }));
+        if (!admin) {
+          return {
+            members: rows.filter((r) => r.m.status === "confirmed").map((r) => ({ email: r.user.email, role: r.m.role })),
+          };
+        }
+        return {
+          members: rows.map((r) => ({
+            userId: r.id,
+            email: r.user.email,
+            role: r.m.role,
+            status: r.m.status,
+            publicKey: r.m.status === "confirmed" ? (this.memberKeyOverride.get(r.id) ?? r.user.keys?.publicKey ?? null) : null,
+          })),
+          invites: this.invites
+            .filter((i) => i.teamId === teamId)
+            .map(({ id, email, expiresAt }) => ({ id, email, expiresAt })),
+          pendingRemovals: clone(t.pendingRemovals),
+        };
+      },
+      teamKeyLinks: async (teamId, since) => {
+        log("teamKeyLinks " + teamId);
+        const t = this.access(userId, teamId);
+        const links = [...t.keyLinks]
+          .filter(([v]) => v > since)
+          .sort(([a], [b]) => a - b)
+          .map(([keyVersion, linkEnc]) => ({ keyVersion, linkEnc }));
+        return { links };
+      },
+      revokeInvite: async (teamId, inviteId) => {
+        log("revokeInvite " + teamId);
+        this.access(userId, teamId, true);
+        const i = this.invites.findIndex((x) => x.id === inviteId && x.teamId === teamId);
+        if (i < 0) this.notFound();
+        this.invites.splice(i, 1);
+        return {};
+      },
+      acceptInvite: async (inviteId) => {
+        log("acceptInvite " + inviteId);
+        const [inv] = this.invites.splice(this.findInvite(userId, inviteId), 1);
+        this.team(inv!.teamId).members.set(userId, { role: "member", status: "accepted", wrappedTeamKey: null });
+        return {};
+      },
+      declineInvite: async (inviteId) => {
+        log("declineInvite " + inviteId);
+        this.invites.splice(this.findInvite(userId, inviteId), 1);
+        return {};
+      },
+      memberPublicKey: async (teamId, target) => {
+        log("memberPublicKey " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        const keys = this.users.get(target)?.keys;
+        if (!m || m.status !== "accepted" || !keys) this.notFound();
+        return { publicKey: keys.publicKey };
+      },
+      confirmMember: async (teamId, target, b) => {
+        log("confirmMember " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        if (!m || m.status !== "accepted") this.notFound();
+        if (b.keyVersion !== t.space.keyVersion) this.conflict();
+        if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
+        t.rosterEnc = b.rosterEnc;
+        m.status = "confirmed";
+        m.wrappedTeamKey = b.wrappedTeamKey;
+        return {};
+      },
+      setMemberRole: async (teamId, target, b) => {
+        log("setMemberRole " + teamId);
+        const t = this.access(userId, teamId, true);
+        const m = t.members.get(target);
+        if (!m || m.status !== "confirmed") this.notFound();
+        m.role = b.role;
+        return {};
+      },
+      removeMember: async (teamId, target) => {
+        log("removeMember " + teamId);
+        const t = this.teams.get(teamId);
+        if (!t?.members.has(userId)) this.notFound();
+        if (target !== userId) this.access(userId, teamId, true);
+        if (!t.members.has(target)) this.notFound();
+        this.removeMember(teamId, target);
+        return {};
+      },
+    };
   }
 }

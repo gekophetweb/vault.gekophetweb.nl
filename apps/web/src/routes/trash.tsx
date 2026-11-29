@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { filterItems } from "@vault/vault-client";
 import { describeError } from "../errors";
-import { useSession, useVaultView } from "../session-context";
+import { useCurrentSpace, useSession } from "../session-context";
 
 const PURGE_DAYS = 30;
 
 export function TrashPage() {
   const session = useSession();
-  const view = useVaultView();
+  const view = useCurrentSpace();
   const [error, setError] = useState<string | null>(null);
   if (!view) return null;
   const deleted = filterItems(view.items, "", { includeDeleted: true })

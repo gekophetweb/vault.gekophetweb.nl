@@ -8,6 +8,7 @@ import {
   DEFAULT_KDF,
   deriveLoginKeys,
   openAccountKey,
+  openUserKeys,
   setArgon2id,
   formatRecoveryKey,
   parseRecoveryKey,
@@ -63,6 +64,7 @@ describe("registration vs secrets", () => {
     expect(Object.keys(setup.registration).sort()).toEqual([
       "authKey",
       "kdf",
+      "keys",
       "salt",
       "wrappedAccountKey",
       "wrappedAccountKeyRecovery",
@@ -156,5 +158,12 @@ describe("recovery key format", () => {
   it("formatRecoveryKey rejects non-32-byte input", () => {
     expect(() => formatRecoveryKey(new Uint8Array(31))).toThrow(EncodingError);
     expect(() => formatRecoveryKey(new Uint8Array(33))).toThrow(EncodingError);
+  });
+});
+
+describe("account user keys", () => {
+  it("createAccount returns keys that open with the account key", async () => {
+    const { registration: a, secrets: s } = await createAccount("hunter2", FAST);
+    expect(await openUserKeys(s.accountKey, a.keys)).toEqual(s.userKeys);
   });
 });

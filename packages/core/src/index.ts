@@ -80,3 +80,29 @@ export {
   type ExportData,
 } from "./export/vault-export.js";
 export { exportCsv } from "./export/csv-export.js";
+export { generateKeyPair, seal, openSealed, fingerprint, type SealedString, type KeyPair } from "./crypto/seal.js";
+export { createUserKeys, openUserKeys, type UserKeys, type UserKeysUpload } from "./user-keys.js";
+export {
+  createTeamKey,
+  sealTeamKey,
+  openTeamKey,
+  encryptTeamItem,
+  reencryptTeamItem,
+  decryptTeamItem,
+  encryptTeamFolderName,
+  decryptTeamFolderName,
+  encryptTeamName,
+  decryptTeamName,
+  encryptTeamNotes,
+  decryptTeamNotes,
+  encryptTeamRoster,
+  decryptTeamRoster,
+  wrapTeamKeyLink,
+  unwrapTeamKeyLink,
+  rotateTeam,
+  type TeamRef,
+  type TeamNotes,
+  type TeamRoster,
+  type RotateTeamInput,
+  type RotateTeamBody,
+} from "./team.js";

@@ -7,14 +7,17 @@ export type RateLimits = {
   login: RateLimitSpec;
   register: RateLimitSpec;
   recover: RateLimitSpec;
+  /** Team invites (each may send a mail). */
+  invite: RateLimitSpec;
 };
 
-/** Per client IP: prelogin 30/min, login 10/min, register 5/hour. */
+/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, team invites 30/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
   recover: { limit: 10, windowMs: 3_600_000 },
+  invite: { limit: 30, windowMs: 3_600_000 },
 };
 
 export const SWEEP_INTERVAL_MS = 60_000;

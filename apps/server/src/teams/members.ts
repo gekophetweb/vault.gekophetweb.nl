@@ -1,0 +1,482 @@
+import { and, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
+import { Hono } from "hono";
+import type { Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import * as S from "@vault/api-client";
+import type { AppDeps } from "../app.js";
+import { auditIn, auditReq, type AuditReq } from "../audit.js";
+import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { auditLog, teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { teamAccess } from "./access.js";
+
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BODY_BYTES = 64 * 1024;
+const INVITE_TTL_MS = 7 * 24 * 3600 * 1000;
+/** A re-invite mails the address again only once this long has passed since the last mail. */
+const INVITE_REMAIL_MS = 12 * 3600 * 1000;
+const AUDIT_CAP = 500;
+const normEmail = (e: string): string => e.trim().toLowerCase();
+
+/** Thrown inside a transaction to roll it back and answer with `res`. */
+export class Stop {
+  constructor(readonly res: Response) {}
+}
+
+export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "last_admin" } | { outcome: "gone" };
+
+/**
+ * Removes one membership. The caller must hold the team row lock (nextTeamRevision) so the admin
+ * count cannot race. Removing a confirmed member means the team key must rotate: that is recorded
+ * on the team (rotation_pending, pending_removals) until an admin rotates.
+ */
+export async function removeMemberIn(tx: Tx, teamId: string, userId: string, email: string, now: Date): Promise<Removal> {
+  const [m] = await tx
+    .select({ role: teamMembers.role, status: teamMembers.status })
+    .from(teamMembers)
+    .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+  if (!m) return { outcome: "gone" };
+  const wasConfirmed = m.status === "confirmed";
+  if (m.role === "admin" && wasConfirmed) {
+    const [others] = await tx
+      .select({ n: count() })
+      .from(teamMembers)
+      .where(
+        and(
+          eq(teamMembers.teamId, teamId),
+          eq(teamMembers.role, "admin"),
+          eq(teamMembers.status, "confirmed"),
+          ne(teamMembers.userId, userId),
+        ),
+      );
+    if ((others?.n ?? 0) === 0) return { outcome: "last_admin" };
+  }
+  await tx.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+  if (wasConfirmed) {
+    const [t] = await tx.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
+    const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
+    await tx
+      .update(teams)
+      .set({ rotationPending: true, pendingRemovals: [...list, { email, at: now.toISOString() }] })
+      .where(eq(teams.id, teamId));
+  }
+  return { outcome: "ok", wasConfirmed };
+}
+
+/**
+ * Drops every membership of a user that is about to be deleted. Teams where they are the only
+ * member are deleted; elsewhere the membership goes as a removal. Returns false (the caller rolls
+ * back) when they are the only admin of a team that has other members.
+ */
+export async function dropMembershipsIn(tx: Tx, userId: string, email: string, now: Date, req: AuditReq): Promise<boolean> {
+  // Same lock order as accept (user row, then team rows), teams in id order.
+  const mine = await tx
+    .select({ teamId: teamMembers.teamId })
+    .from(teamMembers)
+    .where(eq(teamMembers.userId, userId))
+    .orderBy(teamMembers.teamId);
+  for (const { teamId } of mine) {
+    if ((await nextTeamRevision(tx, teamId)) === null) continue;
+    const [n] = await tx.select({ n: count() }).from(teamMembers).where(eq(teamMembers.teamId, teamId));
+    if ((n?.n ?? 0) <= 1) {
+      await auditIn(tx, userId, "team_deleted", req, teamId);
+      await tx.delete(teams).where(eq(teams.id, teamId));
+      continue;
+    }
+    if ((await removeMemberIn(tx, teamId, userId, email, now)).outcome === "last_admin") return false;
+    await auditIn(tx, userId, "team_left", req, teamId);
+  }
+  return true;
+}
+
+async function send(deps: AppDeps, m: TeamMail): Promise<void> {
+  try {
+    await deps.mailer.send(m.to, m.subject, m.text);
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+const isUniqueViolation = (e: unknown): boolean => {
+  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
+    if ((x as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
+};
+
+/** Runs `fn` in a transaction; a thrown Stop rolls back and becomes the response. */
+async function inTx<T>(deps: AppDeps, fn: (tx: Tx) => Promise<T>): Promise<T | Response> {
+  try {
+    return await deps.db.orm.transaction(fn);
+  } catch (e) {
+    if (e instanceof Stop) return e.res;
+    throw e;
+  }
+}
+
+const uuidParam = (c: Context, name: string): string | null => {
+  const v = c.req.param(name) ?? "";
+  return UUID.test(v) ? v.toLowerCase() : null;
+};
+
+function middleware(deps: AppDeps, app: Hono<AuthEnv>, tag: string): void {
+  app.use(
+    "*",
+    requireAuth(deps),
+    bodyLimit({
+      maxSize: MAX_BODY_BYTES,
+      onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
+    }),
+  );
+  app.onError((e, c) => {
+    if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    console.error(`${tag} route error:`, e instanceof Error ? e.name : "unknown");
+    return c.json({ code: "internal", message: "Internal error" }, 500);
+  });
+}
+
+/** Member, invite and audit routes under /api/teams/:id. */
+export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
+  const { db } = deps;
+  const nf = (c: Context) => fail(c, 404, "not_found", "Not found");
+
+  /**
+   * Admin-only gate that also takes the team row lock (and bumps the revision). A member, an
+   * outsider and a missing team all answer 404. The cheap unlocked check comes first so outsiders
+   * cannot contend for the lock; the locked re-check closes the race with a concurrent demotion.
+   */
+  const lockAsAdmin = async (c: Context, t: Tx, userId: string, teamId: string): Promise<void> => {
+    if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+    if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
+    if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+  };
+
+  const inviteLimit = ipRateLimit("invite", { ...DEFAULT_RATE_LIMITS.invite, ...deps.rateLimits?.invite }, deps.clock);
+
+  app.post("/:id/invites", inviteLimit, async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const b = await parseBody(c, S.InviteMemberRequest);
+    const email = normEmail(b.email);
+    const userId = c.get("userId");
+    const now = deps.clock();
+    const out = await inTx(deps, async (t) => {
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      // Locks the team (serializing the limit checks) without bumping its revision: invites are not synced.
+      const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if (locked.length === 0 || (await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      const [me] = await t.select({ email: users.email }).from(users).where(eq(users.id, userId));
+      if (!me) throw new Stop(nf(c));
+      await t.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), lte(teamInvites.expiresAt, now)));
+      const [existing] = await t
+        .select({ id: teamMembers.userId })
+        .from(teamMembers)
+        .innerJoin(users, eq(users.id, teamMembers.userId))
+        .where(and(eq(teamMembers.teamId, teamId), sql`lower(${users.email}) = ${email}`));
+      // Already a member: nothing to invite. The answer stays the same.
+      if (existing) return null;
+      const [members] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.teamId, teamId));
+      if ((members?.n ?? 0) >= S.MAX_TEAM_MEMBERS) throw new Stop(fail(c, 400, "limit", "Team is full"));
+      const [open] = await t
+        .select({ n: count() })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.teamId, teamId), ne(teamInvites.email, email)));
+      if ((open?.n ?? 0) >= S.MAX_OPEN_INVITES) throw new Stop(fail(c, 400, "limit", "Too many open invites"));
+      const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
+      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS, so the route
+      // cannot be used to flood an address. The answer is the same either way.
+      const [prev] = await t
+        .select({ mailedAt: teamInvites.mailedAt })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.email, email)));
+      const mail = !prev?.mailedAt || now.getTime() - prev.mailedAt.getTime() >= INVITE_REMAIL_MS;
+      const mailedAt = mail ? now : prev!.mailedAt;
+      await t
+        .insert(teamInvites)
+        .values({ teamId, email, invitedBy: userId, expiresAt, mailedAt })
+        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId, mailedAt } });
+      await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId);
+      return mail ? me.email : null;
+    });
+    if (out instanceof Response) return out;
+    // The mail goes to the invited address whether or not an account exists, and names no team.
+    if (out) await send(deps, inviteMail(email, out, deps.config.appOrigin));
+    return c.body(null, 204);
+  });
+
+  app.get("/:id/members", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const userId = c.get("userId");
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    if (!access) return nf(c);
+    const rows = await db.orm
+      .select({
+        userId: teamMembers.userId,
+        email: users.email,
+        role: teamMembers.role,
+        status: teamMembers.status,
+        publicKey: userKeys.publicKey,
+      })
+      .from(teamMembers)
+      .innerJoin(users, eq(users.id, teamMembers.userId))
+      .leftJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
+      .where(eq(teamMembers.teamId, teamId))
+      .orderBy(teamMembers.createdAt, teamMembers.userId);
+    const role = (r: string): S.TeamRole => (r === "admin" ? "admin" : "member");
+    if (access.role !== "admin") {
+      // Plain members see who is on the team, nothing more (no ids, no pending people).
+      return c.json({
+        members: rows.filter((r) => r.status === "confirmed").map((r) => ({ email: r.email, role: role(r.role) })),
+      });
+    }
+    const invites = await db.orm
+      .select({ id: teamInvites.id, email: teamInvites.email, expiresAt: teamInvites.expiresAt })
+      .from(teamInvites)
+      .where(and(eq(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, deps.clock())))
+      .orderBy(teamInvites.createdAt);
+    const [team] = await db.orm.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
+    return c.json({
+      members: rows.map((r) => ({
+        userId: r.userId,
+        email: r.email,
+        role: role(r.role),
+        status: r.status === "confirmed" ? "confirmed" : "accepted",
+        // What a rotation seals the new team key to. An accepted member's key is fetched (and its
+        // fingerprint checked) through the confirm flow's public-key endpoint instead.
+        publicKey: r.status === "confirmed" ? (r.publicKey ?? null) : null,
+      })),
+      invites: invites.map((i) => ({ id: i.id, email: i.email, expiresAt: i.expiresAt.toISOString() })),
+      pendingRemovals: Array.isArray(team?.p) ? team.p : [],
+    });
+  });
+
+  app.delete("/:id/invites/:inviteId", async (c) => {
+    const teamId = uuidParam(c, "id");
+    const inviteId = uuidParam(c, "inviteId");
+    if (!teamId || !inviteId) return nf(c);
+    const userId = c.get("userId");
+    const out = await inTx(deps, async (t) => {
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      const rows = await t
+        .delete(teamInvites)
+        .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.teamId, teamId)))
+        .returning({ id: teamInvites.id });
+      if (rows.length === 0) throw new Stop(nf(c));
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.body(null, 204);
+  });
+
+  app.get("/:id/members/:userId/public-key", async (c) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const userId = c.get("userId");
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    if (access?.role !== "admin") return nf(c);
+    const [row] = await db.orm
+      .select({ publicKey: userKeys.publicKey })
+      .from(teamMembers)
+      .innerJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
+    if (!row) return nf(c);
+    return c.json({ publicKey: row.publicKey });
+  });
+
+  app.post("/:id/members/:userId/confirm", async (c) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const b = await parseBody(c, S.ConfirmMemberRequest);
+    const userId = c.get("userId");
+    const now = deps.clock();
+    const out = await inTx(deps, async (t) => {
+      await lockAsAdmin(c, t, userId, teamId);
+      const [m] = await t
+        .select({ email: users.email, status: teamMembers.status, keyVersion: teams.keyVersion, rosterEnc: teams.rosterEnc })
+        .from(teamMembers)
+        .innerJoin(users, eq(users.id, teamMembers.userId))
+        .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (!m || m.status !== "accepted") throw new Stop(nf(c));
+      if (b.keyVersion !== m.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      // The roster is replaced only by one built on the current one, so two confirms cannot drop
+      // each other's member. Read under the team row lock taken by lockAsAdmin.
+      if (b.baseRosterEnc !== m.rosterEnc) throw new Stop(fail(c, 409, "conflict", "The team's members changed"));
+      await t.update(teams).set({ rosterEnc: b.rosterEnc }).where(eq(teams.id, teamId));
+      await t
+        .update(teamMembers)
+        .set({ status: "confirmed", wrappedTeamKey: b.wrappedTeamKey, keyVersion: b.keyVersion, confirmedAt: now })
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      await auditIn(t, userId, "team_confirmed", auditReq(c, deps.config.preloginSecret), teamId);
+      return m.email;
+    });
+    if (out instanceof Response) return out;
+    await send(deps, confirmedMail(out));
+    return c.body(null, 204);
+  });
+
+  app.patch("/:id/members/:userId", async (c) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const b = await parseBody(c, S.SetMemberRoleRequest);
+    const userId = c.get("userId");
+    const out = await inTx(deps, async (t) => {
+      await lockAsAdmin(c, t, userId, teamId);
+      const [m] = await t
+        .select({ role: teamMembers.role, status: teamMembers.status })
+        .from(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      // Only confirmed members can hold a role that carries access.
+      if (!m || m.status !== "confirmed") throw new Stop(nf(c));
+      if (m.role === "admin" && b.role === "member") {
+        const [others] = await t
+          .select({ n: count() })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.teamId, teamId),
+              eq(teamMembers.role, "admin"),
+              eq(teamMembers.status, "confirmed"),
+              ne(teamMembers.userId, target),
+            ),
+          );
+        if ((others?.n ?? 0) === 0) throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
+      }
+      await t
+        .update(teamMembers)
+        .set({ role: b.role })
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.body(null, 204);
+  });
+
+  app.delete("/:id/members/:userId", async (c) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const userId = c.get("userId");
+    const self = target === userId;
+    const now = deps.clock();
+    const out = await inTx(deps, async (t) => {
+      if (self) {
+        // Leaving needs only a membership of any status.
+        const [m] = await t
+          .select({ u: teamMembers.userId })
+          .from(teamMembers)
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+        if (!m) throw new Stop(nf(c));
+        if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
+      } else {
+        await lockAsAdmin(c, t, userId, teamId);
+      }
+      const [u] = await t.select({ email: users.email }).from(users).where(eq(users.id, target));
+      const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
+      if (r.outcome === "gone") throw new Stop(nf(c));
+      if (r.outcome === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
+      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
+      return { email: u?.email ?? null };
+    });
+    if (out instanceof Response) return out;
+    if (!self && out.email) await send(deps, removedMail(out.email));
+    return c.body(null, 204);
+  });
+
+  app.get("/:id/audit", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const userId = c.get("userId");
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    if (access?.role !== "admin") return nf(c);
+    const rows = await db.orm
+      .select({ event: auditLog.event, actorEmail: users.email, createdAt: auditLog.createdAt })
+      .from(auditLog)
+      .leftJoin(users, eq(users.id, auditLog.userId))
+      .where(eq(auditLog.teamId, teamId))
+      .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
+      .limit(AUDIT_CAP);
+    return c.json({
+      events: rows.map((r) => ({ event: r.event, actorEmail: r.actorEmail, createdAt: r.createdAt.toISOString() })),
+    });
+  });
+}
+
+/** Invitee-side routes under /api/team-invites: accept or decline an invite addressed to me. */
+export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
+  const { db } = deps;
+  const app = new Hono<AuthEnv>();
+  middleware(deps, app, "team invite");
+  const nf = (c: Context) => fail(c, 404, "not_found", "Not found");
+
+  app.post("/:id/accept", async (c) => {
+    const inviteId = uuidParam(c, "id");
+    if (!inviteId) return nf(c);
+    const userId = c.get("userId");
+    const now = deps.clock();
+    try {
+      const out = await inTx(deps, async (t) => {
+        // The user row lock serializes this user's joins and creations, so the per-user limit cannot be raced.
+        const [me] = await t
+          .select({ email: users.email, verified: users.emailVerifiedAt, deleted: users.deletedAt })
+          .from(users)
+          .where(eq(users.id, userId))
+          .for("update");
+        if (!me || me.deleted || !me.verified) throw new Stop(nf(c));
+        const [inv] = await t
+          .select({ teamId: teamInvites.teamId })
+          .from(teamInvites)
+          .where(
+            and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email)), gt(teamInvites.expiresAt, now)),
+          );
+        if (!inv) throw new Stop(nf(c));
+        // Locks the team: member-count checks and admin changes are serialized behind this.
+        if ((await nextTeamRevision(t, inv.teamId)) === null) throw new Stop(nf(c));
+        const gone = await t
+          .delete(teamInvites)
+          .where(eq(teamInvites.id, inviteId))
+          .returning({ id: teamInvites.id });
+        if (gone.length === 0) throw new Stop(nf(c));
+        const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
+        if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
+        const [mine] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        if ((mine?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
+        const [members] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.teamId, inv.teamId));
+        if ((members?.n ?? 0) >= S.MAX_TEAM_MEMBERS) throw new Stop(fail(c, 400, "limit", "Team is full"));
+        await t.insert(teamMembers).values({ teamId: inv.teamId, userId, role: "member", status: "accepted" });
+        await auditIn(t, userId, "team_accepted", auditReq(c, deps.config.preloginSecret), inv.teamId);
+        return inv.teamId;
+      });
+      if (out instanceof Response) return out;
+    } catch (e) {
+      // Already a member of that team: the invite is just stale.
+      if (isUniqueViolation(e)) return nf(c);
+      throw e;
+    }
+    return c.body(null, 204);
+  });
+
+  app.delete("/:id", async (c) => {
+    const inviteId = uuidParam(c, "id");
+    if (!inviteId) return nf(c);
+    const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, c.get("userId")));
+    if (!me) return nf(c);
+    const rows = await db.orm
+      .delete(teamInvites)
+      .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email))))
+      .returning({ id: teamInvites.id });
+    if (rows.length === 0) return nf(c);
+    return c.body(null, 204);
+  });
+
+  return app;
+}
+

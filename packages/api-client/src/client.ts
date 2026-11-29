@@ -40,7 +40,7 @@ export type ApiClientOptions = {
   fetch?: typeof fetch;
 };
 
-type Method = "GET" | "POST" | "PUT" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /** After a `refresh_superseded`, how long to wait for the other tab to store its new tokens. */
 const SUPERSEDED_WAIT_MS = 500;
@@ -196,6 +196,10 @@ export function createApiClient(opts: ApiClientOptions) {
   }
 
   const enc = encodeURIComponent;
+  const syncPath = (path: string, since?: number, epoch?: string): string => {
+    const q = [...(since === undefined ? [] : [`since=${since}`]), ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`])];
+    return q.length ? `${path}?${q.join("&")}` : path;
+  };
   type In<T extends z.ZodTypeAny> = z.input<T>;
   type Out<T extends z.ZodTypeAny> = z.infer<T>;
 
@@ -241,19 +245,19 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.DeleteAccountRequest>,
     ): Promise<Out<typeof S.DeleteAccountResponse>> =>
       call("DELETE", "/api/account", b, S.DeleteAccountResponse, true),
+    putUserKeys: (b: In<typeof S.PutUserKeysRequest>): Promise<Out<typeof S.PutUserKeysResponse>> =>
+      call("PUT", "/api/account/keys", b, S.PutUserKeysResponse, true),
     listSessions: (): Promise<Out<typeof S.ListSessionsResponse>> =>
       call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
 
     /** Full sync without `since`; a delta from `since` otherwise, under `epoch` (see SyncRequest). */
-    sync: (since?: number, epoch?: string): Promise<Out<typeof S.SyncResponse>> => {
-      const q = [
-        ...(since === undefined ? [] : [`since=${since}`]),
-        ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`]),
-      ];
-      return call("GET", q.length ? `/api/sync?${q.join("&")}` : "/api/sync", undefined, S.SyncResponse, true);
-    },
+    sync: (since?: number, epoch?: string): Promise<Out<typeof S.PersonalSyncResponse>> =>
+      call("GET", syncPath("/api/sync", since, epoch), undefined, S.PersonalSyncResponse, true),
+    /** One team's space, same cursor rules as `sync`; 404 when I am not a confirmed member. */
+    teamSync: (teamId: string, since?: number, epoch?: string): Promise<Out<typeof S.TeamSyncResponse>> =>
+      call("GET", syncPath(`/api/teams/${enc(teamId)}/sync`, since, epoch), undefined, S.TeamSyncResponse, true),
     /**
      * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
      * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
@@ -263,20 +267,70 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.PutFolderRequest>,
     ): Promise<Out<typeof S.PutFolderResponse>> =>
       call("PUT", `/api/folders/${enc(id)}`, b, S.PutFolderResponse, true),
-    deleteFolder: (id: string): Promise<Out<typeof S.DeleteFolderResponse>> =>
-      call("DELETE", `/api/folders/${enc(id)}`, undefined, S.DeleteFolderResponse, true),
-    restoreFolder: (id: string): Promise<Out<typeof S.RestoreFolderResponse>> =>
-      call("POST", `/api/folders/${enc(id)}/restore`, {}, S.RestoreFolderResponse, true),
+    deleteFolder: (id: string, b?: In<typeof S.DeleteFolderRequest>): Promise<Out<typeof S.DeleteFolderResponse>> =>
+      call("DELETE", `/api/folders/${enc(id)}`, b?.teamId ? b : undefined, S.DeleteFolderResponse, true),
+    restoreFolder: (id: string, b: In<typeof S.RestoreFolderRequest> = {}): Promise<Out<typeof S.RestoreFolderResponse>> =>
+      call("POST", `/api/folders/${enc(id)}/restore`, b, S.RestoreFolderResponse, true),
     /**
      * 404 on an existing local id means the server purged it (or it is not yours): recreate it with
      * baseRevision null; never drop the edit. 409 carries the server's `current` copy.
      */
     putItem: (id: string, b: In<typeof S.PutItemRequest>): Promise<Out<typeof S.PutItemResponse>> =>
       call("PUT", `/api/items/${enc(id)}`, b, S.PutItemResponse, true),
-    deleteItem: (id: string): Promise<Out<typeof S.DeleteItemResponse>> =>
-      call("DELETE", `/api/items/${enc(id)}`, undefined, S.DeleteItemResponse, true),
-    restoreItem: (id: string): Promise<Out<typeof S.RestoreItemResponse>> =>
-      call("POST", `/api/items/${enc(id)}/restore`, {}, S.RestoreItemResponse, true),
+    deleteItem: (id: string, b?: In<typeof S.DeleteItemRequest>): Promise<Out<typeof S.DeleteItemResponse>> =>
+      call("DELETE", `/api/items/${enc(id)}`, b?.teamId ? b : undefined, S.DeleteItemResponse, true),
+    restoreItem: (id: string, b: In<typeof S.RestoreItemRequest> = {}): Promise<Out<typeof S.RestoreItemResponse>> =>
+      call("POST", `/api/items/${enc(id)}/restore`, b, S.RestoreItemResponse, true),
+    /** 409 with the personal `current` on a stale baseRevision; 409 without it on a stale keyVersion or an item already moved. */
+    moveItemToTeam: (id: string, b: In<typeof S.MoveItemToTeamRequest>): Promise<Out<typeof S.MoveItemToTeamResponse>> =>
+      call("POST", `/api/items/${enc(id)}/move-to-team`, b, S.MoveItemToTeamResponse, true),
+
+    createTeam: (b: In<typeof S.CreateTeamRequest>): Promise<Out<typeof S.CreateTeamResponse>> =>
+      call("POST", "/api/teams", b, S.CreateTeamResponse, true),
+    listTeams: (): Promise<Out<typeof S.ListTeamsResponse>> =>
+      call("GET", "/api/teams", undefined, S.ListTeamsResponse, true),
+    renameTeam: (id: string, b: In<typeof S.RenameTeamRequest>): Promise<Out<typeof S.RenameTeamResponse>> =>
+      call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true),
+    deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
+    /** Re-keys the team in one request; `409 conflict` when the team changed since `baseRevision`. */
+    rotateTeam: (id: string, b: In<typeof S.RotateTeamRequest>): Promise<Out<typeof S.RotateTeamResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/rotate`, b, S.RotateTeamResponse, true),
+    putTeamNotes: (id: string, b: In<typeof S.PutTeamNotesRequest>): Promise<Out<typeof S.PutTeamNotesResponse>> =>
+      call("PUT", `/api/teams/${enc(id)}/notes`, b, S.PutTeamNotesResponse, true),
+
+    inviteMember: (id: string, b: In<typeof S.InviteMemberRequest>): Promise<Out<typeof S.InviteMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/invites`, b, S.InviteMemberResponse, true),
+    listMembers: (id: string): Promise<Out<typeof S.ListMembersResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/members`, undefined, S.ListMembersResponse, true),
+    revokeInvite: (id: string, inviteId: string): Promise<Out<typeof S.RevokeInviteResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/invites/${enc(inviteId)}`, undefined, S.RevokeInviteResponse, true),
+    acceptInvite: (inviteId: string): Promise<Out<typeof S.AcceptInviteResponse>> =>
+      call("POST", `/api/team-invites/${enc(inviteId)}/accept`, {}, S.AcceptInviteResponse, true),
+    declineInvite: (inviteId: string): Promise<Out<typeof S.DeclineInviteResponse>> =>
+      call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
+    memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
+    confirmMember: (
+      id: string,
+      userId: string,
+      b: In<typeof S.ConfirmMemberRequest>,
+    ): Promise<Out<typeof S.ConfirmMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true),
+    setMemberRole: (
+      id: string,
+      userId: string,
+      b: In<typeof S.SetMemberRoleRequest>,
+    ): Promise<Out<typeof S.SetMemberRoleResponse>> =>
+      call("PATCH", `/api/teams/${enc(id)}/members/${enc(userId)}`, b, S.SetMemberRoleResponse, true),
+    /** Removes a member (admin) or, with your own id, leaves the team. */
+    removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
+    /** The key chain links above `since` (oldest first), to check a newly sealed team key. */
+    teamKeyLinks: (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
+    teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
 
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>

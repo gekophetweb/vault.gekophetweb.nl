@@ -10,7 +10,7 @@ import { useSession } from "../session-context";
 export function LoginPage() {
   const session = useSession();
   const navigate = useNavigate();
-  const notice = (useLocation().state as { notice?: string } | null)?.notice;
+  const notice = (useLocation().state as { notice?: string } | null)?.notice ?? session.signInNotice() ?? undefined;
   const [email, setEmail] = useState(() => session.lastUser()?.email ?? "");
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");

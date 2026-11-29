@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import * as S from "@vault/api-client";
 import { KdfParamsError, assertKdfParams } from "@vault/core";
@@ -7,8 +7,9 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
-import { sessions, users } from "../db/schema.js";
+import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
+import { dropMembershipsIn } from "../teams/members.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
@@ -16,6 +17,9 @@ import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const normEmail = (e: string): string => e.trim().toLowerCase();
+
+/** Thrown inside the account-delete transaction to roll it back. */
+class LastAdmin extends Error {}
 
 const onError = (err: unknown, c: Context) => {
   if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
@@ -149,6 +153,18 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
+  /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
+  app.put("/keys", auth, async (c) => {
+    const b = await parseBody(c, S.PutUserKeysRequest);
+    const rows = await db.orm
+      .insert(userKeys)
+      .values({ userId: c.get("userId"), ...b })
+      .onConflictDoNothing()
+      .returning({ userId: userKeys.userId });
+    if (rows.length === 0) return fail(c, 409, "conflict", "Keys already exist");
+    return c.body(null, 204);
+  });
+
   app.get("/sessions", auth, async (c) => {
     const now = deps.clock();
     const rows = await db.orm
@@ -198,7 +214,27 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const gate = await totpGate(deps, c, u, totpCode);
       if (gate) return gate;
-      await db.orm.delete(users).where(eq(users.id, u.id));
+      // Team memberships go first (as removals, or the team itself when they are its only member); the
+      // user row lock serializes this against that user's concurrent accepts.
+      const dropped = await db.orm.transaction(async (tx) => {
+        await tx.select({ id: users.id }).from(users).where(eq(users.id, u.id)).for("update");
+        if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
+          throw new LastAdmin();
+        }
+        // Surviving team rows lose what could identify the actor (IP hash, user agent).
+        await tx
+          .update(auditLog)
+          .set({ ipHash: null, userAgent: null })
+          .where(and(eq(auditLog.userId, u.id), isNotNull(auditLog.teamId)));
+        // Personal audit rows go with the account; team rows stay (user_id becomes null).
+        await tx.delete(auditLog).where(and(eq(auditLog.userId, u.id), isNull(auditLog.teamId)));
+        await tx.delete(users).where(eq(users.id, u.id));
+        return true;
+      }).catch((e: unknown) => {
+        if (e instanceof LastAdmin) return false;
+        throw e;
+      });
+      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams first"), failed: false };
       try {
         await deps.mailer.send(
           u.email,
@@ -222,7 +258,7 @@ type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: 
  * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
  * (counted). Returns null when the action may proceed.
  */
-async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
   const enc = u.totpLoginSecretEnc;
   if (!enc) return null;
   if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };

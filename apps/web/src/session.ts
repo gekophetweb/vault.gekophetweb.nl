@@ -1,4 +1,4 @@
-import { ApiError, createApiClient, type ApiClient, type Tokens } from "@vault/api-client";
+import { ApiError, createApiClient, type ApiClient, type Tokens, type UserKeysDto } from "@vault/api-client";
 import {
   DecryptError,
   KDF_MIN,
@@ -12,7 +12,7 @@ import {
   recoverAccount,
   rewrapForNewPassword,
 } from "@vault/core";
-import { Vault, type VaultStorage } from "@vault/vault-client";
+import { USER_KEYS_CHANGED, Vault, VaultAccount, type AccountApi, type VaultStorage } from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
 import type { AccountCache } from "./idb-storage";
 
@@ -155,6 +155,8 @@ export type SessionDeps = {
    * means no cross-tab guard: the session just proceeds (see `Session`).
    */
   locks?: WriterLocks | null;
+  /** Where the account's vault and team calls go (defaults to `api`; tests pass an in-memory server). */
+  accountApi?: AccountApi;
 };
 
 type LastUser = { userId: string; email: string };
@@ -187,7 +189,9 @@ export const writerLockName = (userId: string) => `vault:${userId}`;
  */
 export class Session {
   readonly api: ApiClient;
-  /** The open vault (locked or unlocked), or null when signed out. */
+  /** The open account: the personal vault and the teams (locked or unlocked), or null when signed out. */
+  account: VaultAccount | null = null;
+  /** The account's personal vault (locked or unlocked), or null when signed out. */
   vault: Vault | null = null;
   /** Resolves once the stored session (if any) has been checked. */
   readonly ready: Promise<void>;
@@ -196,8 +200,10 @@ export class Session {
   private accessToken: string | null = null;
   private readonly listeners = new Set<() => void>();
   private vaultUser: string | null = null;
-  /** The vault of the signed-in user even after a 401 dropped `vault`: the wipe must wait for its saves. */
-  private lastVault: Vault | null = null;
+  /** The account of the signed-in user even after a 401 dropped `account`: the wipe must wait for its saves. */
+  private lastAccount: VaultAccount | null = null;
+  /** Why this session sent the user back to sign in, for the login page (cleared by the next login). */
+  private notice: string | null = null;
   private stopTriggers: (() => void) | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kdfMin: { memoryKiB: number; iterations: number };
@@ -234,6 +240,11 @@ export class Session {
       this.listeners.delete(fn);
     };
   };
+
+  /** Why the user was sent back to sign in (for the login page), or null. A login clears it. */
+  signInNotice(): string | null {
+    return this.notice;
+  }
 
   /** The last signed-in user on this device (for the login form). */
   lastUser(): LastUser | null {
@@ -284,6 +295,7 @@ export class Session {
     });
     // From here the server holds a session for us: any failure below must end it again, or a
     // half-signed-in state (tokens stored, no vault) would be left behind.
+    this.notice = null;
     this.accessToken = res.accessToken;
     // Not announced yet: listeners hear "unlocked" once the vault is open.
     this.st = { phase: this.st.phase, userId: res.userId, email: a.email };
@@ -304,11 +316,12 @@ export class Session {
           kdf: res.kdf,
           salt: res.salt,
           wrappedAccountKey: res.wrappedAccountKey,
+          keys: res.keys,
         });
         // One signed-in user per browser profile: drop other users' refresh tokens.
         this.removeRefreshTokens(res.userId);
         this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
-        await this.openVault(accountKey);
+        await this.openVault(accountKey, res.keys);
       } finally {
         // openVault wipes it too; this also covers a failure before it (putAccount, storage ...).
         accountKey.fill(0);
@@ -337,7 +350,18 @@ export class Session {
     } finally {
       wrapKey.fill(0);
     }
-    await this.openVault(accountKey);
+    try {
+      // A cache written before keypairs existed has none: the account then creates them (or finds
+      // the server already has some, which is USER_KEYS_CHANGED).
+      await this.openVault(accountKey, rec.keys ?? null);
+    } catch (e) {
+      if (e instanceof VaultError && e.code === USER_KEYS_CHANGED) {
+        // These keys can't open the account any more: a fresh sign-in gets the current ones.
+        this.notice = e.message;
+        await this.abortLogin(userId);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -347,21 +371,29 @@ export class Session {
   lock(): void {
     if (this.st.phase !== "unlocked") return;
     this.stopBackground();
-    const vault = this.vault;
-    vault?.lock();
+    const account = this.account;
+    account?.lock();
     void this.deps.clipboard?.clearNow();
     this.set({ ...this.st, phase: "locked" });
-    // Another tab may take over while this one is locked, so this vault ends here (its in-flight
+    // Another tab may take over while this one is locked, so this account ends here (its in-flight
     // saves still land first) and the writer lock is released; unlock opens the cache afresh.
-    if (vault) this.retire(vault);
+    if (account) this.retire(account);
   }
 
-  /** Writes waiting to sync, for the lock screen (needs no key). */
+  /** Writes waiting to sync in every space, for the lock screen (needs no key). */
   async pendingCount(): Promise<number> {
     const userId = this.st.userId;
-    if (!userId) return 0;
-    const v = this.openVaultOrNull();
-    return v ? v.status().pending : (await Vault.peekStatus(this.deps.storage, userId)).pending;
+    return userId ? this.pendingOf(userId) : 0;
+  }
+
+  private async pendingOf(userId: string): Promise<number> {
+    const a = this.openAccountOrNull();
+    if (a) return spacesOf(a).reduce((n, v) => n + v.status().pending, 0);
+    let n = 0;
+    for (const space of await this.deps.storage.listSpaces(userId)) {
+      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+    }
+    return n;
   }
 
   /**
@@ -371,8 +403,7 @@ export class Session {
   async logout(confirm: (pending: number) => boolean | Promise<boolean>): Promise<boolean> {
     const userId = this.st.userId;
     if (!userId) return true;
-    const v = this.openVaultOrNull();
-    const { pending } = v ? v.status() : await Vault.peekStatus(this.deps.storage, userId);
+    const pending = await this.pendingOf(userId);
     if (pending > 0 && !(await confirm(pending))) return false;
     try {
       await this.api.logout();
@@ -447,20 +478,23 @@ export class Session {
       }
     };
     this.stopBackground();
+    this.notice = null;
     await attempt(async () => {
       await this.deps.clipboard?.clearNow();
     });
-    // After a 401 `this.vault` is already null; the last one may still have a save or sync running.
-    const vault = this.vault ?? this.lastVault;
-    this.lastVault = null;
+    // After a 401 `this.account` is already null; the last one may still have a save or sync running.
+    const account = this.account ?? this.lastAccount;
+    this.lastAccount = null;
+    this.account = null;
     this.vault = null;
     this.vaultUser = null;
-    if (vault) {
+    if (account) {
       await attempt(async () => {
-        // Closed, the vault queues and saves nothing more; idle() also waits for a save still
-        // encrypting, so nothing can write this user's slot again after we clear it.
-        vault.close();
-        await vault.idle();
+        // Closed, the vaults queue and save nothing more; idle() also waits for a save still
+        // encrypting, so nothing can write this user's slots again after we clear them.
+        const spaces = spacesOf(account);
+        account.close();
+        await Promise.all(spaces.map((v) => v.idle()));
       });
     }
     await attempt(() => this.deps.storage.clear(userId));
@@ -526,9 +560,9 @@ export class Session {
 
   // ---- sync ----
 
-  /** Runs a sync now. Failures are recorded in `vault.status()`; never rejects. */
+  /** Syncs every space now. Failures are recorded in each vault's status; never rejects. */
   syncNow(): void {
-    this.vault?.sync().catch(() => {
+    this.account?.sync().catch(() => {
       // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
     });
   }
@@ -536,7 +570,7 @@ export class Session {
   /** Syncs and waits for it (an import wants to know what the server refused). Never rejects. */
   async syncAndWait(): Promise<void> {
     try {
-      await this.vault?.sync();
+      await this.account?.sync();
     } catch {
       // Recorded in vault.status(); onLoggedOut handled `unauthorized`.
     }
@@ -554,8 +588,8 @@ export class Session {
   /** Stops timers and listeners and ends the open vault, releasing the writer lock (unmount, tests). */
   dispose(): void {
     this.stopBackground();
-    const vault = this.vault;
-    if (vault) this.retire(vault);
+    const account = this.account;
+    if (account) this.retire(account);
     else this.releaseWriter();
   }
 
@@ -574,8 +608,12 @@ export class Session {
     else this.set({ phase: "anon", userId: null, email: null });
   }
 
-  /** Opens (or unlocks) the vault. The Vault keeps its own copy of the key; ours is wiped. */
-  private async openVault(accountKey: Uint8Array): Promise<void> {
+  /**
+   * Opens (or unlocks) the account with its keypair upload (`keys`; null: the account has none yet).
+   * The personal Vault keeps its own copy of the account key; ours is wiped. Throws USER_KEYS_CHANGED
+   * when another device created the keypair meanwhile.
+   */
+  private async openVault(accountKey: Uint8Array, keys: UserKeysDto | null): Promise<void> {
     const userId = this.st.userId!;
     try {
       await this.releasing;
@@ -587,15 +625,35 @@ export class Session {
       }
       this.otherTab = false;
       try {
-        if (this.vault && this.vaultUser === userId && !this.vault.isClosed()) {
-          await this.vault.unlock(accountKey);
+        const open = this.openAccountOrNull();
+        if (open && this.vaultUser === userId) {
+          await open.unlock(accountKey, keys);
         } else {
-          this.vault = await Vault.open({ api: this.api, storage: this.deps.storage, accountKey, userId });
-          this.lastVault = this.vault;
+          // No reloadUserKeys: the api has no way to fetch the keys short of a new login, so a lost
+          // keypair upload race ends in USER_KEYS_CHANGED (sign in again).
+          const account = await VaultAccount.open({
+            api: this.deps.accountApi ?? this.api,
+            storage: this.deps.storage,
+            userId,
+            accountKey,
+            userKeys: keys,
+          });
+          this.account = account;
+          this.vault = account.personal;
+          this.lastAccount = account;
           this.vaultUser = userId;
+          await this.cacheKeys(userId, account.userKeysDto());
         }
       } catch (e) {
-        if (!this.vault || this.vault.isClosed()) this.releaseWriter();
+        // Whatever got opened or unlocked must not stay unlocked behind a "locked" phase (lock()
+        // returns early then): wipe its keys and end it, which also releases the writer lock.
+        const account = this.account;
+        if (account) {
+          account.lock();
+          this.retire(account);
+        } else {
+          this.releaseWriter();
+        }
         throw e;
       }
     } finally {
@@ -628,9 +686,23 @@ export class Session {
     this.writeTimer = null;
   }
 
-  /** The vault when it is open (not closed by a lock or sign-out), else null. */
-  private openVaultOrNull(): Vault | null {
-    return this.vault && !this.vault.isClosed() ? this.vault : null;
+  /** The account when it is open (not closed by a lock or sign-out), else null. */
+  private openAccountOrNull(): VaultAccount | null {
+    return this.account && !this.account.personal.isClosed() ? this.account : null;
+  }
+
+  /** Keeps the keypair upload (public key, encrypted private key) in the account record for offline unlocks. */
+  private async cacheKeys(userId: string, keys: UserKeysDto): Promise<void> {
+    // Best effort: without it a later unlock from this cache may end in "sign in again" (it holds
+    // no keys to open). It must never fail an open that already succeeded.
+    try {
+      const rec = await this.deps.storage.getAccount(userId);
+      if (rec && JSON.stringify(rec.keys ?? null) !== JSON.stringify(keys)) {
+        await this.deps.storage.putAccount({ ...rec, keys });
+      }
+    } catch {
+      console.warn("Could not cache the account keys on this device");
+    }
   }
 
   /**
@@ -666,18 +738,19 @@ export class Session {
   }
 
   /**
-   * Ends a vault this session is done with: its in-flight saves land, then it is closed (it writes
-   * nothing more) and the writer lock is released. `openVault` and sign-out wait for this.
+   * Ends an account this session is done with: its in-flight saves land, then it is closed (it
+   * writes nothing more) and the writer lock is released. `openVault` and sign-out wait for this.
    */
-  private retire(vault: Vault): void {
+  private retire(account: VaultAccount): void {
     const prev = this.releasing;
     const run = (async () => {
       await prev;
-      await vault.idle();
-      vault.close();
-      await vault.idle();
-      // Not when a newer vault of this session took the lock in the meantime.
-      if (!this.openVaultOrNull()) this.releaseWriter();
+      const spaces = spacesOf(account);
+      await Promise.all(spaces.map((v) => v.idle()));
+      account.close();
+      await Promise.all(spaces.map((v) => v.idle()));
+      // Not when a newer account of this session took the lock in the meantime.
+      if (!this.openAccountOrNull()) this.releaseWriter();
     })();
     const settled = run.catch(() => undefined);
     this.releasing = settled;
@@ -711,9 +784,10 @@ export class Session {
     const userId = this.st.userId;
     if (!userId) return;
     this.stopBackground();
-    const vault = this.vault;
-    vault?.lock();
-    if (vault) this.retire(vault);
+    const account = this.account;
+    account?.lock();
+    if (account) this.retire(account);
+    this.account = null;
     this.vault = null;
     this.vaultUser = null;
     this.accessToken = null;
@@ -738,10 +812,11 @@ export class Session {
     } catch {
       // Offline: the refresh token is dropped below; the server session expires on its own.
     }
-    const vault = this.vault;
-    vault?.lock();
-    if (vault) this.retire(vault);
+    const account = this.account;
+    account?.lock();
+    if (account) this.retire(account);
     else this.releaseWriter();
+    this.account = null;
     this.vault = null;
     this.vaultUser = null;
     this.accessToken = null;
@@ -764,4 +839,9 @@ export class Session {
     this.st = st;
     for (const fn of this.listeners) fn();
   }
+}
+
+/** Every open space of an account: the personal vault, then each confirmed team's. */
+function spacesOf(a: VaultAccount): Vault[] {
+  return [a.personal, ...a.teams().map((t) => t.vault)];
 }

@@ -6,13 +6,15 @@ import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
 import { downloadFile, exportFileName, collectExport, type Download } from "../export-flow";
-import { useSession, useVaultView } from "../session-context";
+import { useSession, useSpaceParam, useSpaces } from "../session-context";
 
 type Kind = "encrypted" | "json" | "csv";
 
 export function ExportPage({ download = downloadFile }: { download?: Download }) {
   const session = useSession();
-  const view = useVaultView();
+  const spaces = useSpaces();
+  const spaceParam = useSpaceParam();
+  const [what, setWhat] = useState<"personal" | "team">("personal");
   const [kind, setKind] = useState<Kind>("encrypted");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
@@ -32,7 +34,19 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
     setDone(null);
     setKind(k);
   };
-  if (!view) return null;
+  /** Like a format change: typed passwords never carry over to another vault's export. */
+  const changeWhat = (w: "personal" | "team") => {
+    clearSecrets();
+    setError(null);
+    setDone(null);
+    setWhat(w);
+  };
+  const personal = spaces?.[0];
+  if (!spaces || !personal) return null;
+  // Only an admin may export a team (the server records it on the team's log), and only from that team.
+  const adminTeam = spaces.find((s) => s.id === spaceParam && s.team?.role === "admin") ?? null;
+  const view = what === "team" && adminTeam ? adminTeam : personal;
+  const teamId = view.team?.id;
 
   const mismatch = pw2 !== "" && pw !== pw2;
   const strongEnough = strengthOk(pw);
@@ -42,7 +56,7 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
   /** The audit entry is best effort: a failure must never block or undo the export. */
   const record = async (k: "encrypted" | "plain") => {
     try {
-      await session.api.recordExport({ kind: k });
+      await session.api.recordExport({ kind: k, ...(teamId ? { teamId } : {}) });
     } catch {
       // Offline or the server is down: the file was already saved.
     }
@@ -104,6 +118,20 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         </p>
       )}
       <form onSubmit={run} noValidate>
+        {adminTeam && (
+          <fieldset className="field">
+            <legend className="label">What to export</legend>
+            <label className="check">
+              <input type="radio" name={`${id}-what`} checked={what === "personal"} onChange={() => changeWhat("personal")} />
+              My vault
+            </label>
+            <label className="check">
+              <input type="radio" name={`${id}-what`} checked={what === "team"} onChange={() => changeWhat("team")} />
+              Export this team
+            </label>
+            {what === "team" && <p className="hint">Every item and folder of {adminTeam.name}. The export is recorded on the team&apos;s activity log.</p>}
+          </fieldset>
+        )}
         <fieldset className="field">
           <legend className="label">Format</legend>
           <label className="check">

@@ -1,10 +1,14 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  boolean,
+  check,
+  foreignKey,
   index,
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -53,6 +57,16 @@ export const users = pgTable(
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
 
+/** Account X25519 keypair: the public key in the clear, the private key wrapped under the account key. */
+export const userKeys = pgTable("user_keys", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  publicKey: text("public_key").notNull(),
+  privateKeyEnc: text("private_key_enc").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
 export const sessions = pgTable(
   "sessions",
   {
@@ -75,25 +89,119 @@ export const sessions = pgTable(
   ],
 );
 
+/** Team (shared space). The server only ever holds sealed key copies and encrypted names. */
+export const teams = pgTable("teams", {
+  id: uuid("id").primaryKey(),
+  nameEnc: text("name_enc"),
+  keyVersion: integer("key_version").notNull().default(1),
+  rotationPending: boolean("rotation_pending").notNull().default(false),
+  pendingRemovals: jsonb("pending_removals").notNull().default(sql`'[]'::jsonb`),
+  revision: bigint("revision", { mode: "number" }).notNull().default(0),
+  purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
+  syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
+  notesEnc: text("notes_enc"),
+  /**
+   * The verified members (user id and the public key the team key was sealed to), encrypted with
+   * the team key (AAD team-roster:<teamId>:<keyVersion>). Written by clients only: on create, on
+   * confirm and on rotation. Null for teams made before rosters existed.
+   */
+  rosterEnc: text("roster_enc"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/**
+ * The team key chain: key `key_version` wrapped by key `key_version - 1` (AAD
+ * team-key-chain:<teamId>:<keyVersion>), written by each rotation. A member holding an older key
+ * checks a newly sealed key against it.
+ */
+export const teamKeyLinks = pgTable(
+  "team_key_links",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    keyVersion: integer("key_version").notNull(),
+    linkEnc: text("link_enc").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.teamId, t.keyVersion] })],
+);
+
+export const teamMembers = pgTable(
+  "team_members",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    userId: userRef(),
+    role: text("role").notNull(),
+    status: text("status").notNull(),
+    wrappedTeamKey: text("wrapped_team_key"),
+    keyVersion: integer("key_version"),
+    confirmedAt: ts("confirmed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.teamId, t.userId] }),
+    index("team_members_user_idx").on(t.userId),
+    check("team_members_role_check", sql`${t.role} in ('admin', 'member')`),
+    check("team_members_status_check", sql`${t.status} in ('accepted', 'confirmed')`),
+  ],
+);
+
+export const teamInvites = pgTable(
+  "team_invites",
+  {
+    id: id(),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: ts("expires_at").notNull(),
+    /** When the invite mail last went out: a re-invite mails again only 12 hours later. */
+    mailedAt: ts("mailed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("team_invites_team_email_idx").on(t.teamId, t.email)],
+);
+
+const spaceCols = () => ({
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+  teamId: uuid("team_id").references(() => teams.id, { onDelete: "cascade" }),
+  keyVersion: integer("key_version"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+});
+
 export const folders = pgTable(
   "folders",
   {
     id: uuid("id").primaryKey(),
-    userId: userRef(),
+    ...spaceCols(),
     parentId: uuid("parent_id"),
     nameEnc: text("name_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },
-  (t) => [index("folders_user_revision_idx").on(t.userId, t.revision)],
+  (t) => [
+    index("folders_user_revision_idx").on(t.userId, t.revision),
+    index("folders_team_revision_idx").on(t.teamId, t.revision),
+    check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    // Targets of the same-space foreign keys below and on items.
+    uniqueIndex("folders_id_team_idx").on(t.id, t.teamId),
+    uniqueIndex("folders_id_user_idx").on(t.id, t.userId),
+    // A folder's parent is in its own space. MATCH SIMPLE: a NULL parent_id, or the other space's
+    // NULL owner column, skips the check, so each key covers exactly one kind of space.
+    foreignKey({ name: "folders_parent_team_fk", columns: [t.parentId, t.teamId], foreignColumns: [t.id, t.teamId] }),
+    foreignKey({ name: "folders_parent_user_fk", columns: [t.parentId, t.userId], foreignColumns: [t.id, t.userId] }),
+  ],
 );
 
 export const items = pgTable(
   "items",
   {
     id: uuid("id").primaryKey(),
-    userId: userRef(),
+    ...spaceCols(),
     folderId: uuid("folder_id"),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
@@ -101,12 +209,34 @@ export const items = pgTable(
     updatedAt: ts("updated_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
   },
-  (t) => [index("items_user_revision_idx").on(t.userId, t.revision)],
+  (t) => [
+    index("items_user_revision_idx").on(t.userId, t.revision),
+    index("items_team_revision_idx").on(t.teamId, t.revision),
+    check("items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    // An item's folder is in its own space (see folders).
+    foreignKey({ name: "items_folder_team_fk", columns: [t.folderId, t.teamId], foreignColumns: [folders.id, folders.teamId] }),
+    foreignKey({ name: "items_folder_user_fk", columns: [t.folderId, t.userId], foreignColumns: [folders.id, folders.userId] }),
+  ],
+);
+
+/** Tombstones for items that moved between spaces, so a client's delta sync drops the stale copy. */
+export const spaceMoves = pgTable(
+  "space_moves",
+  {
+    itemId: uuid("item_id").notNull(),
+    userId: userRef(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
 );
 
 export const auditLog = pgTable("audit_log", {
   id: id(),
-  userId: userRef(),
+  /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  /** No foreign key: the id must survive the team (team_deleted rows). */
+  teamId: uuid("team_id"),
   event: text("event").notNull(),
   ipHash: text("ip_hash"),
   userAgent: text("user_agent"),

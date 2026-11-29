@@ -2,6 +2,7 @@ import { generateKey, randomBytes, unwrapKey, wrapKey, type EncString } from "./
 import { fromB64url, toB64url, utf8 } from "./crypto/encoding.js";
 import { HKDF_INFO, hkdf } from "./crypto/hkdf.js";
 import { DEFAULT_KDF, deriveMasterKey, deriveSubKeys, type KdfParams } from "./crypto/kdf.js";
+import { createUserKeys, type UserKeys, type UserKeysUpload } from "./user-keys.js";
 import { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 
 /** Internal (vector generation only): not exported from index. Changing it locks users out. */
@@ -15,12 +16,14 @@ export type AccountRegistration = {
   authKey: string;
   wrappedAccountKey: EncString;
   wrappedAccountKeyRecovery: EncString;
+  keys: UserKeysUpload;
 };
 
 /** Client-only secrets. Never send these anywhere. */
 export type AccountSecrets = {
   accountKey: Uint8Array;
   recoveryKey: string;
+  userKeys: UserKeys;
 };
 
 export type AccountSetup = { registration: AccountRegistration; secrets: AccountSecrets };
@@ -33,6 +36,7 @@ export async function createAccount(password: string, kdf: KdfParams = DEFAULT_K
   const salt = randomBytes(SALT_BYTES);
   const { authKey, wrapKey: wk } = await deriveFromPassword(password, salt, kdf);
   const accountKey = generateKey();
+  const { upload: keysUpload, keys: userKeys } = await createUserKeys(accountKey);
   const recoveryBytes = randomBytes(32);
   const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
   return {
@@ -42,8 +46,9 @@ export async function createAccount(password: string, kdf: KdfParams = DEFAULT_K
       authKey: toB64url(authKey),
       wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
       wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+      keys: keysUpload,
     },
-    secrets: { accountKey, recoveryKey: formatRecoveryKey(recoveryBytes) },
+    secrets: { accountKey, recoveryKey: formatRecoveryKey(recoveryBytes), userKeys },
   };
 }
 

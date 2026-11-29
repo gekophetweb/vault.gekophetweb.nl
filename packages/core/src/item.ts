@@ -46,7 +46,7 @@ export function newItemPayload(input: z.input<typeof ItemPayloadSchema>): ItemPa
   return ItemPayloadSchema.parse(input);
 }
 
-function parsePayload(payload: ItemPayload): ItemPayload {
+export function parsePayload(payload: ItemPayload): ItemPayload {
   const r = ItemPayloadSchema.safeParse(payload);
   if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
   return r.data;
@@ -99,6 +99,11 @@ export async function decryptItem(
 ): Promise<ItemPayload> {
   const itemKey = await unwrapKey(accountKey, wrappedItemKey, itemKeyAad(itemId));
   const plaintext = await decrypt(itemKey, payloadEnc, itemAad(itemId));
+  return decodePayload(plaintext);
+}
+
+/** Parses decrypted payload bytes; shared by personal and team items. */
+export function decodePayload(plaintext: Uint8Array): ItemPayload {
   let json: unknown;
   try {
     json = JSON.parse(fromUtf8(plaintext));

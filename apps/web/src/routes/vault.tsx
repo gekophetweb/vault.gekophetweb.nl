@@ -4,10 +4,11 @@ import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client
 import { Brand } from "../components/AuthShell";
 import { FolderTree } from "../components/FolderTree";
 import { ItemList } from "../components/ItemList";
+import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
 import { describeError } from "../errors";
 import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes } from "../session";
-import { useSession, useVaultView } from "../session-context";
+import { ALL_SPACES, PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces } from "../session-context";
 import { confirmLogout } from "./shared";
 
 function useOnline(): boolean {
@@ -86,13 +87,17 @@ function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonl
   );
 }
 
-/** The signed-in shell: header, folders, item list and the detail pane (Outlet). */
+/**
+ * The signed-in shell: header, space switcher, folders, item list and the detail pane (Outlet).
+ * `?space=` picks the space (personal by default, a team id, or `all` for every space at once).
+ */
 export function VaultLayout() {
   const session = useSession();
-  const view = useVaultView();
+  const spaces = useSpaces();
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
+  const spaceParam = useSpaceParam();
   // The search text stays in memory: a URL would put it in history (and in screen shares).
   const [q, setQ] = useState("");
   const online = useOnline();
@@ -107,6 +112,8 @@ export function VaultLayout() {
   const settingsMatch = useMatch("/vault/settings");
   const importMatch = useMatch("/vault/import");
   const exportMatch = useMatch("/vault/export");
+  const teamsMatch = useMatch("/teams");
+  const teamSettingsMatch = useMatch("/teams/:id/settings");
 
   // Auto-lock after the idle timeout (setting in localStorage; 0 = never).
   const [lockMinutes, setLockMinutes] = useState(() => getAutoLockMinutes(localStorage));
@@ -120,18 +127,27 @@ export function VaultLayout() {
     [session, lockMinutes],
   );
 
-  if (!view) return null;
-  const { vault } = view;
-  const folder = params.get("folder") ?? "all";
+  if (!spaces) return null;
+  const all = spaceParam === ALL_SPACES;
+  // A team that is gone (left, removed) falls back to the personal vault.
+  const space = (!all && spaces.find((s) => s.id === spaceParam)) || spaces[0]!;
+  const vault = space.vault;
+  const shown = all ? spaces : [space];
+  const items = shown.flatMap((s) => s.items);
+  const spaceOfItem = new Map(shown.flatMap((s) => s.items.map((i) => [i.id, s.name] as const)));
+  const folder = all ? (params.get("folder") === "fav" ? "fav" : "all") : (params.get("folder") ?? "all");
 
-  const matching = filterItems(view.items, q).filter((i) =>
+  const matching = filterItems(items, q).filter((i) =>
     folder === "all" ? true : folder === "fav" ? i.payload.favorite : i.folderId === folder,
   );
   const detailOpen = !!itemMatch || !!newMatch;
-  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch;
-  const folderName = view.folders.find((f) => f.id === folder)?.name;
-  const heading = folder === "all" ? "All items" : folder === "fav" ? "Favourites" : (folderName ?? "Folder");
+  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch;
+  const folderName = space.folders.find((f) => f.id === folder)?.name;
+  const allHeading = all || space.id === PERSONAL ? "All items" : space.name;
+  const heading = folder === "all" ? allHeading : folder === "fav" ? "Favourites" : (folderName ?? "Folder");
   const listSearch = location.search;
+  // Pages of one space (trash, import, export) follow the current space; "All items" means personal.
+  const pageSearch = spaceSearch(all ? PERSONAL : space.id);
 
   const run = async (fn: () => Promise<unknown>) => {
     try {
@@ -147,6 +163,11 @@ export function VaultLayout() {
     if (id === "all") next.delete("folder");
     else next.set("folder", id);
     navigate({ pathname: "/vault", search: next.toString() ? `?${next}` : "" });
+  };
+
+  const selectSpace = (id: string) => {
+    // Folders belong to one space: the filter starts over.
+    navigate({ pathname: "/vault", search: id === PERSONAL ? "" : `?space=${encodeURIComponent(id)}` });
   };
 
   return (
@@ -166,11 +187,11 @@ export function VaultLayout() {
             value={q}
             onChange={(e) => {
               setQ(e.target.value);
-              if (wide) navigate("/vault");
+              if (wide) navigate({ pathname: "/vault", search: pageSearch });
             }}
           />
         </div>
-        <StatusPill status={view.status} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>
@@ -186,11 +207,12 @@ export function VaultLayout() {
       </header>
 
       <aside className="sidebar">
+        <SpaceSwitcher spaces={spaces} current={all ? ALL_SPACES : space.id} onSelect={selectSpace} />
         <nav aria-label="Views">
           <ul className="views">
             <li>
               <button type="button" aria-current={!wide && folder === "all" ? "true" : undefined} onClick={() => selectFolder("all")}>
-                All items <span className="count">{view.items.filter((i) => i.deletedAt === null).length}</span>
+                {allHeading} <span className="count">{items.filter((i) => i.deletedAt === null).length}</span>
               </button>
             </li>
             <li>
@@ -200,30 +222,35 @@ export function VaultLayout() {
             </li>
           </ul>
         </nav>
-        <FolderTree
-          folders={view.folders}
-          selected={wide ? null : folder}
-          onSelect={selectFolder}
-          onCreate={(name, parentId) => run(() => vault.saveFolder(null, name, parentId))}
-          onRename={(id, name) =>
-            run(() => vault.saveFolder(id, name, view.folders.find((f) => f.id === id)?.parentId ?? null))
-          }
-          onDelete={(id) =>
-            run(async () => {
-              await vault.deleteFolder(id);
-              if (folder === id) selectFolder("all");
-            })
-          }
-        />
+        {!all && (
+          <FolderTree
+            folders={space.folders}
+            selected={wide ? null : folder}
+            onSelect={selectFolder}
+            onCreate={(name, parentId) => run(() => vault.saveFolder(null, name, parentId))}
+            onRename={(id, name) =>
+              run(() => vault.saveFolder(id, name, space.folders.find((f) => f.id === id)?.parentId ?? null))
+            }
+            onDelete={(id) =>
+              run(async () => {
+                await vault.deleteFolder(id);
+                if (folder === id) selectFolder("all");
+              })
+            }
+          />
+        )}
         <ul className="views views-bottom">
           <li>
-            <NavLink to="/vault/trash">Trash</NavLink>
+            <NavLink to={{ pathname: "/vault/trash", search: pageSearch }}>Trash</NavLink>
           </li>
           <li>
-            <NavLink to="/vault/import">Import</NavLink>
+            <NavLink to={{ pathname: "/vault/import", search: pageSearch }}>Import</NavLink>
           </li>
           <li>
-            <NavLink to="/vault/export">Export</NavLink>
+            <NavLink to={{ pathname: "/vault/export", search: pageSearch }}>Export</NavLink>
+          </li>
+          <li>
+            <NavLink to="/teams">Teams</NavLink>
           </li>
           <li>
             <NavLink to="/vault/settings">Settings</NavLink>
@@ -240,15 +267,25 @@ export function VaultLayout() {
           <main className="list-pane" aria-label={heading}>
             <div className="list-head">
               <h1>{heading}</h1>
-              <Link className="btn btn-primary" to={{ pathname: "/vault/new", search: listSearch }}>
+              <Link className="btn btn-primary" to={{ pathname: "/vault/new", search: all ? "" : listSearch }}>
                 New item
               </Link>
             </div>
             <ItemList
               items={matching}
-              unsupported={folder === "all" && !q ? view.unsupported : []}
+              unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
               selectedId={itemMatch?.params.id ?? null}
-              empty={q ? `Nothing matches "${q}".` : folder === "all" ? "Your vault is empty. Add your first login with New item." : "No items in this view."}
+              search={listSearch}
+              spaceOf={all ? (id) => spaceOfItem.get(id) : undefined}
+              empty={
+                q
+                  ? `Nothing matches "${q}".`
+                  : folder === "all"
+                    ? space.id === PERSONAL || all
+                      ? "Your vault is empty. Add your first login with New item."
+                      : "This team has no items yet."
+                    : "No items in this view."
+              }
             />
           </main>
           <div className="detail-pane">
@@ -257,7 +294,7 @@ export function VaultLayout() {
         </>
       )}
 
-      {showRejected && <RejectedPanel vault={vault} items={view.items} onClose={() => setShowRejected(false)} />}
+      {showRejected && <RejectedPanel vault={vault} items={space.items} onClose={() => setShowRejected(false)} />}
       {toast && (
         <div className="toast" role="alert">
           {toast}

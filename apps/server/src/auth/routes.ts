@@ -6,7 +6,7 @@ import * as S from "@vault/api-client";
 import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
-import { emailTokens, sessions, users } from "../db/schema.js";
+import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
@@ -94,11 +94,14 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     let userId: string | undefined;
     if (!existing) {
       try {
-        const [row] = await db.orm
-          .insert(users)
-          .values({ email, ...creds })
-          .returning({ id: users.id });
-        userId = row?.id;
+        userId = await db.orm.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(users)
+            .values({ email, ...creds })
+            .returning({ id: users.id });
+          if (row && b.keys) await tx.insert(userKeys).values({ userId: row.id, ...b.keys });
+          return row?.id;
+        });
       } catch (e) {
         if (!isUniqueViolation(e)) throw e;
       }
@@ -106,19 +109,26 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Whoever registered first could be a squatter, so a new attempt takes the account over and
       // voids the old links. Nothing can be logged in yet (login needs a verified email).
       const now = deps.clock();
-      await db.orm.transaction(async (tx) => {
-        await tx
+      const tookOver = await db.orm.transaction(async (tx) => {
+        const updated = await tx
           .update(users)
           .set(creds)
-          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)));
+          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)))
+          .returning({ id: users.id });
+        // The victim verified after the check above: leave their keys and tokens alone.
+        if (updated.length === 0) return false;
+        // The takeover replaces the account key, so the old keypair (wrapped under it) goes too.
+        await tx.delete(userKeys).where(eq(userKeys.userId, existing.id));
+        if (b.keys) await tx.insert(userKeys).values({ userId: existing.id, ...b.keys });
         await tx
           .update(emailTokens)
           .set({ usedAt: now })
           .where(
             and(eq(emailTokens.userId, existing.id), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)),
           );
+        return true;
       });
-      userId = existing.id;
+      if (tookOver) userId = existing.id;
     }
     if (userId) {
       await sendVerification(userId, email);
@@ -230,6 +240,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       lastSeenAt: now,
     });
     await audit(db, u.id, "login", req);
+    const [k] = await db.orm
+      .select({ publicKey: userKeys.publicKey, privateKeyEnc: userKeys.privateKeyEnc })
+      .from(userKeys)
+      .where(eq(userKeys.userId, u.id))
+      .limit(1);
     return c.json({
       accessToken: await signAccessToken(config, now, { userId: u.id, sessionId }),
       refreshToken: refresh.token,
@@ -237,6 +252,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
       userId: u.id,
+      keys: k ?? null,
     });
   });
 
