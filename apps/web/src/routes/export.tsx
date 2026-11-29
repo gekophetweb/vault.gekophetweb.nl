@@ -85,8 +85,8 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         try {
           await session.api.getAccount();
         } catch (e) {
-          if (e instanceof ApiError && e.code === "unauthorized") throw new Error("Your session ended — sign in again");
-          if (e instanceof ApiError && e.code === "network") throw new Error("Plain export needs a connection");
+          if (e instanceof ApiError && e.code === "unauthorized") throw new Error("Your session ended — sign in again", { cause: e });
+          if (e instanceof ApiError && e.code === "network") throw new Error("Plain export needs a connection", { cause: e });
           throw e;
         }
         setBusy("file");

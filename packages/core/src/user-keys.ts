@@ -1,4 +1,4 @@
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { fromB64url, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";

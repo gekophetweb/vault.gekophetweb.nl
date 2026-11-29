@@ -26,7 +26,7 @@ export function MoveToTeam({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const team = teams.find((t) => t.id === teamId);
-  let folders: { id: string; label: string }[] = [];
+  let folders: { id: string; label: string }[];
   try {
     folders = team ? folderOptions(team.vault.folders()) : [];
   } catch {

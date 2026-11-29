@@ -796,7 +796,7 @@ export class Vault {
   /** One push + pull. True when it completed without stopping. */
   private async runOnce(): Promise<boolean> {
     this.rejectedThisRun = 0;
-    let stop: Stop | null = null;
+    let stop: Stop | null;
     try {
       stop = await this.push();
       if (!stop || stop.pull) {

@@ -1,7 +1,7 @@
 // One-off: generates test-vectors/seal.json. Run inside the tools container:
 //   pnpm dlx tsx packages/core/scripts/gen-seal-vectors.ts
 import { writeFileSync } from "node:fs";
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { utf8 } from "../src/crypto/encoding.js";
 import { fingerprint, sealWithEphemeral } from "../src/crypto/seal.js";
 
