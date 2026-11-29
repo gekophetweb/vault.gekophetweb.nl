@@ -11,7 +11,7 @@
     "@vault/core": "workspace:*"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1",
-    "@types/node": "22"
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.11"
   }
 }

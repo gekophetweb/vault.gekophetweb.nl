@@ -24,7 +24,7 @@ export const AUTO_LOCK_CHOICES = [1, 5, 15, 60, 0] as const;
 export const DEFAULT_AUTO_LOCK_MINUTES = 15;
 
 export function getAutoLockMinutes(local: Storage): number {
-  let raw: string | null = null;
+  let raw: string | null;
   try {
     raw = local.getItem(AUTO_LOCK_KEY);
   } catch {
@@ -597,7 +597,7 @@ export class Session {
 
   private async restore(): Promise<void> {
     const last = this.lastUser();
-    let refresh: string | null = null;
+    let refresh: string | null;
     try {
       refresh = last ? this.deps.local.getItem(refreshKey(last.userId)) : null;
     } catch {

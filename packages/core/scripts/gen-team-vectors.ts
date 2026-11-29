@@ -1,7 +1,7 @@
 // One-off: generates test-vectors/team.json. Run inside the tools container:
 //   pnpm dlx tsx packages/core/scripts/gen-team-vectors.ts
 import { writeFileSync } from "node:fs";
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { encryptWithIv } from "../src/crypto/aead.js";
 import { toB64url, utf8 } from "../src/crypto/encoding.js";
 import { sealWithEphemeral } from "../src/crypto/seal.js";

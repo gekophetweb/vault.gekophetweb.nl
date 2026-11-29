@@ -1,4 +1,4 @@
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { decrypt, encryptWithIv, randomBytes } from "./aead.js";
 import { fromB64url, toB64url } from "./encoding.js";
 import { DecryptError, EncodingError } from "./errors.js";
@@ -16,7 +16,7 @@ const KEY_BYTES = 32;
 const SEAL_INFO = "vault/seal/v1";
 
 export function generateKeyPair(): KeyPair {
-  const privateKey = x25519.utils.randomPrivateKey();
+  const privateKey = x25519.utils.randomSecretKey();
   return { publicKey: x25519.getPublicKey(privateKey), privateKey };
 }
 
@@ -69,7 +69,7 @@ export async function sealWithEphemeral(
 }
 
 export function seal(recipientPub: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Promise<SealedString> {
-  return sealWithEphemeral(x25519.utils.randomPrivateKey(), randomBytes(IV_BYTES), recipientPub, plaintext, aad);
+  return sealWithEphemeral(x25519.utils.randomSecretKey(), randomBytes(IV_BYTES), recipientPub, plaintext, aad);
 }
 
 export async function openSealed(keys: KeyPair, sealed: string, aad: Uint8Array): Promise<Uint8Array> {

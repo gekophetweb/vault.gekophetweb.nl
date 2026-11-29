@@ -465,6 +465,7 @@ export function DeleteSection({ email, twoFactorEnabled }: { email: string | nul
             team
               ? `Make someone else an admin of ${team} or delete the team first.`
               : "Make someone else an admin of your teams or delete them first.",
+            { cause: err },
           );
         }
         throw err;
