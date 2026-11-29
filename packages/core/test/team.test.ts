@@ -110,15 +110,19 @@ describe("team crypto", () => {
     await expect(decryptTeamRoster(tk, ref, n)).rejects.toBeInstanceOf(DecryptError);
   });
 
-  it("a key link opens the next key with the previous one, at exactly that team and version", async () => {
+  it("a key link opens the previous key with the next one, at exactly that team and version", async () => {
     const k1 = createTeamKey();
     const k2 = createTeamKey();
     const next = { teamId: "t1", keyVersion: 2 };
-    const link = await wrapTeamKeyLink(k1, k2, next);
-    expect(await unwrapTeamKeyLink(k1, link, next)).toEqual(k2);
-    await expect(unwrapTeamKeyLink(k2, link, next)).rejects.toBeInstanceOf(DecryptError);
-    await expect(unwrapTeamKeyLink(k1, link, { teamId: "t2", keyVersion: 2 })).rejects.toBeInstanceOf(DecryptError);
-    await expect(unwrapTeamKeyLink(k1, link, { teamId: "t1", keyVersion: 3 })).rejects.toBeInstanceOf(DecryptError);
+    const link = await wrapTeamKeyLink(k2, k1, next);
+    expect(await unwrapTeamKeyLink(k2, link, next)).toEqual(k1);
+    // Backwards only: the old key (a removed member's) opens nothing newer.
+    await expect(unwrapTeamKeyLink(k1, link, next)).rejects.toBeInstanceOf(DecryptError);
+    await expect(unwrapTeamKeyLink(k2, link, { teamId: "t2", keyVersion: 2 })).rejects.toBeInstanceOf(DecryptError);
+    await expect(unwrapTeamKeyLink(k2, link, { teamId: "t1", keyVersion: 3 })).rejects.toBeInstanceOf(DecryptError);
+    // A forward link under the old label is not a backward link.
+    const old = await encrypt(k2, k1, utf8("team-key-chain:t1:2"));
+    await expect(unwrapTeamKeyLink(k2, old, next)).rejects.toBeInstanceOf(DecryptError);
   });
 
   it("personal and team items do not open with each other's functions", async () => {
@@ -163,7 +167,7 @@ describe("team crypto", () => {
     await expect(decryptTeamItem(oldKey, nr, "i1", it.wrappedItemKey, it.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
     await expect(decryptTeamFolderName(oldKey, nr, "f1", body.folders[0]!.nameEnc)).rejects.toBeInstanceOf(DecryptError);
     await expect(openSealed(m1, body.members[0]!.wrappedTeamKey, utf8("team-key:t1:3:u1"))).rejects.toBeInstanceOf(DecryptError);
-    // The roster is exactly the sealed-to members, under the new key; the link chains old to new.
+    // The roster is exactly the sealed-to members, under the new key; the link chains new back to old.
     expect(await decryptTeamRoster(teamKey, nr, body.rosterEnc)).toEqual({
       members: [
         { userId: "u1", publicKey: toB64url(m1.publicKey) },
@@ -171,7 +175,8 @@ describe("team crypto", () => {
       ],
     });
     await expect(decryptTeamRoster(oldKey, nr, body.rosterEnc)).rejects.toBeInstanceOf(DecryptError);
-    expect(await unwrapTeamKeyLink(oldKey, body.keyLink, nr)).toEqual(teamKey);
+    expect(await unwrapTeamKeyLink(teamKey, body.keyLink, nr)).toEqual(oldKey);
+    await expect(unwrapTeamKeyLink(oldKey, body.keyLink, nr)).rejects.toBeInstanceOf(DecryptError);
   });
 
   it("test vectors decrypt", async () => {
@@ -186,6 +191,6 @@ describe("team crypto", () => {
     expect(await decryptTeamNotes(tk, vref, v.notesEnc)).toEqual(v.notes);
     expect(await decryptTeamRoster(tk, vref, v.rosterEnc)).toEqual(v.roster);
     expect(fromB64url(v.roster.members[0]!.publicKey)).toEqual(hex(v.userPublicHex));
-    expect(await unwrapTeamKeyLink(hex(v.prevTeamKeyHex), v.keyLink, vref)).toEqual(tk);
+    expect(await unwrapTeamKeyLink(tk, v.keyLink, vref)).toEqual(hex(v.prevTeamKeyHex));
   });
 });

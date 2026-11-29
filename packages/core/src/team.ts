@@ -39,8 +39,12 @@ export const teamFolderAad = (r: TeamRef, folderId: string) =>
 export const teamNameAad = (r: TeamRef) => utf8(`team-name:${r.teamId}:${r.keyVersion}`);
 export const teamNotesAad = (r: TeamRef) => utf8(`team-notes:${r.teamId}:${r.keyVersion}`);
 export const teamRosterAad = (r: TeamRef) => utf8(`team-roster:${r.teamId}:${r.keyVersion}`);
-/** `r` is the NEW key's ref: the link wraps key `keyVersion` under key `keyVersion - 1`. */
-export const teamKeyChainAad = (r: TeamRef) => utf8(`team-key-chain:${r.teamId}:${r.keyVersion}`);
+/**
+ * `r` is the NEW key's ref: the link wraps key `keyVersion - 1` under key `keyVersion`. It points
+ * backwards on purpose, so an old key (held by a removed member) never opens a newer one. The label
+ * differs from the earlier forward links ("team-key-chain"), so those can never be read as these.
+ */
+export const teamKeyChainAad = (r: TeamRef) => utf8(`team-key-back:${r.teamId}:${r.keyVersion}`);
 
 export function createTeamKey(): Uint8Array {
   return generateKey();
@@ -158,21 +162,24 @@ export async function decryptTeamRoster(teamKey: Uint8Array, ref: TeamRef, roste
 }
 
 /**
- * The key chain: `nextKey` (at `next.keyVersion`) wrapped by the key one version before it, so a
- * member holding that key can check that a newly sealed key really is the team's next one.
+ * The key chain, pointing backwards: the key one version before `next` wrapped by `nextKey` (at
+ * `next.keyVersion`). A member offered a newly sealed key opens the links down from it and checks
+ * that they end in the key it already holds. Backwards, so an old key opens nothing newer: a removed
+ * member who kept it learns no later key from the stored links.
  */
-export function wrapTeamKeyLink(prevKey: Uint8Array, nextKey: Uint8Array, next: TeamRef): Promise<EncString> {
-  return wrapKey(prevKey, nextKey, teamKeyChainAad(next));
+export function wrapTeamKeyLink(nextKey: Uint8Array, prevKey: Uint8Array, next: TeamRef): Promise<EncString> {
+  return wrapKey(nextKey, prevKey, teamKeyChainAad(next));
 }
 
-export function unwrapTeamKeyLink(prevKey: Uint8Array, linkEnc: string, next: TeamRef): Promise<Uint8Array> {
-  return unwrapKey(prevKey, linkEnc, teamKeyChainAad(next));
+/** Opens the link of `next` with the key of `next.keyVersion`, giving the key one version before it. */
+export function unwrapTeamKeyLink(nextKey: Uint8Array, linkEnc: string, next: TeamRef): Promise<Uint8Array> {
+  return unwrapKey(nextKey, linkEnc, teamKeyChainAad(next));
 }
 
 export type RotateTeamInput = {
   teamId: string;
   fromVersion: number;
-  /** The team key of `fromVersion`: it wraps the new key into the key chain (`keyLink`). */
+  /** The team key of `fromVersion`: the new key wraps it into the key chain (`keyLink`). */
   fromKey: Uint8Array;
   name: string;
   notes: TeamNotes;
@@ -187,7 +194,7 @@ export type RotateTeamBody = {
   notesEnc: EncString;
   /** The members sealed to (user id and public key), encrypted under the new key. */
   rosterEnc: EncString;
-  /** The new key wrapped by the old one (`team-key-chain:<teamId>:<keyVersion>`). */
+  /** The old key wrapped by the new one (`team-key-back:<teamId>:<keyVersion>`). */
   keyLink: EncString;
   members: { userId: string; wrappedTeamKey: SealedString }[];
   items: { id: string; wrappedItemKey: EncString; payloadEnc: EncString }[];
@@ -196,7 +203,7 @@ export type RotateTeamBody = {
 
 /**
  * Fresh team key at `fromVersion + 1`; every item gets a fresh item key. The new roster is exactly
- * `members` (the keys sealed to), and the key link chains the new key to `fromKey`.
+ * `members` (the keys sealed to), and the key link chains the new key back to `fromKey`.
  */
 export async function rotateTeam(input: RotateTeamInput): Promise<{ teamKey: Uint8Array; body: RotateTeamBody }> {
   const ref: TeamRef = { teamId: input.teamId, keyVersion: input.fromVersion + 1 };
@@ -209,7 +216,7 @@ export async function rotateTeam(input: RotateTeamInput): Promise<{ teamKey: Uin
     nameEnc: await encryptTeamName(teamKey, ref, input.name),
     notesEnc: await encryptTeamNotes(teamKey, ref, input.notes),
     rosterEnc: await encryptTeamRoster(teamKey, ref, roster),
-    keyLink: await wrapTeamKeyLink(input.fromKey, teamKey, ref),
+    keyLink: await wrapTeamKeyLink(teamKey, input.fromKey, ref),
     members: await Promise.all(
       input.members.map(async (m) => ({
         userId: m.userId,

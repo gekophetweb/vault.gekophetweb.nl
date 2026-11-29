@@ -199,8 +199,8 @@ export class TeamSpace {
   }
 
   /**
-   * Takes the pending newer key only if the key chain, walked from the newest key held, ends in
-   * exactly that key; otherwise it is dropped (TEAM_KEY_UNTRUSTED) and the team keeps its key. A
+   * Takes the pending newer key only if the key chain, walked back from it, ends in exactly the
+   * newest key held; otherwise it is dropped (TEAM_KEY_UNTRUSTED) and the team keeps its key. A
    * failure to fetch the links keeps it pending for the next try.
    */
   private async verifyPending(ctx: ActivateContext): Promise<void> {
@@ -235,18 +235,20 @@ export class TeamSpace {
       this.untrusted("The team's new key could not be opened", at());
       return;
     }
-    let walked: Uint8Array | null = new Uint8Array(this.keys.get(from)!);
-    for (let v = from + 1; v <= target && walked; v++) {
+    // The links point backwards (each key wraps the one before it): walk down from the offered key
+    // and it must end in the key held. An old key never opens a newer one.
+    let walked: Uint8Array | null = new Uint8Array(offered);
+    for (let v = target; v > from && walked; v--) {
       const link = links.get(v);
-      const prev: Uint8Array = walked;
+      const next: Uint8Array = walked;
       try {
-        walked = link ? await unwrapTeamKeyLink(prev, link, { teamId: this.id, keyVersion: v }) : null;
+        walked = link ? await unwrapTeamKeyLink(next, link, { teamId: this.id, keyVersion: v }) : null;
       } catch {
         walked = null;
       }
-      prev.fill(0);
+      next.fill(0);
     }
-    const ok = walked !== null && sameBytes(walked, offered);
+    const ok = walked !== null && sameBytes(walked, this.keys.get(from)!);
     walked?.fill(0);
     if (!ok || !ctx.stillUnlocked()) {
       offered.fill(0);

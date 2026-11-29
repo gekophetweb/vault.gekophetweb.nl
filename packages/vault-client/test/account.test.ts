@@ -570,7 +570,7 @@ describe("VaultAccount", () => {
       expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
       // A link made with some other key does not help either.
       const forged = await forgeKey(w, teamId, 2);
-      w.server.team(teamId).keyLinks.set(2, await wrapTeamKeyLink(createTeamKey(), forged, { teamId, keyVersion: 2 }));
+      w.server.team(teamId).keyLinks.set(2, await wrapTeamKeyLink(forged, createTeamKey(), { teamId, keyVersion: 2 }));
       await c.sync();
       expect(c.team(teamId)!.keyVersion).toBe(1);
       expect(c.team(teamId)!.lastError?.code).toBe("team_key_untrusted");

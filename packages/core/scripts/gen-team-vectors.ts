@@ -26,7 +26,7 @@ const folderId = "folder-1";
 const userPriv = seq(32, 0x11);
 const userPub = x25519.getPublicKey(userPriv);
 const teamKey = seq(32, 0x51);
-/** The key of version keyVersion - 1, which the key link chains from. */
+/** The key of version keyVersion - 1, which the key link (under teamKey) wraps. */
 const prevTeamKey = seq(32, 0x41);
 const itemKey = seq(32, 0x71);
 const payload = { v: 1, type: "login", name: "Shared login", username: "ops", password: "s3cret", urls: [], fields: [], passwordHistory: [], favorite: false };
@@ -59,6 +59,6 @@ const out = {
   roster,
   rosterEnc: await encryptWithIv(teamKey, seq(12, 0xf0), utf8(JSON.stringify(roster)), teamRosterAad(ref)),
   prevTeamKeyHex: toHex(prevTeamKey),
-  keyLink: await encryptWithIv(prevTeamKey, seq(12, 0x60), teamKey, teamKeyChainAad(ref)),
+  keyLink: await encryptWithIv(teamKey, seq(12, 0x60), prevTeamKey, teamKeyChainAad(ref)),
 };
 writeFileSync(new URL("../test-vectors/team.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");
