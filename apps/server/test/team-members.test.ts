@@ -138,7 +138,8 @@ describe("team members", () => {
     const forBob = await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey);
     const forCarol = await confirmBody(s, admin, t, carol.userId, carol.keys.publicKey);
     // Missing or malformed roster: 400, nothing confirmed.
-    const { rosterEnc: _, ...noRoster } = forBob;
+    const noRoster: Record<string, unknown> = { ...forBob };
+    delete noRoster.rosterEnc;
     expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, noRoster)).status).toBe(400);
     expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, { ...forBob, rosterEnc: "x" })).status).toBe(400);
     expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, forBob)).status).toBe(204);

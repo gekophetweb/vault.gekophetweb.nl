@@ -83,7 +83,8 @@ describe("teams", () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");
     const t = await createBody(u);
-    const { rosterEnc: _, ...without } = t.body;
+    const without: Record<string, unknown> = { ...t.body };
+    delete without.rosterEnc;
     expect((await call(s, "POST", "/api/teams", u.auth, without)).status).toBe(400);
     expect((await call(s, "POST", "/api/teams", u.auth, { ...t.body, rosterEnc: "s1.nope" })).status).toBe(400);
     expect(await db.sql`select 1 from teams where id = ${t.id}`).toHaveLength(0);

@@ -119,8 +119,9 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     if (e instanceof ApiError && e.code === "conflict") return "conflict";
     throw e;
   }
-  // The key sealed to us is the one we built, not whatever the server hands back.
+  // The key sealed to us is the one we built, not whatever the server hands back, and its version
+  // is the one we built it for.
   const sealed = body.members.find((m) => m.userId === i.userId)?.wrappedTeamKey;
-  await i.apply({ dto: res, teamKey, sealed });
+  await i.apply({ dto: { ...res, keyVersion: body.keyVersion, rosterEnc: body.rosterEnc }, teamKey, sealed });
   return "done";
 }

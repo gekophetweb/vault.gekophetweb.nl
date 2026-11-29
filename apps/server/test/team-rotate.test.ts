@@ -204,8 +204,10 @@ describe("team key rotation", () => {
   it("a rotation without a roster or key link, or with malformed ones, answers 400 and changes nothing", async () => {
     const w = await world();
     const { body } = await build(w, w.admin, w.team);
-    const { rosterEnc: _r, ...noRoster } = body;
-    const { keyLink: _l, ...noLink } = body;
+    const noRoster: Record<string, unknown> = { ...body };
+    delete noRoster.rosterEnc;
+    const noLink: Record<string, unknown> = { ...body };
+    delete noLink.keyLink;
     for (const b of [noRoster, noLink, { ...body, keyLink: "s1.x" }, { ...body, rosterEnc: "x" }]) {
       expect((await w.rotate(w.admin, b)).status).toBe(400);
     }
