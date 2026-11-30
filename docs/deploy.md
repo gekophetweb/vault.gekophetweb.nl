@@ -7,7 +7,7 @@ Cloudflare Tunnel: `cloudflared` makes an outbound connection to Cloudflare and 
 | Container     | What it does                                                    | Networks           |
 | ------------- | --------------------------------------------------------------- | ------------------ |
 | `app`         | Hono API plus the built web app, runs migrations at start       | `internal`, `edge` |
-| `db`          | `postgres:17`, data in the `pgdata` volume                      | `internal` only    |
+| `db`          | `postgres:latest`, data in the `pgdata` volume                  | `internal` only    |
 | `cloudflared` | Cloudflare Tunnel                                               | `edge` only        |
 | `backup`      | Daily `pg_dump`, dumps in the `backups` volume                  | `internal` only    |
 
@@ -102,8 +102,29 @@ docker compose up -d --build
 ```
 
 Pending database migrations run automatically when `app` starts. Take a manual backup first when a release
-contains a migration (see below). Old images can be removed with `docker image prune`. When a new
-`cloudflared` release comes out, bump the pinned tag in `docker/compose.yml`.
+contains a migration (see below). Old images can be removed with `docker image prune`. No image is pinned:
+`db`, `cloudflared` and the `backup` base run the newest release and are pulled again on every `up`.
+
+### PostgreSQL major versions
+
+`db` follows `postgres:latest`. Minor releases just apply on the next `up`. A new **major** release (say 19
+to 20) can't read the older data directly: the `db` container then refuses to start, and logs that the volume
+holds PostgreSQL data of another version. It never creates an empty database in its place, and `app` waits for
+a healthy `db`, so nothing is lost or overwritten. Upgrade the volume and start again:
+
+```sh
+docker compose down                                  # keeps the volumes
+docker volume ls                                     # the data volume, e.g. vault_pgdata
+sh docker/pg-upgrade.sh vault_pgdata .env
+docker compose up -d --build
+```
+
+`pg-upgrade.sh` runs the old version next to the new one, copies everything over (`pg_dumpall`, roles and
+password hashes included), and checks that every table has the same row count before it reports success. The
+old data stays on the volume (in `<old major>/docker`) for rollback. Once the upgraded stack works, the script's
+last lines give the command that removes it. On any failure it removes the half-built new cluster and leaves the
+old data as it was, so you can fix the cause and run it again. The same command upgrades a dev volume
+(`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
 
 ## Backups
 

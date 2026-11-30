@@ -91,9 +91,9 @@ work (secure storage, autofill, camera) stays in each app, behind small interfac
 | Container | Image | Role |
 |---|---|---|
 | `app` | built from `apps/server/Dockerfile` | Hono API at `/api/*`, and serves the static web app at `/` |
-| `db` | `postgres:17` | Database. Data in a named volume. Not reachable from outside the Docker network. |
+| `db` | `postgres:latest` (no version lock; major upgrades via `docker/pg-upgrade.sh`) | Database. Data in a named volume. Not reachable from outside the Docker network. |
 | `cloudflared` | `cloudflare/cloudflared` | Cloudflare Tunnel. Sends `vault.gekophetweb.nl` → `http://app:3000`. Tunnel token comes from `.env`. |
-| `backup` | `postgres:17` + cron | *(my call)* Nightly `pg_dump` to a volume, with rotation. Backups hold only ciphertext. |
+| `backup` | `postgres:latest` + cron | *(my call)* Nightly `pg_dump` to a volume, with rotation. Backups hold only ciphertext. |
 
 *My call:* the web app is served by the `app` container instead of a separate web container.
 That keeps it to one origin and no CORS for the web app. Splitting it out later is easy if needed.

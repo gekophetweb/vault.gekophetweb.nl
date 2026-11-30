@@ -12,13 +12,16 @@ services:
     networks: [default]
 
   db:
-    image: postgres:17
+    # Always the newest release (no version lock), pulled on every `up`. After a new major release the
+    # image refuses to start on the older data: upgrade the volume with docker/pg-upgrade.sh.
+    image: postgres:latest
+    pull_policy: always
     environment:
       POSTGRES_USER: vault
       POSTGRES_PASSWORD: vault
       POSTGRES_DB: vault
     volumes:
-      - pgdata-dev:/var/lib/postgresql/data
+      - pgdata-dev:/var/lib/postgresql
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vault -d vault"]

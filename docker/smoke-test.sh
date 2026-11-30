@@ -124,7 +124,7 @@ got=$(psql_db -d scratch -c "select count(*) from items" | tr -d '\r')
 psql_db -d postgres -c "drop database scratch" >/dev/null
 
 echo "== db is not reachable from the edge network"
-if docker run --rm --network "${PROJECT}_edge" --entrypoint sh postgres:17 -c 'getent hosts db >/dev/null 2>&1 || pg_isready -h db -t 3 >/dev/null 2>&1'; then
+if docker run --rm --network "${PROJECT}_edge" --entrypoint sh postgres:latest -c 'getent hosts db >/dev/null 2>&1 || pg_isready -h db -t 3 >/dev/null 2>&1'; then
   fail "db resolves or answers on the edge network"
 fi
 

@@ -21,7 +21,7 @@ jobs:
       # The server tests need a real Postgres. Its maintenance database is `vault`; the vitest
       # globalSetup (apps/server/test/global-setup.ts) creates `vault_test` next to it.
       postgres:
-        image: postgres:17
+        image: postgres:latest
         env:
           POSTGRES_USER: vault
           POSTGRES_PASSWORD: vault
