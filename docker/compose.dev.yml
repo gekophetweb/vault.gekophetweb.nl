@@ -27,7 +27,8 @@ services:
       retries: 20
 
   mailpit:
-    image: axllent/mailpit
+    image: axllent/mailpit:latest
+    pull_policy: always
     ports:
       - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
 
