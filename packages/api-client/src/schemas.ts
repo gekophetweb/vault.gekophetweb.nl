@@ -509,8 +509,8 @@ export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) }
 
 // ---- feedback ----
 
-const FeedbackTypeEnum = z.enum(FEEDBACK_TYPES);
-const FeedbackStatusEnum = z.enum(FEEDBACK_STATUSES);
+export const FeedbackTypeEnum = z.enum(FEEDBACK_TYPES);
+export const FeedbackStatusEnum = z.enum(FEEDBACK_STATUSES);
 
 /** Trimmed first, so a whitespace-only text is empty and refused. */
 const FeedbackTitle = z.string().trim().min(1).max(FEEDBACK_TITLE_MAX);
@@ -578,3 +578,27 @@ export type FeedbackThread = z.infer<typeof FeedbackThread>;
 export const FeedbackReplyRequest = z.object({ body: FeedbackBody });
 
 export const UnreadCountResponse = z.object({ count: z.number().int().nonnegative() });
+
+// ---- feedback: operator side ----
+
+/** `unread` is the operator's unread. */
+export const AdminFeedbackSummary = FeedbackSummary.extend({ userEmail: z.string() });
+export type AdminFeedbackSummary = z.infer<typeof AdminFeedbackSummary>;
+
+export const AdminListFeedbackResponse = z.object({
+  threads: z.array(AdminFeedbackSummary),
+  /** Opaque; pass back as `cursor` for the next page. */
+  nextCursor: z.string().nullable(),
+});
+
+export const AdminFeedbackThread = FeedbackThread.extend({ userEmail: z.string() });
+export type AdminFeedbackThread = z.infer<typeof AdminFeedbackThread>;
+
+/** `duplicateOf` goes with status `duplicate` and only with it. */
+export const SetFeedbackStatusRequest = z
+  .object({
+    status: FeedbackStatusEnum,
+    duplicateOf: Uuid.optional(),
+    body: FeedbackBody.optional(),
+  })
+  .refine((b) => (b.status === "duplicate") === (b.duplicateOf !== undefined), { path: ["duplicateOf"] });

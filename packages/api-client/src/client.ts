@@ -355,6 +355,31 @@ export function createApiClient(opts: ApiClientOptions) {
     feedbackUnreadCount: (): Promise<Out<typeof S.UnreadCountResponse>> =>
       call("GET", "/api/feedback/unread-count", undefined, S.UnreadCountResponse, true),
 
+    // ---- operator inbox (404 unless the account is an operator) ----
+    adminListFeedback: (q?: {
+      type?: FeedbackType;
+      status?: FeedbackStatus[];
+      unread?: boolean;
+      cursor?: string;
+    }): Promise<Out<typeof S.AdminListFeedbackResponse>> => {
+      const p = new URLSearchParams();
+      if (q?.type) p.set("type", q.type);
+      for (const s of q?.status ?? []) p.append("status", s);
+      if (q?.unread !== undefined) p.set("unread", String(q.unread));
+      if (q?.cursor) p.set("cursor", q.cursor);
+      const qs = p.toString();
+      return call("GET", `/api/admin/feedback${qs ? `?${qs}` : ""}`, undefined, S.AdminListFeedbackResponse, true);
+    },
+    /** One thread; also marks it read for the operator side. */
+    adminGetFeedback: (id: string): Promise<Out<typeof S.AdminFeedbackThread>> =>
+      call("GET", `/api/admin/feedback/${enc(id)}`, undefined, S.AdminFeedbackThread, true),
+    adminReplyFeedback: (id: string, b: In<typeof S.FeedbackReplyRequest>): Promise<Out<typeof S.FeedbackEntry>> =>
+      call("POST", `/api/admin/feedback/${enc(id)}/messages`, b, S.FeedbackEntry, true),
+    adminSetFeedbackStatus: (id: string, b: In<typeof S.SetFeedbackStatusRequest>): Promise<Out<typeof S.AdminFeedbackThread>> =>
+      call("PATCH", `/api/admin/feedback/${enc(id)}`, b, S.AdminFeedbackThread, true),
+    adminFeedbackUnreadCount: (): Promise<Out<typeof S.UnreadCountResponse>> =>
+      call("GET", "/api/admin/feedback/unread-count", undefined, S.UnreadCountResponse, true),
+
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>
       call("POST", "/api/audit/export", b, S.RecordExportResponse, true),

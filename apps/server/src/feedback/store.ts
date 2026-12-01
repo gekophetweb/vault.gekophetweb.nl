@@ -6,6 +6,7 @@ import type { Tx } from "../vault/revision.js";
 /**
  * `feedback_threads` columns, always table-qualified: drizzle drops the qualifier in a single-table
  * select, which would make the subqueries below read their own columns.
+ * Queries using these expressions must not alias or rename `feedback_threads` (no alias(), self-join, CTE).
  */
 const T = {
   id: sql.raw('"feedback_threads"."id"'),
