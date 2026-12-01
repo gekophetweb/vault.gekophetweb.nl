@@ -70,6 +70,21 @@ describe("operator nav and access", () => {
   });
 });
 
+describe("operator session change", () => {
+  it("shows no Admin link to a non-operator who signs in after an operator signed out", async () => {
+    const { server, session } = await setup([], { operator: true });
+    renderAt(session, "/vault");
+    expect(await screen.findByRole("link", { name: "Admin" })).toBeTruthy();
+    await session.logout(() => true);
+    await screen.findByRole("button", { name: /sign in|log in/i });
+    server.state.isOperator = false;
+    await session.completeLogin(await session.prepareLogin("a@example.com", server.password));
+    expect(await screen.findByRole("link", { name: "Feedback" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^Admin/ })).toBeNull();
+    session.dispose();
+  });
+});
+
 describe("operator list", () => {
   it("shows email, type, title, status, and an unread dot", async () => {
     const { session } = await setup([thread(1, { type: "bug", title: "Crash", opUnread: true }), thread(2, { title: "Dark mode", status: "planned" })]);
@@ -211,6 +226,20 @@ describe("operator thread", () => {
     await user.click(screen.getByRole("link", { name: "Open the original" }));
     await screen.findByRole("heading", { name: "Second" });
     expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value).toBe("");
+    session.dispose();
+  });
+});
+
+describe("back to inbox", () => {
+  it("keeps the inbox filters", async () => {
+    const { session } = await setup([thread(1, { type: "bug", title: "A bug" }), thread(2, { title: "Other" })]);
+    const user = userEvent.setup();
+    renderAt(session, "/admin/feedback?type=bug");
+    await user.click(await screen.findByText("A bug"));
+    await user.click(await screen.findByRole("link", { name: "Back to inbox" }));
+    await screen.findByText("A bug");
+    expect(screen.queryByText("Other")).toBeNull();
+    expect((screen.getByLabelText("Type") as HTMLSelectElement).value).toBe("bug");
     session.dispose();
   });
 });

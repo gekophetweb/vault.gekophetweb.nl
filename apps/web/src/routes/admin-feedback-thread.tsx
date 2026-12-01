@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, FEEDBACK_STATUSES, FEEDBACK_STATUS_LABELS, type FeedbackStatus } from "@vault/api-client";
 import { FeedbackConversation } from "../components/FeedbackConversation";
@@ -16,6 +16,8 @@ export function AdminFeedbackThreadPage() {
 
 function AdminThread({ id }: { id: string }) {
   const session = useSession();
+  const location = useLocation();
+  const inbox = { pathname: "/admin/feedback", search: (location.state as { inboxSearch?: string } | null)?.inboxSearch ?? "" };
   const queryClient = useQueryClient();
   const key = ["feedback", "admin-thread", id];
   const q = useQuery({ queryKey: key, queryFn: () => session.api.adminGetFeedback(id) });
@@ -42,7 +44,7 @@ function AdminThread({ id }: { id: string }) {
             ? "This feedback doesn't exist."
             : describeError(q.error)}
         </p>
-        <Link to="/admin/feedback">Back to inbox</Link>
+        <Link to={inbox}>Back to inbox</Link>
       </section>
     );
   }
@@ -83,7 +85,7 @@ function AdminThread({ id }: { id: string }) {
   return (
     <section className="page">
       <p>
-        <Link to="/admin/feedback">Back to inbox</Link>
+        <Link to={inbox}>Back to inbox</Link>
       </p>
       <h1>{thread.title}</h1>
       <p className="fb-sub">

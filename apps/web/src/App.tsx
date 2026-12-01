@@ -1,5 +1,5 @@
-import { useEffect, useSyncExternalStore, type ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
 import { useOperator } from "./account";
@@ -114,10 +114,25 @@ function OtherTabNotice() {
   );
 }
 
+/**
+ * Empties the query cache when the session leaves `unlocked` (sign-out, lock, session loss), so
+ * nothing cached for one user (account info, feedback, vault data) is shown to the next, or after a lock.
+ */
+function useClearCacheOnLeavingUnlocked() {
+  const { phase } = useSessionState();
+  const queryClient = useQueryClient();
+  const previous = useRef(phase);
+  useEffect(() => {
+    if (previous.current === "unlocked" && phase !== "unlocked") queryClient.clear();
+    previous.current = phase;
+  }, [phase, queryClient]);
+}
+
 /** The route table (tests render it inside a MemoryRouter). */
 export function AppRoutes() {
   const session = useSession();
   const otherTab = useSyncExternalStore(session.subscribe, () => session.inOtherTab());
+  useClearCacheOnLeavingUnlocked();
   if (otherTab) return <OtherTabNotice />;
   return (
     <Routes>

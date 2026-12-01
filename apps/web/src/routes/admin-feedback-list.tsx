@@ -1,4 +1,4 @@
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { FEEDBACK_STATUSES, FEEDBACK_STATUS_LABELS, FEEDBACK_TYPES } from "@vault/api-client";
 import { FeedbackStatusPill } from "../components/FeedbackStatusPill";
@@ -9,6 +9,7 @@ import { TYPE_LABELS } from "./feedback-list";
 /** The operator inbox: the filters live in the URL (`type`, `status`, `unread=1`). */
 export function AdminFeedbackListPage() {
   const session = useSession();
+  const location = useLocation();
   const [params, setParams] = useSearchParams();
   const rawType = params.get("type");
   const rawStatus = params.get("status");
@@ -85,7 +86,7 @@ export function AdminFeedbackListPage() {
           <ul className="fb-list">
             {threads.map((t) => (
               <li key={t.id}>
-                <Link to={`/admin/feedback/${t.id}`} className="fb-row">
+                <Link to={`/admin/feedback/${t.id}`} state={{ inboxSearch: location.search }} className="fb-row">
                   {t.unread && <span className="fb-dot" role="img" aria-label="Unread" />}
                   <span className="fb-row-main">
                     <strong>{t.title}</strong>
