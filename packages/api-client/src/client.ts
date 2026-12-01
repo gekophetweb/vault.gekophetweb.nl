@@ -2,6 +2,14 @@ import { z } from "zod";
 import * as S from "./schemas.js";
 import type { FeedbackStatus, FeedbackType } from "./feedback.js";
 
+/** `a=1&b=2` from pairs (repeats allowed); empty values are left out. Hand-built: no URLSearchParams in core. */
+function queryString(pairs: readonly (readonly [string, string | undefined])[]): string {
+  return pairs
+    .filter((p): p is [string, string] => !!p[1])
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join("&");
+}
+
 export class ApiError extends Error {
   readonly code: S.ApiErrorCode;
   readonly status: number;
@@ -340,11 +348,11 @@ export function createApiClient(opts: ApiClientOptions) {
       status?: FeedbackStatus[];
       closed?: boolean;
     }): Promise<Out<typeof S.ListFeedbackResponse>> => {
-      const p = new URLSearchParams();
-      if (q?.type) p.set("type", q.type);
-      for (const s of q?.status ?? []) p.append("status", s);
-      if (q?.closed !== undefined) p.set("closed", String(q.closed));
-      const qs = p.toString();
+      const qs = queryString([
+        ["type", q?.type],
+        ...(q?.status ?? []).map((s): [string, string] => ["status", s]),
+        ["closed", q?.closed === undefined ? undefined : String(q.closed)],
+      ]);
       return call("GET", `/api/feedback${qs ? `?${qs}` : ""}`, undefined, S.ListFeedbackResponse, true);
     },
     /** One thread; also marks it read for the caller. */
@@ -362,12 +370,12 @@ export function createApiClient(opts: ApiClientOptions) {
       unread?: boolean;
       cursor?: string;
     }): Promise<Out<typeof S.AdminListFeedbackResponse>> => {
-      const p = new URLSearchParams();
-      if (q?.type) p.set("type", q.type);
-      for (const s of q?.status ?? []) p.append("status", s);
-      if (q?.unread !== undefined) p.set("unread", String(q.unread));
-      if (q?.cursor) p.set("cursor", q.cursor);
-      const qs = p.toString();
+      const qs = queryString([
+        ["type", q?.type],
+        ...(q?.status ?? []).map((s): [string, string] => ["status", s]),
+        ["unread", q?.unread === undefined ? undefined : String(q.unread)],
+        ["cursor", q?.cursor],
+      ]);
       return call("GET", `/api/admin/feedback${qs ? `?${qs}` : ""}`, undefined, S.AdminListFeedbackResponse, true);
     },
     /** One thread; also marks it read for the operator side. */

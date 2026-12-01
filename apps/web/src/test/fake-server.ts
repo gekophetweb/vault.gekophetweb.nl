@@ -124,6 +124,8 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     keysConflict: false,
     /** When true, an account delete answers 409 last_admin (the user is a team's only admin). */
     lastAdmin: false,
+    /** What GET /api/account reports as isOperator. */
+    isOperator: false,
     /** What GET /api/teams/:id/audit answers. */
     teamAudit: [] as Json[],
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
@@ -187,7 +189,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           if (state.lastAdmin) return json(409, { code: "last_admin", message: "Hand over the admin role of your teams first" });
           return json(204, null);
         }
-        return json(200, { email: "a@example.com", twoFactorEnabled: state.twoFactorEnabled, createdAt: "2026-01-01T00:00:00.000Z" });
+        return json(200, { email: "a@example.com", twoFactorEnabled: state.twoFactorEnabled, isOperator: state.isOperator, createdAt: "2026-01-01T00:00:00.000Z" });
       case "/api/account/password":
         if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
         state.newSalt = String(body.salt);

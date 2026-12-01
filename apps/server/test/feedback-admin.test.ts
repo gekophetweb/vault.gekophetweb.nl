@@ -15,8 +15,10 @@ const call = (s: Setup, method: string, path: string, h: Record<string, string>,
     headers: { "content-type": "application/json", ...h },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+/** A decoded response body, as loose as the tests need. */
+type Body = { id: string; status: string; kind: string; count: number; threads: Body[]; entries: Body[]; [k: string]: unknown };
 const code = async (r: Response) => ((await r.json()) as { code: string }).code;
-const json = async (r: Response) => (await r.json()) as Record<string, any>;
+const json = async (r: Response) => (await r.json()) as Body;
 
 const BIG = { feedbackCreate: { limit: 1000, windowMs: 3_600_000 }, feedbackMessage: { limit: 1000, windowMs: 3_600_000 } };
 
@@ -45,7 +47,7 @@ const adminGet = async (s: Setup, op: U, id: string) => {
 const adminList = async (s: Setup, op: U, qs = "") => {
   const r = await call(s, "GET", `/api/admin/feedback${qs}`, op.auth);
   expect(r.status).toBe(200);
-  return (await r.json()) as { threads: Record<string, any>[]; nextCursor: string | null };
+  return (await r.json()) as { threads: Body[]; nextCursor: string | null };
 };
 const unreadCount = async (s: Setup, op: U) => ((await json(await call(s, "GET", "/api/admin/feedback/unread-count", op.auth))).count as number);
 const patch = (s: Setup, op: U, id: string, body: unknown) => call(s, "PATCH", `/api/admin/feedback/${id}`, op.auth, body);
@@ -212,7 +214,7 @@ describe("feedback admin: reply and status", () => {
     const list = await json(await call(s, "GET", "/api/feedback", alice.auth));
     expect(list.threads[0]).toMatchObject({ status: "planned", unread: true });
     const mine = await userGet(s, alice, t.id);
-    expect(mine.entries.map((e: any) => e.kind)).toEqual(["message", "status"]);
+    expect(mine.entries.map((e) => e.kind)).toEqual(["message", "status"]);
     expect(mine.entries[1]).toMatchObject({ from: "new", to: "planned" });
 
     tick(s);
@@ -228,7 +230,7 @@ describe("feedback admin: reply and status", () => {
     expect(r.status).toBe(200);
     const out = await json(r);
     expect(out.status).toBe("done");
-    expect(out.entries.map((e: any) => e.kind).sort()).toEqual(["message", "message", "status"]);
+    expect(out.entries.map((e) => e.kind).sort()).toEqual(["message", "message", "status"]);
     expect(await eventCount(t.id)).toBe(1);
     expect(await messageCount(t.id)).toBe(2);
   });

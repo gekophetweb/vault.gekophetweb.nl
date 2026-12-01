@@ -14,6 +14,8 @@ const call = (s: Setup, method: string, path: string, h: Record<string, string>,
     headers: { "content-type": "application/json", ...h },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+/** A decoded response body, as loose as the tests need. */
+type Body = { id: string; status: string; kind: string; count: number; threads: Body[]; entries: Body[]; [k: string]: unknown };
 const code = async (r: Response) => ((await r.json()) as { code: string }).code;
 
 const BIG = { feedbackCreate: { limit: 1000, windowMs: 3_600_000 }, feedbackMessage: { limit: 1000, windowMs: 3_600_000 } };
@@ -24,7 +26,7 @@ const create = (s: Setup, u: U, over: Record<string, unknown> = {}) =>
 async function createOk(s: Setup, u: U, over: Record<string, unknown> = {}) {
   const res = await create(s, u, over);
   expect(res.status).toBe(201);
-  return (await res.json()) as Record<string, any>;
+  return (await res.json()) as Body;
 }
 const list = async (s: Setup, u: U, qs = "") => {
   const res = await call(s, "GET", `/api/feedback${qs}`, u.auth);
@@ -101,7 +103,7 @@ describe("feedback: validation", () => {
     // trimmed, and exactly at the limit, is fine
     const t = await createOk(s, u, { title: `  ${"x".repeat(200)}  `, body: " ok " });
     expect(t.title).toBe("x".repeat(200));
-    expect(t.entries[0].body).toBe("ok");
+    expect(t.entries[0]?.body).toBe("ok");
   });
 
   it("refuses a blank reply, writing nothing", async () => {
