@@ -1204,3 +1204,125 @@ progress {
 .device-list select {
   width: auto;
 }
+
+/* ---- feedback ---- */
+
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+}
+.fb-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.5rem;
+}
+.fb-filters .field {
+  margin-bottom: 0;
+}
+.fb-switch {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding-bottom: 0.4rem;
+  font-size: var(--step--1);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.fb-list {
+  list-style: none;
+  margin: 0.5rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+.fb-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-small);
+  color: var(--ink);
+  text-decoration: none;
+}
+.fb-row:hover {
+  background: var(--surface-2);
+}
+.fb-row-main {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.fb-row-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-sub {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0 0 1rem;
+}
+.pill-fb-new,
+.pill-fb-under_review,
+.pill-fb-planned,
+.pill-fb-in_progress {
+  color: var(--accent);
+}
+.pill-fb-done {
+  color: var(--ok);
+}
+.pill-fb-wont_do,
+.pill-fb-duplicate {
+  color: var(--ink-2);
+}
+.conversation-entries {
+  list-style: none;
+  margin: 0 0 1rem;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+.fb-message {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-small);
+  padding: 0.6rem 0.8rem;
+}
+.fb-message.fb-operator {
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+.fb-meta,
+.fb-status {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  color: var(--ink-2);
+  font-size: var(--step--1);
+}
+.fb-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 0.25rem;
+}
+.fb-status {
+  padding: 0 0.8rem;
+}
+.fb-details {
+  margin-bottom: 1rem;
+}
+.fb-details pre {
+  background: var(--surface-2);
+  border-radius: var(--r-small);
+  padding: 0.6rem 0.8rem;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: var(--step--1);
+}

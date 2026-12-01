@@ -5,6 +5,9 @@ import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage
 import type { Phase, Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
+import { FeedbackListPage } from "./routes/feedback-list";
+import { FeedbackNewPage } from "./routes/feedback-new";
+import { FeedbackThreadPage } from "./routes/feedback-thread";
 import { ExportPage } from "./routes/export";
 import { ImportPage } from "./routes/import";
 import { ItemEditorRoute } from "./routes/item-editor";
@@ -153,6 +156,18 @@ export function AppRoutes() {
       >
         <Route index element={<TeamsPage />} />
         <Route path=":id/settings" element={<TeamSettingsPage />} />
+      </Route>
+      <Route
+        path="/feedback"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route index element={<FeedbackListPage />} />
+        <Route path="new" element={<FeedbackNewPage />} />
+        <Route path=":id" element={<FeedbackThreadPage />} />
       </Route>
       <Route path="*" element={<Home />} />
     </Routes>

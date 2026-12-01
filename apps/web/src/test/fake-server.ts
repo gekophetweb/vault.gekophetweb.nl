@@ -27,6 +27,63 @@ const json = (status: number, body: unknown) =>
     headers: { "content-type": "application/json" },
   });
 
+const CLOSED = ["done", "wont_do", "duplicate"];
+type FeedbackState = { threads: Json[]; unread: number; queries: string[]; closeOnReply: boolean };
+
+/** The user-side feedback endpoints over `state.threads`. */
+function feedbackRoute(fb: FeedbackState, url: URL, init: RequestInit | undefined, body: Json): Response {
+  const method = init?.method ?? "GET";
+  if (url.pathname === "/api/feedback/unread-count") return json(200, { count: fb.unread });
+  if (url.pathname === "/api/feedback") {
+    if (method === "POST") {
+      const now = new Date().toISOString();
+      const id = `0190a000-0000-7000-8000-${String(900 + fb.threads.length).padStart(12, "0")}`;
+      const thread = {
+        id,
+        type: body.type,
+        title: body.title,
+        status: "new",
+        lastMessageAt: now,
+        unread: false,
+        context: body.context ?? null,
+        duplicateOf: null,
+        duplicateOfVisible: false,
+        createdAt: now,
+        entries: [{ kind: "message", id: `${id.slice(0, -1)}f`, author: "user", body: body.body, createdAt: now }],
+      };
+      fb.threads.unshift(thread);
+      return json(201, thread);
+    }
+    fb.queries.push(url.search);
+    const type = url.searchParams.get("type");
+    const statuses = url.searchParams.getAll("status");
+    const closed = url.searchParams.get("closed") === "true";
+    const matches = fb.threads.filter((t) => (!type || t.type === type) && (statuses.length === 0 || statuses.includes(String(t.status))));
+    const isClosed = (t: Json) => CLOSED.includes(String(t.status));
+    const defaultView = statuses.length === 0 && !closed;
+    const shown = matches.filter((t) => !defaultView || !isClosed(t) || t.unread);
+    const hiddenClosed = defaultView ? matches.length - shown.length : 0;
+    const threads = shown.map(({ id, type: ty, title, status, lastMessageAt, unread }) => ({ id, type: ty, title, status, lastMessageAt, unread }));
+    return json(200, { threads, hiddenClosed });
+  }
+  const m = /^\/api\/feedback\/([^/]+)(\/messages)?$/.exec(url.pathname);
+  const thread = fb.threads.find((t) => t.id === m?.[1]);
+  if (!m || !thread) return json(404, { code: "not_found", message: "Not found" });
+  if (!m[2]) {
+    const out = { ...thread };
+    thread.unread = false;
+    return json(200, out);
+  }
+  if (fb.closeOnReply) {
+    fb.closeOnReply = false;
+    thread.status = "done";
+  }
+  if (CLOSED.includes(String(thread.status))) return json(409, { code: "thread_closed", message: "This thread is closed" });
+  const entry = { kind: "message", id: `0190a000-0000-7000-8000-${String(5000 + (thread.entries as Json[]).length).padStart(12, "0")}`, author: "user", body: body.body, createdAt: new Date().toISOString() };
+  (thread.entries as Json[]).push(entry);
+  return json(201, entry);
+}
+
 /** An in-memory server with one account, enough for the auth flows. */
 export async function fakeServer(opts: { password?: string; totp?: string; kdf?: KdfParams } = {}) {
   const password = opts.password ?? "correct horse battery staple";
@@ -69,6 +126,15 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     lastAdmin: false,
     /** What GET /api/teams/:id/audit answers. */
     teamAudit: [] as Json[],
+    /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
+    feedback: {
+      threads: [] as Json[],
+      unread: 0,
+      /** Query strings of GET /api/feedback, in order. */
+      queries: [] as string[],
+      /** The next reply closes the thread first and answers 409 thread_closed. */
+      closeOnReply: false,
+    },
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (state.offline) throw new TypeError("Failed to fetch");
@@ -154,6 +220,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         return json(204, null);
       default: {
+        if (url.pathname.startsWith("/api/feedback")) return feedbackRoute(state.feedback, url, init, body);
         if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) return json(200, { events: state.teamAudit });
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
         if (sm && init?.method === "DELETE") {
