@@ -1,3 +1,4 @@
+export * from "./feedback.js";
 export * from "./schemas.js";
 export {
   ApiError,

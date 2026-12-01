@@ -1,5 +1,6 @@
 import { z } from "zod";
 import * as S from "./schemas.js";
+import type { FeedbackStatus, FeedbackType } from "./feedback.js";
 
 export class ApiError extends Error {
   readonly code: S.ApiErrorCode;
@@ -331,6 +332,28 @@ export function createApiClient(opts: ApiClientOptions) {
       call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
     teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
       call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
+
+    createFeedback: (b: In<typeof S.CreateFeedbackRequest>): Promise<Out<typeof S.FeedbackThread>> =>
+      call("POST", "/api/feedback", b, S.FeedbackThread, true),
+    listFeedback: (q?: {
+      type?: FeedbackType;
+      status?: FeedbackStatus[];
+      closed?: boolean;
+    }): Promise<Out<typeof S.ListFeedbackResponse>> => {
+      const p = new URLSearchParams();
+      if (q?.type) p.set("type", q.type);
+      for (const s of q?.status ?? []) p.append("status", s);
+      if (q?.closed !== undefined) p.set("closed", String(q.closed));
+      const qs = p.toString();
+      return call("GET", `/api/feedback${qs ? `?${qs}` : ""}`, undefined, S.ListFeedbackResponse, true);
+    },
+    /** One thread; also marks it read for the caller. */
+    getFeedback: (id: string): Promise<Out<typeof S.FeedbackThread>> =>
+      call("GET", `/api/feedback/${enc(id)}`, undefined, S.FeedbackThread, true),
+    replyFeedback: (id: string, b: In<typeof S.FeedbackReplyRequest>): Promise<Out<typeof S.FeedbackEntry>> =>
+      call("POST", `/api/feedback/${enc(id)}/messages`, b, S.FeedbackEntry, true),
+    feedbackUnreadCount: (): Promise<Out<typeof S.UnreadCountResponse>> =>
+      call("GET", "/api/feedback/unread-count", undefined, S.UnreadCountResponse, true),
 
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>

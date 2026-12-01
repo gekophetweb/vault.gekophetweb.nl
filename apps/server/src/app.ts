@@ -4,6 +4,7 @@ import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
 import { twoFactorRoutes } from "./account/two-factor.js";
+import { feedbackRoutes } from "./feedback/routes.js";
 import { teamInviteRoutes } from "./teams/members.js";
 import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
@@ -45,6 +46,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api", vaultRoutes(deps));
   app.route("/api/teams", teamRoutes(deps));
   app.route("/api/team-invites", teamInviteRoutes(deps));
+  app.route("/api/feedback", feedbackRoutes(deps));
 
   const web = deps.webDistDir ? webApp(deps.webDistDir) : null;
   app.notFound(async (c) => {
