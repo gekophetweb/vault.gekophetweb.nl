@@ -1,5 +1,6 @@
 {
   "name": "vault",
+  "description": "A free, zero-knowledge password manager with built-in TOTP",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@9.15.0",
