@@ -12,3 +12,17 @@ docker/.smoke-*
 
 e2e/out/
 docker/.e2e-*
+
+# Local env variants (only the example is committed)
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
