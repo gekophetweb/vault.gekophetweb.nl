@@ -10,7 +10,8 @@ import { feedbackThreads, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import type { Tx } from "../vault/revision.js";
-import { addMessage, threadEntries, userUnread } from "./store.js";
+import { notifyFeedback } from "./notify.js";
+import { addMessage,threadEntries, userUnread } from "./store.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,10 +102,12 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
         })
         .returning();
       await addMessage(tx, row!.id, "user", userId, b.body, now);
-      return threadDto(tx, userId, row!, false);
+      const send = await notifyFeedback(deps, tx, { kind: "created", threadId: row!.id, actorId: userId });
+      return { dto: await threadDto(tx, userId, row!, false), send };
     });
     if (!out) return fail(c, 409, "too_many_open", "Too many open feedback threads");
-    return c.json(out, 201);
+    await out.send();
+    return c.json(out.dto, 201);
   });
 
   app.get("/", async (c) => {
@@ -205,11 +208,14 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
         .for("update");
       if (!t) return "not_found" as const;
       if (S.isClosed(t.status as S.FeedbackStatus)) return "closed" as const;
-      return addMessage(tx, id, "user", userId, b.body, now);
+      const entry = await addMessage(tx, id, "user", userId, b.body, now);
+      const send = await notifyFeedback(deps, tx, { kind: "user_reply", threadId: id, actorId: userId });
+      return { entry, send };
     });
     if (out === "not_found") return notFound(c);
     if (out === "closed") return fail(c, 409, "thread_closed", "This feedback is closed");
-    return c.json(out, 201);
+    await out.send();
+    return c.json(out.entry, 201);
   });
 
   return app;
