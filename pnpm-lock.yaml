@@ -145,6 +145,9 @@ importers:
       '@vault/core':
         specifier: workspace:*
         version: link:../packages/core
+      postgres:
+        specifier: ^4.1.1
+        version: 4.1.1
     devDependencies:
       '@playwright/test':
         specifier: ^1.65.1

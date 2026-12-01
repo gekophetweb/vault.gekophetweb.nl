@@ -1,7 +1,7 @@
 # Vault — Feedback (Bug Reports and Feature Requests) — Design
 
 Date: 2026-12-01
-Status: Approved 2026-12-01
+Status: Approved, implemented on feature/feedback
 Builds on: `docs/superpowers/specs/2026-11-26-password-vault-design.md` (the "main spec"). Everything not
 mentioned here stays as the main spec says.
 
