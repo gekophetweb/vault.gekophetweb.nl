@@ -11,7 +11,7 @@ export type RateLimits = {
   invite: RateLimitSpec;
   /** New feedback threads. */
   feedbackCreate: RateLimitSpec;
-  /** Feedback replies (user and operator). */
+  /** Feedback replies (user replies only; operator routes apply no limit). */
   feedbackMessage: RateLimitSpec;
 };
 

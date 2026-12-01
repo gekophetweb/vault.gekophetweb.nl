@@ -104,6 +104,19 @@ describe("feedback list", () => {
     session.dispose();
   });
 
+  it("marks unread threads with a dot labelled Unread, whatever changed", async () => {
+    const { session } = await setup([
+      thread(1, { title: "Changed status", status: "planned", unread: true }),
+      thread(2, { title: "Seen" }),
+    ]);
+    renderAt(session, "/feedback");
+    const row = (await screen.findByText("Changed status")).closest("a")!;
+    expect(within(row).getByText("Unread")).toBeTruthy();
+    expect(within(row).queryByText("New reply")).toBeNull();
+    expect(within(screen.getByText("Seen").closest("a")!).queryByText("Unread")).toBeNull();
+    session.dispose();
+  });
+
   it("links an empty list to New feedback", async () => {
     const { session } = await setup([]);
     renderAt(session, "/feedback");
@@ -206,6 +219,13 @@ describe("feedback thread", () => {
     await user.click(screen.getByRole("button", { name: "Send reply" }));
     expect((await screen.findByText(/This feedback is closed\./)).textContent).toBe(CLOSED_NOTICE);
     expect(screen.getByDisplayValue("Too late")).toBeTruthy();
+    session.dispose();
+  });
+
+  it("shows 'doesn't exist' at once for a thread the server answers 404 for (no retries)", async () => {
+    const { session } = await setup([]);
+    renderAt(session, `/feedback/${id(9)}`);
+    expect(await screen.findByText("This feedback doesn't exist.", {}, { timeout: 1000 })).toBeTruthy();
     session.dispose();
   });
 

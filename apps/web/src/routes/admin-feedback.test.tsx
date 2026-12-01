@@ -184,7 +184,7 @@ describe("operator thread", () => {
     session.dispose();
   });
 
-  it("shows Duplicate of only for Duplicate, and the server's validation error without it", async () => {
+  it("shows Duplicate of only for Duplicate, and refuses an empty one without sending", async () => {
     const { server, session } = await setup([thread(1), thread(2)]);
     const user = userEvent.setup();
     renderAt(session, `/admin/feedback/${id(1)}`);
@@ -193,12 +193,12 @@ describe("operator thread", () => {
     await user.selectOptions(screen.getByLabelText("Status"), "duplicate");
     expect(screen.getByLabelText("Duplicate of")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Save status" }));
-    expect((await screen.findByRole("alert")).textContent).toMatch(/duplicate/i);
-    expect(patches(server)[0]!.body).toEqual({ status: "duplicate" });
+    expect((await screen.findByRole("alert")).textContent).toBe("Enter the id of the original feedback.");
+    expect(patches(server)).toHaveLength(0);
     await user.type(screen.getByLabelText("Duplicate of"), id(2));
     await user.click(screen.getByRole("button", { name: "Save status" }));
-    await waitFor(() => expect(patches(server)).toHaveLength(2));
-    expect(patches(server)[1]!.body).toEqual({ status: "duplicate", duplicateOf: id(2) });
+    await waitFor(() => expect(patches(server)).toHaveLength(1));
+    expect(patches(server)[0]!.body).toEqual({ status: "duplicate", duplicateOf: id(2) });
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     session.dispose();
   });

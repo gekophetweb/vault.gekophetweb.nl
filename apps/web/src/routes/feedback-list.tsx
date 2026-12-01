@@ -94,7 +94,11 @@ export function FeedbackListPage() {
                       {TYPE_LABELS[t.type]} · {new Date(t.lastMessageAt).toLocaleDateString()}
                     </span>
                   </span>
-                  {t.unread && <span className="badge badge-warn">New reply</span>}
+                  {t.unread && (
+                    <span className="fb-dot">
+                      <span className="sr-only">Unread</span>
+                    </span>
+                  )}
                   <FeedbackStatusPill status={t.status} />
                 </Link>
               </li>

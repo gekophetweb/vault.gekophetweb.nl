@@ -11,7 +11,7 @@ import { BadBody, fail, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import type { Tx } from "../vault/revision.js";
 import { notifyFeedback } from "./notify.js";
-import { addMessage,threadEntries, userUnread } from "./store.js";
+import { addMessage, threadEntries, userUnread } from "./store.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

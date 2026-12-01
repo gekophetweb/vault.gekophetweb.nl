@@ -1,5 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "@vault/api-client";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
 import { useOperator } from "./account";
@@ -49,7 +50,15 @@ function Home() {
   return <Navigate to={home[phase]} replace />;
 }
 
-const defaultQueryClient = new QueryClient();
+/** Never retry the server's own 4xx verdict (a missing thread would sit blank for seconds); keep 2 retries otherwise. */
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (error instanceof ApiError && error.status < 500) return false;
+  return failureCount < 2;
+}
+
+export const createQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
+
+const defaultQueryClient = createQueryClient();
 
 /** What App needs to show storage upgrade notices (IdbStorage). */
 export type StorageNotices = { notice(): StorageNotice | null; subscribeNotice(fn: () => void): () => void };

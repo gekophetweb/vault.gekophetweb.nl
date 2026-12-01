@@ -136,7 +136,7 @@ docker compose exec app node dist/operator.mjs grant you@example.com
 docker compose exec app node dist/operator.mjs revoke you@example.com
 ```
 
-The user signs in again to see the Admin link. In development the same commands are
+The user reloads the page and unlocks (or signs in again) to see the Admin link. In development the same commands are
 `pnpm --filter @vault/server operator:grant <email>` and `operator:revoke`.
 
 ## Backups

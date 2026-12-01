@@ -2,8 +2,9 @@ import type { TeamMail } from "./team-mails.js";
 
 /** Titles are user input: no control characters (header injection) and a bounded length in a subject. */
 export function subjectSafe(s: string): string {
-  const flat = s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
-  return flat.length > 120 ? `${flat.slice(0, 119)}…` : flat;
+  const flat = s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
+  const points = Array.from(flat); // by code point, so a surrogate pair is never cut in half
+  return points.length > 120 ? `${points.slice(0, 119).join("")}…` : flat;
 }
 
 // No mail here ever carries the message text: only titles, labels and links.

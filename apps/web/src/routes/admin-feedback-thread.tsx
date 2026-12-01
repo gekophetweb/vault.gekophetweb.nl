@@ -62,12 +62,17 @@ function AdminThread({ id }: { id: string }) {
     e.preventDefault();
     if (busy || chosen === thread.status) return;
     const body = draft.trim();
+    const original = duplicateOf.trim();
+    if (chosen === "duplicate" && !original) {
+      setError("Enter the id of the original feedback.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const updated = await session.api.adminSetFeedbackStatus(id, {
         status: chosen,
-        ...(chosen === "duplicate" && duplicateOf.trim() ? { duplicateOf: duplicateOf.trim() } : {}),
+        ...(chosen === "duplicate" ? { duplicateOf: original } : {}),
         ...(body ? { body } : {}),
       });
       queryClient.setQueryData(key, updated);
@@ -75,6 +80,7 @@ function AdminThread({ id }: { id: string }) {
       setDuplicateOf("");
       setDraft("");
       void queryClient.invalidateQueries({ queryKey: ["feedback", "admin-list"] });
+      void queryClient.invalidateQueries({ queryKey: ["feedback", "admin-unread"] });
     } catch (err) {
       setError(describeError(err));
     } finally {

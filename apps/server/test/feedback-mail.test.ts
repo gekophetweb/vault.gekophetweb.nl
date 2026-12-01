@@ -2,6 +2,22 @@ import { describe, expect, it, vi } from "vitest";
 import { bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { setOperator } from "../src/db/operator.js";
+import { subjectSafe } from "../src/mail/feedback-mails.js";
+
+describe("subjectSafe", () => {
+  it("collapses control and format characters (bidi, zero-width) to a space", () => {
+    expect(subjectSafe("a‮b​c\r\nd")).toBe("a b c d");
+  });
+
+  it("cuts at 120 code points without splitting a surrogate pair", () => {
+    const long = "😀".repeat(130);
+    const out = subjectSafe(long);
+    expect(Array.from(out)).toHaveLength(120);
+    expect(out).toBe(`${"😀".repeat(119)}…`);
+    expect(out).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(subjectSafe("x".repeat(120))).toBe("x".repeat(120));
+  });
+});
 
 const { db } = withTestDb();
 

@@ -38,6 +38,26 @@ describe("setOperator", () => {
   });
 });
 
+describe("setOperator atomicity", () => {
+  it("leaves the flag unchanged when the audit insert fails", async () => {
+    const s = setup(db);
+    await registerAndVerify(s, "alice@example.com");
+    await db.sql.unsafe(`
+      create or replace function operator_test_fail() returns trigger as $$
+      begin raise exception 'forced failure'; end $$ language plpgsql;
+      create trigger operator_test_fail before insert on audit_log
+        for each row execute function operator_test_fail();
+    `);
+    try {
+      await expect(setOperator(db, "alice@example.com", true)).rejects.toThrow();
+    } finally {
+      await db.sql.unsafe("drop trigger operator_test_fail on audit_log; drop function operator_test_fail();");
+    }
+    const rows = await db.sql`select is_operator from users where lower(email) = 'alice@example.com'`;
+    expect(rows[0]!.is_operator).toBe(false);
+  });
+});
+
 describe("GET /api/account isOperator", () => {
   it("is false by default and true after the grant", async () => {
     const s = setup(db);
