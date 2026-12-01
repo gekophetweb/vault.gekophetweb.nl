@@ -28,7 +28,65 @@ const json = (status: number, body: unknown) =>
   });
 
 const CLOSED = ["done", "wont_do", "duplicate"];
-type FeedbackState = { threads: Json[]; unread: number; queries: string[]; closeOnReply: boolean };
+type FeedbackState = { threads: Json[]; unread: number; queries: string[]; closeOnReply: boolean; pageSize: number; adminUnread: number };
+
+const VALIDATION = () => json(400, { code: "validation", message: "Check the duplicate thread id" });
+
+/**
+ * The operator endpoints over the same `state.threads` (each may carry `userEmail` and `opUnread`).
+ * Paging: `pageSize` threads per page, the cursor is the next offset.
+ */
+function adminFeedbackRoute(fb: FeedbackState, url: URL, init: RequestInit | undefined, body: Json): Response {
+  const method = init?.method ?? "GET";
+  if (url.pathname === "/api/admin/feedback/unread-count") return json(200, { count: fb.adminUnread });
+  if (url.pathname === "/api/admin/feedback") {
+    fb.queries.push(url.search);
+    const type = url.searchParams.get("type");
+    const statuses = url.searchParams.getAll("status");
+    const unreadOnly = url.searchParams.get("unread") === "true";
+    const matches = fb.threads.filter(
+      (t) => (!type || t.type === type) && (statuses.length === 0 || statuses.includes(String(t.status))) && (!unreadOnly || t.opUnread),
+    );
+    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const page = matches.slice(start, start + fb.pageSize);
+    const threads = page.map((t) => ({
+      id: t.id,
+      type: t.type,
+      title: t.title,
+      status: t.status,
+      lastMessageAt: t.lastMessageAt,
+      unread: !!t.opUnread,
+      userEmail: t.userEmail ?? "user@example.com",
+    }));
+    return json(200, { threads, nextCursor: start + fb.pageSize < matches.length ? String(start + fb.pageSize) : null });
+  }
+  const m = /^\/api\/admin\/feedback\/([^/]+)(\/messages)?$/.exec(url.pathname);
+  const thread = fb.threads.find((t) => t.id === m?.[1]);
+  if (!m || !thread) return json(404, { code: "not_found", message: "Not found" });
+  const entries = thread.entries as Json[];
+  const nextId = () => `0190a000-0000-7000-8000-${String(7000 + entries.length).padStart(12, "0")}`;
+  const message = (text: unknown): Json => ({ kind: "message", id: nextId(), author: "operator", body: text, createdAt: new Date().toISOString() });
+  const view = () => ({ userEmail: "user@example.com", ...thread, unread: !!thread.opUnread });
+  if (m[2]) {
+    const entry = message(body.body);
+    entries.push(entry);
+    return json(201, entry);
+  }
+  if (method === "PATCH") {
+    const status = String(body.status);
+    if (status === "duplicate" ? !fb.threads.some((t) => t.id === body.duplicateOf && t !== thread) : body.duplicateOf !== undefined) {
+      return VALIDATION();
+    }
+    entries.push({ kind: "status", id: nextId(), from: thread.status, to: status, createdAt: new Date().toISOString() });
+    thread.status = status;
+    thread.duplicateOf = body.duplicateOf ?? null;
+    if (body.body) entries.push(message(body.body));
+    return json(200, view());
+  }
+  const out = view();
+  thread.opUnread = false;
+  return json(200, out);
+}
 
 /** The user-side feedback endpoints over `state.threads`. */
 function feedbackRoute(fb: FeedbackState, url: URL, init: RequestInit | undefined, body: Json): Response {
@@ -136,6 +194,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
       queries: [] as string[],
       /** The next reply closes the thread first and answers 409 thread_closed. */
       closeOnReply: false,
+      /** Operator inbox: threads per page, and the operator's unread count. */
+      pageSize: 50,
+      adminUnread: 0,
     },
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -222,6 +283,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         return json(204, null);
       default: {
+        if (url.pathname.startsWith("/api/admin/feedback")) {
+          return state.isOperator ? adminFeedbackRoute(state.feedback, url, init, body) : json(404, { code: "not_found", message: "Not found" });
+        }
         if (url.pathname.startsWith("/api/feedback")) return feedbackRoute(state.feedback, url, init, body);
         if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) return json(200, { events: state.teamAudit });
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);

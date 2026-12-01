@@ -17,15 +17,23 @@ export function FeedbackConversation({
   canReply,
   onReply,
   names = { user: "You", operator: "Vault team" },
+  text: given,
+  onTextChange,
 }: {
   thread: { entries: readonly FeedbackEntry[] };
   canReply: boolean;
   onReply: (body: string) => Promise<void>;
   /** Who wrote a message, from the viewer's side. */
   names?: { user: string; operator: string };
+  /** The reply box's text, when the page owns it (e.g. to send it along with a status change). */
+  text?: string;
+  onTextChange?: (text: string) => void;
 }) {
   const id = useId();
-  const [text, setText] = useState("");
+  const [own, setOwn] = useState("");
+  const controlled = given !== undefined && onTextChange !== undefined;
+  const text = controlled ? given : own;
+  const setText = controlled ? onTextChange : setOwn;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

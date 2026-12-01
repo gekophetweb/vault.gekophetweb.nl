@@ -2,9 +2,12 @@ import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
+import { useOperator } from "./account";
 import type { Phase, Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
+import { AdminFeedbackListPage } from "./routes/admin-feedback-list";
+import { AdminFeedbackThreadPage } from "./routes/admin-feedback-thread";
 import { FeedbackListPage } from "./routes/feedback-list";
 import { FeedbackNewPage } from "./routes/feedback-new";
 import { FeedbackThreadPage } from "./routes/feedback-thread";
@@ -29,6 +32,14 @@ function Gate({ allow, children }: { allow: Phase[]; children: ReactNode }) {
   const { phase } = useSessionState();
   if (phase === "loading") return <div className="splash" aria-busy="true" />;
   if (!allow.includes(phase)) return <Navigate to={home[phase]} replace />;
+  return <>{children}</>;
+}
+
+/** Operator pages: anyone else goes to the vault (cosmetic, the server answers 404 anyway). */
+function OperatorOnly({ children }: { children: ReactNode }) {
+  const { isOperator, loading } = useOperator();
+  if (loading) return <div className="splash" aria-busy="true" />;
+  if (!isOperator) return <Navigate to="/vault" replace />;
   return <>{children}</>;
 }
 
@@ -168,6 +179,31 @@ export function AppRoutes() {
         <Route index element={<FeedbackListPage />} />
         <Route path="new" element={<FeedbackNewPage />} />
         <Route path=":id" element={<FeedbackThreadPage />} />
+      </Route>
+      <Route
+        path="/admin/feedback"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route
+          index
+          element={
+            <OperatorOnly>
+              <AdminFeedbackListPage />
+            </OperatorOnly>
+          }
+        />
+        <Route
+          path=":id"
+          element={
+            <OperatorOnly>
+              <AdminFeedbackThreadPage />
+            </OperatorOnly>
+          }
+        />
       </Route>
       <Route path="*" element={<Home />} />
     </Routes>

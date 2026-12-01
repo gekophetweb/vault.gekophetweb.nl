@@ -70,7 +70,7 @@ export function FeedbackThreadPage() {
           )}
         </p>
       )}
-      <FeedbackConversation thread={thread} canReply={!closed} onReply={reply} />
+      <FeedbackConversation key={id} thread={thread} canReply={!closed} onReply={reply} />
       {closed && (
         <p className="notice">
           This feedback is closed. Something new or still wrong? <Link to="/feedback/new">Send new feedback</Link>.

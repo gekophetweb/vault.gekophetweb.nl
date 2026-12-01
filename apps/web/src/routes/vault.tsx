@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
@@ -114,7 +115,19 @@ export function VaultLayout() {
   const importMatch = useMatch("/vault/import");
   const exportMatch = useMatch("/vault/export");
   const teamsMatch = useMatch("/teams");
-  const feedbackOpen = location.pathname === "/feedback" || location.pathname.startsWith("/feedback/");
+  const feedbackOpen =
+    location.pathname === "/feedback" ||
+    location.pathname.startsWith("/feedback/") ||
+    location.pathname.startsWith("/admin/feedback");
+  const { isOperator } = useOperator();
+  const adminUnread = useQuery({
+    queryKey: ["feedback", "admin-unread"],
+    queryFn: () => session.api.adminFeedbackUnreadCount(),
+    enabled: isOperator,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+  const adminUnreadCount = isOperator ? (adminUnread.data?.count ?? 0) : 0;
   const unread = useQuery({
     queryKey: ["feedback", "unread"],
     queryFn: () => session.api.feedbackUnreadCount(),
@@ -267,6 +280,14 @@ export function VaultLayout() {
               {unreadCount > 0 && <span className="count">{unreadCount}</span>}
             </NavLink>
           </li>
+          {isOperator && (
+            <li>
+              <NavLink to="/admin/feedback">
+                Admin{" "}
+                {adminUnreadCount > 0 && <span className="count">{adminUnreadCount}</span>}
+              </NavLink>
+            </li>
+          )}
           <li>
             <NavLink to="/vault/settings">Settings</NavLink>
           </li>

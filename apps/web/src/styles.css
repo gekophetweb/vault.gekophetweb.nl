@@ -1326,3 +1326,40 @@ progress {
   font-family: var(--mono);
   font-size: var(--step--1);
 }
+
+.fb-dot {
+  flex: none;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.fb-context {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.2rem 1rem;
+  margin: 0 0 1rem;
+  font-size: var(--step--1);
+}
+.fb-context dt {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.fb-context dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.fb-status-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem 1rem;
+  margin-bottom: 1rem;
+}
+.fb-status-form .field {
+  margin-bottom: 0;
+}
+.fb-status-form .form-error {
+  flex-basis: 100%;
+  margin: 0;
+}
