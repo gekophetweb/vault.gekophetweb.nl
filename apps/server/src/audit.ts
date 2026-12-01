@@ -24,7 +24,9 @@ export type AuditEvent =
   | "team_left"
   | "team_rotated"
   | "team_export_plain"
-  | "team_export_encrypted";
+  | "team_export_encrypted"
+  | "operator_granted"
+  | "operator_revoked";
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
@@ -58,7 +60,7 @@ export async function audit(
   db: Db,
   userId: string,
   event: AuditEvent,
-  req: AuditReq,
+  req: AuditReq | null,
   teamId?: string,
 ): Promise<void> {
   await auditIn(db.orm, userId, event, req, teamId);
@@ -69,9 +71,9 @@ export async function auditIn(
   x: Insertable,
   userId: string,
   event: AuditEvent,
-  req: AuditReq,
+  req: AuditReq | null,
   teamId?: string,
 ): Promise<void> {
-  const ipHash = req.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
-  await x.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req.userAgent ?? null });
+  const ipHash = req?.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
+  await x.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req?.userAgent ?? null });
 }

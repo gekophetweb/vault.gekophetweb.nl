@@ -328,6 +328,7 @@ export const AccountInfoResponse = z.object({
   email: z.string(),
   twoFactorEnabled: z.boolean(),
   createdAt: Iso,
+  isOperator: z.boolean(),
 });
 
 export const HealthRequest = Empty;

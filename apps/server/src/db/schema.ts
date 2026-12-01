@@ -53,6 +53,8 @@ export const users = pgTable(
     syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
+    /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
+    isOperator: boolean("is_operator").notNull().default(false),
   },
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
