@@ -82,6 +82,8 @@ echo "== build and start"
 dc up -d --build --wait --wait-timeout 240 app db mailpit || fail "stack did not become healthy"
 
 echo "== run Playwright"
+# Only for the runner (grantOperator in the feedback test); the password is never printed.
+export E2E_DATABASE_URL="postgres://vault:$PGPASS@db:5432/vault"
 set +e
 dc --profile e2e run --rm -T e2e
 code=$?

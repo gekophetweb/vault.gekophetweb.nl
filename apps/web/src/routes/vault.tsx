@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
@@ -113,6 +115,26 @@ export function VaultLayout() {
   const importMatch = useMatch("/vault/import");
   const exportMatch = useMatch("/vault/export");
   const teamsMatch = useMatch("/teams");
+  const feedbackOpen =
+    location.pathname === "/feedback" ||
+    location.pathname.startsWith("/feedback/") ||
+    location.pathname.startsWith("/admin/feedback");
+  const { isOperator } = useOperator();
+  const adminUnread = useQuery({
+    queryKey: ["feedback", "admin-unread"],
+    queryFn: () => session.api.adminFeedbackUnreadCount(),
+    enabled: isOperator,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+  const adminUnreadCount = isOperator ? (adminUnread.data?.count ?? 0) : 0;
+  const unread = useQuery({
+    queryKey: ["feedback", "unread"],
+    queryFn: () => session.api.feedbackUnreadCount(),
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+  const unreadCount = unread.data?.count ?? 0;
   const teamSettingsMatch = useMatch("/teams/:id/settings");
 
   // Auto-lock after the idle timeout (setting in localStorage; 0 = never).
@@ -141,7 +163,7 @@ export function VaultLayout() {
     folder === "all" ? true : folder === "fav" ? i.payload.favorite : i.folderId === folder,
   );
   const detailOpen = !!itemMatch || !!newMatch;
-  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch;
+  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || feedbackOpen;
   const folderName = space.folders.find((f) => f.id === folder)?.name;
   const allHeading = all || space.id === PERSONAL ? "All items" : space.name;
   const heading = folder === "all" ? allHeading : folder === "fav" ? "Favourites" : (folderName ?? "Folder");
@@ -252,6 +274,20 @@ export function VaultLayout() {
           <li>
             <NavLink to="/teams">Teams</NavLink>
           </li>
+          <li>
+            <NavLink to="/feedback">
+              Feedback{" "}
+              {unreadCount > 0 && <span className="count">{unreadCount}</span>}
+            </NavLink>
+          </li>
+          {isOperator && (
+            <li>
+              <NavLink to="/admin/feedback">
+                Admin{" "}
+                {adminUnreadCount > 0 && <span className="count">{adminUnreadCount}</span>}
+              </NavLink>
+            </li>
+          )}
           <li>
             <NavLink to="/vault/settings">Settings</NavLink>
           </li>

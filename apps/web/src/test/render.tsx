@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { AppRoutes } from "../App";
+import { AppRoutes, createQueryClient } from "../App";
 import { IdbStorage } from "../idb-storage";
 import { Session } from "../session";
 import { SessionProvider } from "../session-context";
@@ -11,7 +11,7 @@ export type Server = Awaited<ReturnType<typeof fakeServer>>;
 
 export function renderAt(session: Session, path: string) {
   return render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={createQueryClient()}>
       <SessionProvider session={session}>
         <MemoryRouter initialEntries={[path]}>
           <AppRoutes />

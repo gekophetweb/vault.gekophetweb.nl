@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  FEEDBACK_BODY_MAX,
+  FEEDBACK_STATUSES,
+  FEEDBACK_TITLE_MAX,
+  FEEDBACK_TYPES,
+} from "./feedback.js";
 
 // ---- server limits (the server enforces them; clients check them up front) ----
 
@@ -41,6 +47,10 @@ export const API_ERROR_CODES = [
   "no_keys",
   /** 400: a count limit (teams per user, members per team, open invites) is reached. */
   "limit",
+  /** 409: the feedback thread is closed and takes no more replies. */
+  "thread_closed",
+  /** 409: the user already has the maximum number of open feedback threads. */
+  "too_many_open",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -328,6 +338,7 @@ export const AccountInfoResponse = z.object({
   email: z.string(),
   twoFactorEnabled: z.boolean(),
   createdAt: Iso,
+  isOperator: z.boolean(),
 });
 
 export const HealthRequest = Empty;
@@ -495,3 +506,99 @@ export const TeamAuditEventDto = z.object({
   createdAt: Iso,
 });
 export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });
+
+// ---- feedback ----
+
+export const FeedbackTypeEnum = z.enum(FEEDBACK_TYPES);
+export const FeedbackStatusEnum = z.enum(FEEDBACK_STATUSES);
+
+/** Trimmed first, so a whitespace-only text is empty and refused. */
+const FeedbackTitle = z.string().trim().min(1).max(FEEDBACK_TITLE_MAX);
+const FeedbackBody = z.string().trim().min(1).max(FEEDBACK_BODY_MAX);
+
+export const FeedbackContext = z.object({
+  client: z.enum(["web", "extension", "mobile"]),
+  appVersion: z.string().max(50),
+  userAgent: z.string().max(300),
+});
+export type FeedbackContext = z.infer<typeof FeedbackContext>;
+
+export const CreateFeedbackRequest = z.object({
+  type: FeedbackTypeEnum,
+  title: FeedbackTitle,
+  body: FeedbackBody,
+  context: FeedbackContext.optional(),
+});
+
+export const FeedbackSummary = z.object({
+  id: Uuid,
+  type: FeedbackTypeEnum,
+  title: z.string(),
+  status: FeedbackStatusEnum,
+  lastMessageAt: Iso,
+  unread: z.boolean(),
+});
+export type FeedbackSummary = z.infer<typeof FeedbackSummary>;
+
+export const ListFeedbackResponse = z.object({
+  threads: z.array(FeedbackSummary),
+  /** Closed threads the default filter left out. */
+  hiddenClosed: z.number().int().nonnegative(),
+});
+
+export const FeedbackEntry = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("message"),
+    id: Uuid,
+    author: z.enum(["user", "operator"]),
+    body: z.string(),
+    createdAt: Iso,
+  }),
+  z.object({
+    kind: z.literal("status"),
+    id: Uuid,
+    from: FeedbackStatusEnum,
+    to: FeedbackStatusEnum,
+    createdAt: Iso,
+  }),
+]);
+export type FeedbackEntry = z.infer<typeof FeedbackEntry>;
+
+export const FeedbackThread = FeedbackSummary.extend({
+  context: FeedbackContext.nullable(),
+  /** The original thread when this one is a duplicate and the original is also the caller's; else null. */
+  duplicateOf: Uuid.nullable(),
+  duplicateOfVisible: z.boolean(),
+  createdAt: Iso,
+  /** Messages and status changes, oldest first. */
+  entries: z.array(FeedbackEntry),
+});
+export type FeedbackThread = z.infer<typeof FeedbackThread>;
+
+export const FeedbackReplyRequest = z.object({ body: FeedbackBody });
+
+export const UnreadCountResponse = z.object({ count: z.number().int().nonnegative() });
+
+// ---- feedback: operator side ----
+
+/** `unread` is the operator's unread. */
+export const AdminFeedbackSummary = FeedbackSummary.extend({ userEmail: z.string() });
+export type AdminFeedbackSummary = z.infer<typeof AdminFeedbackSummary>;
+
+export const AdminListFeedbackResponse = z.object({
+  threads: z.array(AdminFeedbackSummary),
+  /** Opaque; pass back as `cursor` for the next page. */
+  nextCursor: z.string().nullable(),
+});
+
+export const AdminFeedbackThread = FeedbackThread.extend({ userEmail: z.string() });
+export type AdminFeedbackThread = z.infer<typeof AdminFeedbackThread>;
+
+/** `duplicateOf` goes with status `duplicate` and only with it. */
+export const SetFeedbackStatusRequest = z
+  .object({
+    status: FeedbackStatusEnum,
+    duplicateOf: Uuid.optional(),
+    body: FeedbackBody.optional(),
+  })
+  .refine((b) => (b.status === "duplicate") === (b.duplicateOf !== undefined), { path: ["duplicateOf"] });

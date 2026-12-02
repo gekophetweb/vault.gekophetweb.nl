@@ -42,6 +42,8 @@ services:
       E2E_BASE_URL: http://vault.test:3000
       E2E_MAILPIT_URL: http://mailpit:8025
       E2E_OUT: /out
+      # Set by docker/e2e.sh (contains the generated database password).
+      E2E_DATABASE_URL: ${E2E_DATABASE_URL:-}
     volumes:
       # The repo, read-only: it is copied to /work so node_modules are built for Linux and the
       # host checkout stays untouched.
@@ -49,7 +51,9 @@ services:
       # Playwright report, traces and screenshots (uploaded by CI on failure).
       - ./e2e/out:/out
     # Needs vault.test:3000 and mailpit:8025 (both on edge), and internet access for `pnpm install`.
-    networks: [edge]
+    # Also on `internal`, only so the feedback test can make a user an operator in the database
+    # (grantOperator). This is the e2e profile only and is never deployed.
+    networks: [edge, internal]
     depends_on:
       app:
         condition: service_healthy

@@ -126,6 +126,19 @@ last lines give the command that removes it. On any failure it removes the half-
 old data as it was, so you can fix the cause and run it again. The same command upgrades a dev volume
 (`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
 
+## Granting an operator
+
+Operators read and answer feedback in the Admin inbox. No API route can make someone an operator; you grant it
+on the server, for an account that already exists (the email as registered, any case):
+
+```sh
+docker compose exec app node dist/operator.mjs grant you@example.com
+docker compose exec app node dist/operator.mjs revoke you@example.com
+```
+
+The user reloads the page and unlocks (or signs in again) to see the Admin link. In development the same commands are
+`pnpm --filter @vault/server operator:grant <email>` and `operator:revoke`.
+
 ## Backups
 
 `backup` dumps the database every day at 03:00 container time (UTC) with `pg_dump -Fc` and keeps the newest

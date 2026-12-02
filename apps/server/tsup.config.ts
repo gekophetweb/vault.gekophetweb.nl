@@ -3,7 +3,7 @@ import { defineConfig } from "tsup";
 // Production bundle: one ESM file with the workspace packages and every npm dependency inlined.
 // Only the native argon2 binding stays external; the Docker image copies it next to the bundle.
 export default defineConfig({
-  entry: { main: "src/main.ts" },
+  entry: { main: "src/main.ts", operator: "src/db/operator-cli.ts" },
   outExtension: () => ({ js: ".mjs" }), // .mjs: Node treats it as ESM without a package.json in the image
   format: ["esm"],
   platform: "node",

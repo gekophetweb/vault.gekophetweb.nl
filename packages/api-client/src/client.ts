@@ -1,5 +1,14 @@
 import { z } from "zod";
 import * as S from "./schemas.js";
+import type { FeedbackStatus, FeedbackType } from "./feedback.js";
+
+/** `a=1&b=2` from pairs (repeats allowed); empty values are left out. Hand-built: no URLSearchParams in core. */
+function queryString(pairs: readonly (readonly [string, string | undefined])[]): string {
+  return pairs
+    .filter((p): p is [string, string] => !!p[1])
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join("&");
+}
 
 export class ApiError extends Error {
   readonly code: S.ApiErrorCode;
@@ -331,6 +340,53 @@ export function createApiClient(opts: ApiClientOptions) {
       call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
     teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
       call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
+
+    createFeedback: (b: In<typeof S.CreateFeedbackRequest>): Promise<Out<typeof S.FeedbackThread>> =>
+      call("POST", "/api/feedback", b, S.FeedbackThread, true),
+    listFeedback: (q?: {
+      type?: FeedbackType;
+      status?: FeedbackStatus[];
+      closed?: boolean;
+    }): Promise<Out<typeof S.ListFeedbackResponse>> => {
+      const qs = queryString([
+        ["type", q?.type],
+        ...(q?.status ?? []).map((s): [string, string] => ["status", s]),
+        ["closed", q?.closed === undefined ? undefined : String(q.closed)],
+      ]);
+      return call("GET", `/api/feedback${qs ? `?${qs}` : ""}`, undefined, S.ListFeedbackResponse, true);
+    },
+    /** One thread; also marks it read for the caller. */
+    getFeedback: (id: string): Promise<Out<typeof S.FeedbackThread>> =>
+      call("GET", `/api/feedback/${enc(id)}`, undefined, S.FeedbackThread, true),
+    replyFeedback: (id: string, b: In<typeof S.FeedbackReplyRequest>): Promise<Out<typeof S.FeedbackEntry>> =>
+      call("POST", `/api/feedback/${enc(id)}/messages`, b, S.FeedbackEntry, true),
+    feedbackUnreadCount: (): Promise<Out<typeof S.UnreadCountResponse>> =>
+      call("GET", "/api/feedback/unread-count", undefined, S.UnreadCountResponse, true),
+
+    // ---- operator inbox (404 unless the account is an operator) ----
+    adminListFeedback: (q?: {
+      type?: FeedbackType;
+      status?: FeedbackStatus[];
+      unread?: boolean;
+      cursor?: string;
+    }): Promise<Out<typeof S.AdminListFeedbackResponse>> => {
+      const qs = queryString([
+        ["type", q?.type],
+        ...(q?.status ?? []).map((s): [string, string] => ["status", s]),
+        ["unread", q?.unread === undefined ? undefined : String(q.unread)],
+        ["cursor", q?.cursor],
+      ]);
+      return call("GET", `/api/admin/feedback${qs ? `?${qs}` : ""}`, undefined, S.AdminListFeedbackResponse, true);
+    },
+    /** One thread; also marks it read for the operator side. */
+    adminGetFeedback: (id: string): Promise<Out<typeof S.AdminFeedbackThread>> =>
+      call("GET", `/api/admin/feedback/${enc(id)}`, undefined, S.AdminFeedbackThread, true),
+    adminReplyFeedback: (id: string, b: In<typeof S.FeedbackReplyRequest>): Promise<Out<typeof S.FeedbackEntry>> =>
+      call("POST", `/api/admin/feedback/${enc(id)}/messages`, b, S.FeedbackEntry, true),
+    adminSetFeedbackStatus: (id: string, b: In<typeof S.SetFeedbackStatusRequest>): Promise<Out<typeof S.AdminFeedbackThread>> =>
+      call("PATCH", `/api/admin/feedback/${enc(id)}`, b, S.AdminFeedbackThread, true),
+    adminFeedbackUnreadCount: (): Promise<Out<typeof S.UnreadCountResponse>> =>
+      call("GET", "/api/admin/feedback/unread-count", undefined, S.UnreadCountResponse, true),
 
     /** Tells the server an export happened (audit only; the file never leaves the browser). */
     recordExport: (b: In<typeof S.RecordExportRequest>): Promise<Out<typeof S.RecordExportResponse>> =>

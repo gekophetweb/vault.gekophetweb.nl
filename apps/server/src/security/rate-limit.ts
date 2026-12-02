@@ -9,15 +9,21 @@ export type RateLimits = {
   recover: RateLimitSpec;
   /** Team invites (each may send a mail). */
   invite: RateLimitSpec;
+  /** New feedback threads. */
+  feedbackCreate: RateLimitSpec;
+  /** Feedback replies (user replies only; operator routes apply no limit). */
+  feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, team invites 30/hour. */
+/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
   recover: { limit: 10, windowMs: 3_600_000 },
   invite: { limit: 30, windowMs: 3_600_000 },
+  feedbackCreate: { limit: 10, windowMs: 3_600_000 },
+  feedbackMessage: { limit: 60, windowMs: 3_600_000 },
 };
 
 export const SWEEP_INTERVAL_MS = 60_000;

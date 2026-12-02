@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  type AnyPgColumn,
   foreignKey,
   index,
   integer,
@@ -53,6 +54,8 @@ export const users = pgTable(
     syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
+    /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
+    isOperator: boolean("is_operator").notNull().default(false),
   },
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
@@ -263,4 +266,69 @@ export const loginAttempts = pgTable("login_attempts", {
   lockedUntil: ts("locked_until"),
   /** Last counted attempt; the counter restarts when this is over 24 h old. */
   lastFailedAt: ts("last_failed_at"),
+});
+
+/** A bug report or feature request; the conversation is in feedback_messages and feedback_events. */
+export const feedbackThreads = pgTable(
+  "feedback_threads",
+  {
+    id: id(),
+    userId: userRef(),
+    type: text("type").notNull(),
+    title: text("title").notNull(),
+    status: text("status").notNull().default("new"),
+    /** { client, appVersion, userAgent } for bugs; null otherwise. */
+    context: jsonb("context"),
+    /** Only with status 'duplicate'. */
+    duplicateOf: uuid("duplicate_of").references((): AnyPgColumn => feedbackThreads.id, { onDelete: "set null" }),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    lastMessageAt: ts("last_message_at").notNull().defaultNow(),
+    /** Last time the user opened the thread (= created_at on insert). */
+    userReadAt: ts("user_read_at").notNull().defaultNow(),
+    /** Last time any operator opened it; null: never. */
+    operatorReadAt: ts("operator_read_at"),
+    /** Last feedback mail about this thread, per side (throttle). */
+    userNotifiedAt: ts("user_notified_at"),
+    operatorNotifiedAt: ts("operator_notified_at"),
+  },
+  (t) => [
+    index("feedback_threads_user_idx").on(t.userId, t.lastMessageAt.desc()),
+    index("feedback_threads_status_idx").on(t.status, t.lastMessageAt.desc()),
+    check("feedback_threads_type_check", sql`${t.type} in ('bug', 'feature')`),
+    check(
+      "feedback_threads_status_check",
+      sql`${t.status} in ('new', 'under_review', 'planned', 'in_progress', 'done', 'wont_do', 'duplicate')`,
+    ),
+  ],
+);
+
+export const feedbackMessages = pgTable(
+  "feedback_messages",
+  {
+    id: id(),
+    threadId: uuid("thread_id")
+      .notNull()
+      .references(() => feedbackThreads.id, { onDelete: "cascade" }),
+    author: text("author").notNull(),
+    /** Which operator wrote it, for the record. */
+    authorUserId: uuid("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    body: text("body").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("feedback_messages_thread_idx").on(t.threadId, t.createdAt),
+    check("feedback_messages_author_check", sql`${t.author} in ('user', 'operator')`),
+  ],
+);
+
+/** Status changes, shown inline in the thread. */
+export const feedbackEvents = pgTable("feedback_events", {
+  id: id(),
+  threadId: uuid("thread_id")
+    .notNull()
+    .references(() => feedbackThreads.id, { onDelete: "cascade" }),
+  fromStatus: text("from_status").notNull(),
+  toStatus: text("to_status").notNull(),
+  byUserId: uuid("by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: ts("created_at").notNull().defaultNow(),
 });

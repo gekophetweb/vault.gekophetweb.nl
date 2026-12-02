@@ -1,7 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { createMiddleware } from "hono/factory";
 import type { AppDeps } from "../app.js";
-import { sessions } from "../db/schema.js";
+import { sessions, users } from "../db/schema.js";
 import { SESSION_TTL_MS, verifyAccessToken } from "./tokens.js";
 
 export type AuthEnv = { Variables: { userId: string; sessionId: string } };
@@ -24,6 +24,22 @@ export function requireAuth(deps: AppDeps) {
     if (!row || row.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return c.json(unauthorized, 401);
     c.set("userId", claims.userId);
     c.set("sessionId", claims.sessionId);
+    await next();
+  });
+}
+
+/**
+ * Use after requireAuth. Reads the flag on every request (not from the token), so a revocation
+ * takes effect at once. Non-operators get 404, so the operator routes are not discoverable.
+ */
+export function requireOperator(deps: AppDeps) {
+  return createMiddleware<AuthEnv>(async (c, next) => {
+    const [u] = await deps.db.orm
+      .select({ isOperator: users.isOperator })
+      .from(users)
+      .where(and(eq(users.id, c.get("userId")), isNull(users.deletedAt)))
+      .limit(1);
+    if (!u?.isOperator) return c.json({ code: "not_found", message: "Not found" }, 404);
     await next();
   });
 }

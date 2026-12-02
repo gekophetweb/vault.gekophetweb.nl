@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@vault/core": "workspace:*"
+    "@vault/core": "workspace:*",
+    "postgres": "^4.1.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

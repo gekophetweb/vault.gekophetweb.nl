@@ -7,6 +7,8 @@
     "dev": "tsx watch src/main.ts",
     "build": "tsup",
     "db:migrate": "tsx src/db/migrate-cli.ts",
+    "operator:grant": "tsx src/db/operator-cli.ts grant",
+    "operator:revoke": "tsx src/db/operator-cli.ts revoke",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

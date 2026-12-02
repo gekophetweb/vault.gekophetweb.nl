@@ -1,10 +1,17 @@
-import { useEffect, useSyncExternalStore, type ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "@vault/api-client";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
+import { useOperator } from "./account";
 import type { Phase, Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
+import { AdminFeedbackListPage } from "./routes/admin-feedback-list";
+import { AdminFeedbackThreadPage } from "./routes/admin-feedback-thread";
+import { FeedbackListPage } from "./routes/feedback-list";
+import { FeedbackNewPage } from "./routes/feedback-new";
+import { FeedbackThreadPage } from "./routes/feedback-thread";
 import { ExportPage } from "./routes/export";
 import { ImportPage } from "./routes/import";
 import { ItemEditorRoute } from "./routes/item-editor";
@@ -29,13 +36,29 @@ function Gate({ allow, children }: { allow: Phase[]; children: ReactNode }) {
   return <>{children}</>;
 }
 
+/** Operator pages: anyone else goes to the vault (cosmetic, the server answers 404 anyway). */
+function OperatorOnly({ children }: { children: ReactNode }) {
+  const { isOperator, loading } = useOperator();
+  if (loading) return <div className="splash" aria-busy="true" />;
+  if (!isOperator) return <Navigate to="/vault" replace />;
+  return <>{children}</>;
+}
+
 function Home() {
   const { phase } = useSessionState();
   if (phase === "loading") return <div className="splash" aria-busy="true" />;
   return <Navigate to={home[phase]} replace />;
 }
 
-const defaultQueryClient = new QueryClient();
+/** Never retry the server's own 4xx verdict (a missing thread would sit blank for seconds); keep 2 retries otherwise. */
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (error instanceof ApiError && error.status < 500) return false;
+  return failureCount < 2;
+}
+
+export const createQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
+
+const defaultQueryClient = createQueryClient();
 
 /** What App needs to show storage upgrade notices (IdbStorage). */
 export type StorageNotices = { notice(): StorageNotice | null; subscribeNotice(fn: () => void): () => void };
@@ -100,10 +123,25 @@ function OtherTabNotice() {
   );
 }
 
+/**
+ * Empties the query cache when the session leaves `unlocked` (sign-out, lock, session loss), so
+ * nothing cached for one user (account info, feedback, vault data) is shown to the next, or after a lock.
+ */
+function useClearCacheOnLeavingUnlocked() {
+  const { phase } = useSessionState();
+  const queryClient = useQueryClient();
+  const previous = useRef(phase);
+  useEffect(() => {
+    if (previous.current === "unlocked" && phase !== "unlocked") queryClient.clear();
+    previous.current = phase;
+  }, [phase, queryClient]);
+}
+
 /** The route table (tests render it inside a MemoryRouter). */
 export function AppRoutes() {
   const session = useSession();
   const otherTab = useSyncExternalStore(session.subscribe, () => session.inOtherTab());
+  useClearCacheOnLeavingUnlocked();
   if (otherTab) return <OtherTabNotice />;
   return (
     <Routes>
@@ -153,6 +191,43 @@ export function AppRoutes() {
       >
         <Route index element={<TeamsPage />} />
         <Route path=":id/settings" element={<TeamSettingsPage />} />
+      </Route>
+      <Route
+        path="/feedback"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route index element={<FeedbackListPage />} />
+        <Route path="new" element={<FeedbackNewPage />} />
+        <Route path=":id" element={<FeedbackThreadPage />} />
+      </Route>
+      <Route
+        path="/admin/feedback"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route
+          index
+          element={
+            <OperatorOnly>
+              <AdminFeedbackListPage />
+            </OperatorOnly>
+          }
+        />
+        <Route
+          path=":id"
+          element={
+            <OperatorOnly>
+              <AdminFeedbackThreadPage />
+            </OperatorOnly>
+          }
+        />
       </Route>
       <Route path="*" element={<Home />} />
     </Routes>

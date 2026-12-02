@@ -1,5 +1,6 @@
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import { generateTotp, parseTotpInput } from "@vault/core";
+import postgres from "postgres";
 
 export const BASE = process.env.E2E_BASE_URL ?? "http://vault.test:3000";
 export const MAILPIT = process.env.E2E_MAILPIT_URL ?? "http://mailpit:8025";
@@ -77,5 +78,21 @@ export async function expectTotpCode(page: Page) {
     if (accepted.has(shown)) return;
     if (attempt >= 1) expect(shown, "TOTP code differs from generateTotp").toBe(await generateTotp(config, after));
     await page.waitForTimeout(1500);
+  }
+}
+
+/**
+ * Makes `email` an operator straight in the database (the e2e runner cannot run the server's CLI).
+ * Needs E2E_DATABASE_URL (set by docker/e2e.sh); there is deliberately no default.
+ */
+export async function grantOperator(email: string): Promise<void> {
+  const url = process.env.E2E_DATABASE_URL;
+  if (!url) throw new Error("E2E_DATABASE_URL is not set: grantOperator needs database access");
+  const sql = postgres(url, { max: 1 });
+  try {
+    const rows = await sql`UPDATE users SET is_operator = true WHERE lower(email) = lower(${email}) RETURNING id`;
+    if (rows.length !== 1) throw new Error(`grantOperator: expected to update 1 user for ${email}, updated ${rows.length}`);
+  } finally {
+    await sql.end();
   }
 }
