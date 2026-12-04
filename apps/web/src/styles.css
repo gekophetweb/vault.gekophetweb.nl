@@ -1417,13 +1417,92 @@ progress {
 }
 .pick-bar {
   display: flex;
-  justify-content: space-between;
   align-items: center;
   gap: 0.5rem;
-  margin: 0 0.5rem 0.5rem;
-  padding: 0.3rem 0.4rem 0.3rem 0.8rem;
+  min-height: 2.1rem;
+  margin: 0 0.5rem 0.25rem;
+  padding: 0.2rem 0.4rem 0.2rem 0.55rem;
   border-radius: var(--r);
-  background: var(--surface-2);
   color: var(--ink-2);
   font-size: var(--step--1);
+}
+.pick-bar.active {
+  background: var(--surface-2);
+}
+.pick-all {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  cursor: pointer;
+}
+.pick-count {
+  flex: 1;
+}
+.pick-all input,
+.item-check {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.item-check {
+  margin-left: 0.55rem;
+  margin-right: -0.2rem;
+}
+.list-notice {
+  margin: 0 1rem 1rem;
+  color: var(--ink-2);
+  font-size: var(--step--1);
+}
+
+.context-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 12rem;
+  max-height: calc(100vh - 1rem);
+  overflow-y: auto;
+  display: grid;
+  padding: 0.25rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-small);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+}
+.context-menu button {
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  padding: 0.4rem 0.7rem;
+  color: inherit;
+  cursor: pointer;
+}
+.context-menu button:hover:not(:disabled),
+.context-menu button:focus-visible,
+.context-menu button:focus {
+  background: var(--surface-2);
+  outline: none;
+}
+.context-menu button:disabled {
+  color: var(--ink-2);
+  opacity: 0.6;
+  cursor: default;
+}
+.context-menu .danger {
+  color: var(--danger);
+}
+.context-menu hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0.25rem 0;
+}
+.context-menu-heading {
+  padding: 0.35rem 0.7rem 0.2rem;
+  color: var(--ink-2);
+  font-size: var(--step--1);
+  font-weight: 600;
 }

@@ -4,9 +4,9 @@ import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
-import { FolderTree } from "../components/FolderTree";
+import { FolderTree, folderOptions } from "../components/FolderTree";
 import { currentDrag, endDrag } from "../components/dnd";
-import { ItemList } from "../components/ItemList";
+import { ItemList, type ItemActions } from "../components/ItemList";
 import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
@@ -224,6 +224,35 @@ export function VaultLayout() {
       }
     });
 
+  /** An item and the space it lives in (several spaces are shown under "All spaces"). */
+  const locate = (id: string) => {
+    for (const s of shown) {
+      const it = s.items.find((i) => i.id === id);
+      if (it) return { s, it };
+    }
+    return null;
+  };
+
+  const itemActions: ItemActions = {
+    onFavorite: (ids, favorite) =>
+      run(async () => {
+        for (const id of ids) {
+          const at = locate(id);
+          if (at && at.it.payload.favorite !== favorite) {
+            await at.s.vault.saveItem(id, { ...at.it.payload, favorite }, at.it.folderId);
+          }
+        }
+      }),
+    onTrash: (ids) =>
+      run(async () => {
+        for (const id of ids) await locate(id)?.s.vault.deleteItem(id);
+        const open = itemMatch?.params.id;
+        if (open && ids.includes(open)) navigate({ pathname: "/vault", search: listSearch });
+      }),
+    // Folders belong to one space, so moving needs one space in view.
+    ...(all ? {} : { onMove: moveItems, moveTargets: folderOptions(space.folders) }),
+  };
+
   const moveFolder = (id: string, parentId: string | null) =>
     run(async () => {
       const f = space.folders.find((x) => x.id === id);
@@ -384,6 +413,7 @@ export function VaultLayout() {
               search={listSearch}
               spaceOf={all ? (id) => spaceOfItem.get(id) : undefined}
               draggable={!all}
+              actions={itemActions}
               empty={
                 q
                   ? `Nothing matches "${q}".`
