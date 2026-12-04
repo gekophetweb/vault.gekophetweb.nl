@@ -1,0 +1,171 @@
+#!/bin/sh
+# Update the production stack to the newest release, safe to run from cron.
+#
+#   sh docker/update.sh                  update to the newest release tag (does nothing when already there)
+#   sh docker/update.sh --branch main    follow a branch instead of release tags
+#   sh docker/update.sh --rebuild        also rebuild and pull fresh images when the code did not change
+#
+# What it does, in order:
+#   1. Takes a lock, so two runs never overlap.
+#   2. Fetches origin and picks the target: the newest tag (version order), or origin/<branch>.
+#      It never moves backwards and stops when the checkout has local changes to tracked files
+#      or has diverged from the target.
+#   3. Takes a manual backup (`backup.sh once`) when the update contains a database migration.
+#   4. Checks out the target and runs `docker compose up -d --build --wait`.
+#   5. On failure without a migration, goes back to the previous commit and rebuilds that. With a
+#      migration it does not roll back (the old code may not run on the migrated schema): it exits
+#      with an error and leaves the backup from step 3 for a restore (docs/deploy.md).
+#   6. Removes dangling images.
+#
+# It prints nothing when there is nothing to do, so cron only mails (or logs) real updates and
+# errors. Exit status is non-zero on any failure. Example crontab entry (daily at 04:15, after
+# the 03:00 backup):
+#
+#   15 4 * * * sh /srv/vault/docker/update.sh >> /srv/vault/update.log 2>&1
+#
+# Environment: UPDATE_WAIT_TIMEOUT (seconds to wait for healthy containers, default 300).
+set -eu
+
+# cron starts with a minimal PATH; docker and git usually live in one of these.
+PATH="${PATH:-}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+cd "$(dirname "$0")/.."
+
+BRANCH=""
+REBUILD=0
+WAIT_TIMEOUT="${UPDATE_WAIT_TIMEOUT:-300}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --branch)
+      [ $# -ge 2 ] || { echo "update: --branch needs a name" >&2; exit 2; }
+      BRANCH=$2
+      shift 2
+      ;;
+    --rebuild)
+      REBUILD=1
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "update: unknown option $1 (see --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') update: $*"; }
+fail() {
+  log "FAILED: $*" >&2
+  exit 1
+}
+
+# --- 1. Lock -------------------------------------------------------------------------------
+# mkdir is atomic; the pid file lets the next run clear a lock left by a killed run.
+LOCK=.git/vault-update.lock
+if ! mkdir "$LOCK" 2>/dev/null; then
+  pid=$(cat "$LOCK/pid" 2>/dev/null || echo "")
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    log "another update is running (pid $pid), skipping"
+    exit 0
+  fi
+  rm -rf "$LOCK"
+  mkdir "$LOCK" || fail "cannot take the lock $LOCK"
+fi
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 1' INT TERM HUP
+
+[ -f .env ] || fail "no .env in $(pwd)"
+command -v docker >/dev/null 2>&1 || fail "docker not found in PATH"
+
+# --- 2. Pick the target --------------------------------------------------------------------
+git diff --quiet HEAD -- || fail "the checkout has local changes to tracked files; commit or discard them first"
+
+git fetch --quiet --tags --force --prune origin || fail "git fetch failed"
+
+if [ -n "$BRANCH" ]; then
+  git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null || fail "no branch origin/$BRANCH"
+  TARGET_NAME="origin/$BRANCH"
+  TARGET=$(git rev-parse "refs/remotes/origin/$BRANCH^{commit}")
+else
+  TARGET_NAME=$(git tag --sort=-v:refname | head -n 1)
+  [ -n "$TARGET_NAME" ] || fail "no release tags found on origin"
+  TARGET=$(git rev-parse "refs/tags/$TARGET_NAME^{commit}")
+fi
+
+CURRENT=$(git rev-parse HEAD)
+CURRENT_NAME=$(git describe --tags --always HEAD)
+
+CODE_CHANGED=1
+if [ "$CURRENT" = "$TARGET" ] || git merge-base --is-ancestor "$TARGET" "$CURRENT"; then
+  # Already there, or ahead of it: never move backwards.
+  CODE_CHANGED=0
+elif ! git merge-base --is-ancestor "$CURRENT" "$TARGET"; then
+  fail "HEAD ($CURRENT_NAME) and $TARGET_NAME have diverged; update by hand"
+fi
+
+if [ "$CODE_CHANGED" -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
+  exit 0 # nothing to do, stay quiet for cron
+fi
+
+# --- 3. Backup before a migration ----------------------------------------------------------
+MIGRATION=0
+if [ "$CODE_CHANGED" -eq 1 ]; then
+  log "updating $CURRENT_NAME -> $TARGET_NAME"
+  git log --oneline --no-decorate "$CURRENT..$TARGET" | sed 's/^/  /'
+  if [ -n "$(git diff --name-only "$CURRENT" "$TARGET" -- apps/server/drizzle)" ]; then
+    MIGRATION=1
+    log "the update contains a database migration: taking a manual backup first"
+    docker compose exec -T backup backup.sh once || fail "backup failed; not updating"
+  fi
+else
+  log "no new code ($CURRENT_NAME); rebuilding to pick up fresh images"
+fi
+
+# --- 4. Deploy -----------------------------------------------------------------------------
+# Following a branch while it is checked out: move that branch (forward to update, back to roll
+# back). Otherwise check the commit out detached, as a release tag is.
+checkout() {
+  if [ -n "$BRANCH" ] && [ "$(git branch --show-current)" = "$BRANCH" ]; then
+    git reset --quiet --keep "$1"
+  else
+    git -c advice.detachedHead=false checkout --quiet "$1"
+  fi
+}
+
+deploy() {
+  docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
+}
+
+if [ "$CODE_CHANGED" -eq 1 ]; then
+  checkout "$TARGET" || fail "git checkout of $TARGET_NAME failed"
+fi
+
+if deploy; then
+  log "up and healthy at $(git describe --tags --always HEAD)"
+else
+  log "the new version did not come up healthy" >&2
+  docker compose ps >&2 || true
+  docker compose logs --no-color --tail 40 app db >&2 || true
+  # --- 5. Roll back ------------------------------------------------------------------------
+  if [ "$CODE_CHANGED" -eq 0 ]; then
+    fail "rebuild of $CURRENT_NAME failed (a new PostgreSQL major? see docs/deploy.md)"
+  fi
+  if [ "$MIGRATION" -eq 1 ]; then
+    fail "not rolling back: $TARGET_NAME migrated the database. Fix forward, or restore the manual backup (docs/deploy.md)"
+  fi
+  log "rolling back to $CURRENT_NAME" >&2
+  checkout "$CURRENT" || fail "rollback checkout failed; the checkout is at $TARGET_NAME"
+  if deploy; then
+    fail "rolled back to $CURRENT_NAME, which is up again; $TARGET_NAME needs a look"
+  fi
+  fail "rollback to $CURRENT_NAME did not come up healthy either"
+fi
+
+# --- 6. Clean up ---------------------------------------------------------------------------
+docker image prune -f >/dev/null || log "image prune failed (ignored)"
