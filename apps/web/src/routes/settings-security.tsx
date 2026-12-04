@@ -1,0 +1,525 @@
+import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
+import QRCode from "qrcode";
+import { ApiError, type SessionDto } from "@vault/api-client";
+import { rewrapForNewPassword } from "@vault/core";
+import { MasterPasswordField } from "../components/MasterPasswordField";
+import { SecretInput } from "../components/SecretInput";
+import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
+import { describeError } from "../errors";
+import { useAccount, useSession, useSessionState } from "../session-context";
+
+export type AccountInfo = { email: string; twoFactorEnabled: boolean };
+
+/** A titled block of the settings page; the heading names the region. */
+export function Block({ title, children }: { title: string; children: ReactNode }) {
+  const id = useId();
+  return (
+    <section className="settings-block" aria-labelledby={id}>
+      <h2 id={id}>{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+const Alert = ({ error }: { error: string | null }) =>
+  error ? (
+    <p className="form-error" role="alert">
+      {error}
+    </p>
+  ) : null;
+
+/** Busy flag and error text around one async action. */
+function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (fn: () => Promise<void>): Promise<boolean> => {
+    if (busy) return false;
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      setError(describeError(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, error, setError, run };
+}
+
+// ---- change password ----
+
+/** True when the server already holds this salt for the account (the change went through). */
+async function committed(session: ReturnType<typeof useSession>, email: string, salt: string): Promise<boolean> {
+  try {
+    return (await session.api.prelogin({ email })).salt === salt;
+  } catch {
+    return false;
+  }
+}
+
+export function PasswordSection() {
+  const session = useSession();
+  const { email } = useSessionState();
+  const [cur, setCur] = useState("");
+  const [next, setNext] = useState("");
+  const [next2, setNext2] = useState("");
+  const [done, setDone] = useState(false);
+  const { busy, error, run } = useAction();
+  const id = useId();
+  const mismatch = next2 !== "" && next !== next2;
+  const ok = cur !== "" && strengthOk(next) && next === next2;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ok) return;
+    setDone(false);
+    const changed = await run(async () => {
+      // Checked on this device first (no network call for a wrong password).
+      const { authKey: currentAuthKey, accountKey } = await session.confirmPassword(cur);
+      try {
+        const material = await rewrapForNewPassword(accountKey, next);
+        try {
+          await session.api.changePassword({ currentAuthKey, ...material });
+        } catch (err) {
+          // The answer may have been lost after the server committed: its salt tells which.
+          if (!email || !(await committed(session, email, material.salt))) throw err;
+        }
+        // Offline unlock must use the new password from now on.
+        await session.updateAccountCache(material);
+      } finally {
+        accountKey.fill(0);
+      }
+    });
+    if (changed) {
+      setCur("");
+      setNext("");
+      setNext2("");
+      setDone(true);
+    }
+  };
+
+  return (
+    <Block title="Master password">
+      <form onSubmit={submit} noValidate>
+        <div className="field">
+          <label htmlFor={`${id}-cur`}>Current master password</label>
+          <SecretInput id={`${id}-cur`} value={cur} onChange={setCur} autoComplete="current-password" />
+        </div>
+        <div className="field">
+          <label htmlFor={`${id}-new`}>New master password</label>
+          <SecretInput id={`${id}-new`} value={next} onChange={setNext} autoComplete="new-password" />
+          <StrengthMeter password={next} />
+        </div>
+        <div className="field">
+          <label htmlFor={`${id}-new2`}>Repeat new master password</label>
+          <SecretInput id={`${id}-new2`} value={next2} onChange={setNext2} autoComplete="new-password" />
+          {mismatch && <p className="field-error">The passwords don&apos;t match.</p>}
+        </div>
+        <Alert error={error} />
+        {done && (
+          <p className="notice" role="status">
+            Master password changed. Other devices were signed out.
+          </p>
+        )}
+        <button type="submit" className="btn btn-primary" disabled={!ok || busy}>
+          {busy ? "Working…" : "Change master password"}
+        </button>
+      </form>
+    </Block>
+  );
+}
+
+// ---- two-step verification ----
+
+type TwoFactorStage =
+  | { s: "idle" }
+  | { s: "auth" }
+  | { s: "enroll"; secret: string; qr: string }
+  | { s: "disable" };
+
+export function TwoFactorSection({ info, loadError, onChanged }: { info: AccountInfo | null; loadError: boolean; onChanged: () => void }) {
+  const session = useSession();
+  const [stage, setStage] = useState<TwoFactorStage>({ s: "idle" });
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [keySaved, setKeySaved] = useState(false);
+  const { busy, error, setError, run } = useAction();
+  const id = useId();
+
+  const reset = () => {
+    setStage({ s: "idle" });
+    setPw("");
+    setCode("");
+    setKeySaved(false);
+    setError(null);
+  };
+
+  const begin = async (e: FormEvent) => {
+    e.preventDefault();
+    await run(async () => {
+      const { authKey, accountKey } = await session.confirmPassword(pw);
+      accountKey.fill(0);
+      const { secret, otpauthUri } = await session.api.twoFactorSetup({ authKey });
+      // An SVG data: URL (the page's CSP allows img-src data:). The URI carries the secret, so it is never logged.
+      const svg = await QRCode.toString(otpauthUri, {
+        type: "svg",
+        margin: 2,
+        errorCorrectionLevel: "M",
+        color: { dark: "#000000", light: "#ffffff" },
+      });
+      setPw("");
+      setStage({ s: "enroll", secret, qr: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` });
+    });
+  };
+
+  const enable = async (e: FormEvent) => {
+    e.preventDefault();
+    const ok = await run(async () => {
+      await session.api.twoFactorEnable({ code: code.trim() });
+    });
+    if (ok) {
+      reset();
+      onChanged();
+    }
+  };
+
+  const disable = async (e: FormEvent) => {
+    e.preventDefault();
+    const ok = await run(async () => {
+      const { authKey, accountKey } = await session.confirmPassword(pw);
+      accountKey.fill(0);
+      await session.api.twoFactorDisable({ authKey, code: code.trim() });
+    });
+    if (ok) {
+      reset();
+      onChanged();
+    }
+  };
+
+  return (
+    <Block title="Two-step verification">
+      {info === null ? (
+        <p className="hint">{loadError ? "Couldn't load this setting. Check your connection and reload." : "Loading…"}</p>
+      ) : (
+        <>
+          <p>
+            <strong>Two-step verification is {info.twoFactorEnabled ? "on" : "off"}.</strong> When it is on, signing in
+            needs a code from an authenticator app as well as your master password.
+          </p>
+          <p className="notice notice-warn">
+            With two-step verification on, losing the authenticator alone blocks new sign-ins and recovery on this
+            account: both need a code from it. Keep the manual key somewhere safe, so you can set up the authenticator
+            again.
+          </p>
+        </>
+      )}
+
+      {info && !info.twoFactorEnabled && stage.s === "idle" && (
+        <button type="button" className="btn" onClick={() => setStage({ s: "auth" })}>
+          Set up two-step verification
+        </button>
+      )}
+      {info?.twoFactorEnabled && stage.s === "idle" && (
+        <button type="button" className="btn danger" onClick={() => setStage({ s: "disable" })}>
+          Turn off two-step verification
+        </button>
+      )}
+
+      {stage.s === "auth" && (
+        <form onSubmit={begin} noValidate>
+          <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
+          <Alert error={error} />
+          <div className="actions">
+            <button type="submit" className="btn btn-primary" disabled={pw === "" || busy}>
+              {busy ? "Working…" : "Continue"}
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={reset}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {stage.s === "enroll" && (
+        <form onSubmit={enable} noValidate>
+          <p>Scan this code with your authenticator app, or type the key in by hand.</p>
+          <img className="qr" src={stage.qr} alt="QR code for your authenticator app" width={192} height={192} />
+          <p className="hint">Key for manual entry</p>
+          <p>
+            <code className="mono recovery-key">{stage.secret}</code>
+          </p>
+          <div className="field">
+            <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+            <input
+              id={`${id}-code`}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={keySaved} onChange={(e) => setKeySaved(e.target.checked)} />
+              I saved the manual key in a safe place
+            </label>
+          </div>
+          <Alert error={error} />
+          <div className="actions">
+            <button type="submit" className="btn btn-primary" disabled={code === "" || !keySaved || busy}>
+              {busy ? "Working…" : "Turn on"}
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={reset}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {stage.s === "disable" && (
+        <form onSubmit={disable} noValidate>
+          <MasterPasswordField value={pw} onChange={setPw} />
+          <div className="field">
+            <label htmlFor={`${id}-dcode`}>Code from your authenticator app</label>
+            <input
+              id={`${id}-dcode`}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+          <Alert error={error} />
+          <div className="actions">
+            <button type="submit" className="btn btn-primary" disabled={pw === "" || code === "" || busy}>
+              {busy ? "Working…" : "Turn off"}
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={reset}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+    </Block>
+  );
+}
+
+// ---- devices (sessions) ----
+
+export function DevicesSection() {
+  const session = useSession();
+  const navigate = useNavigate();
+  const [list, setList] = useState<SessionDto[] | null>(null);
+  const { error, setError, run } = useAction();
+
+  const load = useCallback(async () => {
+    try {
+      setList((await session.api.listSessions()).sessions);
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }, [session, setError]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const revoke = async (s: SessionDto) => {
+    const pending = session.vault?.status().pending ?? 0;
+    const lost = pending > 0 ? ` ${pending} unsynced change${pending === 1 ? "" : "s"} will be lost.` : "";
+    const msg = s.current
+      ? `Sign out of this device?${lost}`
+      : `Sign out "${s.deviceName}"? It will need your master password to sign in again.`;
+    if (!window.confirm(msg)) return;
+    await run(async () => {
+      await session.api.revokeSession(s.id);
+      if (s.current) {
+        await session.logout(() => true);
+        navigate("/login", { replace: true });
+      } else {
+        await load();
+      }
+    });
+  };
+
+  return (
+    <Block title="Devices">
+      <p className="hint">Browsers and apps that are signed in to your account.</p>
+      <Alert error={error} />
+      {list && (
+        <ul className="device-list">
+          {list.map((s) => (
+            <li key={s.id}>
+              <div>
+                <strong>{s.deviceName}</strong>
+                {s.current && <span className="badge">This device</span>}
+                <span className="hint">
+                  Signed in {new Date(s.createdAt).toLocaleDateString()}. Last active{" "}
+                  {new Date(s.lastSeenAt).toLocaleDateString()}.
+                </span>
+              </div>
+              <button type="button" className="btn btn-small" aria-label={`Revoke ${s.deviceName}`} onClick={() => revoke(s)}>
+                Revoke
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Block>
+  );
+}
+
+// ---- key fingerprint ----
+
+/** The fingerprint of this user's public key, which an admin compares before confirming them into a team. */
+export function SecuritySection() {
+  const account = useAccount();
+  const [fp, setFp] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    account?.myFingerprint().then(
+      (f) => live && setFp(f),
+      () => live && setFailed(true),
+    );
+    return () => {
+      live = false;
+    };
+  }, [account]);
+  return (
+    <Block title="Security">
+      <span className="label">Your key fingerprint</span>
+      {failed ? (
+        <Alert error="Couldn't show your key fingerprint. Reload the page and try again." />
+      ) : (
+        <p>
+          <code className="mono fingerprint">{fp ?? "…"}</code>
+        </p>
+      )}
+      <p className="hint">
+        When a team admin confirms you, they see a code for your key. Tell them this one over a call or in person: if
+        the two match, nobody else can read the team&apos;s items in your place.
+      </p>
+    </Block>
+  );
+}
+
+// ---- delete account ----
+
+/**
+ * The team that blocks an account delete (`409 last_admin`): one this user administers alone that
+ * still has other members. Null when it can't be told (offline, or the list changed).
+ */
+async function lastAdminTeam(session: ReturnType<typeof useSession>): Promise<string | null> {
+  const account = session.account;
+  const me = session.state().userId;
+  if (!account) return null;
+  const mine = account.teams().filter((t) => t.role === "admin" && t.memberCount > 1);
+  for (const t of mine) {
+    try {
+      const { members } = await account.members(t.id);
+      if (!members.some((m) => m.userId !== me && m.role === "admin" && m.status === "confirmed")) return t.name;
+    } catch {
+      // Unknown: try the next team, and fall back to the first one below.
+    }
+  }
+  return mine[0]?.name ?? null;
+}
+
+export function DeleteSection({ email, twoFactorEnabled }: { email: string | null; twoFactorEnabled: boolean }) {
+  const session = useSession();
+  const navigate = useNavigate();
+  const [typed, setTyped] = useState("");
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const { busy, error, run } = useAction();
+  const id = useId();
+  const showCode = twoFactorEnabled || needCode;
+  const ok = email !== null && typed.trim() === email && pw !== "" && (!showCode || code !== "");
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ok) return;
+    let clean = true;
+    const done = await run(async () => {
+      const { authKey, accountKey } = await session.confirmPassword(pw);
+      accountKey.fill(0);
+      // Capture who to wipe and stop the sync loop before the server forgets this account.
+      const userId = session.pauseBackground();
+      try {
+        await session.api.deleteAccount({ authKey, ...(showCode ? { totpCode: code.trim() } : {}) });
+      } catch (err) {
+        session.resumeBackground();
+        if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+        if (err instanceof ApiError && err.code === "last_admin") {
+          const team = await lastAdminTeam(session);
+          throw new Error(
+            team
+              ? `Make someone else an admin of ${team} or delete the team first.`
+              : "Make someone else an admin of your teams or delete them first.",
+            { cause: err },
+          );
+        }
+        throw err;
+      }
+      setPw("");
+      clean = await session.wipeLocal(userId);
+    });
+    if (done) {
+      const notice =
+        "Your account was deleted." +
+        (clean ? "" : " Some local data could not be removed. Clear site data for this site in your browser.");
+      navigate("/login", { replace: true, state: { notice } });
+    }
+  };
+
+  return (
+    <Block title="Delete account">
+      <p className="notice notice-danger">
+        This permanently deletes your account and every item in it from the server and this device. It can&apos;t be
+        undone. Export your vault first if you want a copy.
+      </p>
+      <form onSubmit={submit} noValidate>
+        <div className="field">
+          <label htmlFor={`${id}-email`}>Type your email address to confirm</label>
+          <input
+            id={`${id}-email`}
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+          />
+          {email && <p className="hint">That is {email}.</p>}
+        </div>
+        <MasterPasswordField value={pw} onChange={setPw} />
+        {showCode && (
+          <div className="field">
+            <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+            <input
+              id={`${id}-code`}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+        )}
+        <Alert error={error} />
+        <button type="submit" className="btn btn-danger" disabled={!ok || busy}>
+          {busy ? "Deleting…" : "Delete account permanently"}
+        </button>
+      </form>
+    </Block>
+  );
+}

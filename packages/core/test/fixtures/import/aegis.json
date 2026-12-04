@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "header": { "slots": null, "params": null },
+  "db": {
+    "version": 2,
+    "entries": [
+      { "type": "totp", "uuid": "01", "name": "barista", "issuer": "Café ☕", "note": "Backup: 1234, 5678\nsecond line", "favorite": true, "icon": null,
+        "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA1", "digits": 6, "period": 30 }, "groups": ["g1"] },
+      { "type": "totp", "uuid": "02", "name": "octocat", "issuer": "GitHub", "note": "", "favorite": false, "icon": null,
+        "info": { "secret": "GEZDGNBVGY3TQOJQ", "algo": "SHA256", "digits": 8, "period": 60 }, "groups": [] },
+      { "type": "hotp", "uuid": "03", "name": "me", "issuer": "Old", "note": "", "favorite": false, "icon": null,
+        "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA1", "digits": 6, "counter": 3 } },
+      { "type": "steam", "uuid": "04", "name": "gamer", "issuer": "Steam", "note": "", "favorite": false, "icon": null,
+        "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA1", "digits": 5, "period": 30 } }
+    ],
+    "groups": [ { "uuid": "g1", "name": "Social" } ]
+  }
+}

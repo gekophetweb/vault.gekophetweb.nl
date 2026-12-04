@@ -1,0 +1,518 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@vault/api-client";
+import { KdfParamsError, deriveLoginKeys, newItemPayload } from "@vault/core";
+import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes } from "./session";
+import { IdbStorage } from "./idb-storage";
+import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
+import { teamWorld } from "./test/teams";
+
+let dbCounter = 0;
+const freshStorage = () => new IdbStorage(`vault-test-${++dbCounter}`);
+type Server = Awaited<ReturnType<typeof fakeServer>>;
+
+function newSession(server: Server, storage = freshStorage()) {
+  return new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "" });
+}
+
+const pathOf = (input: unknown) => new URL(String(input), "http://x").pathname;
+
+describe("Session login", () => {
+  let argon: { n: number };
+  beforeEach(() => {
+    argon = installFastArgon2();
+  });
+
+  it("logs in, keeps the refresh token per user, and opens the vault", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    argon.n = 0;
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await s.completeLogin(attempt);
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.vault).not.toBeNull();
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBe("refresh-1");
+    expect(JSON.parse(localStorage.getItem("vault.lastUser")!)).toEqual({ userId: USER_ID, email: "a@example.com" });
+    // Only the refresh token and the user record live in localStorage: no key material.
+    const all = JSON.stringify({ ...localStorage });
+    expect(all).not.toContain(server.state.acct.registration.wrappedAccountKey);
+    expect(all).not.toContain("access-1");
+    expect(argon.n).toBe(1);
+  });
+
+  it("re-uses the same authKey on totp_required and runs Argon2 once", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server);
+    argon.n = 0;
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await expect(s.completeLogin(attempt)).rejects.toMatchObject({ code: "totp_required" });
+    await s.completeLogin(attempt, "123456");
+    const logins = server.state.requests.filter((r) => r.path === "/api/auth/login");
+    expect(logins).toHaveLength(2);
+    expect(logins[0]!.body.authKey).toBe(logins[1]!.body.authKey);
+    expect(logins[1]!.body.totpCode).toBe("123456");
+    expect(logins[1]!.body.deviceType).toBe("web");
+    expect(argon.n).toBe(1);
+    expect(s.state().phase).toBe("unlocked");
+  });
+
+  it("aborts when prelogin returns weak KDF parameters", async () => {
+    const server = await fakeServer({ kdf: { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 } });
+    const s = newSession(server);
+    argon.n = 0;
+    await expect(s.prepareLogin("a@example.com", server.password)).rejects.toBeInstanceOf(KdfParamsError);
+    expect(server.paths()).not.toContain("/api/auth/login");
+    expect(argon.n).toBe(0);
+  });
+
+  it("unlocks offline from the cached KDF params after a reload", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+
+    // A reload: a fresh session, and no network at all.
+    server.state.offline = true;
+    const s2 = newSession(server, storage);
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", userId: USER_ID, email: "a@example.com" });
+    const before = server.fetch.mock.calls.length;
+    await expect(s2.unlock("wrong password")).rejects.toMatchObject({ code: "wrong_password" });
+    await s2.unlock(server.password);
+    expect(s2.state().phase).toBe("unlocked");
+    expect(s2.vault!.items()).toEqual([]);
+    // No prelogin/login round trip (only background syncs, which fail offline).
+    const paths = server.fetch.mock.calls.slice(before).map((c) => pathOf(c[0]));
+    expect(paths.filter((p) => p.startsWith("/api/auth"))).toEqual([]);
+    s2.dispose();
+  });
+
+  it("opens the account with the login's keys and caches them for an offline unlock", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    expect(s1.account).not.toBeNull();
+    expect(s1.vault).toBe(s1.account!.personal);
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(server.state.keys);
+    expect(server.paths()).not.toContain("/api/account/keys");
+    s1.dispose();
+  });
+
+  it("an account without keys gets one on login; it is cached, so the next unlock uploads nothing", async () => {
+    const server = await fakeServer();
+    server.state.keys = null;
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    expect(server.paths().filter((p) => p === "/api/account/keys")).toHaveLength(1);
+    const uploaded = server.state.keys;
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(uploaded);
+    const fp = await s1.account!.myFingerprint();
+    s1.lock();
+    await s1.unlock(server.password);
+    expect(server.paths().filter((p) => p === "/api/account/keys")).toHaveLength(1);
+    expect(await s1.account!.myFingerprint()).toBe(fp);
+    s1.dispose();
+  });
+
+  it("a keypair upload that loses to another device ends the login with the sign-in-again message", async () => {
+    const server = await fakeServer();
+    server.state.keys = null;
+    server.state.keysConflict = true;
+    const s = newSession(server);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toThrow(
+      "Your account keys changed on another device. Sign in again.",
+    );
+    expect(s.state().phase).toBe("anon");
+    expect(s.account).toBeNull();
+    s.dispose();
+  });
+
+  it("an unlock that hits changed keys signs out to sign in again, with the message for the login page", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    s1.dispose();
+    // A cache written before keypairs existed: no keys in it, and the server already has some.
+    const { keys: _keys, ...legacy } = (await storage.getAccount(USER_ID))!;
+    void _keys;
+    await storage.putAccount(legacy);
+    server.state.keysConflict = true;
+    const s2 = newSession(server, storage);
+    await s2.ready;
+    await expect(s2.unlock(server.password)).rejects.toThrow("Your account keys changed on another device. Sign in again.");
+    expect(s2.state().phase).toBe("anon");
+    expect(s2.signInNotice()).toBe("Your account keys changed on another device. Sign in again.");
+    s2.dispose();
+  });
+
+  it("lock() drops the vault's key and goes to the locked phase", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.lock();
+    expect(s.state().phase).toBe("locked");
+    expect(() => s.vault!.items()).toThrow();
+    s.dispose();
+  });
+});
+
+describe("Session logout", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  async function withPending() {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    server.state.offline = true;
+    await s.vault!.saveItem(null, newItemPayload({ name: "One" }), null);
+    await s.vault!.saveItem(null, newItemPayload({ name: "Two" }), null);
+    server.state.offline = false;
+    return { server, storage, s };
+  }
+
+  it("asks for confirmation when changes are unsynced, and keeps everything when declined", async () => {
+    const { s, storage, server } = await withPending();
+    const confirm = vi.fn(() => false);
+    expect(await s.logout(confirm)).toBe(false);
+    expect(confirm).toHaveBeenCalledWith(2);
+    expect(server.paths()).not.toContain("/api/auth/logout");
+    expect(await storage.load(USER_ID)).not.toBeNull();
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).not.toBeNull();
+    s.dispose();
+  });
+
+  it("clears the cache and the stored tokens when confirmed", async () => {
+    const { s, storage, server } = await withPending();
+    expect(await s.logout(() => true)).toBe(true);
+    expect(server.paths()).toContain("/api/auth/logout");
+    expect(await storage.load(USER_ID)).toBeNull();
+    expect(await storage.getAccount(USER_ID)).toBeNull();
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(s.state().phase).toBe("anon");
+    expect(s.vault).toBeNull();
+  });
+
+  it("does not ask when nothing is pending", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    const confirm = vi.fn(() => true);
+    expect(await s.logout(confirm)).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("Session recover", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("resubmits with a TOTP code without recomputing the new keys", async () => {
+    const server = await fakeServer({ totp: "654321" });
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toBeInstanceOf(ApiError);
+    await s.finishRecovery(rec, "a brand new master password", "654321");
+    const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover");
+    expect(recs).toHaveLength(2);
+    expect(recs[0]!.body.authKey).toBe(recs[1]!.body.authKey);
+    expect(recs[0]!.body.wrappedAccountKey).toBe(recs[1]!.body.wrappedAccountKey);
+    expect(recs[1]!.body.totpCode).toBe("654321");
+    expect(JSON.stringify(server.state.requests)).not.toContain(server.state.acct.secrets.recoveryKey);
+  });
+});
+
+describe("fix round 1: session hardening", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("recovery: a network failure, then a changed password, sends keys for the second password", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.failOnce.add("/api/auth/recover");
+    await expect(s.finishRecovery(rec, "first new master password")).rejects.toMatchObject({ code: "network" });
+    await s.finishRecovery(rec, "second new master password");
+    const sent = server.state.requests.filter((r) => r.path === "/api/auth/recover").at(-1)!.body;
+    const expected = await deriveLoginKeys("second new master password", String(sent.salt), sent.kdf as never);
+    expect(sent.authKey).toBe(expected.authKey);
+    const stale = await deriveLoginKeys("first new master password", String(sent.salt), sent.kdf as never);
+    expect(sent.authKey).not.toBe(stale.authKey);
+  });
+
+  it("recovery: the same password re-sent after totp_required re-uses its keys, a new password does not", async () => {
+    const server = await fakeServer({ totp: "111111" });
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    await expect(s.finishRecovery(rec, "pw number one is long")).rejects.toMatchObject({ code: "totp_required" });
+    await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
+    const [a, b] = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
+    expect(a!.authKey).not.toBe(b!.authKey);
+  });
+
+  it("a failure after the server accepted the login revokes that session and resets to anon", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    storage.putAccount = async () => {
+      throw new Error("disk full");
+    };
+    const s = newSession(server, storage);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toThrow("disk full");
+    expect(server.paths()).toContain("/api/auth/logout");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+    expect(localStorage.getItem("vault.lastUser")).toBeNull();
+    expect(s.state()).toEqual({ phase: "anon", userId: null, email: null });
+    expect(s.vault).toBeNull();
+  });
+
+  it("wipes the wrap key once the login completes", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await s.completeLogin(attempt);
+    expect(attempt.wrapKey.every((b) => b === 0)).toBe(true);
+    s.dispose();
+  });
+
+  it("logout waits for a running sync, so the cleared slot is not written back", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    await s.vault!.sync();
+    let release!: () => void;
+    server.state.syncGate = new Promise((r) => (release = r));
+    s.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(s.vault!.status().syncing).toBe(true);
+    const out = s.logout(() => true);
+    setTimeout(release, 20);
+    expect(await out).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await storage.load(USER_ID)).toBeNull();
+  });
+
+  it("lock and logout clear a copied secret", async () => {
+    const server = await fakeServer();
+    const clipboard = { clearNow: vi.fn() };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", clipboard });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.lock();
+    expect(clipboard.clearNow).toHaveBeenCalledTimes(1);
+    await s.logout(() => true);
+    expect(clipboard.clearNow).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("auto-lock", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("fires after the idle timeout, and activity resets it", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    const stop = createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    vi.advanceTimersByTime(59_000);
+    target.dispatchEvent(new Event("keydown"));
+    vi.advanceTimersByTime(59_000);
+    expect(onIdle).not.toHaveBeenCalled();
+    target.dispatchEvent(new Event("pointerdown"));
+    vi.advanceTimersByTime(60_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("stops listening once stopped", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 1_000, onIdle, target })();
+    vi.advanceTimersByTime(5_000);
+    expect(onIdle).not.toHaveBeenCalled();
+  });
+
+  it("a tab hidden for longer than the timeout locks the moment it is shown (timers throttled)", () => {
+    const target = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    target.visibilityState = "hidden";
+    target.dispatchEvent(new Event("visibilitychange"));
+    // Hidden tabs barely run timers: move the clock without letting any timer fire.
+    vi.setSystemTime(Date.now() + 120_000);
+    expect(onIdle).not.toHaveBeenCalled();
+    target.visibilityState = "visible";
+    target.dispatchEvent(new Event("visibilitychange"));
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("hiding the tab is not activity", () => {
+    const target = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    vi.advanceTimersByTime(50_000);
+    target.visibilityState = "hidden";
+    target.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(10_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("the 15 s tick catches a deadline a delayed timer missed", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 60_000, onIdle, target });
+    vi.setSystemTime(Date.now() + 61_000);
+    vi.advanceTimersByTime(15_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("never fires when the timeout is 0 (never)", () => {
+    const onIdle = vi.fn();
+    createIdleLock({ timeoutMs: 0, onIdle, target: new EventTarget() });
+    vi.advanceTimersByTime(24 * 3600_000);
+    expect(onIdle).not.toHaveBeenCalled();
+  });
+
+  it("defaults to 15 minutes and reads the setting from localStorage", () => {
+    expect(getAutoLockMinutes(localStorage)).toBe(15);
+    localStorage.setItem(AUTO_LOCK_KEY, "5");
+    expect(getAutoLockMinutes(localStorage)).toBe(5);
+    localStorage.setItem(AUTO_LOCK_KEY, "0");
+    expect(getAutoLockMinutes(localStorage)).toBe(0);
+    localStorage.setItem(AUTO_LOCK_KEY, "7");
+    expect(getAutoLockMinutes(localStorage)).toBe(15);
+  });
+});
+
+describe("signed out by the server (final review F3)", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /** The server refuses the access token and the refresh; `onRefresh` runs before the refusal. */
+  async function revoked(onRefresh: () => void) {
+    const server = await fakeServer();
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (!armed) return server.fetch(input, init);
+      const no = () =>
+        new Response(JSON.stringify({ code: "unauthorized", message: "no" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      if (path === "/api/auth/refresh") {
+        onRefresh();
+        return no();
+      }
+      if (path === "/api/sync") return no();
+      return server.fetch(input, init);
+    });
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.pauseBackground();
+    await s.vault!.idle();
+    armed = true;
+    return s;
+  }
+
+  it("keeps a refresh token another tab stored after the one this tab presented", async () => {
+    const s = await revoked(() => localStorage.setItem(`vault.refresh.${USER_ID}`, "tab2-refresh"));
+    await s.syncAndWait();
+    expect(s.state().phase).toBe("anon");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBe("tab2-refresh");
+  });
+
+  it("removes the presented refresh token when it is still the stored one", async () => {
+    const s = await revoked(() => undefined);
+    await s.syncAndWait();
+    expect(s.state().phase).toBe("anon");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
+  });
+});
+
+describe("Session and team spaces", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /** A signed-in session with one team (its admin) holding an item, and a personal item. */
+  async function withTeam() {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await account.createTeam("Ops");
+    await account.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Shared" }), null);
+    await account.personal.saveItem(null, newItemPayload({ name: "Mine" }), null);
+    await w.session.syncAndWait();
+    return { ...w, teamId };
+  }
+
+  it("lock() locks the team vaults too, not only the personal one; unlock opens them again", async () => {
+    const { session, server, teamId } = await withTeam();
+    const team = session.account!.team(teamId)!.vault;
+    session.lock();
+    expect(() => session.vault!.items()).toThrow();
+    expect(() => team.items()).toThrow();
+    await session.unlock(server.password);
+    expect(session.account!.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
+    session.dispose();
+  });
+
+  it("sign-out closes and locks every team vault", async () => {
+    const { session, teamId } = await withTeam();
+    const account = session.account!;
+    const team = account.team(teamId)!.vault;
+    expect(await session.logout(() => true)).toBe(true);
+    expect(session.account).toBeNull();
+    expect(team.isClosed()).toBe(true);
+    expect(() => team.items()).toThrow();
+    expect(() => account.personal.items()).toThrow();
+  });
+
+  it("a failing key-cache write does not fail the login (best effort)", async () => {
+    const server = await fakeServer();
+    server.state.keys = null; // the login creates a keypair, which the session then caches
+    const storage = freshStorage();
+    const put = storage.putAccount.bind(storage);
+    let calls = 0;
+    vi.spyOn(storage, "putAccount").mockImplementation(async (rec) => {
+      if (++calls > 1) throw new Error("idb broke");
+      return put(rec);
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    expect(s.state().phase).toBe("unlocked");
+    expect(calls).toBe(2);
+    expect((await storage.getAccount(USER_ID))!.keys).toBeNull();
+    s.dispose();
+  });
+
+  it("a failure after the account opened on unlock leaves every space locked, not unlocked behind the lock screen", async () => {
+    const { session, server, teamId } = await withTeam();
+    session.lock();
+    const spy = vi
+      .spyOn(session as unknown as { cacheKeys(): Promise<void> }, "cacheKeys")
+      .mockRejectedValueOnce(new Error("late failure"));
+    await expect(session.unlock(server.password)).rejects.toThrow("late failure");
+    expect(spy).toHaveBeenCalled();
+    expect(session.state().phase).toBe("locked");
+    const account = session.account!;
+    expect(() => account.personal.items()).toThrow();
+    expect(() => account.team(teamId)!.vault.items()).toThrow();
+    // A later unlock works.
+    await session.unlock(server.password);
+    expect(session.state().phase).toBe("unlocked");
+    expect(session.account!.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
+    session.dispose();
+  });
+});

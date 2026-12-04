@@ -1,0 +1,34 @@
+{
+  "name": "@vault/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "tsup",
+    "db:migrate": "tsx src/db/migrate-cli.ts",
+    "operator:grant": "tsx src/db/operator-cli.ts grant",
+    "operator:revoke": "tsx src/db/operator-cli.ts revoke",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@node-rs/argon2": "^2.2.2",
+    "@vault/api-client": "workspace:^",
+    "@vault/core": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.23",
+    "nodemailer": "^10.6.1",
+    "postgres": "^4.1.1",
+    "uuid": "^14.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/nodemailer": "^8.0.2",
+    "drizzle-kit": "^0.31.11",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.15"
+  }
+}

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+  <Meta>
+    <Generator>KeePassXC</Generator>
+    <RecycleBinUUID>cmVjeWNsZWJpbjAwMDAwMA==</RecycleBinUUID>
+  </Meta>
+  <Root>
+    <Group>
+      <UUID>cm9vdDAwMDAwMDAwMDA=</UUID>
+      <Name>Database</Name>
+      <Entry>
+        <UUID>ZW50cnkwMDAwMDAwMDE=</UUID>
+        <String><Key>Title</Key><Value>Root entry</Value></String>
+        <String><Key>UserName</Key><Value>rootuser</Value></String>
+        <String><Key>Password</Key><Value ProtectInMemory="True">rootpass</Value></String>
+        <String><Key>URL</Key><Value>https://root.example.com</Value></String>
+        <String><Key>Notes</Key><Value></Value></String>
+      </Entry>
+      <Group>
+        <UUID>d29yazAwMDAwMDAwMDA=</UUID>
+        <Name>Work</Name>
+        <Entry>
+          <UUID>ZW50cnkwMDAwMDAwMDI=</UUID>
+          <String><Key>Title</Key><Value>Café ☕</Value></String>
+          <String><Key>UserName</Key><Value>barista</Value></String>
+          <String><Key>Password</Key><Value ProtectInMemory="True">p@ss,word</Value></String>
+          <String><Key>URL</Key><Value>https://cafe.example.com/login</Value></String>
+          <String><Key>KP2A_URL_1</Key><Value>https://cafe.example.org</Value></String>
+          <String><Key>Notes</Key><Value>Recovery: 1234, 5678
+second line</Value></String>
+          <String><Key>otp</Key><Value ProtectInMemory="True">otpauth://totp/Cafe:barista?secret=JBSWY3DPEHPK3PXP&amp;issuer=Cafe</Value></String>
+          <String><Key>Custom</Key><Value>plain</Value></String>
+          <String><Key>Hidden</Key><Value Protected="True">shh</Value></String>
+          <History>
+            <Entry>
+              <String><Key>Title</Key><Value>Café old</Value></String>
+              <String><Key>Password</Key><Value>oldpass</Value></String>
+            </Entry>
+          </History>
+        </Entry>
+        <Group>
+          <UUID>Y2FmZXMwMDAwMDAwMDA=</UUID>
+          <Name>Cafes</Name>
+          <Entry>
+            <UUID>ZW50cnkwMDAwMDAwMDM=</UUID>
+            <String><Key>Title</Key><Value>Nested entry</Value></String>
+            <String><Key>UserName</Key><Value>nest</Value></String>
+            <String><Key>Password</Key><Value>nestpass</Value></String>
+            <String><Key>otp</Key><Value>!!not valid!!</Value></String>
+          </Entry>
+        </Group>
+      </Group>
+      <Group>
+        <UUID>cmVjeWNsZWJpbjAwMDAwMA==</UUID>
+        <Name>Recycle Bin</Name>
+        <Entry>
+          <UUID>ZW50cnkwMDAwMDAwMDQ=</UUID>
+          <String><Key>Title</Key><Value>Deleted</Value></String>
+          <String><Key>Password</Key><Value>gone</Value></String>
+        </Entry>
+      </Group>
+    </Group>
+  </Root>
+</KeePassFile>

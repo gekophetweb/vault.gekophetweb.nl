@@ -1,0 +1,23 @@
+[
+  {
+    "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "ivHex": "a0a1a2a3a4a5a6a7a8a9aaab",
+    "plaintextHex": "",
+    "aadHex": "",
+    "enc": "v1.oKGio6Slpqeoqaqr.XGmWJa9Lk6D4IgoqYRnF0A"
+  },
+  {
+    "keyHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "ivHex": "b0b1b2b3b4b5b6b7b8b9babb",
+    "plaintextHex": "68656c6c6f207661756c74",
+    "aadHex": "6974656d3a31",
+    "enc": "v1.sLGys7S1tre4ubq7.Xp9GK_0Dvm9HYWkSU__1YJIG2_Usi45t0gD7"
+  },
+  {
+    "keyHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "ivHex": "c0c1c2c3c4c5c6c7c8c9cacb",
+    "plaintextHex": "70c3a4737377c3b6726420e29c9320e697a5e69cace8aa9e20f09f9880",
+    "aadHex": "7661756c743ac3bc",
+    "enc": "v1.wMHCw8TFxsfIycrL.L4eUvQnt_l0G3QTUNzCCKwhQuM1yxoSW3EOs9Kj2UD8aFjOvhv0lNr98ysQd"
+  }
+]

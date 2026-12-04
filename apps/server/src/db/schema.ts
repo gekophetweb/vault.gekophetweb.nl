@@ -1,0 +1,334 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  check,
+  type AnyPgColumn,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
+import { v7 } from "uuid";
+
+const id = () =>
+  uuid("id")
+    .primaryKey()
+    .$defaultFn(() => v7());
+const ts = (name: string) => timestamp(name, { withTimezone: true });
+const userRef = () =>
+  uuid("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" });
+
+export const users = pgTable(
+  "users",
+  {
+    id: id(),
+    email: text("email").notNull(),
+    emailVerifiedAt: ts("email_verified_at"),
+    kdfParams: jsonb("kdf_params").notNull(),
+    kdfSalt: text("kdf_salt").notNull(),
+    authHash: text("auth_hash").notNull(),
+    wrappedAccountKey: text("wrapped_account_key").notNull(),
+    wrappedAccountKeyRecovery: text("wrapped_account_key_recovery").notNull(),
+    recoveryAuthHash: text("recovery_auth_hash").notNull(),
+    totpLoginSecretEnc: text("totp_login_secret_enc"),
+    /** Secret from 2fa/setup, not yet confirmed with a code. */
+    totpLoginPendingEnc: text("totp_login_pending_enc"),
+    totpLoginLastStep: bigint("totp_login_last_step", { mode: "number" }),
+    revision: bigint("revision", { mode: "number" }).notNull().default(0),
+    /** Highest revision among rows hard-deleted by the purge; clients synced before it must reset. */
+    purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
+    /**
+     * Changes whenever the vault data is restored from a backup (deploy.md: UPDATE after pg_restore).
+     * A client that synced under another epoch gets a full sync with reset: its revision may be
+     * meaningless against the restored data.
+     */
+    syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+    /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
+    isOperator: boolean("is_operator").notNull().default(false),
+  },
+  (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
+);
+
+/** Account X25519 keypair: the public key in the clear, the private key wrapped under the account key. */
+export const userKeys = pgTable("user_keys", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  publicKey: text("public_key").notNull(),
+  privateKeyEnc: text("private_key_enc").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: id(),
+    userId: userRef(),
+    deviceName: text("device_name").notNull(),
+    deviceType: text("device_type").notNull(),
+    refreshTokenHash: text("refresh_token_hash").notNull(),
+    /** Hash of the token before the last rotation; presenting it again means the token leaked. */
+    prevRefreshTokenHash: text("prev_refresh_token_hash"),
+    /** When the refresh token was last rotated; bounds the grace window for the previous token. */
+    rotatedAt: ts("rotated_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+    revokedAt: ts("revoked_at"),
+  },
+  (t) => [
+    index("sessions_refresh_token_hash_idx").on(t.refreshTokenHash),
+    index("sessions_prev_refresh_token_hash_idx").on(t.prevRefreshTokenHash),
+  ],
+);
+
+/** Team (shared space). The server only ever holds sealed key copies and encrypted names. */
+export const teams = pgTable("teams", {
+  id: uuid("id").primaryKey(),
+  nameEnc: text("name_enc"),
+  keyVersion: integer("key_version").notNull().default(1),
+  rotationPending: boolean("rotation_pending").notNull().default(false),
+  pendingRemovals: jsonb("pending_removals").notNull().default(sql`'[]'::jsonb`),
+  revision: bigint("revision", { mode: "number" }).notNull().default(0),
+  purgedRevision: bigint("purged_revision", { mode: "number" }).notNull().default(0),
+  syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
+  notesEnc: text("notes_enc"),
+  /**
+   * The verified members (user id and the public key the team key was sealed to), encrypted with
+   * the team key (AAD team-roster:<teamId>:<keyVersion>). Written by clients only: on create, on
+   * confirm and on rotation. Null for teams made before rosters existed.
+   */
+  rosterEnc: text("roster_enc"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/**
+ * The team key chain, pointing backwards: key `key_version - 1` wrapped by key `key_version` (AAD
+ * team-key-back:<teamId>:<keyVersion>), written by each rotation. A member holding an older key
+ * checks a newly sealed key against it.
+ */
+export const teamKeyLinks = pgTable(
+  "team_key_links",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    keyVersion: integer("key_version").notNull(),
+    linkEnc: text("link_enc").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.teamId, t.keyVersion] })],
+);
+
+export const teamMembers = pgTable(
+  "team_members",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    userId: userRef(),
+    role: text("role").notNull(),
+    status: text("status").notNull(),
+    wrappedTeamKey: text("wrapped_team_key"),
+    keyVersion: integer("key_version"),
+    confirmedAt: ts("confirmed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.teamId, t.userId] }),
+    index("team_members_user_idx").on(t.userId),
+    check("team_members_role_check", sql`${t.role} in ('admin', 'member')`),
+    check("team_members_status_check", sql`${t.status} in ('accepted', 'confirmed')`),
+  ],
+);
+
+export const teamInvites = pgTable(
+  "team_invites",
+  {
+    id: id(),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: ts("expires_at").notNull(),
+    /** When the invite mail last went out: a re-invite mails again only 12 hours later. */
+    mailedAt: ts("mailed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("team_invites_team_email_idx").on(t.teamId, t.email)],
+);
+
+const spaceCols = () => ({
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+  teamId: uuid("team_id").references(() => teams.id, { onDelete: "cascade" }),
+  keyVersion: integer("key_version"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+});
+
+export const folders = pgTable(
+  "folders",
+  {
+    id: uuid("id").primaryKey(),
+    ...spaceCols(),
+    parentId: uuid("parent_id"),
+    nameEnc: text("name_enc").notNull(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    index("folders_user_revision_idx").on(t.userId, t.revision),
+    index("folders_team_revision_idx").on(t.teamId, t.revision),
+    check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    // Targets of the same-space foreign keys below and on items.
+    uniqueIndex("folders_id_team_idx").on(t.id, t.teamId),
+    uniqueIndex("folders_id_user_idx").on(t.id, t.userId),
+    // A folder's parent is in its own space. MATCH SIMPLE: a NULL parent_id, or the other space's
+    // NULL owner column, skips the check, so each key covers exactly one kind of space.
+    foreignKey({ name: "folders_parent_team_fk", columns: [t.parentId, t.teamId], foreignColumns: [t.id, t.teamId] }),
+    foreignKey({ name: "folders_parent_user_fk", columns: [t.parentId, t.userId], foreignColumns: [t.id, t.userId] }),
+  ],
+);
+
+export const items = pgTable(
+  "items",
+  {
+    id: uuid("id").primaryKey(),
+    ...spaceCols(),
+    folderId: uuid("folder_id"),
+    wrappedItemKey: text("wrapped_item_key").notNull(),
+    payloadEnc: text("payload_enc").notNull(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    index("items_user_revision_idx").on(t.userId, t.revision),
+    index("items_team_revision_idx").on(t.teamId, t.revision),
+    check("items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    // An item's folder is in its own space (see folders).
+    foreignKey({ name: "items_folder_team_fk", columns: [t.folderId, t.teamId], foreignColumns: [folders.id, folders.teamId] }),
+    foreignKey({ name: "items_folder_user_fk", columns: [t.folderId, t.userId], foreignColumns: [folders.id, folders.userId] }),
+  ],
+);
+
+/** Tombstones for items that moved between spaces, so a client's delta sync drops the stale copy. */
+export const spaceMoves = pgTable(
+  "space_moves",
+  {
+    itemId: uuid("item_id").notNull(),
+    userId: userRef(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
+);
+
+export const auditLog = pgTable("audit_log", {
+  id: id(),
+  /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  /** No foreign key: the id must survive the team (team_deleted rows). */
+  teamId: uuid("team_id"),
+  event: text("event").notNull(),
+  ipHash: text("ip_hash"),
+  userAgent: text("user_agent"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const emailTokens = pgTable(
+  "email_tokens",
+  {
+    id: id(),
+    userId: userRef(),
+    tokenHash: text("token_hash").notNull(),
+    purpose: text("purpose").notNull(),
+    expiresAt: ts("expires_at").notNull(),
+    usedAt: ts("used_at"),
+  },
+  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
+);
+
+/** Failed-login counter per email (HMAC), kept for unknown emails too so lockout reveals nothing. */
+export const loginAttempts = pgTable("login_attempts", {
+  emailHash: text("email_hash").primaryKey(),
+  failed: integer("failed").notNull().default(0),
+  lockedUntil: ts("locked_until"),
+  /** Last counted attempt; the counter restarts when this is over 24 h old. */
+  lastFailedAt: ts("last_failed_at"),
+});
+
+/** A bug report or feature request; the conversation is in feedback_messages and feedback_events. */
+export const feedbackThreads = pgTable(
+  "feedback_threads",
+  {
+    id: id(),
+    userId: userRef(),
+    type: text("type").notNull(),
+    title: text("title").notNull(),
+    status: text("status").notNull().default("new"),
+    /** { client, appVersion, userAgent } for bugs; null otherwise. */
+    context: jsonb("context"),
+    /** Only with status 'duplicate'. */
+    duplicateOf: uuid("duplicate_of").references((): AnyPgColumn => feedbackThreads.id, { onDelete: "set null" }),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    lastMessageAt: ts("last_message_at").notNull().defaultNow(),
+    /** Last time the user opened the thread (= created_at on insert). */
+    userReadAt: ts("user_read_at").notNull().defaultNow(),
+    /** Last time any operator opened it; null: never. */
+    operatorReadAt: ts("operator_read_at"),
+    /** Last feedback mail about this thread, per side (throttle). */
+    userNotifiedAt: ts("user_notified_at"),
+    operatorNotifiedAt: ts("operator_notified_at"),
+  },
+  (t) => [
+    index("feedback_threads_user_idx").on(t.userId, t.lastMessageAt.desc()),
+    index("feedback_threads_status_idx").on(t.status, t.lastMessageAt.desc()),
+    check("feedback_threads_type_check", sql`${t.type} in ('bug', 'feature')`),
+    check(
+      "feedback_threads_status_check",
+      sql`${t.status} in ('new', 'under_review', 'planned', 'in_progress', 'done', 'wont_do', 'duplicate')`,
+    ),
+  ],
+);
+
+export const feedbackMessages = pgTable(
+  "feedback_messages",
+  {
+    id: id(),
+    threadId: uuid("thread_id")
+      .notNull()
+      .references(() => feedbackThreads.id, { onDelete: "cascade" }),
+    author: text("author").notNull(),
+    /** Which operator wrote it, for the record. */
+    authorUserId: uuid("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    body: text("body").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("feedback_messages_thread_idx").on(t.threadId, t.createdAt),
+    check("feedback_messages_author_check", sql`${t.author} in ('user', 'operator')`),
+  ],
+);
+
+/** Status changes, shown inline in the thread. */
+export const feedbackEvents = pgTable("feedback_events", {
+  id: id(),
+  threadId: uuid("thread_id")
+    .notNull()
+    .references(() => feedbackThreads.id, { onDelete: "cascade" }),
+  fromStatus: text("from_status").notNull(),
+  toStatus: text("to_status").notNull(),
+  byUserId: uuid("by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});

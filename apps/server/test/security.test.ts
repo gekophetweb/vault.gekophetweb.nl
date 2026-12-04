@@ -1,0 +1,144 @@
+import { createHmac } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { EMAIL, loginBody, loginOk, registerAndVerify, setup } from "./helpers/auth.js";
+import { testConfig } from "./helpers/config.js";
+import { withTestDb } from "./helpers/db.js";
+
+const { db } = withTestDb();
+const WRONG = "d3JvbmcK";
+const code = async (res: Response) => ((await res.json()) as { code: string }).code;
+
+describe("rate limits", () => {
+  it("login: the 11th request in a minute -> 429 rate_limited with Retry-After; the window slides", async () => {
+    const s = setup(db);
+    for (let i = 0; i < 10; i++) expect((await s.post("/api/auth/login", {})).status).toBe(400);
+    const res = await s.post("/api/auth/login", {});
+    expect(res.status).toBe(429);
+    expect(await code(res)).toBe("rate_limited");
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(Number(res.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    s.now.t += 61_000;
+    expect((await s.post("/api/auth/login", {})).status).toBe(400);
+  });
+
+  it("is per client IP", async () => {
+    const s = setup(db);
+    const a = { "cf-connecting-ip": "203.0.113.1" };
+    const b = { "cf-connecting-ip": "203.0.113.2" };
+    for (let i = 0; i < 10; i++) await s.post("/api/auth/login", {}, a);
+    expect((await s.post("/api/auth/login", {}, a)).status).toBe(429);
+    expect((await s.post("/api/auth/login", {}, b)).status).toBe(400);
+  });
+
+  it("is per route: prelogin allows 30/min, login's budget is separate", async () => {
+    const s = setup(db);
+    for (let i = 0; i < 30; i++) expect((await s.post("/api/auth/prelogin", { email: EMAIL })).status).toBe(200);
+    expect((await s.post("/api/auth/prelogin", { email: EMAIL })).status).toBe(429);
+    expect((await s.post("/api/auth/login", {})).status).toBe(400);
+  });
+
+  it("register allows 5 per hour", async () => {
+    const s = setup(db);
+    for (let i = 0; i < 5; i++) expect((await s.post("/api/auth/register", {})).status).toBe(400);
+    const res = await s.post("/api/auth/register", {});
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get("retry-after"))).toBeLessThanOrEqual(3600);
+    s.now.t += 3600_000 + 1000;
+    expect((await s.post("/api/auth/register", {})).status).toBe(400);
+  });
+
+  it("limits can be overridden through the app deps", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 2, windowMs: 60_000 } } });
+    await s.post("/api/auth/login", {});
+    await s.post("/api/auth/login", {});
+    expect((await s.post("/api/auth/login", {})).status).toBe(429);
+    expect((await s.post("/api/auth/register", {})).status).toBe(400);
+  });
+});
+
+describe("lockout", () => {
+  it("5 wrong passwords lock the account: the right password then gets 423 with retryAfter; 61 s later it works and resets", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 5; i++) {
+      const res = await s.post("/api/auth/login", loginBody(WRONG));
+      expect(res.status).toBe(401);
+    }
+    const locked = await s.post("/api/auth/login", loginBody(authKey));
+    expect(locked.status).toBe(423);
+    expect(locked.headers.get("retry-after")).toBe("60");
+    expect(await locked.json()).toMatchObject({ code: "locked", retryAfter: 60 });
+    expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(423);
+
+    s.now.t += 61_000;
+    await loginOk(s, authKey);
+    expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
+    // Counter was reset: four more failures do not lock.
+    s.now.t += 61_000;
+    for (let i = 0; i < 4; i++) await s.post("/api/auth/login", loginBody(WRONG));
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
+  });
+
+  it("each further failure doubles the lock", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 5; i++) await s.post("/api/auth/login", loginBody(WRONG));
+    s.now.t += 61_000;
+    expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(401);
+    const res = await s.post("/api/auth/login", loginBody(authKey));
+    expect(res.status).toBe(423);
+    expect(((await res.json()) as { retryAfter: number }).retryAfter).toBe(120);
+  });
+
+  it("the lock is capped at 1 hour", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    const hash = createHmac("sha256", testConfig().preloginSecret).update(EMAIL.toLowerCase()).digest("hex");
+    await db.sql`insert into login_attempts (email_hash, failed, locked_until) values (${hash}, 30, ${new Date(s.now.t - 1000).toISOString()}::timestamptz)`;
+    expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(401);
+    const res = await s.post("/api/auth/login", loginBody(authKey));
+    expect(res.status).toBe(423);
+    expect(((await res.json()) as { retryAfter: number }).retryAfter).toBe(3600);
+  });
+
+  it("unknown emails are counted and locked exactly like known ones, and the response is identical", async () => {
+    const s = setup(db);
+    await registerAndVerify(s);
+    const attempt = async (email: string) => {
+      const out: { status: number; code: string; retry?: string | null }[] = [];
+      for (let i = 0; i < 6; i++) {
+        const res = await s.post("/api/auth/login", loginBody(WRONG, email));
+        out.push({ status: res.status, code: await code(res), retry: res.headers.get("retry-after") });
+      }
+      return out;
+    };
+    const known = await attempt(EMAIL);
+    s.now.t += 3600_000;
+    const unknown = await attempt("nobody@example.com");
+    expect(unknown).toEqual(known);
+    expect(known.at(-1)).toMatchObject({ status: 423, code: "locked", retry: "60" });
+  });
+
+  it("email case does not matter for the lock", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 5; i++) await s.post("/api/auth/login", loginBody(WRONG, "ALICE@example.com"));
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(423);
+  });
+
+  it("stores only an HMAC of the email and drops the old users columns", async () => {
+    const s = setup(db);
+    await s.post("/api/auth/login", loginBody(WRONG, "nobody@example.com"));
+    const [row] = await db.sql`select * from login_attempts`;
+    expect(row!.email_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row!.email_hash).toBe(
+      createHmac("sha256", s.config.preloginSecret).update("nobody@example.com").digest("hex"),
+    );
+    expect(row!.failed).toBe(1);
+    const cols = await db.sql`select column_name from information_schema.columns where table_name = 'users'`;
+    const names = cols.map((c) => c.column_name);
+    expect(names).not.toContain("failed_logins");
+    expect(names).not.toContain("locked_until");
+    expect(names).toContain("totp_login_pending_enc");
+  });
+});

@@ -1,0 +1,334 @@
+import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { ApiError } from "@vault/api-client";
+import type { TeamView, VaultAccount } from "@vault/vault-client";
+import { ConfirmMember } from "../components/ConfirmMember";
+import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
+import { MasterPasswordField } from "../components/MasterPasswordField";
+import { describeError } from "../errors";
+import { useAccount, useSession, useSessionState, useTeams } from "../session-context";
+import { Block } from "./settings-security";
+import { roleLabel } from "./teams";
+
+type Members = Awaited<ReturnType<VaultAccount["members"]>>;
+type AuditEvent = { event: string; actorEmail: string | null; createdAt: string };
+
+const EVENT_LABELS: Record<string, string> = {
+  team_created: "Team created",
+  team_renamed: "Team renamed",
+  team_invited: "Member invited",
+  team_accepted: "Invite accepted",
+  team_confirmed: "Member confirmed",
+  team_role_changed: "Role changed",
+  team_removed: "Member removed",
+  team_left: "Member left",
+  team_rotated: "Team key changed",
+  team_export_encrypted: "Encrypted export",
+  team_export_plain: "Unencrypted export",
+  team_deleted: "Team deleted",
+};
+
+const Alert = ({ error }: { error: string | null }) =>
+  error ? (
+    <p className="form-error" role="alert">
+      {error}
+    </p>
+  ) : null;
+
+/** `/teams/:id/settings`: members for everyone; invites, roles, removal, rename, log and deletion for admins. */
+export function TeamSettingsPage() {
+  const { id } = useParams();
+  const teams = useTeams();
+  const team = teams.find((t) => t.id === id);
+  if (!team) {
+    return (
+      <section className="page">
+        <h1>Team not found</h1>
+        <p>You may have left this team, or it was deleted.</p>
+        <Link to="/teams">Back to teams</Link>
+      </section>
+    );
+  }
+  return <TeamSettings key={team.id} team={team} />;
+}
+
+function TeamSettings({ team }: { team: TeamView }) {
+  const account = useAccount()!;
+  const { userId, email: myEmail } = useSessionState();
+  const navigate = useNavigate();
+  const admin = team.role === "admin";
+  const [members, setMembers] = useState<Members | null>(null);
+  const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setMembers(await account.members(team.id));
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }, [account, team.id]);
+  useEffect(() => {
+    void load();
+  }, [load, team.keyVersion, team.memberCount]);
+
+  const act = async (fn: () => Promise<void>): Promise<boolean> => {
+    if (busy) return false;
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      setError(describeError(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const leave = async () => {
+    if (!window.confirm(`Leave ${team.name}? Its items are removed from your devices. An admin has to invite you again.`)) return;
+    if (await act(() => account.leave(team.id))) navigate("/teams", { replace: true });
+  };
+
+  const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
+
+  return (
+    <section className="page">
+      <p>
+        <Link to="/teams">‹ Teams</Link>
+      </p>
+      <h1>{team.name}</h1>
+      <p className="lead">
+        You are {admin ? "an admin" : "a member"} of this team. {team.memberCount}{" "}
+        {team.memberCount === 1 ? "member" : "members"}.
+      </p>
+      {team.rotationPending && (
+        <p className="notice notice-warn" role="status">
+          {admin
+            ? "Someone lost access: the team key is being changed. Keep this app open until it is done."
+            : "Someone lost access: an admin's app is changing the team key."}
+        </p>
+      )}
+      {team.lastError && <p className="notice notice-danger">The team key could not be changed: {team.lastError.message}</p>}
+      <Alert error={error} />
+
+      <Block title="Members">
+        {!members ? (
+          <p className="hint">Loading…</p>
+        ) : (
+          <ul className="device-list">
+            {members.members.map((m) => (
+              <li key={m.userId ?? m.email}>
+                <div>
+                  <strong>{m.email}</strong>
+                  {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(m.role)}</span>}
+                  {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
+                </div>
+                {admin && !isMe(m) && m.userId && (
+                  <div className="actions actions-tight">
+                    {m.status === "accepted" ? (
+                      <button
+                        type="button"
+                        className="btn btn-small btn-primary"
+                        aria-label={`Confirm ${m.email}`}
+                        onClick={() => setConfirming({ userId: m.userId!, email: m.email })}
+                      >
+                        Confirm
+                      </button>
+                    ) : (
+                      <select
+                        aria-label={`Role of ${m.email}`}
+                        value={m.role}
+                        disabled={busy}
+                        onChange={(e) =>
+                          act(async () => {
+                            await account.setRole(team.id, m.userId!, e.target.value === "admin" ? "admin" : "member");
+                            await load();
+                          })
+                        }
+                      >
+                        <option value="member">Member</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-small btn-quiet danger"
+                      aria-label={`Remove ${m.email}`}
+                      disabled={busy}
+                      onClick={() => {
+                        if (!window.confirm(`Remove ${m.email} from ${team.name}?`)) return;
+                        void act(async () => {
+                          await account.remove(team.id, m.userId!);
+                          await load();
+                        });
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <button type="button" className="btn danger" disabled={busy} onClick={leave}>
+          Leave team
+        </button>
+      </Block>
+
+      {admin && members && (
+        <>
+          <InvitesBlock account={account} team={team} members={members} onChanged={load} />
+          <PasswordsToChange account={account} team={team} pending={members.pendingRemovals ?? []} />
+          <RenameBlock account={account} team={team} />
+          <ActivityBlock teamId={team.id} />
+          <DeleteTeamBlock account={account} team={team} />
+        </>
+      )}
+
+      {confirming && (
+        <ConfirmMember
+          account={account}
+          teamId={team.id}
+          member={confirming}
+          onCancel={() => setConfirming(null)}
+          onDone={() => {
+            setConfirming(null);
+            void load();
+          }}
+        />
+      )}
+    </section>
+  );
+}
+
+function RenameBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+  const id = useId();
+  const [name, setName] = useState(team.name);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.rename(team.id, name.trim());
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Team name">
+      <form onSubmit={submit} noValidate>
+        <div className="field">
+          <label htmlFor={`${id}-name`}>Name</label>
+          <input id={`${id}-name`} value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
+          <p className="hint">Encrypted: the server never sees it.</p>
+        </div>
+        <Alert error={error} />
+        <button type="submit" className="btn" disabled={busy || !name.trim() || name.trim() === team.name}>
+          Rename
+        </button>
+      </form>
+    </Block>
+  );
+}
+
+function ActivityBlock({ teamId }: { teamId: string }) {
+  const session = useSession();
+  const [events, setEvents] = useState<AuditEvent[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    session.api.teamAudit(teamId).then(
+      (r) => live && setEvents(r.events),
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session, teamId]);
+  return (
+    <Block title="Activity">
+      <Alert error={error} />
+      {events && events.length === 0 && <p className="hint">Nothing yet.</p>}
+      {events && events.length > 0 && (
+        <ul className="device-list">
+          {events.map((e, i) => (
+            <li key={`${e.createdAt}-${i}`}>
+              <div>
+                <strong>{EVENT_LABELS[e.event] ?? e.event}</strong>
+                <span className="hint">
+                  {e.actorEmail ?? "A deleted account"}, {new Date(e.createdAt).toLocaleString()}
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Block>
+  );
+}
+
+function DeleteTeamBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+  const session = useSession();
+  const navigate = useNavigate();
+  const id = useId();
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pw || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // Checked on this device first; only the derived auth key goes to the server.
+      const { authKey, accountKey } = await session.confirmPassword(pw);
+      accountKey.fill(0);
+      await account.deleteTeam(team.id, authKey, needCode ? code.trim() : undefined);
+      navigate("/teams", { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+      setError(describeError(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Delete team">
+      <p className="notice notice-danger">
+        This deletes {team.name} and every item in it for all its members. It can&apos;t be undone.
+      </p>
+      <form onSubmit={submit} noValidate>
+        <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
+        {needCode && (
+          <div className="field">
+            <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+            <input
+              id={`${id}-code`}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+        )}
+        <Alert error={error} />
+        <button type="submit" className="btn btn-danger" disabled={busy || !pw || (needCode && !code)}>
+          {busy ? "Deleting…" : "Delete team"}
+        </button>
+      </form>
+    </Block>
+  );
+}

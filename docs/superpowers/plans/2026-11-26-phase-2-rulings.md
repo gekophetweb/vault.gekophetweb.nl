@@ -1,0 +1,96 @@
+# Phase 2 — Decisions made during implementation
+
+Rulings made by the controller while executing `2026-11-26-phase-2-server-web.md` (format: decision — why — cost if wrong), followed by deferred items still open.
+
+## Rulings
+
+- KDF minimums configurable (server Config.kdfMin; core assertKdfParams(p, min)) — tests need fast Argon2 and prod must enforce — if wrong, slower tests
+- createApp takes webDistDir — static serving must be testable without a build — if wrong, a param rename
+- local prod smoke uses docker/compose.local.yml override, not a profile — compose profiles can't add ports — if wrong, a file rename
+- Playwright image tag pinned to the installed @playwright/test version — a mismatch breaks the browsers — none
+- client-generated UUID v7 via `uuid` — plan names v7 and no lib — if wrong, a dependency swap
+- mailpit port configurability promoted Minor→Important — 8025 busy on user's machine; Tasks 3/8 depend on mailpit — if wrong, one extra env var
+- recovery is two-step — POST /api/auth/recover/challenge {email, recoveryAuth} → {wrappedAccountKeyRecovery, kdf? no}; unknown email or mismatch → 401 invalid_credentials; then POST /api/auth/recover — the client needs the recovery wrap before it can rewrap, and the plan omitted the fetch — if wrong, one extra route
+- field is named recoveryAuth (plan text), and it is REQUIRED on RegisterRequest — plan Task 3 lists it in the register body — if wrong, a rename
+- refresh triggers only on 401 code=unauthorized; transient refresh errors raise ApiError 'network' (new code) — offline vault must not lose its session — if wrong, one extra code
+- refresh reuse detection via sessions.prev_refresh_token_hash column — plan says reuse revokes but names no mechanism — if wrong, a column swap
+- dummy-hash verify for unknown emails at login — avoids timing-based enumeration (Review Focus 1 spirit) — if wrong, small CPU cost
+- refresh token = <sessionId>.<random>; any non-current token revokes, except prev within 10 s of rotation → 401 without revoke — closes the double-rotation bypass and tolerates multi-tab races — if wrong, the grace window is a tunable
+- duplicate register on an UNVERIFIED account replaces its credentials and resends verification; mail failure still returns 201 — prevents permanent squatting; response stays identical so no enumeration — if wrong, a squatter could only overwrite pending registrations they can't verify
+- requireAuth enforces 30-day session TTL; prod clientIp trusts only cf-connecting-ip; new API code 'internal' for 500s
+- lockout tracked per HMAC(email) in login_attempts table, applied to unknown emails too; users.failed_logins/locked_until dropped — per-user lockout would reveal account existence via 423 — if wrong, a table swap
+- 2FA uses the plan's three routes (setup/enable/disable); api-client union schema replaced — plan text is binding over Task 2's invented shape — if wrong, a schema rename
+- 2FA setup requires authKey re-auth; 2FA endpoints share login lockout — a stolen access token must not be able to enrol or brute-force 2FA — if wrong, one extra password prompt
+- lockout made atomic via reserve-then-verify INSERT…ON CONFLICT; 24 h decay; purgeLoginAttempts for Task 6 job — closes burst over-admission cheaply — if wrong, one more query per login
+- limiter keys IPv6 by /64, sweeps ≤1/min, caps 50k keys with oldest eviction — bounded memory/CPU — if wrong, a tunable
+- all re-auth endpoints (recover challenge/recover, password change, delete) share the email lockout and recover is limited 5/h/IP — consistent with Task 4 fix — if wrong, slightly stricter UX
+- recover keeps wrapped_account_key_recovery and recovery_auth_hash unchanged — account key and recovery key don't change — none
+- /recover and DELETE /account require TOTP on 2FA accounts; password-change and recover send a notification mail — a printed recovery sheet alone must not defeat 2FA — cost: a user who lost both password and phone cannot recover (backup codes are a follow-up)
+- sessions list keeps {sessions:[...]} envelope over the brief's bare array — matches the api-client contract — none
+- drop account_deleted audit (cascade erases it); recover limiter 10/h — no-op audit; typo headroom — none
+- users.purged_revision + SyncResponse.reset — a client that last synced before a purge would otherwise keep purged items forever (silent divergence) — if wrong, one extra column/flag
+- per-user revision bump first in every write transaction serializes concurrent writes — makes baseRevision check race-free — if wrong, lower write concurrency per user (negligible)
+- 64 KiB limit checked on the payloadEnc string length (65536 chars) — plan unit ambiguous — if wrong, a constant
+- per-user bounds 2000 folders, wrappedItemKey ≤512, 64 MiB payload quota, 256 KiB body limit on vault routes — one account must not exhaust server memory — if wrong, tunables
+- folder 409 → last-writer-wins retry; item 409 → conflict copy (also vs remote delete) — folder names low-value, item edits must never be lost — if wrong, a folder rename may be overwritten
+- 404 on known id → recreate with base null; validation (quota) → drop write, keep local, list in rejected(); network → keep queue in order — purges and quota must not silently drop edits — if wrong, UI wording
+- unsupported-version items are kept untouched and never pushed — forward compatibility (Phase 1 F1) — none
+- permanent rejection only on 400/413 with a parsed server body; everything else transient — HTML 502s from the tunnel must never drop edits — none
+- VaultStorage keyed by userId (load/save/clear(userId), listUsers) — a second user must never wipe the first user's unsynced edits — Task 8 IndexedDB must key by user
+- byte-identical 409 current = ack (no self-conflict copy) — ciphertext is nonce-randomized so equality proves our own write — none
+- on server rollback (res.revision < cached) re-queue local rows the server lost — device may hold the only copy — if wrong, extra conflict copies after a restore
+- status()/rejected()/pendingWrites() work while locked; locked sync may push except conflict forks — lock screen must warn about unsynced changes — none
+- refresh token in localStorage per user + cached {kdf,salt,wrappedAccountKey} in IndexedDB for offline unlock; account key memory-only — reload without full login, offline unlock — cost: XSS could steal the refresh token (mitigated by strict CSP)
+- Argon2 in a Web Worker; prelogin kdf checked with assertKdfParams before deriving — UI responsiveness; hostile-server downgrade — none
+- logout confirmation happens BEFORE api.logout (implementer's order) — declining must leave the user signed in with changes intact — none
+- server main.ts runs migrations at boot (dev and prod) — dev DB was never migrated — carry into Task 8 fix or Task 11
+- vault-client saveItem/saveFolder accept {builtOn} so the editor's draft base is the version it opened — the UI layer must not reintroduce the hidden-revision overwrite — none
+- clipboard clear drops readText check; clears via token counter, retries on focus, clears on lock/logout — readText prompts and fails unfocused — cost: may clear a value the user copied elsewhere after 30 s
+- server runs migrations at boot (dev+prod) and root pnpm db:migrate — fresh DB must work — none
+- import bounds 50 MB input, 100 MB decompressed / 1000 zip entries, 10 000 items — malicious files must not exhaust the browser — if wrong, tunables
+- encrypted export uses Argon2 output directly as AES key with AAD 'vault-export'; importEncrypted asserts kdf params — hostile files must not force absurd KDF — none
+- CSV export unescaped (round-trip fidelity) with UI warning about formula injection — if wrong, users opening it in Excel get formula risk
+- fixtures are hand-made to documented formats (no real exports available) — if wrong, a real exporter quirk may surface later
+- export KDF caps 512 MiB / 10 iterations / 16 parallelism, shared validator both directions, inspectEncryptedExport for UI — hostile files must not hang or crash mobile — if wrong, a strong-KDF backup from another tool may be refused
+- importers lazy-loaded via dynamic import (papaparse verified safe, but extension cold start shouldn't pay for XML/zip/CSV libs) — none
+- KeePass rejects DTDs; 1PUX reads only export.data via unzipSync filter with declared-size check — safer than relying on library defaults — cost: a KeePass export with a DTD (none known) is refused
+- audit export is POST /api/audit/export {kind} per plan, replacing Task 2's invented GET — plan text binding — if wrong, a route rename
+- sensitive settings actions re-auth locally (derive + openAccountKey on cached params) before any network call; only authKey is sent — no wrong-password oracle on the wire, works offline for plain export — none
+- GET /api/account → {email, twoFactorEnabled, createdAt} if needed for 2FA state — UI must know 2FA status — if wrong, one small route
+- vault-client Vault.batch() defers view/notify/persist with 200-write checkpoints — 10k-item import must not hang — if wrong, a crash mid-batch loses ≤200 optimistic writes (queued state checkpointed)
+- plain export requires an online session check after local re-auth — revocation must take effect for the riskiest action — cost: no offline plain export
+- export password must meet strengthOk — encrypted files face unlimited offline guessing — cost: users must pick a stronger password
+- batch defers only notify+persist; view updated incrementally on every write; decryptAll prune uses srvItems∪pending∪rejected — view must never be stale — none
+- server bundled with tsup (workspace TS inlined), @node-rs/argon2 external in runtime image — Node can't run the TS-source packages — if wrong, a bundler swap
+- backup uses a sleep loop to 03:00 (no cron daemon), atomic writes, 14 daily + 8 weekly — simplest reliable container — none
+- root compose.yaml (include docker/compose.yml) so plain 'docker compose up -d --build' works with root .env — removes --env-file footgun — if include interpolation fails, move prod file to root
+- TUNNEL_TOKEN via compose secret + --token-file (fallback env var); each service gets only its own vars — least privilege — none
+- restore = drop/recreate DB then pg_restore; smoke test restores into scratch DB — rollback after a bad migration must work — none
+- e2e runs against the production image + mailpit override, no host ports; Chromium --unsafely-treat-insecure-origin-as-secure=http://app:3000 — WebCrypto needs a secure context; real CSP must be exercised — none
+- CI check job gets a postgres:17 service (server tests need a DB — existing CI would fail); permissions contents:read + concurrency added — none
+- single writer per user via navigator.locks; second tab shows a notice — prevents cross-tab silent loss; Phase 3 inherits the contract — cost: one active tab per user
+- refresh grace returns 409 refresh_superseded; client retries with re-read tokens; logout only on 401 body unauthorized — tabs must not sign each other out — none
+- users.sync_epoch regenerated on restore → reset; requeueAfterRollback on every reset — restore must not cause silent divergence — cost: one extra column and a deploy step
+- backup codes are a must-have before public launch (Phase 5); v1 fixes wording + enrol confirmation — lockout-by-lost-authenticator is real — none
+- accept F4 deviation — requeue only on epoch change or server behind (requeue-on-every-reset resurrects purged deletions; controller's ruling was wrong) — none
+- accept F3 superset (rotation-race loser also gets refresh_superseded) and F2 lock=close+release semantics — consistent with rulings' intent — none
+
+## Deferred (open) items
+
+- Task 1: minor (deferred): config no-leak test; health catch logs err.message; SERVER_ENC_KEY decode-length check; SIGTERM handler before prod (Task 11)
+- Task 2: minor (deferred): truncate test order-dependent; cascade test only covers items; drizzle NOTICE noise; migrations path check in prod image (Task 11)
+- Task 3: minor (deferred): prelogin reveals non-default KDF params (doc note); server tsconfig lib DOM (consider project refs later); audit row timing on failed login
+- Task 3: minor (deferred): verify-email 0-row update returns 204 (comment says 400); re-issued verification mail should warn 'replaces earlier registration'; verified-mid-request sends verify mail
+- Task 4: minor (deferred): releaseAttempt keeps refreshed last_failed_at; pre-0004 rows NULL last_failed_at; slow-attempt release can clear later lock; audit.ts duplicate comment
+- Task 5: minor (deferred): no test for mailer failure on /account/password
+- Task 6: minor (deferred, fix in final wave): WrappedKeyIn regex has unescaped dots; quota sum O(items); no hard-delete to free quota early
+- Task 7: minor (deferred, final wave): saveItem built-on check should also compare folderId; 'stuck' not set on repeated pull failures; FakeApi.badGateway uses validation not internal; extra conflict copy after restore+edit of remotely-changed deleted row
+- Task 8: minor (deferred, final wave): accountKey not zeroed if putAccount throws after openAccountKey; LAST_USER/account record left on Vault.open failure; editor conflict notice also fires for same-tab changes; HEAD test doesn't use node-server; no crypto-worker reply test; recovery 'same password' test mislabeled; Postgres NOTICE noise at boot
+- Task 9: minor (deferred): CSV early-stop test doesn't prove early stop; no lying-central-directory 1PUX test; DTD regex could reject CDATA text; GA digits 0 → 6
+- Task 10: minor (deferred, FINAL WAVE MUST FIX): incremental view diverges on refused overlays & conflict copies — restore rebuildView in flushBatch, rebuild in moveItemNow and when clearRejected returns true; Vault.idle() must also wait for in-flight usingKey writes (keyUsers===0) so wipe can't race a mid-encrypt save
+- Task 11: minor (deferred): TUNNEL_TOKEN/tunnelToken vestigial in config schema; backup TERM during pg_dump deferred; restart-daily resets staleness marker; --token-file and real retry not exercised end to end; nested secrets/ not dockerignored
+- Task 12: minor (deferred): CI e2e job not yet run on GitHub
+- Parked minor: F6 coalesced persist can yield a spurious conflict copy after mid-push crash (no loss) — Ruling: deferred — cost: occasional duplicate copy
+- Parked minor (LOSS PATH, surface to user): lock during an open vault.batch can drop up to one import chunk (≤50 writes) — Ruling: deferred to a follow-up; cost: rare import loss if auto-lock fires mid-import
+- Parked minor: unlock can wait on a hung sync (no fetch timeout) — Ruling: deferred — cost: slow unlock on a black-holed network
+- Parked minor: requeueAfterRollback compares revisions across epochs; blocked second tab overwrites refresh token — Ruling: deferred

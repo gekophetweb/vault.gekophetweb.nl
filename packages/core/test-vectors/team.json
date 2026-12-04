@@ -1,0 +1,54 @@
+{
+  "teamId": "team-1",
+  "keyVersion": 2,
+  "userId": "user-1",
+  "itemId": "item-1",
+  "folderId": "folder-1",
+  "userPrivateHex": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+  "userPublicHex": "4d27bcee3135c4944b28d27dd809b07be10c35160d20131caa7e85575498d07c",
+  "teamKeyHex": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+  "sealedTeamKey": "s1.Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0.kJGSk5SVlpeYmZqb.7k_o1IPKa4DkAcT0Zg2ropVh9QJUVuVpmesshiTGGTRkPNFjKcNIehx1srpRl6d8",
+  "item": {
+    "payload": {
+      "v": 1,
+      "type": "login",
+      "name": "Shared login",
+      "username": "ops",
+      "password": "s3cret",
+      "urls": [],
+      "fields": [],
+      "passwordHistory": [],
+      "favorite": false
+    },
+    "wrappedItemKey": "v1.oKGio6Slpqeoqaqr.nEj3tCZPE2G6earqhDmGRasWAZhHk3BfXEdfSUJon-Yx8LuW7MSxXioIKx9aGvqo",
+    "payloadEnc": "v1.sLGys7S1tre4ubq7.njij-C4Bm9WFPiVS45bF7bZAGrgdC9GA6l_KpZhi3yFAMBPBzjxD1J1S3qv6cXKg6J_uQOAvzHa80YP97ybfVIabpxb_KCCrcif4_WrB4bKI-wIR-LPxeg-_XAjge2GJoi91a26r3QCVVeXhHcIGCCkGQiw87dGT1E7b-7tbjnt8xFAMqCXIm1mRAXqUMQJ4JDI9Rg_FUuM2QCQkng"
+  },
+  "folderName": "Infrastructure",
+  "folderNameEnc": "v1.wMHCw8TFxsfIycrL.GOVPulqTU11oFHFfSWmVglYNLR-M50D8ZYAPiA1u",
+  "name": "Acme Ops",
+  "nameEnc": "v1.0NHS09TV1tfY2drb.ho4i68d1u0evInkKJ1_751a7AOlFxCql",
+  "notes": {
+    "removals": [
+      {
+        "email": "gone@example.com",
+        "at": "2026-01-01T00:00:00.000Z",
+        "itemIds": [
+          "item-1"
+        ],
+        "done": []
+      }
+    ]
+  },
+  "notesEnc": "v1.4OHi4-Tl5ufo6err.O-h53JxrmQBcjZDzFilZImTxqr5kpq3GPvw-RKCWSr92e8yL_OHJghoP3drV7DuB8Ij2vmR-DN7dhw8UkkKnTcQ9KhW8-W6UCD-ayR2r1ePM4GRnqA-NdZ_9hnK1zKdDgrzCpDusXhYBTjk8MzHSZ-aQUmqI-G3Nvac",
+  "roster": {
+    "members": [
+      {
+        "userId": "user-1",
+        "publicKey": "TSe87jE1xJRLKNJ92Amwe-EMNRYNIBMcqn6FV1SY0Hw"
+      }
+    ]
+  },
+  "rosterEnc": "v1.8PHy8_T19vf4-fr7.5X2DWy1ILz6BtQxA8FliIWVxpmW5xxLRasyWiGEHQ1ACoLoG389RgbZUCWahrmsJkQqxhBbiWFbFO0NfuBLzFK5Wi18HmU4NmUJB2EAG-2zpy2dDSRU6uR9iq0qSYC8tW2A_b1gnR4wjzxs",
+  "prevTeamKeyHex": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+  "keyLink": "v1.YGFiY2RlZmdoaWpr._FERsD5_QvyhFgDhD0n3kvpWwiFSRwK4R3ihx93vRFsfl27TEl3UOLcmwxeQtmnw"
+}

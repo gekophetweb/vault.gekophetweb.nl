@@ -1,0 +1,52 @@
+import { builtinModules } from "node:module";
+import js from "@eslint/js";
+import tseslint from "typescript-eslint";
+
+// Every Node builtin, both bare ("fs", "fs/promises") and prefixed ("node:fs").
+const NODE_BUILTIN_NAMES = [...new Set(builtinModules.flatMap((m) => [m, m.replace(/^node:/, "")]))];
+const nodeBuiltinPaths = NODE_BUILTIN_NAMES.flatMap((name) => [name, `node:${name}`]).map((name) => ({
+  name,
+  message: "@vault/core must not import Node built-ins.",
+}));
+
+// Runtime-specific globals that must never appear in core (use globalThis.crypto, TextEncoder, Uint8Array).
+const restrictedGlobals = {
+  Buffer: "Use Uint8Array; Buffer is Node-only.",
+  process: "Core must not depend on Node's process.",
+  window: "Core must run in workers and React Native: no window.",
+  document: "Core must run in workers and React Native: no document.",
+  atob: "Use fromB64url/toB64url from core.",
+  btoa: "Use fromB64url/toB64url from core.",
+  localStorage: "Core must not touch browser storage.",
+  navigator: "Core must not depend on navigator.",
+  URL: "No WHATWG URL in core; parse by hand.",
+  URLSearchParams: "No WHATWG URL in core; parse by hand.",
+};
+
+export default tseslint.config(
+  { ignores: ["**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**"] },
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+  // @vault/core, @vault/vault-client and @vault/api-client run in browsers, workers, the extension and React Native:
+  // no Node built-ins, no DOM/Node globals.
+  ...[
+    ["packages/core/src/**/*.ts", "@vault/core"],
+    ["packages/vault-client/src/**/*.ts", "@vault/vault-client"],
+    ["packages/api-client/src/**/*.ts", "@vault/api-client"],
+  ].map(([files, pkg]) => ({
+    files: [files],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [{ group: ["node:*"], message: `${pkg} must not import Node built-ins.` }],
+          paths: nodeBuiltinPaths.map((p) => ({ ...p, message: `${pkg} must not import Node built-ins.` })),
+        },
+      ],
+      "no-restricted-globals": [
+        "error",
+        ...Object.entries(restrictedGlobals).map(([name, message]) => ({ name, message })),
+      ],
+    },
+  })),
+);

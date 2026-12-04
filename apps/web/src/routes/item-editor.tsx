@@ -1,0 +1,547 @@
+import { useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { newItemPayload, parseTotpInput, type ItemPayload, type TotpConfig } from "@vault/core";
+import { CONFLICT_FIELD, type DecryptedItem } from "@vault/vault-client";
+import { CopyButton } from "../components/CopyButton";
+import { folderOptions } from "../components/FolderTree";
+import { itemPath } from "../components/ItemList";
+import { MoveToTeam } from "../components/MoveToTeam";
+import { PasswordField } from "../components/PasswordField";
+import { SecretInput } from "../components/SecretInput";
+import { TotpCode } from "../components/TotpCode";
+import { describeError } from "../errors";
+import { PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
+
+type Url = ItemPayload["urls"][number];
+type Field = ItemPayload["fields"][number];
+
+type Draft = {
+  name: string;
+  username: string;
+  password: string;
+  urls: Url[];
+  totp: TotpConfig | undefined;
+  notes: string;
+  fields: Field[];
+  favorite: boolean;
+  folderId: string | null;
+};
+
+function toDraft(item: DecryptedItem | null, folderId: string | null): Draft {
+  const p = item?.payload;
+  return {
+    name: p?.name ?? "",
+    username: p?.username ?? "",
+    password: p?.password ?? "",
+    urls: p ? p.urls.map((u) => ({ ...u })) : [],
+    totp: p?.totp,
+    notes: p?.notes ?? "",
+    fields: p ? p.fields.filter((f) => f.name !== CONFLICT_FIELD).map((f) => ({ ...f })) : [],
+    favorite: p?.favorite ?? false,
+    folderId: item ? item.folderId : folderId,
+  };
+}
+
+/** The payload to save: the edited fields on top of the stored payload (unknown keys survive). */
+function toPayload(d: Draft, base: ItemPayload | undefined): ItemPayload {
+  const reserved = base?.fields.filter((f) => f.name === CONFLICT_FIELD) ?? [];
+  const opt = (s: string) => (s === "" ? undefined : s);
+  return newItemPayload({
+    ...base,
+    name: d.name.trim(),
+    username: opt(d.username),
+    password: opt(d.password),
+    urls: d.urls.filter((u) => u.url.trim() !== "").map((u) => ({ ...u, url: u.url.trim() })),
+    totp: d.totp,
+    notes: opt(d.notes),
+    fields: [...reserved, ...d.fields.filter((f) => f.name.trim() !== "" || f.value !== "")],
+    favorite: d.favorite,
+  });
+}
+
+function TotpEditor({ value, onChange }: { value: TotpConfig | undefined; onChange: (v: TotpConfig | undefined) => void }) {
+  const id = useId();
+  const [editing, setEditing] = useState(false);
+  const [input, setInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const apply = () => {
+    if (!input.trim()) {
+      setError(null);
+      return;
+    }
+    try {
+      onChange(parseTotpInput(input));
+      setError(null);
+      setInput("");
+      setEditing(false);
+    } catch {
+      setError("That isn't a valid setup key or otpauth:// link.");
+    }
+  };
+
+  if (value && !editing) {
+    return (
+      <div className="field">
+        <span className="label">Two-factor code</span>
+        <TotpCode config={value} />
+        <div className="actions actions-tight">
+          <button type="button" className="btn btn-small btn-quiet" onClick={() => setEditing(true)}>
+            Replace secret
+          </button>
+          <button type="button" className="btn btn-small btn-quiet danger" onClick={() => onChange(undefined)}>
+            Remove
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="field">
+      <label htmlFor={id}>Two-factor secret</label>
+      <div className="input-row">
+        <SecretInput
+          id={id}
+          className="mono"
+          value={input}
+          onChange={setInput}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              apply();
+            }
+          }}
+          placeholder="Setup key or otpauth:// link"
+        />
+        <button type="button" className="btn" disabled={!input.trim()} onClick={apply}>
+          Add
+        </button>
+      </div>
+      {error ? (
+        <p className="field-error">{error}</p>
+      ) : (
+        <p className="hint">Paste the text key the site shows next to its QR code, then choose Add. Codes are generated on this device.</p>
+      )}
+      {value && (
+        <button type="button" className="btn btn-small btn-quiet" onClick={() => setEditing(false)}>
+          Keep the current secret
+        </button>
+      )}
+    </div>
+  );
+}
+
+function History({ entries }: { entries: ItemPayload["passwordHistory"] }) {
+  const [shown, setShown] = useState<number | null>(null);
+  if (entries.length === 0) return null;
+  return (
+    <details className="history">
+      <summary>Password history ({entries.length})</summary>
+      <ul>
+        {entries.map((h, i) => (
+          <li key={`${h.changedAt}-${i}`}>
+            <span className="mono">{shown === i ? h.password : "••••••••••"}</span>
+            <span className="hint">until {new Date(h.changedAt).toLocaleString()}</span>
+            <button type="button" className="btn btn-small btn-quiet" onClick={() => setShown(shown === i ? null : i)}>
+              {shown === i ? "Hide" : "Show"}
+            </button>
+            <CopyButton className="btn-small" label="Copy old password" value={() => h.password} />
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+export function ItemEditorRoute() {
+  const { id } = useParams();
+  return <ItemEditor key={id ?? "new"} id={id ?? null} />;
+}
+
+/**
+ * The space an item lives in (ids are unique across spaces, so it is found wherever the list
+ * was); a new item goes to the `?space=` team, else to the personal vault.
+ */
+function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string): SpaceView | null {
+  if (!spaces) return null;
+  if (id) {
+    const owner = spaces.find((s) => s.items.some((i) => i.id === id) || s.unsupported.some((u) => u.id === id));
+    if (owner) return owner;
+  }
+  return spaces.find((s) => s.id === spaceParam) ?? spaces[0] ?? null;
+}
+
+function ItemEditor({ id }: { id: string | null }) {
+  const session = useSession();
+  const spaces = useSpaces();
+  const spaceParam = useSpaceParam();
+  const view = ownerOf(spaces, id, spaceParam);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [params] = useSearchParams();
+  const item = (id && view?.items.find((i) => i.id === id)) || null;
+  const filterFolder = params.get("folder");
+  const startFolder =
+    filterFolder && view?.folders.some((f) => f.id === filterFolder && f.deletedAt === null) ? filterFolder : null;
+  const [draft, setDraft] = useState<Draft>(() => toDraft(item, startFolder));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<Draft>(() => toDraft(item, startFolder));
+  // The version of the item this draft was built from. Saves pass it as `builtOn`, so a change
+  // made elsewhere while the editor was open becomes a conflict copy instead of being overwritten.
+  const [start, setStart] = useState<DecryptedItem | null>(item);
+  const options = useMemo(() => folderOptions(view?.folders ?? []), [view?.folders]);
+  const uid = useId();
+  const [moving, setMoving] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [copying, setCopying] = useState(false);
+  const copyBusy = useRef(false); // a double click must make one copy (state lags a render)
+
+  if (!view || !spaces) return null;
+  const vault = view.vault;
+  const teams = spaces.flatMap((s) => (s.team ? [s.team] : []));
+  const account = session.account;
+
+  if (id && !item) {
+    const unsupported = view.unsupported.find((u) => u.id === id);
+    return (
+      <section className="detail">
+        <h2>{unsupported ? "This item can't be opened here" : "Item not found"}</h2>
+        <p>
+          {unsupported?.reason === "unsupported_payload"
+            ? "It was created by a newer version of the app. Update the app to view or edit it. It stays in your vault unchanged."
+            : unsupported
+              ? "It could not be decrypted on this device. It stays in your vault unchanged."
+              : "It may have been deleted on another device."}
+        </p>
+        <Link to={{ pathname: "/vault", search: location.search }}>Back to the list</Link>
+      </section>
+    );
+  }
+
+  const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const inTrash = item?.deletedAt != null;
+  const rejection = item?.localOnly ? vault.rejected().find((r) => r.id === item.id) : undefined;
+  const changedElsewhere = !!(item && start && item.version !== start.version);
+  const current = (itemId: string) => vault.items().find((i) => i.id === itemId) ?? null;
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.name.trim()) {
+      setError("Give the item a name.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const newId = await vault.saveItem(
+        id,
+        toPayload(draft, item?.payload),
+        draft.folderId,
+        start ? { builtOn: start } : {},
+      );
+      session.noteWrite();
+      setSaved(draft);
+      setStart(current(newId));
+      if (!id) navigate({ pathname: itemPath(newId), search: location.search }, { replace: true });
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const moveTo = async (folderId: string | null) => {
+    if (!item) {
+      set({ folderId });
+      return;
+    }
+    // A move saves the stored payload as it is now; the draft keeps its own base unless it was current.
+    const draftWasCurrent = start?.version === item.version;
+    try {
+      await vault.saveItem(item.id, item.payload, folderId);
+      session.noteWrite();
+      if (draftWasCurrent) setStart(current(item.id));
+      setDraft((d) => ({ ...d, folderId }));
+      setSaved((s) => ({ ...s, folderId }));
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
+  const trash = async () => {
+    if (!item) return;
+    try {
+      await vault.deleteItem(item.id);
+      session.noteWrite();
+      navigate({ pathname: "/vault", search: location.search });
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
+  const restore = async () => {
+    if (!item) return;
+    try {
+      await vault.restoreItem(item.id);
+      session.noteWrite();
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
+  return (
+    <section className="detail" aria-labelledby={`${uid}-title`}>
+      <div className="detail-head">
+        <Link className="back" to={{ pathname: "/vault", search: location.search }}>
+          ‹ All items
+        </Link>
+        <h2 id={`${uid}-title`}>{id ? draft.name || "Untitled" : "New item"}</h2>
+        <button
+          type="button"
+          className={`btn btn-icon btn-quiet star ${draft.favorite ? "on" : ""}`}
+          aria-pressed={draft.favorite}
+          aria-label="Favourite"
+          onClick={() => set({ favorite: !draft.favorite })}
+        >
+          {draft.favorite ? "★" : "☆"}
+        </button>
+      </div>
+
+      {changedElsewhere && (
+        <p className="notice notice-warn" role="status">
+          This item was changed on another device. Saving will keep both versions.
+        </p>
+      )}
+      {item?.conflictOf && (
+        <p className="notice notice-warn">
+          This is a conflict copy. It keeps your edit that clashed with a change made on another device.{" "}
+          <Link to={{ pathname: itemPath(item.conflictOf), search: location.search }}>Open the original</Link>
+        </p>
+      )}
+      {rejection && (
+        <p className="notice notice-danger">
+          Not synced: the server refused this change ({rejection.message}). Edit and save it again, or discard it from the
+          sync status.
+        </p>
+      )}
+      {inTrash && (
+        <p className="notice">
+          This item is in the trash.{" "}
+          <button type="button" className="link" onClick={restore}>
+            Restore it
+          </button>
+        </p>
+      )}
+
+      {item && !inTrash && account && (
+        <div className="item-share">
+          {view.id === PERSONAL ? (
+            teams.length > 0 &&
+            !moving && (
+              <button type="button" className="btn btn-small" disabled={dirty} onClick={() => setMoving(true)}>
+                Move to team…
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="btn btn-small"
+              disabled={copying}
+              onClick={async () => {
+                if (copyBusy.current) return;
+                copyBusy.current = true;
+                setCopying(true);
+                setError(null);
+                try {
+                  setCopied(await account.copyToPersonal(item.id, view.id));
+                  session.noteWrite();
+                } catch (err) {
+                  setError(describeError(err));
+                } finally {
+                  copyBusy.current = false;
+                  setCopying(false);
+                }
+              }}
+            >
+              Copy to my vault
+            </button>
+          )}
+          {view.id === PERSONAL && dirty && teams.length > 0 && !moving && (
+            <span className="hint">Save or discard your changes before moving the item.</span>
+          )}
+          {copied && (
+            <p className="notice" role="status">
+              <span>Copied to your vault.</span> <Link to={{ pathname: itemPath(copied), search: "" }}>Open the copy</Link>
+            </p>
+          )}
+          {moving && (
+            <MoveToTeam
+              account={account}
+              itemId={item.id}
+              teams={teams}
+              onCancel={() => setMoving(false)}
+              onMoved={(teamId) => {
+                setMoving(false);
+                session.noteWrite();
+                const moved = spaces.find((s) => s.id === teamId)?.vault.items().find((i) => i.id === item.id) ?? null;
+                if (moved) setStart(moved);
+                navigate({ pathname: itemPath(item.id), search: spaceSearch(teamId) }, { replace: true });
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      <form onSubmit={save} className="editor" noValidate>
+        <fieldset disabled={inTrash}>
+          <div className="field">
+            <label htmlFor={`${uid}-name`}>Name</label>
+            <input id={`${uid}-name`} value={draft.name} onChange={(e) => set({ name: e.target.value })} maxLength={500} />
+          </div>
+          <div className="field">
+            <label htmlFor={`${uid}-folder`}>{item ? "Move to" : "Folder"}</label>
+            <select
+              id={`${uid}-folder`}
+              value={draft.folderId ?? ""}
+              onChange={(e) => void moveTo(e.target.value === "" ? null : e.target.value)}
+            >
+              <option value="">No folder</option>
+              {options.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor={`${uid}-user`}>Username</label>
+            <div className="input-row">
+              <input
+                id={`${uid}-user`}
+                value={draft.username}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => set({ username: e.target.value })}
+              />
+              <CopyButton label="Copy username" value={() => draft.username} />
+            </div>
+          </div>
+          <PasswordField label="Password" value={draft.password} onChange={(password) => set({ password })} />
+
+          <TotpEditor value={draft.totp} onChange={(totp) => set({ totp })} />
+
+          <div className="field">
+            <span className="label">Websites</span>
+            {draft.urls.map((u, i) => (
+              <div className="input-row" key={i}>
+                <input
+                  aria-label={`Website ${i + 1}`}
+                  value={u.url}
+                  inputMode="url"
+                  spellCheck={false}
+                  placeholder="https://example.com"
+                  onChange={(e) => set({ urls: draft.urls.map((x, j) => (j === i ? { ...x, url: e.target.value } : x)) })}
+                />
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  aria-label={`Remove website ${i + 1}`}
+                  onClick={() => set({ urls: draft.urls.filter((_, j) => j !== i) })}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="btn btn-small btn-quiet"
+              onClick={() => set({ urls: [...draft.urls, { url: "", match: "domain" }] })}
+            >
+              Add website
+            </button>
+          </div>
+
+          <div className="field">
+            <label htmlFor={`${uid}-notes`}>Notes</label>
+            <textarea id={`${uid}-notes`} rows={4} value={draft.notes} onChange={(e) => set({ notes: e.target.value })} />
+          </div>
+
+          <div className="field">
+            <span className="label">Custom fields</span>
+            {draft.fields.map((f, i) => {
+              const patch = (p: Partial<Field>) =>
+                set({ fields: draft.fields.map((x, j) => (j === i ? { ...x, ...p } : x)) });
+              return (
+                <div className="custom-field" key={i}>
+                  <input aria-label={`Field ${i + 1} name`} placeholder="Name" value={f.name} onChange={(e) => patch({ name: e.target.value })} />
+                  {f.hidden ? (
+                    <SecretInput aria-label={`Field ${i + 1} value`} placeholder="Value" value={f.value} onChange={(value) => patch({ value })} />
+                  ) : (
+                    <input aria-label={`Field ${i + 1} value`} placeholder="Value" value={f.value} onChange={(e) => patch({ value: e.target.value })} />
+                  )}
+                  <label className="check">
+                    <input type="checkbox" checked={f.hidden} onChange={(e) => patch({ hidden: e.target.checked })} />
+                    Hidden
+                  </label>
+                  <CopyButton className="btn-small" label={`Copy field ${i + 1}`} value={() => f.value} />
+                  <button
+                    type="button"
+                    className="btn btn-small btn-quiet"
+                    aria-label={`Remove field ${i + 1}`}
+                    onClick={() => set({ fields: draft.fields.filter((_, j) => j !== i) })}
+                  >
+                    Remove
+                  </button>
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              className="btn btn-small btn-quiet"
+              onClick={() => set({ fields: [...draft.fields, { name: "", value: "", hidden: false }] })}
+            >
+              Add field
+            </button>
+          </div>
+
+          {item && <History entries={item.payload.passwordHistory} />}
+        </fieldset>
+
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+        {!inTrash && (
+          <div className="editor-bar">
+            <button type="submit" className="btn btn-primary" disabled={saving || (!!id && !dirty)}>
+              {saving ? "Saving…" : id ? "Save changes" : "Save item"}
+            </button>
+            {(dirty || changedElsewhere) && id && (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                onClick={() => {
+                  // Start over from the item as it is now (including changes made elsewhere).
+                  const fresh = toDraft(item, startFolder);
+                  setDraft(fresh);
+                  setSaved(fresh);
+                  setStart(item);
+                }}
+              >
+                Discard changes
+              </button>
+            )}
+            {item && (
+              <button type="button" className="btn btn-quiet danger push" onClick={trash}>
+                Move to trash
+              </button>
+            )}
+          </div>
+        )}
+      </form>
+    </section>
+  );
+}

@@ -1,0 +1,218 @@
+# Deploying the vault
+
+Everything runs in Docker on your server, and nothing is published on a host port. The only way in is a
+Cloudflare Tunnel: `cloudflared` makes an outbound connection to Cloudflare and forwards
+`https://vault.gekophetweb.nl` to `http://app:3000` on the internal Docker network.
+
+| Container     | What it does                                                    | Networks           |
+| ------------- | --------------------------------------------------------------- | ------------------ |
+| `app`         | Hono API plus the built web app, runs migrations at start       | `internal`, `edge` |
+| `db`          | `postgres:latest`, data in the `pgdata` volume                  | `internal` only    |
+| `cloudflared` | Cloudflare Tunnel                                               | `edge` only        |
+| `backup`      | Daily `pg_dump`, dumps in the `backups` volume                  | `internal` only    |
+
+`internal` has no route to the outside world. `app` is also on `edge` so it can send mail through your SMTP server.
+Each container only receives the variables it needs: `app` the app settings, `db` and `backup` the `POSTGRES_*`
+values, `cloudflared` only the token file. The services are defined in `docker/compose.yml`; `compose.yaml` in the
+repo root includes it, so every command below runs from the repo root and reads `./.env` automatically.
+
+## 1. Create the tunnel
+
+1. Open the Cloudflare Zero Trust dashboard: **Networks > Tunnels > Create a tunnel**, type **Cloudflared**.
+2. Name it (for example `vault`) and copy the **tunnel token** from the install command (the long string after `--token`).
+3. On the **Public hostname** step add:
+   - Subdomain `vault`, domain `gekophetweb.nl`
+   - Service type `HTTP`, URL `app:3000` (that is, `http://app:3000`)
+4. Save. The DNS record is created for you. The tunnel shows as *Down* until `cloudflared` runs in step 3.
+
+## 2. Fill in `.env` and the tunnel secret
+
+On the server, clone the repository and create `.env` from the template:
+
+```sh
+git clone <repo-url> vault && cd vault
+cp .env.example .env
+chmod 600 .env
+```
+
+Replace the dev values with the production block at the bottom of `.env.example`. Generate every secret:
+
+```sh
+openssl rand -hex 24                                    # POSTGRES_PASSWORD and PRELOGIN_SECRET (run twice)
+openssl rand -hex 32                                    # JWT_SECRET
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'    # SERVER_ENC_KEY
+```
+
+Set `DATABASE_URL=postgres://vault:<POSTGRES_PASSWORD>@db:5432/vault`, `APP_ORIGIN=https://vault.gekophetweb.nl`,
+and `SMTP_URL`/`MAIL_FROM` to a real mail server (the app mails verification and recovery links; without working
+mail nobody can finish registering). Compose refuses to start when a required variable is missing.
+
+The tunnel token goes in a file that cloudflared reads with `--token-file`, so it is not in the command line, in
+`docker inspect` or in the container environment:
+
+```sh
+mkdir -p secrets
+printf '%s' '<tunnel token>' > secrets/tunnel_token
+chmod 755 secrets && chmod 644 secrets/tunnel_token   # cloudflared runs as a non-root user in its container
+```
+
+`secrets/` is git-ignored and docker-ignored. The token file has to be readable by cloudflared's user, so keep the
+checkout itself private to your own user on the host.
+
+`SERVER_ENC_KEY` encrypts two-factor secrets at rest. Back it up with your other secrets: losing it locks
+every user with two-factor out of login.
+
+## 3. Start
+
+```sh
+docker compose up -d --build
+```
+
+The first build takes a few minutes. Check that all four containers are up and `app` is `healthy`:
+
+```sh
+docker compose ps
+```
+
+Then open https://vault.gekophetweb.nl.
+
+To try the stack on the machine itself without the tunnel, add the local override. It publishes the app on
+`127.0.0.1:3000` only (set `LOCAL_PORT` if that port is taken) and switches `cloudflared` off. Compose still
+checks that the secret file exists, so create an empty one (`mkdir -p secrets && touch secrets/tunnel_token`):
+
+```sh
+docker compose -f compose.yaml -f docker/compose.local.yml up -d --build
+```
+
+`sh docker/smoke-test.sh` runs the whole stack end to end on a throwaway project (register, login, item, backup,
+restore into a scratch database, graceful stop) and prints `SMOKE OK`.
+
+## Logs
+
+```sh
+docker compose logs -f app
+docker compose logs --tail 100 cloudflared backup
+```
+
+## Updating
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+Pending database migrations run automatically when `app` starts. Take a manual backup first when a release
+contains a migration (see below). Old images can be removed with `docker image prune`. No image is pinned:
+`db`, `cloudflared` and the `backup` base run the newest release and are pulled again on every `up`.
+
+### PostgreSQL major versions
+
+`db` follows `postgres:latest`. Minor releases just apply on the next `up`. A new **major** release (say 19
+to 20) can't read the older data directly: the `db` container then refuses to start, and logs that the volume
+holds PostgreSQL data of another version. It never creates an empty database in its place, and `app` waits for
+a healthy `db`, so nothing is lost or overwritten. Upgrade the volume and start again:
+
+```sh
+docker compose down                                  # keeps the volumes
+docker volume ls                                     # the data volume, e.g. vault_pgdata
+sh docker/pg-upgrade.sh vault_pgdata .env
+docker compose up -d --build
+```
+
+`pg-upgrade.sh` runs the old version next to the new one, copies everything over (`pg_dumpall`, roles and
+password hashes included), and checks that every table has the same row count before it reports success. The
+old data stays on the volume (in `<old major>/docker`) for rollback. Once the upgraded stack works, the script's
+last lines give the command that removes it. On any failure it removes the half-built new cluster and leaves the
+old data as it was, so you can fix the cause and run it again. The same command upgrades a dev volume
+(`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
+
+## Granting an operator
+
+Operators read and answer feedback in the Admin inbox. No API route can make someone an operator; you grant it
+on the server, for an account that already exists (the email as registered, any case):
+
+```sh
+docker compose exec app node dist/operator.mjs grant you@example.com
+docker compose exec app node dist/operator.mjs revoke you@example.com
+```
+
+The user reloads the page and unlocks (or signs in again) to see the Admin link. In development the same commands are
+`pnpm --filter @vault/server operator:grant <email>` and `operator:revoke`.
+
+## Backups
+
+`backup` dumps the database every day at 03:00 container time (UTC) with `pg_dump -Fc` and keeps the newest
+14 daily dumps and 8 weekly dumps (Sunday's dump is copied to `weekly/`). A dump is written to a temp file and
+renamed only when it is complete. A failed dump is retried up to 5 times, 5 minutes apart; after that it logs
+`GIVING UP ... NO BACKUP` and tries again the next day. The container's healthcheck turns **unhealthy** when the
+newest daily dump is older than 26 hours, so check `docker compose ps` now and then (or watch it with your
+monitoring).
+
+They live in the `backups` volume:
+
+```sh
+docker compose exec backup ls -l /backups/daily /backups/weekly /backups/manual
+```
+
+Take a manual dump right now (goes to `manual/`, never rotated or deleted automatically):
+
+```sh
+docker compose exec backup backup.sh once
+```
+
+Copy a dump to the host:
+
+```sh
+docker compose cp backup:/backups/daily/<file>.dump ./
+```
+
+### Offsite copy
+
+Dumps on the same machine do not survive a dead disk or a stolen server. Copy them elsewhere regularly, for
+example a nightly cron job on the host that runs the `cp` above and pushes the file with `rclone`, `restic` or
+`scp` to another machine or to object storage. The dumps contain only what the server stores (ciphertext and
+password hashes, never master passwords or plaintext items), but still treat them as sensitive and encrypt them
+at rest when you store them offsite.
+
+### Restore
+
+A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
+Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
+restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
+sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost:
+
+```sh
+docker compose stop app cloudflared
+docker compose exec db sh -c 'ls -l /backups/daily /backups/weekly /backups/manual'    # pick a dump
+docker compose exec db sh -c '
+  psql -U "$POSTGRES_USER" -d postgres \
+    -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
+    -c "create database \"$POSTGRES_DB\"" &&
+  pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"'
+docker compose start app cloudflared
+```
+
+A dump from the host goes in by first copying it into the backup container
+(`docker compose cp ./file.dump backup:/backups/manual/`). Afterwards check `docker compose logs app` and log in.
+Pending migrations run again on the next app start (a dump from before the `sync_epoch` column existed gets it
+then, with a fresh value per user). Because of the new epoch every client is told to replace its local cache on its
+next sync, even one whose revision the restored data has already caught up with, and it re-sends the rows the
+backup is missing. Do not skip the `UPDATE`: without it a client that was behind on revision could miss its lost
+rows silently.
+
+Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
+every run).
+
+## Security checklist
+
+- [ ] Every secret in `.env` is freshly generated (not the dev values), `.env` is `chmod 600` and not in git.
+- [ ] `SERVER_ENC_KEY`, `JWT_SECRET`, `POSTGRES_PASSWORD` and the tunnel token are stored in a password manager or other backup, separate from the server.
+- [ ] No host ports are published: `docker compose config | grep -c 'ports:'` prints `0`, and `docker ps` shows no `0.0.0.0:` mappings for this project. Never run production with `docker/compose.local.yml`.
+- [ ] Host firewall allows only SSH (ideally key-only, or reachable only over a VPN); inbound 80/443 are not needed because the tunnel is outbound.
+- [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
+- [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
+- [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
+- [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
+- [ ] `docker compose logs app` is checked now and then.

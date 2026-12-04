@@ -1,0 +1,418 @@
+import { and, count, eq, isNull, sql } from "drizzle-orm";
+import { bodyLimit } from "hono/body-limit";
+import { Hono } from "hono";
+import type { Context } from "hono";
+import type { z } from "zod";
+import * as S from "@vault/api-client";
+import type { AppDeps } from "../app.js";
+import { audit, auditReq } from "../audit.js";
+import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { folders, items, spaceMoves, users } from "../db/schema.js";
+import { BadBody, fail, parseBody } from "../http.js";
+import { teamAccess } from "../teams/access.js";
+import { myTeams } from "../teams/routes.js";
+import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
+import type { Tx } from "./revision.js";
+import {
+  foldersOf,
+  itemsOf,
+  liveFolder,
+  movedSince,
+  openSpace,
+  spaceColumns,
+  syncQuery,
+  syncSpace,
+  wouldCycle,
+  type Space,
+} from "./space.js";
+
+const { MAX_PAYLOAD_CHARS, MAX_NAME_CHARS, MAX_ITEMS_PER_USER, MAX_FOLDERS_PER_USER } = S;
+/**
+ * Cap on sum(octet_length(payload_enc) + octet_length(wrapped_item_key)) over a space's (a user's or
+ * a team's) non-purged items. The columns are ASCII (EncStrings), so bytes and the JS string lengths below agree.
+ */
+export const QUOTA_CHARS = 64 * 1024 * 1024;
+export const MAX_BODY_BYTES = 256 * 1024;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+
+/** A finished response; unless `commit`, the write transaction is rolled back (and the revision bump with it). */
+class Reply {
+  constructor(
+    readonly status: 200 | 201 | 400 | 401 | 404 | 409,
+    readonly body: unknown,
+    /** False rolls the transaction back (errors and idempotent no-ops leave the revision untouched). */
+    readonly commit: boolean = status < 300,
+  ) {}
+}
+const err = (status: 400 | 401 | 404, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
+const notFound = () => err(404, "not_found", "Not found");
+const invalid = (message: string, field?: "folderId" | "parentId") =>
+  new Reply(400, { code: "validation", message, ...(field ? { field } : {}) });
+const conflict = (current?: S.ItemDto | S.FolderDto) =>
+  new Reply(409, { code: "conflict", message: "The server has a different version", ...(current ? { current } : {}) });
+/** A team write encrypted under another key version than the team's: the client must sync and redo it. */
+const staleKey = (space: Space, keyVersion: number | undefined): boolean =>
+  space.kind === "team" && keyVersion !== space.keyVersion;
+
+const isUniqueViolation = (e: unknown): boolean => {
+  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
+    if ((x as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
+};
+
+/** Item count and quota used in a space. */
+async function usage(tx: Tx, space: Space): Promise<{ count: number; used: number }> {
+  const [n] = await tx.select({ n: count() }).from(items).where(itemsOf(space));
+  const [used] = await tx
+    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
+    .from(items)
+    .where(itemsOf(space));
+  return { count: n?.n ?? 0, used: Number(used?.n ?? 0) };
+}
+
+export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
+  const { db } = deps;
+  const app = new Hono<AuthEnv>();
+  const guard = [requireAuth(deps), bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
+  })] as const;
+  for (const path of ["/sync", "/items/*", "/folders/*", "/audit/*"]) app.use(path, ...guard);
+  app.onError((e, c) => {
+    if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    console.error("vault route error:", e instanceof Error ? e.name : "unknown");
+    return c.json({ code: "internal", message: "Internal error" }, 500);
+  });
+
+  const idParam = (c: Context): string => {
+    const id = c.req.param("id") ?? "";
+    if (!UUID.test(id)) throw new BadBody("Invalid request: id");
+    return id.toLowerCase();
+  };
+
+  /** A body that may be absent (DELETE): an empty body is `{}`. */
+  const optionalBody = async <T extends z.ZodTypeAny>(c: Context, schema: T): Promise<z.infer<T>> => {
+    const text = await c.req.text();
+    let raw: unknown = {};
+    if (text.trim() !== "") {
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        throw new BadBody("Invalid JSON body");
+      }
+    }
+    const r = schema.safeParse(raw);
+    if (!r.success) throw new BadBody("Invalid request: body");
+    return r.data;
+  };
+
+  /**
+   * Runs `fn` in one transaction, answering its Reply. A thrown Reply (conflict, validation,
+   * idempotent no-op ...) rolls everything back, the revision bumps included.
+   */
+  const run = async (c: Context<AuthEnv>, fn: (tx: Tx) => Promise<Reply>): Promise<Response> => {
+    let reply: Reply;
+    try {
+      reply = await db.orm.transaction(async (tx) => {
+        const r = await fn(tx);
+        if (!r.commit) throw r;
+        return r;
+      });
+    } catch (e) {
+      if (e instanceof Reply) reply = e;
+      // Another user created the same id between our ownership check and the insert.
+      else if (isUniqueViolation(e)) reply = notFound();
+      else throw e;
+    }
+    return c.json(reply.body as never, reply.status);
+  };
+
+  /**
+   * One write to a space (the personal vault without `teamId`, else that team): first bumps the
+   * space's revision, serializing its writes. A team the caller can't reach answers 404.
+   */
+  const write = (
+    c: Context<AuthEnv>,
+    teamId: string | undefined,
+    fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
+  ): Promise<Response> =>
+    run(c, async (tx) => {
+      const opened = await openSpace(tx, c.get("userId"), teamId);
+      if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
+      if (opened === "not_found") throw notFound();
+      return fn(tx, opened.rev, opened.space, deps.clock());
+    });
+
+  // ---- audit ----
+
+  /**
+   * The client reports an export; the kind is part of the event name (audit_log.event is free text).
+   * A team export is an admin's, recorded on the team; anyone else gets the unknown-team 404.
+   */
+  app.post("/audit/export", async (c) => {
+    const { kind, teamId } = await parseBody(c, S.RecordExportRequest);
+    const userId = c.get("userId");
+    const req = auditReq(c, deps.config.preloginSecret);
+    if (teamId === undefined) {
+      await audit(db, userId, kind === "plain" ? "export_plain" : "export_encrypted", req);
+      return c.body(null, 204);
+    }
+    const team = teamId.toLowerCase();
+    const access = await db.orm.transaction((tx) => teamAccess(tx, userId, team));
+    if (access?.role !== "admin") return fail(c, 404, "not_found", "Not found");
+    await audit(db, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
+    return c.body(null, 204);
+  });
+
+  // ---- sync ----
+
+  app.get("/sync", async (c) => {
+    const userId = c.get("userId");
+    const q = syncQuery((n) => c.req.query(n));
+    if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
+    const out = await db.orm.transaction(
+      async (tx) => {
+        const [u] = await tx
+          .select({ revision: users.revision, purged: users.purgedRevision, epoch: users.syncEpoch })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1);
+        if (!u) return null;
+        const d = await syncSpace(tx, { kind: "personal", userId }, u, q.since, q.epoch);
+        return {
+          revision: u.revision,
+          epoch: u.epoch,
+          reset: d.reset,
+          folders: d.folders.map(folderDto),
+          items: d.items.map(itemDto),
+          teams: await myTeams(tx, userId),
+          moved: await movedSince(tx, userId, d.base),
+        };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return c.json({ code: "unauthorized", message: "Authentication required" }, 401);
+    return c.json(out);
+  });
+
+  // ---- items ----
+
+  const getItem = async (tx: Tx, space: Space, id: string): Promise<ItemRow | undefined> => {
+    // A row of another space is invisible here; a create over it then fails on the primary key and maps to 404.
+    const [row] = await tx.select().from(items).where(and(eq(items.id, id), itemsOf(space))).limit(1);
+    return row;
+  };
+  /** Team rows carry the key version they are encrypted under. */
+  const keyColumn = (space: Space) => (space.kind === "team" ? { keyVersion: space.keyVersion } : {});
+
+  app.put("/items/:id", async (c) => {
+    const id = idParam(c);
+    const b = await parseBody(c, S.PutItemRequest);
+    if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
+    return write(c, b.teamId, async (tx, rev, space, now) => {
+      const cur = await getItem(tx, space, id);
+      if (cur) {
+        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(itemDto(cur));
+        if (staleKey(space, b.keyVersion)) return conflict(itemDto(cur));
+      } else {
+        if (b.baseRevision !== null) return notFound();
+        if (staleKey(space, b.keyVersion)) return conflict();
+      }
+      const use = await usage(tx, space);
+      if (!cur && use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
+      const after =
+        use.used - (cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0) + b.payloadEnc.length + b.wrappedItemKey.length;
+      if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      if (b.folderId !== null && !(await liveFolder(tx, space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
+      const values = {
+        folderId: b.folderId,
+        wrappedItemKey: b.wrappedItemKey,
+        payloadEnc: b.payloadEnc,
+        revision: rev,
+        updatedAt: now,
+        ...keyColumn(space),
+      };
+      if (cur) {
+        const [row] = await tx.update(items).set(values).where(and(eq(items.id, id), itemsOf(space))).returning();
+        return new Reply(200, itemDto(row!));
+      }
+      const [row] = await tx
+        .insert(items)
+        .values({ id, ...spaceColumns(space, c.get("userId")), ...values })
+        .returning();
+      return new Reply(201, itemDto(row!));
+    });
+  });
+
+  app.delete("/items/:id", async (c) => {
+    const id = idParam(c);
+    const { teamId } = await optionalBody(c, S.DeleteItemRequest);
+    return write(c, teamId, async (tx, rev, space, now) => {
+      const cur = await getItem(tx, space, id);
+      if (!cur) return notFound();
+      if (cur.deletedAt) return new Reply(200, itemDto(cur), false); // idempotent: no bump
+      const [row] = await tx
+        .update(items)
+        .set({ deletedAt: now, revision: rev, updatedAt: now })
+        .where(and(eq(items.id, id), itemsOf(space)))
+        .returning();
+      return new Reply(200, itemDto(row!));
+    });
+  });
+
+  app.post("/items/:id/restore", async (c) => {
+    const id = idParam(c);
+    const { teamId } = await optionalBody(c, S.RestoreItemRequest);
+    return write(c, teamId, async (tx, rev, space, now) => {
+      const cur = await getItem(tx, space, id);
+      if (!cur) return notFound();
+      if (!cur.deletedAt) return new Reply(200, itemDto(cur), false);
+      const folderId = cur.folderId !== null && (await liveFolder(tx, space, cur.folderId)) ? cur.folderId : null;
+      const [row] = await tx
+        .update(items)
+        .set({ deletedAt: null, folderId, revision: rev, updatedAt: now })
+        .where(and(eq(items.id, id), itemsOf(space)))
+        .returning();
+      return new Reply(200, itemDto(row!));
+    });
+  });
+
+  /**
+   * Moves a personal item into a team in one transaction: both revisions are bumped (user row, then
+   * team row: the lock order of every other path), the row keeps its id and takes the team's key
+   * and space, and a space_moves row at the new personal revision tells the owner's other devices
+   * to drop their personal copy.
+   */
+  app.post("/items/:id/move-to-team", async (c) => {
+    const id = idParam(c);
+    const b = await parseBody(c, S.MoveItemToTeamRequest);
+    if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
+    const userId = c.get("userId");
+    return run(c, async (tx) => {
+      const mine = await openSpace(tx, userId, undefined);
+      if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
+      const team = await openSpace(tx, userId, b.teamId);
+      if (typeof team === "string") return notFound();
+      const cur = await getItem(tx, mine.space, id);
+      if (!cur) {
+        // Moved away already (another device was first): a conflict, so the client syncs and sees it in `moved`.
+        const [gone] = await tx
+          .select({ id: spaceMoves.itemId })
+          .from(spaceMoves)
+          .where(and(eq(spaceMoves.itemId, id), eq(spaceMoves.userId, userId)))
+          .limit(1);
+        return gone ? conflict() : notFound();
+      }
+      if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(itemDto(cur));
+      if (staleKey(team.space, b.keyVersion)) return conflict();
+      const use = await usage(tx, team.space);
+      if (use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
+      if (use.used + b.payloadEnc.length + b.wrappedItemKey.length > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      if (b.folderId !== null && !(await liveFolder(tx, team.space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
+      const now = deps.clock();
+      const [row] = await tx
+        .update(items)
+        .set({
+          userId: null,
+          teamId: b.teamId,
+          keyVersion: b.keyVersion,
+          createdBy: userId,
+          folderId: b.folderId,
+          wrappedItemKey: b.wrappedItemKey,
+          payloadEnc: b.payloadEnc,
+          revision: team.rev,
+          updatedAt: now,
+        })
+        .where(and(eq(items.id, id), itemsOf(mine.space)))
+        .returning();
+      await tx.insert(spaceMoves).values({ itemId: id, userId, revision: mine.rev, createdAt: now });
+      return new Reply(200, itemDto(row!));
+    });
+  });
+
+  // ---- folders ----
+
+  const getFolder = async (tx: Tx, space: Space, id: string): Promise<FolderRow | undefined> => {
+    const [row] = await tx.select().from(folders).where(and(eq(folders.id, id), foldersOf(space))).limit(1);
+    return row;
+  };
+
+  app.put("/folders/:id", async (c) => {
+    const id = idParam(c);
+    const b = await parseBody(c, S.PutFolderRequest);
+    if (b.nameEnc.length > MAX_NAME_CHARS) throw new BadBody("Invalid request: nameEnc");
+    return write(c, b.teamId, async (tx, rev, space, now) => {
+      const cur = await getFolder(tx, space, id);
+      if (cur) {
+        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(folderDto(cur));
+        if (staleKey(space, b.keyVersion)) return conflict(folderDto(cur));
+      } else {
+        if (b.baseRevision !== null) return notFound();
+        if (staleKey(space, b.keyVersion)) return conflict();
+        const [n] = await tx.select({ n: count() }).from(folders).where(foldersOf(space));
+        if ((n?.n ?? 0) >= MAX_FOLDERS_PER_USER) return invalid("Folder limit reached");
+      }
+      if (b.parentId !== null) {
+        if (!(await liveFolder(tx, space, b.parentId))) return invalid("Invalid request: parentId", "parentId");
+        if (cur && (await wouldCycle(tx, space, id, b.parentId))) return invalid("Invalid request: parentId", "parentId");
+      }
+      const values = { parentId: b.parentId, nameEnc: b.nameEnc, revision: rev, updatedAt: now, ...keyColumn(space) };
+      if (cur) {
+        const [row] = await tx.update(folders).set(values).where(and(eq(folders.id, id), foldersOf(space))).returning();
+        return new Reply(200, folderDto(row!));
+      }
+      const [row] = await tx
+        .insert(folders)
+        .values({ id, ...spaceColumns(space, c.get("userId")), ...values })
+        .returning();
+      return new Reply(201, folderDto(row!));
+    });
+  });
+
+  app.delete("/folders/:id", async (c) => {
+    const id = idParam(c);
+    const { teamId } = await optionalBody(c, S.DeleteFolderRequest);
+    return write(c, teamId, async (tx, rev, space, now) => {
+      const cur = await getFolder(tx, space, id);
+      if (!cur) return notFound();
+      if (cur.deletedAt) return new Reply(200, folderDto(cur), false);
+      // Nothing is lost with the folder: its direct children move up to its parent (or the root).
+      await tx
+        .update(items)
+        .set({ folderId: cur.parentId, revision: rev, updatedAt: now })
+        .where(and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt)));
+      await tx
+        .update(folders)
+        .set({ parentId: cur.parentId, revision: rev, updatedAt: now })
+        .where(and(foldersOf(space), eq(folders.parentId, id), isNull(folders.deletedAt)));
+      const [row] = await tx
+        .update(folders)
+        .set({ deletedAt: now, revision: rev, updatedAt: now })
+        .where(and(eq(folders.id, id), foldersOf(space)))
+        .returning();
+      return new Reply(200, folderDto(row!));
+    });
+  });
+
+  app.post("/folders/:id/restore", async (c) => {
+    const id = idParam(c);
+    const { teamId } = await optionalBody(c, S.RestoreFolderRequest);
+    return write(c, teamId, async (tx, rev, space, now) => {
+      const cur = await getFolder(tx, space, id);
+      if (!cur) return notFound();
+      if (!cur.deletedAt) return new Reply(200, folderDto(cur), false);
+      const parentId = cur.parentId !== null && (await liveFolder(tx, space, cur.parentId)) ? cur.parentId : null;
+      const [row] = await tx
+        .update(folders)
+        .set({ deletedAt: null, parentId, revision: rev, updatedAt: now })
+        .where(and(eq(folders.id, id), foldersOf(space)))
+        .returning();
+      return new Reply(200, folderDto(row!));
+    });
+  });
+
+  return app;
+}

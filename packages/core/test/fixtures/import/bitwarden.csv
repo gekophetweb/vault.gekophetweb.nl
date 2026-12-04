@@ -1,0 +1,9 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+Work,1,login,Café ☕,"Recovery: 1234, 5678
+second line","pin: 0000
+tag: x",0,"https://cafe.example.com/login
+https://cafe.example.org",barista,"p@ss,word",JBSWY3DPEHPK3PXP
+,0,login,Bad totp,,,0,https://bad.example.com,u,p,not base32 !!
+Personal,0,note,Wifi note,"ssid, key
+line2",,0,,,,
+,0,card,A card,,,0,,,,

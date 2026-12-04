@@ -1,0 +1,74 @@
+import { argon2id } from "hash-wasm";
+import { KdfParamsError } from "../errors.js";
+import { utf8 } from "./encoding.js";
+import { HKDF_INFO, hkdf } from "./hkdf.js";
+
+export type KdfParams = { alg: "argon2id"; memoryKiB: number; iterations: number; parallelism: number };
+
+export const DEFAULT_KDF: Readonly<KdfParams> = Object.freeze({
+  alg: "argon2id",
+  memoryKiB: 65536,
+  iterations: 3,
+  parallelism: 1,
+});
+
+export type Argon2idFn = (args: {
+  password: Uint8Array;
+  salt: Uint8Array;
+  memoryKiB: number;
+  iterations: number;
+  parallelism: number;
+  hashLength: number;
+}) => Promise<Uint8Array>;
+
+/** Internal: the default hash-wasm adapter. Not exported from index. */
+export const defaultArgon2id: Argon2idFn = ({ password, salt, memoryKiB, iterations, parallelism, hashLength }) =>
+  argon2id({ password, salt, parallelism, iterations, memorySize: memoryKiB, hashLength, outputType: "binary" });
+
+const MIN_SALT_BYTES = 16;
+
+let currentArgon2id: Argon2idFn = defaultArgon2id;
+
+/**
+ * Replaces the Argon2id implementation (e.g. a native module on platforms without WASM).
+ * The function must implement RFC 9106 Argon2id and return exactly `hashLength` bytes.
+ */
+export function setArgon2id(fn: Argon2idFn): void {
+  currentArgon2id = fn;
+}
+
+/** Argon2id over the NFC-normalized, UTF-8 encoded password. Returns 32 bytes. */
+export async function deriveMasterKey(password: string, salt: Uint8Array, p: KdfParams): Promise<Uint8Array> {
+  if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
+  if (salt.length < MIN_SALT_BYTES) throw new KdfParamsError("KDF salt must be at least 16 bytes");
+  try {
+    return await currentArgon2id({
+      password: utf8(password.normalize("NFC")),
+      salt,
+      memoryKiB: p.memoryKiB,
+      iterations: p.iterations,
+      parallelism: p.parallelism,
+      hashLength: 32,
+    });
+  } catch {
+    throw new KdfParamsError("Argon2id failed");
+  }
+}
+
+export async function deriveSubKeys(masterKey: Uint8Array): Promise<{ authKey: Uint8Array; wrapKey: Uint8Array }> {
+  const [authKey, wrapKey] = await Promise.all([hkdf(masterKey, HKDF_INFO.auth), hkdf(masterKey, HKDF_INFO.wrap)]);
+  return { authKey, wrapKey };
+}
+
+/** Minimum Argon2id cost a client accepts from the server (and the server accepts from clients). */
+export const KDF_MIN: Readonly<{ memoryKiB: number; iterations: number }> = Object.freeze({
+  memoryKiB: 65536,
+  iterations: 3,
+});
+
+/** Throws KdfParamsError when the params are not argon2id or are cheaper than `min`. Blocks KDF downgrades. */
+export function assertKdfParams(p: KdfParams, min: { memoryKiB: number; iterations: number } = KDF_MIN): void {
+  if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
+  if (!(p.memoryKiB >= min.memoryKiB)) throw new KdfParamsError("KDF memory cost is below the minimum");
+  if (!(p.iterations >= min.iterations)) throw new KdfParamsError("KDF iteration count is below the minimum");
+}

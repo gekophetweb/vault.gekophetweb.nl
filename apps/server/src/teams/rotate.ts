@@ -1,0 +1,93 @@
+import { and, eq, sql } from "drizzle-orm";
+import type * as S from "@vault/api-client";
+import type { z } from "zod";
+import { folders, items, teamKeyLinks, teamMembers, teams } from "../db/schema.js";
+import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { QUOTA_CHARS } from "../vault/routes.js";
+import { teamAccess } from "./access.js";
+
+export type RotateBody = z.infer<typeof S.RotateTeamRequest>;
+export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota";
+
+/**
+ * The rotate body limit: a whole team's storage plus room for its names, keys and JSON. A function,
+ * not a constant: this module and vault/routes import each other.
+ */
+export const rotateBodyLimit = (): number => QUOTA_CHARS + 8 * 1024 * 1024;
+
+/** True when `got` is exactly the set `want`, each id once. */
+function sameSet(got: readonly string[], want: readonly string[]): boolean {
+  const g = new Set(got);
+  if (g.size !== got.length || g.size !== want.length) return false;
+  return want.every((id) => g.has(id));
+}
+
+/**
+ * Applies a key rotation of `teamId` by admin `userId`, all or nothing, inside the caller's
+ * transaction (any outcome but "ok" must roll it back). Under the team row lock it checks that the
+ * body was built from the current revision, moves the key one version up, and covers exactly the
+ * confirmed members and every item and folder of the team (trash included); then it writes every
+ * row at one new team revision. Members still `accepted` hold no key and are left alone. The new
+ * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
+ * neither, they are ciphertext under team keys.
+ */
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date): Promise<RotateOutcome> {
+  // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
+  if ((await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
+  const [team] = await tx
+    .select({ revision: teams.revision, keyVersion: teams.keyVersion })
+    .from(teams)
+    .where(eq(teams.id, teamId))
+    .for("update");
+  // Re-checked under the lock: a demotion or removal that committed first is seen.
+  if (!team || (await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
+  if (b.baseRevision !== team.revision || b.keyVersion !== team.keyVersion + 1) return "conflict";
+
+  const members = await tx
+    .select({ id: teamMembers.userId })
+    .from(teamMembers)
+    .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.status, "confirmed")));
+  const itemIds = await tx.select({ id: items.id }).from(items).where(eq(items.teamId, teamId));
+  const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
+  const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+  const lower = (xs: string[]) => xs.map((x) => x.toLowerCase());
+  const covers =
+    sameSet(lower(b.members.map((m) => m.userId)), ids(members)) &&
+    sameSet(lower(b.items.map((i) => i.id)), ids(itemIds)) &&
+    sameSet(lower(b.folders.map((f) => f.id)), ids(folderIds));
+  if (!covers) return "conflict";
+  const used = b.items.reduce((n, i) => n + i.payloadEnc.length + i.wrappedItemKey.length, 0);
+  if (used > QUOTA_CHARS) return "quota";
+
+  const rev = await nextTeamRevision(tx, teamId);
+  if (rev === null) return "not_found";
+  const kv = b.keyVersion;
+  const at = now.toISOString();
+  // One statement per table, the rows passed as a single JSON parameter.
+  if (b.items.length > 0) {
+    const rows = JSON.stringify(b.items.map((i) => ({ id: i.id, k: i.wrappedItemKey, p: i.payloadEnc })));
+    await tx.execute(sql`
+      update ${items} set wrapped_item_key = v.k, payload_enc = v.p, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
+      from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, k text, p text)
+      where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
+  }
+  if (b.folders.length > 0) {
+    const rows = JSON.stringify(b.folders.map((f) => ({ id: f.id, n: f.nameEnc })));
+    await tx.execute(sql`
+      update ${folders} set name_enc = v.n, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
+      from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, n text)
+      where ${folders.id} = v.id and ${folders.teamId} = ${teamId}`);
+  }
+  const keys = JSON.stringify(b.members.map((m) => ({ id: m.userId, k: m.wrappedTeamKey })));
+  await tx.execute(sql`
+    update ${teamMembers} set wrapped_team_key = v.k, key_version = ${kv}
+    from jsonb_to_recordset(${keys}::jsonb) as v(id uuid, k text)
+    where ${teamMembers.userId} = v.id and ${teamMembers.teamId} = ${teamId} and ${teamMembers.status} = 'confirmed'`);
+  await tx
+    .update(teams)
+    .set({ keyVersion: kv, nameEnc: b.nameEnc, notesEnc: b.notesEnc, rosterEnc: b.rosterEnc, rotationPending: false, pendingRemovals: [] })
+    .where(eq(teams.id, teamId));
+  // A link for this version can only be left over if versions were reused; the PK refuses that.
+  await tx.insert(teamKeyLinks).values({ teamId, keyVersion: kv, linkEnc: b.keyLink });
+  return "ok";
+}

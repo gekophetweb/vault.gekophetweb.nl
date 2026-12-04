@@ -1,0 +1,280 @@
+# Vault — Password Manager with Free TOTP — Design
+
+Date: 2026-11-26
+Status: Draft, awaiting approval
+
+## 1. Intent
+
+A public, free password manager at **vault.gekophetweb.nl**, open to anyone who signs up.
+
+**Why it exists:** mainstream vaults such as Bitwarden put built-in TOTP (2FA codes) behind a paid
+plan. This vault gives **password storage and TOTP for free**, in the same item, on web, browser
+extension and phone.
+
+## 2. Goals
+
+- Anyone can create an account and use every feature for free, including TOTP.
+- An **item** holds: name, username, password, one or more URLs, a TOTP secret (optional), notes,
+  and custom fields (optional).
+- Items are organised into **folders**, which can be nested.
+- A built-in **password generator** (random characters and passphrases).
+- **Import / export** from and to other password managers and authenticator apps.
+- Three clients that share one vault: **web app**, **browser extension**, and **phone app**.
+- **Zero-knowledge:** the server stores only encrypted data and never sees a master password,
+  a vault password or a TOTP secret.
+
+## 3. Non-goals (v1)
+
+These are left out of v1. The data model leaves room for them later.
+
+- Sharing items between users, family or organisation accounts *(my call: per-item keys, §7,
+  keep this possible later)*. **Update 2026-11-27:** company teams are now designed in
+  `2026-11-27-teams-design.md`, as their own phase after Phase 2.
+- Passkey (WebAuthn credential) storage
+- Paid tiers, payments or subscriptions — everything is free
+- Self-hosting by third parties (it is one hosted service)
+- Desktop apps (the web app and extension cover desktop)
+- Attachments and file storage
+
+## 4. Anti-goals (failure even if it "works")
+
+- The server or its operator can read any user's secrets.
+- A user is locked out of their own TOTP secrets or can't get their data out.
+- The web app, extension and phone app encrypt or decrypt differently (three crypto
+  implementations drifting apart).
+- Silent data loss during sync (for example, one device overwriting another device's edits without trace).
+
+## 5. Constraints
+
+- **Everything runs in Docker**, on the developer's PC and laptop and on the production server.
+- The website/API and the database run in **separate containers**.
+- Public access goes **only through a Cloudflare Tunnel**. No host ports are open to the internet.
+- The service is run from the Netherlands, so it falls under GDPR: a privacy policy, account deletion and data export.
+- The repository uses git flow (`main` / `develop`, `feature/*`).
+
+## 6. Approaches considered
+
+| | Approach | Trade-offs |
+|---|---|---|
+| **A (chosen)** | TypeScript everywhere, one shared core package. Hono + PostgreSQL server, self-hosted in Docker. React web app, WXT browser extension, React Native/Expo phone app. | One crypto implementation for every client. Full control of where data lives (EU). You run and back up the server yourself. |
+| B | Same TypeScript clients, server on Cloudflare Workers + D1 | No server to maintain. D1 is young and limited, you depend on Cloudflare, and it doesn't fit "everything in Docker". |
+| C | Flutter phone app with a Go server | The phone app feels more native, but the crypto has to be written in Dart, Go and TS — three copies that must match exactly. |
+| — | Speak the Bitwarden protocol so the official Bitwarden apps work | No clients to build, but nothing is your own brand and the UX is limited by theirs. Doesn't fit a public product. |
+
+**Chosen: A.** Decided by the user, then refined with the Docker and Cloudflare Tunnel setup.
+
+## 7. Architecture
+
+### 7.1 Repository layout (monorepo, pnpm workspaces)
+
+```
+apps/
+  server/      Hono API (Node 22) — also serves the built web app
+  web/         React + Vite web vault
+  extension/   WXT browser extension (Chrome, Edge, Firefox; MV3)
+  mobile/      React Native + Expo (iOS, Android)
+packages/
+  core/        crypto, data model, TOTP, generator, import/export (pure TS, no platform APIs)
+  api-client/  typed client for the server API, used by every app
+  ui/          shared React components/tokens for web + extension (optional)
+docker/
+  compose.yml          production
+  compose.dev.yml      development (hot reload)
+docs/
+```
+
+`packages/core` holds everything that must give the same result on every client. Platform-specific
+work (secure storage, autofill, camera) stays in each app, behind small interfaces.
+
+### 7.2 Containers
+
+| Container | Image | Role |
+|---|---|---|
+| `app` | built from `apps/server/Dockerfile` | Hono API at `/api/*`, and serves the static web app at `/` |
+| `db` | `postgres:latest` (no version lock; major upgrades via `docker/pg-upgrade.sh`) | Database. Data in a named volume. Not reachable from outside the Docker network. |
+| `cloudflared` | `cloudflare/cloudflared` | Cloudflare Tunnel. Sends `vault.gekophetweb.nl` → `http://app:3000`. Tunnel token comes from `.env`. |
+| `backup` | `postgres:latest` + cron | *(my call)* Nightly `pg_dump` to a volume, with rotation. Backups hold only ciphertext, except feedback (plaintext by design, see `2026-12-01-feedback-design.md` §5). |
+
+*My call:* the web app is served by the `app` container instead of a separate web container.
+That keeps it to one origin and no CORS for the web app. Splitting it out later is easy if needed.
+
+Development uses `compose.dev.yml`: the same `db`, plus `app` and `web` with source mounted
+and hot reload. In development there's no tunnel — the app is on `localhost`. The phone app runs
+through Expo (in a container or on the host) and points at the dev API.
+
+### 7.3 Cryptography (in `packages/core`)
+
+- **Master password → master key:** Argon2id on the client (*my call:* m=64 MiB, t=3, p=1,
+  with the settings stored per user so they can be raised later). The salt is random per user and stored on the server.
+- **From the master key, HKDF-SHA256 derives:**
+  - `authKey` — sent to the server at login. The server stores `Argon2id(authKey)` and never the
+    key itself, so a database leak can't be used to log in or decrypt.
+  - `wrapKey` — encrypts the user's **account key**.
+- **Account key:** a random 256-bit key, made at sign-up and stored on the server encrypted with `wrapKey`.
+  Changing the master password only re-wraps this key. Items don't need re-encrypting.
+- **Item key:** a random 256-bit key per item, wrapped with the account key. The item's contents
+  are encrypted with AES-256-GCM using the item key. *(Per-item keys keep sharing possible later.)*
+- **Encrypted per item:** the whole item payload (name, username, password, URLs, TOTP, notes,
+  fields). The server sees only id, folder id, revision, timestamps and the ciphertext.
+- **Folder names** are encrypted with the account key.
+- **Recovery key** *(my call):* at sign-up, users get a one-time printable recovery key, which also
+  wraps the account key. Without the master password or the recovery key, the data can't be
+  recovered, by anyone. The UI says this plainly.
+- **Libraries:** WebCrypto (web and extension), `react-native-quick-crypto` (mobile), and an
+  Argon2 build that runs on all three (WASM on web/extension, native on mobile). Shared test
+  vectors in `packages/core` must pass on every platform in CI.
+
+### 7.4 Data model (server)
+
+```
+users        id, email, email_verified_at, kdf_params, kdf_salt, auth_hash,
+             wrapped_account_key, wrapped_account_key_recovery, totp_login_secret_enc,
+             created_at, deleted_at
+sessions     id, user_id, device_name, device_type, refresh_token_hash,
+             created_at, last_seen_at, revoked_at
+folders      id, user_id, parent_id NULL, name_enc, revision, updated_at, deleted_at
+items        id, user_id, folder_id NULL, wrapped_item_key, payload_enc,
+             revision, updated_at, deleted_at
+audit_log    id, user_id, event, ip_hash, user_agent, created_at
+```
+
+Decrypted item payload (stored only on the client, versioned):
+
+```ts
+{
+  v: 1,
+  type: "login",          // v1 only has "login"; "note" and "card" can come later
+  name: string,
+  username?: string,
+  password?: string,
+  urls: { url: string, match: "domain" | "host" | "exact" | "never" }[],
+  totp?: { secret: string, algorithm: "SHA1"|"SHA256"|"SHA512", digits: 6|7|8,
+           period: number, issuer?: string, label?: string },
+  notes?: string,
+  fields: { name: string, value: string, hidden: boolean }[],
+  passwordHistory: { password: string, changedAt: string }[],
+  favorite: boolean
+}
+```
+
+Field names starting with `vault:` are reserved for the app. `vault:conflictOf` (value: the original
+item id) marks a conflict copy made by sync (`CONFLICT_FIELD` in `@vault/vault-client`). A user field
+named `conflictOf` is an ordinary field.
+
+### 7.5 Sync
+
+- Every write raises that row's `revision` (server-side counter per user).
+- Clients pull with `GET /api/sync?since=<revision>` and get changed or deleted folders and items.
+- Writes send the `revision` the client last saw. If the server's copy is newer, it replies `409`
+  with the current version. The client then keeps both: it saves its own edit as a **conflict copy**
+  next to the server's version, so no edit is silently lost.
+- Deletes are soft (`deleted_at`). The trash empties after 30 days.
+- Each client keeps an **encrypted offline cache** so the vault can be read without a connection.
+
+### 7.6 Accounts and authentication
+
+- Sign up with email and master password, then verify the email. Email goes through an SMTP provider set in `.env`.
+- Login: pre-login fetches the KDF settings and salt → the client derives `authKey` → the server returns
+  short-lived access tokens and a rotating refresh token, plus the wrapped account key.
+- Optional **TOTP 2FA for logging in to the vault itself**.
+- Rate limiting and lockout with backoff on login, pre-login and sign-up. The audit log records logins,
+  password changes, 2FA changes and exports.
+- Users can list and revoke device sessions.
+- Account deletion is a hard delete of all rows, after re-entering the master password.
+
+### 7.7 API (outline)
+
+```
+POST /api/auth/prelogin        POST /api/auth/register      POST /api/auth/verify-email
+POST /api/auth/login           POST /api/auth/refresh       POST /api/auth/logout
+POST /api/account/password     POST /api/account/2fa        DELETE /api/account
+GET  /api/account/sessions     DELETE /api/account/sessions/:id
+GET  /api/sync
+PUT  /api/folders/:id          DELETE /api/folders/:id
+PUT  /api/items/:id            DELETE /api/items/:id        POST /api/items/:id/restore
+GET  /api/health
+```
+
+The request and response shapes are Zod schemas in `packages/api-client`, shared by the server and clients.
+
+## 8. Features
+
+### 8.1 Items and folders
+- Create, edit, delete and restore items. Favourites. Search by name, username and URL (on the client, over decrypted data).
+- Nested folders (`parent_id`). Moving an item between folders. "No folder" is the default.
+
+### 8.2 TOTP (free)
+- Add a TOTP secret to any item in four ways: paste the secret, paste an `otpauth://` URI, scan a QR code
+  with the camera (phone), or scan a QR code shown on the page (extension).
+- Show the current code with a countdown, and copy it in one tap.
+- RFC 6238 and RFC 4226 in `packages/core`, with SHA1, SHA256 and SHA512 and 6, 7 or 8 digits, tested against the RFC test vectors.
+- A "TOTP only" item (no password) is allowed, so the vault can replace an authenticator app.
+
+### 8.3 Password generator
+- Random characters: length 8–128, upper, lower, digits and symbols, an option to skip look-alike characters, and a minimum count per set.
+- Passphrases: 3–10 words from the EFF large wordlist, a choice of separator, optional capitals and a number.
+- Uses `crypto.getRandomValues` with rejection sampling (no modulo bias). Shows an estimated strength.
+
+### 8.4 Import / export
+- **Import (v1):** Bitwarden (JSON and CSV), 1Password (CSV and 1PUX), LastPass CSV, Chrome/Edge/Firefox CSV,
+  KeePass XML, and generic CSV with column mapping. For TOTP: `otpauth://` lists, the Google
+  Authenticator export QR (`otpauth-migration://`), Aegis JSON (unencrypted) and 2FAS. *(my call: the
+  authenticator imports matter, because free TOTP is what draws people in)*
+- Parsing happens **on the client**. Imported data is encrypted before upload. Shows a preview with counts, and folders come along where the source has them.
+- **Export:** an encrypted JSON (password-protected and portable, our own format) and plain JSON/CSV, which
+  shows a clear warning and asks for the master password again. Every export is written to the audit log.
+
+### 8.5 Browser extension (WXT, MV3)
+- Unlock with the master password. Locks itself after a timeout the user sets.
+- The popup shows items that match the current tab's URL, the TOTP code, search and the generator.
+- Autofill: fill on click from an inline icon in login fields, then fill TOTP on the next 2FA page.
+- Offers to save or update a login after the form is submitted.
+- Keys stay in the background service worker's memory or in session storage and never touch the page.
+
+### 8.6 Phone app (Expo)
+- Unlock with the master password, then biometrics (the key is held in Keychain or Keystore behind biometrics).
+- The vault list, item details, TOTP codes with countdown, and the generator.
+- QR scanning for TOTP setup.
+- **OS autofill:** the iOS AutoFill credential provider and the Android Autofill Service. These need
+  native modules through an Expo development build and config plugins, so this is the riskiest part of the phone app.
+
+## 9. Delivery phases
+
+1. **Foundation:** monorepo, Docker dev and prod setups, the `packages/core` crypto, TOTP, generator and
+   test vectors, and CI.
+2. **Server and web vault:** accounts, sync, items and folders, TOTP, generator, import/export, and the Cloudflare Tunnel
+   deployment. *The first version anyone can use.*
+3. **Browser extension:** popup, autofill, saving logins, TOTP fill. Chrome Web Store, then Firefox Add-ons.
+4. **Phone app:** the vault, TOTP, QR scanning, biometrics, then OS autofill. TestFlight and Play internal testing, then the stores.
+5. **Hardening before public launch:** an outside security review, a privacy policy and terms, and abuse protection.
+   Login 2FA backup codes (one-time codes shown at enrolment, usable instead of an authenticator code for sign-in and
+   recovery) must exist before public launch: until then, losing the authenticator alone locks a user out.
+
+Each phase gets its own implementation plan in `docs/superpowers/plans/`.
+
+## 10. Testing
+
+- `packages/core`: unit tests plus fixed test vectors (Argon2, HKDF, AES-GCM, TOTP RFC vectors, and
+  import fixtures for each format). The same vectors run on Node, in the browser (extension and web) and on React Native.
+- Server: integration tests against a real Postgres in Docker.
+- Web and extension: Playwright end-to-end tests (sign up, add an item with TOTP, sync to a second session, export and import round-trip).
+- Mobile: Jest for logic, and Maestro or Detox for the main flows *(left to the builder)*.
+
+## 11. Left to the builder
+
+- Exact UI design and component library.
+- Email provider and templates.
+- Logging and monitoring setup.
+- The mobile end-to-end tool.
+- The product name and store listings (the user decides these later; they don't change the build).
+
+## 12. Calls made by Claude (to check)
+
+- The web app is served by the `app` container (not its own container).
+- A nightly `pg_dump` backup container.
+- Argon2id settings: m=64 MiB, t=3, p=1.
+- Per-item keys, to keep sharing possible later. Sharing itself is out of v1.
+- A one-time recovery key at sign-up. Otherwise there's no way to recover an account.
+- Nested folders.
+- The list of import formats, including authenticator apps.
+- Optional TOTP 2FA for logging in to the vault.

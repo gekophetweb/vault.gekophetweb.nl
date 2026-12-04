@@ -1,0 +1,604 @@
+import { z } from "zod";
+import {
+  FEEDBACK_BODY_MAX,
+  FEEDBACK_STATUSES,
+  FEEDBACK_TITLE_MAX,
+  FEEDBACK_TYPES,
+} from "./feedback.js";
+
+// ---- server limits (the server enforces them; clients check them up front) ----
+
+/** Max length of an item's payloadEnc. */
+export const MAX_PAYLOAD_CHARS = 65_536;
+/** Max length of a folder's nameEnc. */
+export const MAX_NAME_CHARS = 4_096;
+/** Items per user, trash included (rows not purged yet). */
+export const MAX_ITEMS_PER_USER = 10_000;
+/** Folders per user, deleted ones included (rows not purged yet). */
+export const MAX_FOLDERS_PER_USER = 2_000;
+
+/** Members of a team, accepted and confirmed. */
+export const MAX_TEAM_MEMBERS = 50;
+/** Teams per user, memberships of any status. */
+export const MAX_TEAMS_PER_USER = 20;
+/** Open (unaccepted) invites per team. */
+export const MAX_OPEN_INVITES = 20;
+
+// ---- shared pieces ----
+
+export const API_ERROR_CODES = [
+  "invalid_credentials",
+  "email_unverified",
+  "totp_required",
+  "totp_invalid",
+  "locked",
+  "conflict",
+  "not_found",
+  "rate_limited",
+  "validation",
+  "unauthorized",
+  /** 409 on refresh: the presented token was rotated moments ago by a concurrent request (another tab). */
+  "refresh_superseded",
+  "network",
+  "internal",
+  /** 409: the action would leave a team without an admin. */
+  "last_admin",
+  /** 409: the user has no keypair yet (an account created before keypairs existed). */
+  "no_keys",
+  /** 400: a count limit (teams per user, members per team, open invites) is reached. */
+  "limit",
+  /** 409: the feedback thread is closed and takes no more replies. */
+  "thread_closed",
+  /** 409: the user already has the maximum number of open feedback threads. */
+  "too_many_open",
+] as const;
+export const ApiErrorCode = z.enum(API_ERROR_CODES);
+export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
+
+/** Wire shape of every non-2xx body. */
+export const ApiErrorBody = z.object({
+  code: ApiErrorCode,
+  message: z.string(),
+  /** Seconds until retry, on `locked` (423). */
+  retryAfter: z.number().optional(),
+  /** On a `validation` error about one request field the client can fix (a folder that is gone). */
+  field: z.enum(["folderId", "parentId"]).optional(),
+});
+export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
+
+export const KdfParamsDto = z.object({
+  alg: z.literal("argon2id"),
+  memoryKiB: z.number().int().positive().max(1_048_576),
+  iterations: z.number().int().positive().max(20),
+  parallelism: z.number().int().positive(),
+});
+export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
+
+export const DeviceType = z.enum(["web", "extension", "ios", "android"]);
+export type DeviceType = z.infer<typeof DeviceType>;
+
+/** Request-side: strict v1 shape (12-byte IV = 16 b64url chars), bounded size. */
+export const EncStringIn = z
+  .string()
+  .max(90_000)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A wrapped item key: same strict v1 shape as EncStringIn but at most 512 chars. */
+export const WrappedKeyIn = z
+  .string()
+  .max(512)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A sealed-box string (s1.<ephemeral pub>.<iv>.<ct||tag>), such as a team key sealed to a member's public key. */
+export const SealedIn = z
+  .string()
+  .max(512)
+  .regex(/^s1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** Response-side: any versioned EncString. */
+const EncString = z.string().regex(/^v\d+\./);
+const AuthKey = z.string().min(1).max(64);
+const Salt = z.string().min(1).max(64);
+const Uuid = z.string().uuid();
+const Iso = z.string();
+
+export const Empty = z.object({});
+export type Empty = z.infer<typeof Empty>;
+
+export const TokenPair = z.object({ accessToken: z.string(), refreshToken: z.string() });
+export type TokenPair = z.infer<typeof TokenPair>;
+
+export const ItemDto = z.object({
+  id: Uuid,
+  folderId: Uuid.nullable(),
+  wrappedItemKey: EncString,
+  payloadEnc: EncString,
+  revision: z.number().int(),
+  updatedAt: Iso,
+  deletedAt: Iso.nullable(),
+});
+export type ItemDto = z.infer<typeof ItemDto>;
+
+export const FolderDto = z.object({
+  id: Uuid,
+  parentId: Uuid.nullable(),
+  nameEnc: EncString,
+  revision: z.number().int(),
+  updatedAt: Iso,
+  deletedAt: Iso.nullable(),
+});
+export type FolderDto = z.infer<typeof FolderDto>;
+
+export const SessionDto = z.object({
+  id: Uuid,
+  deviceName: z.string(),
+  deviceType: DeviceType,
+  createdAt: Iso,
+  lastSeenAt: Iso,
+  current: z.boolean(),
+});
+export type SessionDto = z.infer<typeof SessionDto>;
+
+// ---- auth ----
+
+export const PreloginRequest = z.object({ email: z.string().email() });
+export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
+
+/** An X25519 public key: exactly 32 bytes as unpadded base64url (43 chars). */
+const B64url32 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const UserKeysDto = z.object({ publicKey: B64url32, privateKeyEnc: EncStringIn });
+export type UserKeysDto = z.infer<typeof UserKeysDto>;
+export const PutUserKeysRequest = UserKeysDto;
+export const PutUserKeysResponse = Empty;
+
+export const RegisterRequest = z.object({
+  email: z.string().email(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+  wrappedAccountKeyRecovery: EncStringIn,
+  /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
+  recoveryAuth: AuthKey,
+  /** Optional while older web builds still register without a keypair. */
+  keys: UserKeysDto.optional(),
+});
+export const RegisterResponse = Empty;
+
+export const VerifyEmailRequest = z.object({ token: z.string().min(1) });
+export const VerifyEmailResponse = Empty;
+
+export const LoginRequest = z.object({
+  email: z.string().email(),
+  authKey: AuthKey,
+  totpCode: z.string().max(16).optional(),
+  deviceName: z.string().min(1).max(100),
+  deviceType: DeviceType,
+});
+export const LoginResponse = z.object({
+  accessToken: z.string(),
+  refreshToken: z.string(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  wrappedAccountKey: EncString,
+  userId: Uuid,
+  keys: UserKeysDto.nullable(),
+});
+
+export const RefreshRequest = z.object({ refreshToken: z.string() });
+export const RefreshResponse = TokenPair;
+
+export const LogoutRequest = Empty;
+export const LogoutResponse = Empty;
+
+export const RecoverChallengeRequest = z.object({
+  email: z.string().email(),
+  recoveryAuth: AuthKey,
+});
+export const RecoverChallengeResponse = z.object({ wrappedAccountKeyRecovery: EncString });
+
+export const RecoverRequest = z.object({
+  email: z.string().email(),
+  recoveryAuth: AuthKey,
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+  totpCode: z.string().max(16).optional(),
+});
+export const RecoverResponse = Empty;
+
+// ---- account ----
+
+export const ChangePasswordRequest = z.object({
+  currentAuthKey: AuthKey,
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: AuthKey,
+  wrappedAccountKey: EncStringIn,
+});
+export const ChangePasswordResponse = Empty;
+
+export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
+export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
+export const TwoFactorEnableRequest = z.object({ code: z.string().min(1).max(16) });
+export const TwoFactorEnableResponse = Empty;
+export const TwoFactorDisableRequest = z.object({ authKey: AuthKey, code: z.string().min(1).max(16) });
+export const TwoFactorDisableResponse = Empty;
+
+export const DeleteAccountRequest = z.object({ authKey: AuthKey, totpCode: z.string().max(16).optional() });
+export const DeleteAccountResponse = Empty;
+
+export const ListSessionsRequest = Empty;
+export const ListSessionsResponse = z.object({ sessions: z.array(SessionDto) });
+
+export const RevokeSessionRequest = Empty;
+export const RevokeSessionResponse = Empty;
+
+// ---- sync / vault ----
+
+/** Sync epoch: changes when the server's data is restored from a backup. Opaque to clients. */
+const Epoch = z.string().min(1).max(64);
+
+export const SyncRequest = z.object({
+  since: z.number().int().nonnegative().optional(),
+  /** The epoch of the client's last sync; a different current epoch forces a full sync with reset. */
+  epoch: Epoch.optional(),
+});
+export const SyncResponse = z.object({
+  revision: z.number().int(),
+  /** The user's current sync epoch: send it back with the next `since`. */
+  epoch: Epoch,
+  /**
+   * True when the client must replace its whole cache: a full sync after a purge, a server
+   * rollback, or a restore from a backup (the epoch the client sent is not the current one).
+   */
+  reset: z.boolean(),
+  folders: z.array(FolderDto),
+  items: z.array(ItemDto),
+});
+
+/**
+ * A write into a team's space: the team and the key version the body was encrypted under (both or
+ * neither; without them the write goes to the personal vault). A keyVersion that is not the team's
+ * current one answers `409 conflict`.
+ */
+const TeamTarget = { teamId: Uuid.optional(), keyVersion: z.number().int().positive().optional() };
+const bothOrNeither = (b: { teamId?: string; keyVersion?: number }) => (b.teamId === undefined) === (b.keyVersion === undefined);
+/** Delete and restore name only the space (no key material is written). */
+const SpaceOnly = z.object({ teamId: Uuid.optional() });
+
+export const PutFolderRequest = z
+  .object({
+    parentId: Uuid.nullable(),
+    nameEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
+export const PutFolderResponse = FolderDto;
+
+export const DeleteFolderRequest = SpaceOnly;
+export const DeleteFolderResponse = FolderDto;
+
+export const RestoreFolderRequest = SpaceOnly;
+export const RestoreFolderResponse = FolderDto;
+
+export const PutItemRequest = z
+  .object({
+    folderId: Uuid.nullable(),
+    wrappedItemKey: WrappedKeyIn,
+    payloadEnc: EncStringIn,
+    baseRevision: z.number().int().nullable(),
+    ...TeamTarget,
+  })
+  .refine(bothOrNeither, { path: ["keyVersion"] });
+export const PutItemResponse = ItemDto;
+
+export const DeleteItemRequest = SpaceOnly;
+export const DeleteItemResponse = ItemDto;
+
+export const RestoreItemRequest = SpaceOnly;
+export const RestoreItemResponse = ItemDto;
+
+/**
+ * Moves a personal item into a team: the client decrypted it and re-encrypted it with a fresh item
+ * key wrapped by the team key. The row keeps its id and leaves the personal space.
+ */
+export const MoveItemToTeamRequest = z.object({
+  teamId: Uuid,
+  keyVersion: z.number().int().positive(),
+  folderId: Uuid.nullable(),
+  wrappedItemKey: WrappedKeyIn,
+  payloadEnc: EncStringIn,
+  /** The personal row's revision; anything else answers 409 with the personal `current`. */
+  baseRevision: z.number().int(),
+});
+export const MoveItemToTeamResponse = ItemDto;
+
+/** Body of a `409 conflict` on a PUT: the server's current copy. */
+export const ItemConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: ItemDto.optional(),
+});
+
+/** Body of a `409 conflict` on a folder PUT: the server's current copy. */
+export const FolderConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: FolderDto.optional(),
+});
+
+// ---- audit / health ----
+
+/** With `teamId` it is a team export (admins only; anyone else gets 404), recorded on the team's log. */
+export const RecordExportRequest = z.object({ kind: z.enum(["encrypted", "plain"]), teamId: Uuid.optional() });
+export const RecordExportResponse = Empty;
+
+export const AccountInfoRequest = Empty;
+export const AccountInfoResponse = z.object({
+  email: z.string(),
+  twoFactorEnabled: z.boolean(),
+  createdAt: Iso,
+  isOperator: z.boolean(),
+});
+
+export const HealthRequest = Empty;
+export const HealthResponse = z.object({ status: z.string(), db: z.string() });
+
+// ---- teams ----
+
+export const TeamRole = z.enum(["admin", "member"]);
+export type TeamRole = z.infer<typeof TeamRole>;
+export const TeamMemberStatus = z.enum(["accepted", "confirmed"]);
+export type TeamMemberStatus = z.infer<typeof TeamMemberStatus>;
+
+export const TeamDto = z.object({
+  id: Uuid,
+  /** Null until the member is confirmed. */
+  nameEnc: EncString.nullable(),
+  role: TeamRole,
+  status: TeamMemberStatus,
+  /** Null until confirmed (an accepted member learns nothing about the team). */
+  keyVersion: z.number().int().nullable(),
+  /** The team key sealed to me; null until confirmed. */
+  wrappedTeamKey: z.string().nullable(),
+  /** Null until confirmed. */
+  rotationPending: z.boolean().nullable(),
+  /** Accepted and confirmed members; null until confirmed. */
+  memberCount: z.number().int().nullable(),
+  /** Admin-only encrypted notes; null for everyone else. */
+  notesEnc: EncString.nullable(),
+  /**
+   * The verified members (user id and public key), encrypted with the team key; null until
+   * confirmed, and for a team made before rosters existed. A rotation seals only to these keys.
+   * Absent in team lists cached before rosters existed.
+   */
+  rosterEnc: EncString.nullable().optional(),
+});
+export type TeamDto = z.infer<typeof TeamDto>;
+
+/** An open invite for me; inviterEmail is the inviter's current email, null if that account is gone. */
+export const InviteForMeDto = z.object({ id: Uuid, teamId: Uuid, inviterEmail: z.string().nullable(), expiresAt: Iso });
+export type InviteForMeDto = z.infer<typeof InviteForMeDto>;
+
+export const CreateTeamRequest = z.object({
+  id: Uuid,
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  wrappedTeamKey: SealedIn,
+  /** The roster with the creator alone, under the new team key. */
+  rosterEnc: EncStringIn,
+});
+export const CreateTeamResponse = TeamDto;
+
+export const ListTeamsRequest = Empty;
+export const ListTeamsResponse = z.object({ teams: z.array(TeamDto), invites: z.array(InviteForMeDto) });
+
+/**
+ * `GET /api/sync`: the personal space, plus my teams (metadata only, as in ListTeamsResponse) and
+ * `moved`, the ids of personal items that moved into a team since `since` (drop the personal copy;
+ * always empty on a full sync). Optional for older servers.
+ */
+export const PersonalSyncResponse = SyncResponse.extend({
+  teams: z.array(TeamDto).optional(),
+  moved: z.array(Uuid).optional(),
+});
+export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
+
+/** `GET /api/teams/:id/sync`: one team's space, with the team's revision, epoch and reset rules. */
+export const TeamSyncResponse = SyncResponse;
+
+export const RenameTeamRequest = z.object({
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  keyVersion: z.number().int().positive(),
+});
+export const RenameTeamResponse = TeamDto;
+
+/**
+ * `POST /api/teams/:id/rotate` (admin): the team re-keyed at `keyVersion` (current + 1). It must
+ * cover exactly the confirmed members and every item and folder of the team, trash included, as of
+ * `baseRevision` (the team revision it was built from); anything else answers `409 conflict`.
+ */
+export const RotateTeamRequest = z.object({
+  baseRevision: z.number().int().nonnegative(),
+  keyVersion: z.number().int().positive(),
+  nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
+  notesEnc: EncStringIn,
+  /** The new roster (exactly `members`), under the new key. */
+  rosterEnc: EncStringIn,
+  /** The new key wrapped by the current one (the key chain). */
+  keyLink: WrappedKeyIn,
+  members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
+  items: z
+    .array(
+      z.object({
+        id: Uuid,
+        wrappedItemKey: WrappedKeyIn,
+        payloadEnc: EncStringIn.refine((s) => s.length <= MAX_PAYLOAD_CHARS),
+      }),
+    )
+    .max(MAX_ITEMS_PER_USER),
+  folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(MAX_FOLDERS_PER_USER),
+});
+export const RotateTeamResponse = TeamDto;
+
+/** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
+export const PutTeamNotesRequest = z.object({ notesEnc: EncStringIn, keyVersion: z.number().int().positive() });
+export const PutTeamNotesResponse = Empty;
+
+export const DeleteTeamRequest = DeleteAccountRequest;
+export const DeleteTeamResponse = Empty;
+
+// ---- team members and invites ----
+
+export const InviteMemberRequest = z.object({ email: z.string().email().max(254) });
+export const InviteMemberResponse = Empty;
+
+/** Admins get userId, status, invites and pendingRemovals; plain members only email and role. */
+export const TeamMemberDto = z.object({
+  userId: Uuid.optional(),
+  email: z.string(),
+  role: TeamRole,
+  status: TeamMemberStatus.optional(),
+  /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
+  publicKey: z.string().nullable().optional(),
+});
+export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
+export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
+export type TeamInviteDto = z.infer<typeof TeamInviteDto>;
+export const PendingRemovalDto = z.object({ email: z.string(), at: Iso });
+export type PendingRemovalDto = z.infer<typeof PendingRemovalDto>;
+
+export const ListMembersRequest = Empty;
+export const ListMembersResponse = z.object({
+  members: z.array(TeamMemberDto),
+  invites: z.array(TeamInviteDto).optional(),
+  pendingRemovals: z.array(PendingRemovalDto).optional(),
+});
+
+export const RevokeInviteResponse = Empty;
+export const AcceptInviteResponse = Empty;
+export const DeclineInviteResponse = Empty;
+
+export const MemberPublicKeyResponse = z.object({ publicKey: z.string() });
+
+export const ConfirmMemberRequest = z.object({
+  wrappedTeamKey: SealedIn,
+  keyVersion: z.number().int().positive(),
+  /** The roster with this member's verified public key added, under the current key. */
+  rosterEnc: EncStringIn,
+  /** The roster it was built on (null: the team had none); another one answers 409 conflict. */
+  baseRosterEnc: EncStringIn.nullable(),
+});
+export const ConfirmMemberResponse = Empty;
+
+/** `GET /api/teams/:id/key-links?since=<v>` (confirmed members): the key links above version `since`, oldest first. */
+export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive(), linkEnc: EncString });
+export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
+export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
+
+export const SetMemberRoleRequest = z.object({ role: TeamRole });
+export const SetMemberRoleResponse = Empty;
+
+export const RemoveMemberResponse = Empty;
+
+export const TeamAuditEventDto = z.object({
+  event: z.string(),
+  actorEmail: z.string().nullable(),
+  createdAt: Iso,
+});
+export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });
+
+// ---- feedback ----
+
+export const FeedbackTypeEnum = z.enum(FEEDBACK_TYPES);
+export const FeedbackStatusEnum = z.enum(FEEDBACK_STATUSES);
+
+/** Trimmed first, so a whitespace-only text is empty and refused. */
+const FeedbackTitle = z.string().trim().min(1).max(FEEDBACK_TITLE_MAX);
+const FeedbackBody = z.string().trim().min(1).max(FEEDBACK_BODY_MAX);
+
+export const FeedbackContext = z.object({
+  client: z.enum(["web", "extension", "mobile"]),
+  appVersion: z.string().max(50),
+  userAgent: z.string().max(300),
+});
+export type FeedbackContext = z.infer<typeof FeedbackContext>;
+
+export const CreateFeedbackRequest = z.object({
+  type: FeedbackTypeEnum,
+  title: FeedbackTitle,
+  body: FeedbackBody,
+  context: FeedbackContext.optional(),
+});
+
+export const FeedbackSummary = z.object({
+  id: Uuid,
+  type: FeedbackTypeEnum,
+  title: z.string(),
+  status: FeedbackStatusEnum,
+  lastMessageAt: Iso,
+  unread: z.boolean(),
+});
+export type FeedbackSummary = z.infer<typeof FeedbackSummary>;
+
+export const ListFeedbackResponse = z.object({
+  threads: z.array(FeedbackSummary),
+  /** Closed threads the default filter left out. */
+  hiddenClosed: z.number().int().nonnegative(),
+});
+
+export const FeedbackEntry = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("message"),
+    id: Uuid,
+    author: z.enum(["user", "operator"]),
+    body: z.string(),
+    createdAt: Iso,
+  }),
+  z.object({
+    kind: z.literal("status"),
+    id: Uuid,
+    from: FeedbackStatusEnum,
+    to: FeedbackStatusEnum,
+    createdAt: Iso,
+  }),
+]);
+export type FeedbackEntry = z.infer<typeof FeedbackEntry>;
+
+export const FeedbackThread = FeedbackSummary.extend({
+  context: FeedbackContext.nullable(),
+  /** The original thread when this one is a duplicate and the original is also the caller's; else null. */
+  duplicateOf: Uuid.nullable(),
+  duplicateOfVisible: z.boolean(),
+  createdAt: Iso,
+  /** Messages and status changes, oldest first. */
+  entries: z.array(FeedbackEntry),
+});
+export type FeedbackThread = z.infer<typeof FeedbackThread>;
+
+export const FeedbackReplyRequest = z.object({ body: FeedbackBody });
+
+export const UnreadCountResponse = z.object({ count: z.number().int().nonnegative() });
+
+// ---- feedback: operator side ----
+
+/** `unread` is the operator's unread. */
+export const AdminFeedbackSummary = FeedbackSummary.extend({ userEmail: z.string() });
+export type AdminFeedbackSummary = z.infer<typeof AdminFeedbackSummary>;
+
+export const AdminListFeedbackResponse = z.object({
+  threads: z.array(AdminFeedbackSummary),
+  /** Opaque; pass back as `cursor` for the next page. */
+  nextCursor: z.string().nullable(),
+});
+
+export const AdminFeedbackThread = FeedbackThread.extend({ userEmail: z.string() });
+export type AdminFeedbackThread = z.infer<typeof AdminFeedbackThread>;
+
+/** `duplicateOf` goes with status `duplicate` and only with it. */
+export const SetFeedbackStatusRequest = z
+  .object({
+    status: FeedbackStatusEnum,
+    duplicateOf: Uuid.optional(),
+    body: FeedbackBody.optional(),
+  })
+  .refine((b) => (b.status === "duplicate") === (b.duplicateOf !== undefined), { path: ["duplicateOf"] });

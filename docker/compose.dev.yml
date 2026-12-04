@@ -1,0 +1,78 @@
+services:
+  tools:
+    image: node:22-bookworm
+    working_dir: /repo
+    environment:
+      - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+      - TEST_DATABASE_URL=postgres://vault:vault@db:5432/vault_test
+    volumes:
+      - ..:/repo
+      - node_modules:/repo/node_modules
+    entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
+    networks: [default]
+
+  db:
+    # Always the newest release (no version lock), pulled on every `up`. After a new major release the
+    # image refuses to start on the older data: upgrade the volume with docker/pg-upgrade.sh.
+    image: postgres:latest
+    pull_policy: always
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: vault
+      POSTGRES_DB: vault
+    volumes:
+      - pgdata-dev:/var/lib/postgresql
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vault -d vault"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    pull_policy: always
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+
+  server:
+    image: node:22-bookworm
+    working_dir: /repo
+    command: ["pnpm", "--filter", "@vault/server", "dev"]
+    entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    volumes:
+      - ..:/repo
+      - node_modules:/repo/node_modules
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Vite dev server for apps/web; /api is proxied to the server container.
+  web:
+    image: node:22-bookworm
+    working_dir: /repo
+    command: ["pnpm", "--filter", "@vault/web", "dev"]
+    entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
+    environment:
+      - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+      - VITE_API_PROXY=http://server:3000
+      # The repo is a bind mount from Windows/macOS: file events do not arrive, so poll.
+      - CHOKIDAR_USEPOLLING=1
+    volumes:
+      - ..:/repo
+      - node_modules:/repo/node_modules
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
+    depends_on:
+      - server
+
+volumes:
+  node_modules:
+  pgdata-dev:
