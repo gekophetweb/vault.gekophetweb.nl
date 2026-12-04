@@ -643,9 +643,31 @@ span.folder-toggle {
   display: flex;
   align-items: center;
   border-radius: var(--r);
+  transition: background-color 0.12s ease;
+}
+/* The whole row (checkbox + link) is one surface: hover, selection and
+   focus are drawn on the li, so the checkbox never sits outside the highlight. */
+.item-list li:has(> a.item-row):hover {
+  background: var(--surface-2);
 }
 .item-list li.selected {
   background: var(--accent-soft);
+}
+.item-list li.selected:hover {
+  background: color-mix(in srgb, var(--accent-soft) 85%, var(--accent));
+}
+.item-list li:has(> .item-row:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.item-list .item-row:focus-visible {
+  outline: none;
+}
+/* Keep the letter tile visible on a highlighted row. */
+.item-list li:hover .item-mark,
+.item-list li.selected .item-mark,
+.item-list li.picked .item-mark {
+  background: var(--surface);
 }
 .item-row {
   flex: 1;
@@ -657,9 +679,6 @@ span.folder-toggle {
   color: inherit;
   text-decoration: none;
   border-radius: var(--r);
-}
-a.item-row:hover {
-  background: var(--surface-2);
 }
 .item-mark {
   flex: none;
@@ -1414,6 +1433,18 @@ progress {
 .item-list li.picked {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+.item-list li.picked:hover {
+  background: color-mix(in srgb, var(--accent-soft) 85%, var(--accent));
+}
+/* A run of picked rows reads as one block. */
+.item-list li.picked:has(+ li.picked) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.item-list li.picked + li.picked {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 .pick-bar {
   display: flex;
