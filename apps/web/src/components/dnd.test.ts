@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecryptedFolder } from "@vault/vault-client";
-import { canDrop, canMoveFolder, isWithin } from "./dnd";
+import { canDrop, canMoveFolder, canMoveFolders, isWithin, topFolders } from "./dnd";
 
 const folder = (id: string, parentId: string | null): DecryptedFolder => ({
   id,
@@ -43,7 +43,25 @@ describe("folder moves", () => {
   it("accepts item drags anywhere and checks folder drags", () => {
     expect(canDrop(folders, { kind: "items", ids: ["x"] }, "work")).toBe(true);
     expect(canDrop(folders, { kind: "items", ids: [] }, "work")).toBe(false);
-    expect(canDrop(folders, { kind: "folder", id: "work" }, "acme")).toBe(false);
+    expect(canDrop(folders, { kind: "folders", ids: ["work"] }, "acme")).toBe(false);
+    expect(canDrop(folders, { kind: "folders", ids: ["acme", "home"] }, "work")).toBe(true);
     expect(canDrop(folders, null, "work")).toBe(false);
+  });
+
+  it("moves only the top folders of a selection", () => {
+    expect(topFolders(folders, ["acme", "work", "home"])).toEqual(["work", "home"]);
+    expect(topFolders(folders, ["clients", "acme"])).toEqual(["clients"]);
+    expect(topFolders(folders, ["gone"])).toEqual([]);
+  });
+
+  it("checks a multi-folder move as a whole", () => {
+    // Not into one of the moving folders or below it.
+    expect(canMoveFolders(folders, ["home", "work"], "acme")).toBe(false);
+    // At least one folder must actually move.
+    expect(canMoveFolders(folders, ["work", "home"], null)).toBe(false);
+    expect(canMoveFolders(folders, ["clients"], "work")).toBe(false);
+    expect(canMoveFolders(folders, ["acme", "home"], null)).toBe(true);
+    expect(canMoveFolders(folders, ["clients", "acme"], "home")).toBe(true);
+    expect(canMoveFolders(folders, [], null)).toBe(false);
   });
 });

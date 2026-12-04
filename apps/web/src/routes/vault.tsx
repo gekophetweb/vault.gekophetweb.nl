@@ -253,10 +253,12 @@ export function VaultLayout() {
     ...(all ? {} : { onMove: moveItems, moveTargets: folderOptions(space.folders) }),
   };
 
-  const moveFolder = (id: string, parentId: string | null) =>
+  const moveFolders = (ids: string[], parentId: string | null) =>
     run(async () => {
-      const f = space.folders.find((x) => x.id === id);
-      if (f && f.parentId !== parentId) await vault.saveFolder(id, f.name, parentId);
+      for (const id of ids) {
+        const f = space.folders.find((x) => x.id === id);
+        if (f && f.parentId !== parentId) await vault.saveFolder(id, f.name, parentId);
+      }
     });
 
   const selectSpace = (id: string) => {
@@ -350,7 +352,7 @@ export function VaultLayout() {
               run(() => vault.saveFolder(id, name, space.folders.find((f) => f.id === id)?.parentId ?? null))
             }
             onMoveItems={moveItems}
-            onMoveFolder={moveFolder}
+            onMoveFolders={moveFolders}
             onDelete={(id) =>
               run(async () => {
                 await vault.deleteFolder(id);
