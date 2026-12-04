@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import type { DecryptedFolder } from "@vault/vault-client";
+import { canDrop, canMoveFolder, isWithin } from "./dnd";
+
+const folder = (id: string, parentId: string | null): DecryptedFolder => ({
+  id,
+  name: id,
+  parentId,
+  revision: 1,
+  version: id,
+  updatedAt: "2026-12-04T00:00:00Z",
+  deletedAt: null,
+});
+// work > clients > acme ; home
+const folders = [folder("work", null), folder("clients", "work"), folder("acme", "clients"), folder("home", null)];
+
+describe("folder moves", () => {
+  it("knows what sits below a folder", () => {
+    expect(isWithin(folders, "acme", "work")).toBe(true);
+    expect(isWithin(folders, "work", "acme")).toBe(false);
+    expect(isWithin(folders, null, "work")).toBe(false);
+  });
+
+  it("refuses moving a folder into itself, below itself, or where it already is", () => {
+    expect(canMoveFolder(folders, "work", "work")).toBe(false);
+    expect(canMoveFolder(folders, "work", "acme")).toBe(false);
+    expect(canMoveFolder(folders, "clients", "work")).toBe(false);
+    expect(canMoveFolder(folders, "home", null)).toBe(false);
+  });
+
+  it("allows moving into another branch or to the top level", () => {
+    expect(canMoveFolder(folders, "clients", "home")).toBe(true);
+    expect(canMoveFolder(folders, "acme", null)).toBe(true);
+    expect(canMoveFolder(folders, "home", "acme")).toBe(true);
+  });
+
+  it("survives a parent cycle", () => {
+    const loop = [folder("a", "b"), folder("b", "a"), folder("c", null)];
+    expect(canMoveFolder(loop, "c", "a")).toBe(true);
+    expect(canMoveFolder(loop, "a", "b")).toBe(false);
+  });
+
+  it("accepts item drags anywhere and checks folder drags", () => {
+    expect(canDrop(folders, { kind: "items", ids: ["x"] }, "work")).toBe(true);
+    expect(canDrop(folders, { kind: "items", ids: [] }, "work")).toBe(false);
+    expect(canDrop(folders, { kind: "folder", id: "work" }, "acme")).toBe(false);
+    expect(canDrop(folders, null, "work")).toBe(false);
+  });
+});
