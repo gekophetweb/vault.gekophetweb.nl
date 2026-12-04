@@ -88,7 +88,8 @@ docker compose -f compose.yaml -f docker/compose.local.yml up -d --build
 
 **Updating:** `git checkout <tag>` (or `git pull` on `main`), then `docker compose up -d --build`.
 Take a manual backup first when a release contains a migration
-(`docker compose exec backup backup.sh once`).
+(`docker compose exec backup backup.sh once`). `sh docker/update.sh` does all of this and can run from
+cron; see [Automatic updates](docs/deploy.md#automatic-updates).
 
 ### Development
 

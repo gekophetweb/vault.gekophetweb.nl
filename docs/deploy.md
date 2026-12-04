@@ -105,6 +105,33 @@ Pending database migrations run automatically when `app` starts. Take a manual b
 contains a migration (see below). Old images can be removed with `docker image prune`. No image is pinned:
 `db`, `cloudflared` and the `backup` base run the newest release and are pulled again on every `up`.
 
+### Automatic updates
+
+`docker/update.sh` does the same from cron. It moves the checkout to the newest release tag, takes a manual
+backup first when the release contains a migration, rebuilds, and waits until every container is healthy. When
+it does not get there it rolls back to the previous release, unless that release migrated the database: then it
+leaves it as it is and exits with an error, so you can fix forward or restore the backup. It never moves
+backwards, and stops when the checkout has local changes. It prints nothing when there is nothing new, so cron
+only reports real updates and failures.
+
+```sh
+sh docker/update.sh                  # newest release tag
+sh docker/update.sh --branch main    # follow a branch instead
+sh docker/update.sh --rebuild        # also rebuild without new code, for fresh base images
+```
+
+Example crontab (`crontab -e` as the user that owns the checkout and may run docker): update daily after the 03:00
+backup, and rebuild once a week for new base images and security fixes.
+
+```cron
+15 4 * * *   sh /srv/vault/docker/update.sh >> /srv/vault/update.log 2>&1
+45 4 * * 0   sh /srv/vault/docker/update.sh --rebuild >> /srv/vault/update.log 2>&1
+```
+
+Check the log, or drop the redirect so cron mails the output. A release that keeps failing is retried (and rolled
+back) on every run until a fixed release is tagged. Manual backups from updates are never rotated; delete old
+ones from `/backups/manual` now and then.
+
 ### PostgreSQL major versions
 
 `db` follows `postgres:latest`. Minor releases just apply on the next `up`. A new **major** release (say 19
