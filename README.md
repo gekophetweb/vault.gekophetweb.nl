@@ -26,6 +26,99 @@ Everything runs in Docker. In production, the public reaches the service only th
 Cloudflare Tunnel; no host ports are open. See [docs/deploy.md](docs/deploy.md) to deploy, and
 [docs/superpowers/specs](docs/superpowers/specs) for the design.
 
+## Installation
+
+You need only Docker with Compose v2 and git. Node and pnpm run inside containers.
+
+### Production
+
+The full guide, including backups, restores, updates and a security checklist, is
+[docs/deploy.md](docs/deploy.md). In short:
+
+1. **Create a Cloudflare Tunnel** (Zero Trust dashboard, **Networks > Tunnels**). Give it a public
+   hostname for your domain with service `HTTP` and URL `app:3000`, and copy the tunnel token.
+2. **Clone and configure** on the server:
+
+   ```sh
+   git clone https://github.com/gekophetweb/vault.gekophetweb.nl.git vault && cd vault
+   cp .env.example .env && chmod 600 .env
+   ```
+
+   Replace every dev value in `.env` with the production block at the bottom of `.env.example`.
+   Generate each secret freshly:
+
+   ```sh
+   openssl rand -hex 24                                    # POSTGRES_PASSWORD and PRELOGIN_SECRET (run twice)
+   openssl rand -hex 32                                    # JWT_SECRET
+   openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'    # SERVER_ENC_KEY
+   ```
+
+   Set `DATABASE_URL`, `APP_ORIGIN`, and `SMTP_URL`/`MAIL_FROM` for a real mail server. Without
+   working mail, nobody can finish registering. Back up `SERVER_ENC_KEY`: if you lose it, every
+   user with two-factor login is locked out.
+3. **Store the tunnel token** as a file, not in `.env`:
+
+   ```sh
+   mkdir -p secrets
+   printf '%s' '<tunnel token>' > secrets/tunnel_token
+   chmod 755 secrets && chmod 644 secrets/tunnel_token
+   ```
+
+4. **Start** the stack and check that all four containers are up and `app` is `healthy`:
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+   Database migrations run automatically when `app` starts.
+5. **Optional: grant yourself operator** rights to answer feedback in the Admin inbox (after
+   you have registered):
+
+   ```sh
+   docker compose exec app node dist/operator.mjs grant you@example.com
+   ```
+
+To run the production stack locally without a tunnel, published only on `127.0.0.1:3000`:
+
+```sh
+mkdir -p secrets && touch secrets/tunnel_token
+docker compose -f compose.yaml -f docker/compose.local.yml up -d --build
+```
+
+**Updating:** `git checkout <tag>` (or `git pull` on `main`), then `docker compose up -d --build`.
+Take a manual backup first when a release contains a migration
+(`docker compose exec backup backup.sh once`).
+
+### Development
+
+```sh
+git clone https://github.com/gekophetweb/vault.gekophetweb.nl.git vault && cd vault
+cp .env.example .env                                                   # the dev values work as they are
+docker compose -f docker/compose.dev.yml run --rm tools pnpm install   # install dependencies
+docker compose -f docker/compose.dev.yml up -d
+```
+
+| URL | What it is |
+|---|---|
+| http://localhost:5173 | Web app (Vite, hot reload; `/api` is proxied to the server) |
+| http://localhost:3000 | API server (`tsx watch`) |
+| http://localhost:8025 | Mailpit: open the verification and recovery mails here |
+
+If a port is taken, set `WEB_PORT` (and `APP_ORIGIN` with it) or `MAILPIT_UI_PORT` in `.env`.
+Grant operator rights in development with
+`docker compose -f docker/compose.dev.yml exec server pnpm --filter @vault/server operator:grant <email>`.
+
+Run checks through the `tools` container:
+
+```sh
+docker compose -f docker/compose.dev.yml run --rm tools pnpm test        # unit and integration tests
+docker compose -f docker/compose.dev.yml run --rm tools pnpm typecheck
+docker compose -f docker/compose.dev.yml run --rm tools pnpm lint
+sh docker/e2e.sh                                                          # browser tests on the production stack
+sh docker/smoke-test.sh                                                   # full stack incl. backup and restore
+```
+
 ## Branching
 
 This repository uses [git flow](https://nvie.com/posts/a-successful-git-branching-model/):
