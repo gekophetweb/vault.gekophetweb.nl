@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { FolderTree } from "../components/FolderTree";
+import { currentDrag, endDrag } from "../components/dnd";
 import { ItemList } from "../components/ItemList";
+import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
 import { describeError } from "../errors";
@@ -26,6 +28,29 @@ function useOnline(): boolean {
     };
   }, []);
   return online;
+}
+
+/**
+ * Shift/Ctrl/Cmd/middle clicks on in-app links open a new tab or window. A new tab can't open the
+ * vault (the account key lives only in this tab's memory, and one tab writes a vault at a time),
+ * so it lands on the unlock screen, which looks like being signed out. Keep those clicks in this tab.
+ */
+function useKeepLinksInTab(): void {
+  useEffect(() => {
+    const guard = (e: MouseEvent) => {
+      const newTab = e.button === 1 || (e.button === 0 && (e.shiftKey || e.ctrlKey || e.metaKey));
+      if (!newTab || !(e.target instanceof Element)) return;
+      const a = e.target.closest("a[href]");
+      if (!(a instanceof HTMLAnchorElement) || a.origin !== window.location.origin) return;
+      e.preventDefault();
+    };
+    document.addEventListener("click", guard, true);
+    document.addEventListener("auxclick", guard, true);
+    return () => {
+      document.removeEventListener("click", guard, true);
+      document.removeEventListener("auxclick", guard, true);
+    };
+  }, []);
 }
 
 function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonly DecryptedItem[]; onClose: () => void }) {
@@ -105,6 +130,9 @@ export function VaultLayout() {
   const online = useOnline();
   const [showRejected, setShowRejected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [allOver, setAllOver] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
+  useKeepLinksInTab();
   useEffect(() => {
     if (params.get("rejected") === "1") setShowRejected(true);
   }, [params]);
@@ -187,13 +215,31 @@ export function VaultLayout() {
     navigate({ pathname: "/vault", search: next.toString() ? `?${next}` : "" });
   };
 
+  /** Items dragged onto a folder (null: out of any folder). Items already there are left alone. */
+  const moveItems = (ids: string[], folderId: string | null) =>
+    run(async () => {
+      for (const id of ids) {
+        const it = space.items.find((i) => i.id === id);
+        if (it && it.folderId !== folderId) await vault.saveItem(id, it.payload, folderId);
+      }
+    });
+
+  const moveFolder = (id: string, parentId: string | null) =>
+    run(async () => {
+      const f = space.folders.find((x) => x.id === id);
+      if (f && f.parentId !== parentId) await vault.saveFolder(id, f.name, parentId);
+    });
+
   const selectSpace = (id: string) => {
     // Folders belong to one space: the filter starts over.
     navigate({ pathname: "/vault", search: id === PERSONAL ? "" : `?space=${encodeURIComponent(id)}` });
   };
 
   return (
-    <div className={`app ${detailOpen ? "detail-open" : ""} ${wide ? "wide" : ""}`}>
+    <div
+      className={`app ${detailOpen ? "detail-open" : ""} ${wide ? "wide" : ""}`}
+      style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
+    >
       <header className="topbar">
         <Link to="/vault" className="topbar-brand" aria-label="Vault home">
           <Brand />
@@ -233,7 +279,28 @@ export function VaultLayout() {
         <nav aria-label="Views">
           <ul className="views">
             <li>
-              <button type="button" aria-current={!wide && folder === "all" ? "true" : undefined} onClick={() => selectFolder("all")}>
+              <button
+                type="button"
+                className={allOver ? "drop-over" : undefined}
+                aria-current={!wide && folder === "all" ? "true" : undefined}
+                onClick={() => selectFolder("all")}
+                // Items dropped here leave their folder.
+                onDragOver={(e) => {
+                  if (all || currentDrag(e)?.kind !== "items") return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  setAllOver(true);
+                }}
+                onDragLeave={() => setAllOver(false)}
+                onDrop={(e) => {
+                  const drag = currentDrag(e);
+                  setAllOver(false);
+                  endDrag();
+                  if (all || drag?.kind !== "items") return;
+                  e.preventDefault();
+                  void moveItems(drag.ids, null);
+                }}
+              >
                 {allHeading} <span className="count">{items.filter((i) => i.deletedAt === null).length}</span>
               </button>
             </li>
@@ -253,6 +320,8 @@ export function VaultLayout() {
             onRename={(id, name) =>
               run(() => vault.saveFolder(id, name, space.folders.find((f) => f.id === id)?.parentId ?? null))
             }
+            onMoveItems={moveItems}
+            onMoveFolder={moveFolder}
             onDelete={(id) =>
               run(async () => {
                 await vault.deleteFolder(id);
@@ -293,6 +362,7 @@ export function VaultLayout() {
           </li>
         </ul>
       </aside>
+      <SidebarResizer width={sidebarWidth} onResize={setSidebarWidth} />
 
       {wide ? (
         <main className="main-wide">
@@ -313,6 +383,7 @@ export function VaultLayout() {
               selectedId={itemMatch?.params.id ?? null}
               search={listSearch}
               spaceOf={all ? (id) => spaceOfItem.get(id) : undefined}
+              draggable={!all}
               empty={
                 q
                   ? `Nothing matches "${q}".`

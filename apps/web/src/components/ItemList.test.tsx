@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { newItemPayload } from "@vault/core";
 import type { DecryptedItem } from "@vault/vault-client";
 import { ItemList, sortItems } from "./ItemList";
@@ -53,5 +53,27 @@ describe("ItemList", () => {
   it("puts favourites first, then sorts by name", () => {
     const sorted = sortItems([item("1", "b"), item("2", "a"), item("3", "z", {}, true)]);
     expect(sorted.map((i) => i.payload.name)).toEqual(["z", "a", "b"]);
+  });
+
+  it("picks rows with Shift/Ctrl-click instead of opening them in a new tab", () => {
+    render(
+      <MemoryRouter initialEntries={["/vault"]}>
+        <Routes>
+          <Route path="/vault" element={<ItemList items={[item("1", "a"), item("2", "b"), item("3", "c")]} unsupported={[]} selectedId={null} draggable />} />
+          <Route path="/vault/item/:id" element={<p>opened</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const row = (name: string) => screen.getByText(name).closest("a")!;
+    expect(fireEvent.click(row("a"), { ctrlKey: true })).toBe(false); // default prevented: no new tab
+    fireEvent.click(row("c"), { shiftKey: true });
+    expect(screen.getByRole("status").textContent).toMatch(/3 selected/);
+    fireEvent.click(row("b"), { ctrlKey: true });
+    expect(screen.getByRole("status").textContent).toMatch(/2 selected/);
+    expect(screen.queryByText("opened")).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("status")).toBeNull();
+    fireEvent.click(row("b"));
+    expect(screen.getByText("opened")).toBeTruthy();
   });
 });
