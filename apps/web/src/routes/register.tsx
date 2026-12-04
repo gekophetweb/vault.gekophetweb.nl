@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { Generator } from "../components/Generator";
+import { RevealToggle } from "../components/RevealToggle";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
@@ -55,6 +57,9 @@ export function RegisterPage() {
   const [email, setEmail] = useState("");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
+  const [reveal, setReveal] = useState(false);
+  const [reveal2, setReveal2] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -118,12 +123,37 @@ export function RegisterPage() {
         </div>
         <div className="field">
           <label htmlFor="reg-pw">Master password</label>
-          <SecretInput id="reg-pw" value={pw} onChange={setPw} autoComplete="new-password" required />
+          <div className="input-row">
+            <SecretInput id="reg-pw" value={pw} onChange={setPw} reveal={reveal} autoComplete="new-password" required />
+            <RevealToggle reveal={reveal} onToggle={() => setReveal(!reveal)} />
+            <button
+              type="button"
+              className="btn btn-quiet"
+              aria-expanded={generating}
+              onClick={() => setGenerating(!generating)}
+            >
+              Generate
+            </button>
+          </div>
+          {generating && (
+            <Generator
+              initialMode="passphrase"
+              onUse={(v) => {
+                setPw(v);
+                setPw2(v);
+                setReveal(true); // a password you didn't type has to be seen to be written down
+                setGenerating(false);
+              }}
+            />
+          )}
           <StrengthMeter password={pw} />
         </div>
         <div className="field">
           <label htmlFor="reg-pw2">Repeat master password</label>
-          <SecretInput id="reg-pw2" value={pw2} onChange={setPw2} autoComplete="new-password" required />
+          <div className="input-row">
+            <SecretInput id="reg-pw2" value={pw2} onChange={setPw2} reveal={reveal2} autoComplete="new-password" required />
+            <RevealToggle reveal={reveal2} onToggle={() => setReveal2(!reveal2)} />
+          </div>
           {pw2 && !match && <p className="field-error">The passwords don't match.</p>}
         </div>
         <FormError error={error} />

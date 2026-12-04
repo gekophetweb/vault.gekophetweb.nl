@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { newItemPayload } from "@vault/core";
 import type { DecryptedItem } from "@vault/vault-client";
-import { ItemList, sortItems } from "./ItemList";
+import { ItemList, sortItems, webHref, type ItemActions } from "./ItemList";
 
 const ORIG = "0190a000-0000-7000-8000-00000000000a";
 const COPY = "0190a000-0000-7000-8000-00000000000b";
@@ -53,5 +53,147 @@ describe("ItemList", () => {
   it("puts favourites first, then sorts by name", () => {
     const sorted = sortItems([item("1", "b"), item("2", "a"), item("3", "z", {}, true)]);
     expect(sorted.map((i) => i.payload.name)).toEqual(["z", "a", "b"]);
+  });
+
+  it("picks rows with Shift/Ctrl-click instead of opening them in a new tab", () => {
+    render(
+      <MemoryRouter initialEntries={["/vault"]}>
+        <Routes>
+          <Route path="/vault" element={<ItemList items={[item("1", "a"), item("2", "b"), item("3", "c")]} unsupported={[]} selectedId={null} draggable />} />
+          <Route path="/vault/item/:id" element={<p>opened</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const row = (name: string) => screen.getByText(name).closest("a")!;
+    expect(fireEvent.click(row("a"), { ctrlKey: true })).toBe(false); // default prevented: no new tab
+    fireEvent.click(row("c"), { shiftKey: true });
+    expect(screen.getByRole("status").textContent).toMatch(/3 selected/);
+    fireEvent.click(row("b"), { ctrlKey: true });
+    expect(screen.getByRole("status").textContent).toMatch(/2 selected/);
+    expect(screen.queryByText("opened")).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("status")).toBeNull();
+    fireEvent.click(row("b"));
+    expect(screen.getByText("opened")).toBeTruthy();
+  });
+});
+
+describe("ItemList selection and context menu", () => {
+  const three = () => [item("1", "a"), item("2", "b", {}, true), item("3", "c")];
+  const actions = () => ({
+    onFavorite: vi.fn<ItemActions["onFavorite"]>(),
+    onTrash: vi.fn<ItemActions["onTrash"]>(),
+    onMove: vi.fn<NonNullable<ItemActions["onMove"]>>(),
+    moveTargets: [
+      { id: "f1", label: "Work" },
+      { id: "f2", label: "  Sub" },
+    ],
+  });
+  const renderWith = (items: DecryptedItem[], a?: ItemActions) =>
+    render(
+      <MemoryRouter initialEntries={["/vault"]}>
+        <Routes>
+          <Route path="/vault" element={<ItemList items={items} unsupported={[]} selectedId={null} actions={a} />} />
+          <Route path="/vault/item/:id" element={<p>opened</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  const row = (name: string) => screen.getByText(name).closest("a")!;
+  const box = (name: string) => screen.getByRole("checkbox", { name: `Select ${name}` }) as HTMLInputElement;
+
+  it("ticks rows with checkboxes, Shift-ticks a range, and selects all", () => {
+    renderWith(three());
+    fireEvent.click(box("b"));
+    expect(screen.getByRole("status").textContent).toMatch(/1 selected/);
+    fireEvent.click(box("c"), { shiftKey: true });
+    // Sorted: b (favourite), a, c. From b to c is all three.
+    expect(screen.getByRole("status").textContent).toMatch(/3 selected/);
+    fireEvent.click(box("a"));
+    expect(box("a").checked).toBe(false);
+    expect(screen.queryByText("opened")).toBeNull();
+
+    const all = screen.getByRole("checkbox", { name: /select all/i }) as HTMLInputElement;
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(all);
+    expect(screen.getByRole("status").textContent).toMatch(/3 selected/);
+    fireEvent.click(all);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("replaces the browser menu on a row with the item's own menu", () => {
+    renderWith(three(), actions());
+    expect(fireEvent.contextMenu(row("a"))).toBe(false); // native menu suppressed
+    const menu = screen.getByRole("menu");
+    const labels = within(menu).getAllByRole("menuitem").map((b) => b.textContent);
+    expect(labels).toEqual(["Open", "Copy username", "Add to favourites", "Move to folder…", "Move to trash"]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Open" }));
+    expect(screen.getByText("opened")).toBeTruthy();
+  });
+
+  it("offers copy and website entries only when the item has them", () => {
+    const it2 = item("9", "Bank", {
+      payload: newItemPayload({ name: "Bank", password: "s3cret", urls: [{ url: "bank.example", match: "domain" }] }),
+    });
+    renderWith([it2]);
+    fireEvent.contextMenu(row("Bank"));
+    const labels = within(screen.getByRole("menu")).getAllByRole("menuitem").map((b) => b.textContent);
+    expect(labels).toEqual(["Open", "Copy password", "Open website"]);
+  });
+
+  it("acts on the whole selection when the clicked row is in it", () => {
+    const a = actions();
+    renderWith(three(), a);
+    fireEvent.click(box("a"));
+    fireEvent.click(box("c"));
+    fireEvent.contextMenu(row("c"));
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByText("2 items selected")).toBeTruthy();
+    expect(within(menu).queryByRole("menuitem", { name: "Open" })).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Add to favourites" }));
+    expect(a.onFavorite).toHaveBeenCalledWith(["1", "3"], true);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    fireEvent.contextMenu(row("a"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move 2 items to trash" }));
+    expect(a.onTrash).toHaveBeenCalledWith(["1", "3"]);
+  });
+
+  it("acts on just the clicked row when it isn't selected", () => {
+    const a = actions();
+    renderWith(three(), a);
+    fireEvent.click(box("a"));
+    fireEvent.contextMenu(row("b"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from favourites" }));
+    expect(a.onFavorite).toHaveBeenCalledWith(["2"], false);
+  });
+
+  it("moves to a folder from the menu's folder list", () => {
+    const a = actions();
+    renderWith(three(), a);
+    fireEvent.contextMenu(row("a"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move to folder…" }));
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByRole("menuitem", { name: "No folder" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Sub/ }));
+    expect(a.onMove).toHaveBeenCalledWith(["1"], "f2");
+  });
+
+  it("closes the menu on Escape without clearing the selection", () => {
+    renderWith(three(), actions());
+    fireEvent.click(box("a"));
+    fireEvent.contextMenu(row("a"));
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("status").textContent).toMatch(/1 selected/);
+  });
+});
+
+describe("webHref", () => {
+  it("adds https to bare hosts and refuses non-web schemes", () => {
+    expect(webHref("example.com/login")).toBe("https://example.com/login");
+    expect(webHref("http://example.com")).toBe("http://example.com/");
+    expect(webHref("javascript:alert(1)")).toBeNull();
+    expect(webHref("ftp://x")).toBeNull();
+    expect(webHref("localhost:8080/app")).toBe("https://localhost:8080/app");
   });
 });

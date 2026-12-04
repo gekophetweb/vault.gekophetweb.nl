@@ -24,9 +24,9 @@ function generate(mode: Mode, pw: PasswordOptions, phrase: PassphraseOptions) {
 }
 
 /** Random passwords or EFF passphrases. A new value on every option change or "Regenerate". */
-export function Generator({ onUse }: { onUse: (value: string) => void }) {
+export function Generator({ onUse, initialMode = "password" }: { onUse: (value: string) => void; initialMode?: Mode }) {
   const id = useId();
-  const [mode, setMode] = useState<Mode>("password");
+  const [mode, setMode] = useState<Mode>(initialMode);
   const [pw, setPw] = useState<PasswordOptions>({ ...DEFAULT_PASSWORD_OPTIONS });
   const [phrase, setPhrase] = useState<PassphraseOptions>(DEFAULT_PHRASE);
   const [round, setRound] = useState(0);

@@ -1,6 +1,10 @@
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import type { DecryptedItem, UnsupportedItem } from "@vault/vault-client";
 import { urlHost } from "@vault/vault-client";
+import { copyWithAutoClear } from "../clipboard";
+import { ContextMenu, type MenuEntry } from "./ContextMenu";
+import { endDrag, startDrag } from "./dnd";
 
 /** Favourites first, then by name (case-insensitive), then newest first. */
 export function sortItems(items: readonly DecryptedItem[]): DecryptedItem[] {
@@ -18,6 +22,31 @@ function subtitle(i: DecryptedItem): string {
   return [i.payload.username, host].filter(Boolean).join(", ");
 }
 
+/** A stored URL as a link to open, or null when it isn't a web address (no javascript: and the like). */
+export function webHref(url: string): string | null {
+  // "host:8080" is a host and port, not a scheme.
+  const withScheme = /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(url) ? url : `https://${url}`;
+  try {
+    const u = new URL(withScheme);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** What can be done to the listed items (from the context menu and the selection bar). */
+export type ItemActions = {
+  onFavorite: (ids: string[], favorite: boolean) => Promise<void> | void;
+  onTrash: (ids: string[]) => Promise<void> | void;
+  /** Folders the items can move to (one space only); null is "no folder". */
+  onMove?: (ids: string[], folderId: string | null) => Promise<void> | void;
+  moveTargets?: readonly { id: string; label: string }[];
+};
+
+type Menu = { x: number; y: number; ids: string[]; view: "main" | "move"; trigger: HTMLElement | null };
+
 export function ItemList({
   items,
   unsupported,
@@ -25,6 +54,8 @@ export function ItemList({
   empty,
   search = "",
   spaceOf,
+  draggable = false,
+  actions,
 }: {
   items: readonly DecryptedItem[];
   unsupported: readonly UnsupportedItem[];
@@ -34,65 +65,308 @@ export function ItemList({
   search?: string;
   /** With items from several spaces: the name of each item's space, shown on its row. */
   spaceOf?: (itemId: string) => string | undefined;
+  /** Rows can be dragged onto folders (one space only). Shift/Ctrl-click picks several to drag at once. */
+  draggable?: boolean;
+  actions?: ItemActions;
 }) {
+  const navigate = useNavigate();
+  const sorted = sortItems(items);
+  const order = sorted.map((i) => i.id);
+  const [pickedRaw, setPicked] = useState<ReadonlySet<string>>(new Set());
+  // Picks that left the list (filtered out, moved away, deleted) don't count.
+  const picked = new Set(order.filter((id) => pickedRaw.has(id)));
+  const pickedIds = order.filter((id) => picked.has(id));
+  const anchor = useRef<string | null>(null);
+  const anyPicked = picked.size > 0;
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!anyPicked || menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPicked(new Set());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [anyPicked, menu]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 3000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  /** Ticks one row on or off; with `range`, ticks everything from the last ticked row to this one. */
+  const toggle = (id: string, range: boolean) => {
+    const next = new Set(picked);
+    const from = anchor.current ? order.indexOf(anchor.current) : -1;
+    if (range && from >= 0) {
+      const to = order.indexOf(id);
+      for (const x of order.slice(Math.min(from, to), Math.max(from, to) + 1)) next.add(x);
+    } else {
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      anchor.current = id;
+    }
+    setPicked(next);
+  };
+
+  /**
+   * Shift, Ctrl/Cmd and middle clicks would open the item in a new tab or window. That can't open
+   * this vault (one tab per vault, the key lives in this tab's memory) and lands on the unlock
+   * screen. They pick rows instead: Ctrl/Cmd toggles one, Shift picks the range from the last click.
+   */
+  const onRowClick = (e: MouseEvent, id: string) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      toggle(id, e.shiftKey);
+      return;
+    }
+    anchor.current = id;
+    if (pickedRaw.size > 0) setPicked(new Set());
+  };
+
+  const allPicked = order.length > 0 && picked.size === order.length;
+
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  /** Closes the menu and puts focus back where it was opened from. */
+  const closeMenu = useCallback(() => {
+    const trigger = menuRef.current?.trigger;
+    setMenu(null);
+    if (trigger?.isConnected) trigger.focus();
+  }, []);
+
+  /** Right click (or the menu key / Shift+F10) on a row: acts on the selection if the row is in it, else on that row. */
+  const openMenu = (e: MouseEvent<HTMLElement>, id: string) => {
+    e.preventDefault();
+    let { clientX: x, clientY: y } = e;
+    if (x === 0 && y === 0) {
+      // From the keyboard: no pointer position, so open under the row.
+      const r = e.currentTarget.getBoundingClientRect();
+      x = r.left + 16;
+      y = r.bottom;
+    }
+    const ids = picked.has(id) ? pickedIds : [id];
+    setMenu({ x, y, ids, view: "main", trigger: e.currentTarget });
+  };
+
+  const copy = async (value: string, what: string) => {
+    try {
+      await copyWithAutoClear(value);
+      setNotice(`${what} copied. The clipboard clears in 30 seconds.`);
+    } catch {
+      setNotice(`Can't copy the ${what.toLowerCase()}.`);
+    }
+  };
+
+  /** Runs a menu choice: the menu closes first, so focus is back on the row. */
+  const choose = (fn: () => unknown) => () => {
+    closeMenu();
+    void fn();
+  };
+
+  const menuEntries = (m: Menu): MenuEntry[] => {
+    const targets = sorted.filter((i) => m.ids.includes(i.id));
+    if (targets.length === 0) return [];
+    const many = targets.length > 1;
+    const out: MenuEntry[] = [];
+
+    if (m.view === "move" && actions?.onMove) {
+      out.push({ kind: "heading", label: `Move ${many ? plural(targets.length, "item") : `"${targets[0]!.payload.name || "Untitled"}"`} to` });
+      const here = targets.every((t) => t.folderId === targets[0]!.folderId) ? targets[0]!.folderId : undefined;
+      out.push({ kind: "item", label: "No folder", disabled: here === null, onSelect: choose(() => actions.onMove!(m.ids, null)) });
+      for (const f of actions.moveTargets ?? []) {
+        out.push({
+          kind: "item",
+          label: f.label.replace(/^ +/, (s) => " ".repeat(s.length * 2)),
+          disabled: here === f.id,
+          onSelect: choose(() => actions.onMove!(m.ids, f.id)),
+        });
+      }
+      out.push({ kind: "separator" }, { kind: "item", label: "‹ Back", onSelect: () => setMenu({ ...m, view: "main" }) });
+      return out;
+    }
+
+    if (many) {
+      out.push({ kind: "heading", label: plural(targets.length, "item") + " selected" });
+    } else {
+      const t = targets[0]!;
+      const href = t.payload.urls.map((u) => webHref(u.url)).find((h): h is string => h !== null);
+      out.push({ kind: "item", label: "Open", onSelect: choose(() => navigate({ pathname: itemPath(t.id), search })) });
+      if (t.payload.username) out.push({ kind: "item", label: "Copy username", onSelect: choose(() => copy(t.payload.username!, "Username")) });
+      if (t.payload.password) out.push({ kind: "item", label: "Copy password", onSelect: choose(() => copy(t.payload.password!, "Password")) });
+      if (href) out.push({ kind: "item", label: "Open website", onSelect: choose(() => window.open(href, "_blank", "noopener,noreferrer")) });
+    }
+
+    if (actions) {
+      const allFav = targets.every((t) => t.payload.favorite);
+      out.push(
+        { kind: "separator" },
+        {
+          kind: "item",
+          label: allFav ? "Remove from favourites" : "Add to favourites",
+          onSelect: choose(() => actions.onFavorite(m.ids, !allFav)),
+        },
+      );
+      if (actions.onMove) out.push({ kind: "item", label: "Move to folder…", onSelect: () => setMenu({ ...m, view: "move" }) });
+      out.push(
+        { kind: "separator" },
+        {
+          kind: "item",
+          label: many ? `Move ${plural(targets.length, "item")} to trash` : "Move to trash",
+          danger: true,
+          onSelect: choose(async () => {
+            await actions.onTrash(m.ids);
+            setPicked((p) => new Set([...p].filter((id) => !m.ids.includes(id))));
+          }),
+        },
+      );
+    }
+    if (many) out.push({ kind: "separator" }, { kind: "item", label: "Clear selection", onSelect: choose(() => setPicked(new Set())) });
+    return out;
+  };
+
   if (items.length === 0 && unsupported.length === 0) {
     return <p className="empty">{empty ?? "No items here yet."}</p>;
   }
   return (
-    <ul className="item-list">
-      {sortItems(items).map((i) => (
-        <li key={i.id} className={i.id === selectedId ? "selected" : ""}>
-          <Link
-            to={{ pathname: itemPath(i.id), search }}
-            className="item-row"
-            aria-current={i.id === selectedId ? "page" : undefined}
-          >
-            <span className="item-mark" aria-hidden="true">
-              {(i.payload.name.trim()[0] ?? "?").toUpperCase()}
-            </span>
-            <span className="item-text">
-              <span className="item-name">
-                {i.payload.name || "Untitled"}
-                {i.payload.favorite && (
-                  <span className="fav" role="img" aria-label="Favourite">
-                    ★
-                  </span>
-                )}
+    <>
+      {sorted.length > 0 && (
+        <div className={`pick-bar ${anyPicked ? "active" : ""}`}>
+          <label className="pick-all">
+            <input
+              type="checkbox"
+              checked={allPicked}
+              ref={(el) => {
+                if (el) el.indeterminate = anyPicked && !allPicked;
+              }}
+              onChange={() => setPicked(allPicked ? new Set() : new Set(order))}
+            />
+            <span className={anyPicked ? "sr-only" : undefined}>Select all</span>
+          </label>
+          {anyPicked && (
+            <>
+              <span role="status" className="pick-count">
+                {picked.size} selected{draggable ? ", drag onto a folder to move" : ""}
               </span>
-              <span className="item-sub">{subtitle(i)}</span>
-            </span>
-            {spaceOf && <span className="badge badge-space">{spaceOf(i.id) ?? ""}</span>}
-            {i.payload.totp && <span className="tag">2FA</span>}
-          </Link>
-          {(i.conflictOf || i.localOnly) && (
-            <span className="badges">
-              {i.conflictOf && (
-                <Link className="badge badge-warn" to={itemPath(i.conflictOf)} title="Open the original item">
-                  Conflict
-                </Link>
+              {actions && (
+                <button
+                  type="button"
+                  className="btn btn-small btn-quiet"
+                  aria-haspopup="menu"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setMenu({ x: r.left, y: r.bottom, ids: pickedIds, view: "main", trigger: e.currentTarget });
+                  }}
+                >
+                  Actions
+                </button>
               )}
-              {i.localOnly && <span className="badge badge-danger">Not synced</span>}
-            </span>
+              <button type="button" className="btn btn-small btn-quiet" onClick={() => setPicked(new Set())}>
+                Clear
+              </button>
+            </>
           )}
-        </li>
-      ))}
-      {unsupported.map((u) => (
-        <li key={u.id} className="unsupported">
-          <div className="item-row" aria-disabled="true">
-            <span className="item-mark" aria-hidden="true">
-              !
-            </span>
-            <span className="item-text">
-              <span className="item-name">
-                {u.reason === "unsupported_payload"
-                  ? "Created by a newer version — update the app"
-                  : "Can't be decrypted on this device"}
+        </div>
+      )}
+      <ul className="item-list">
+        {sorted.map((i) => (
+          <li
+            key={i.id}
+            className={[i.id === selectedId ? "selected" : "", picked.has(i.id) ? "picked" : ""].filter(Boolean).join(" ")}
+          >
+            <input
+              type="checkbox"
+              className="item-check"
+              aria-label={`Select ${i.payload.name || "Untitled"}`}
+              checked={picked.has(i.id)}
+              onClick={(e) => toggle(i.id, e.shiftKey)}
+              onChange={() => {
+                // Handled in onClick, which knows about Shift.
+              }}
+            />
+            <Link
+              to={{ pathname: itemPath(i.id), search }}
+              className="item-row"
+              aria-current={i.id === selectedId ? "page" : undefined}
+              data-picked={picked.has(i.id) ? "true" : undefined}
+              onClick={(e) => onRowClick(e, i.id)}
+              onAuxClick={(e) => e.preventDefault()}
+              onContextMenu={(e) => openMenu(e, i.id)}
+              draggable={draggable}
+              onDragStart={(e) => {
+                if (!draggable) {
+                  e.preventDefault();
+                  return;
+                }
+                const ids = picked.has(i.id) ? pickedIds : [i.id];
+                startDrag(e, { kind: "items", ids });
+              }}
+              onDragEnd={endDrag}
+            >
+              <span className="item-mark" aria-hidden="true">
+                {(i.payload.name.trim()[0] ?? "?").toUpperCase()}
               </span>
-              <span className="item-sub">Read-only. It stays in your vault unchanged.</span>
-            </span>
-          </div>
-        </li>
-      ))}
-    </ul>
+              <span className="item-text">
+                <span className="item-name">
+                  {i.payload.name || "Untitled"}
+                  {i.payload.favorite && (
+                    <span className="fav" role="img" aria-label="Favourite">
+                      ★
+                    </span>
+                  )}
+                </span>
+                <span className="item-sub">{subtitle(i)}</span>
+              </span>
+              {spaceOf && <span className="badge badge-space">{spaceOf(i.id) ?? ""}</span>}
+              {i.payload.totp && <span className="tag">2FA</span>}
+            </Link>
+            {(i.conflictOf || i.localOnly) && (
+              <span className="badges">
+                {i.conflictOf && (
+                  <Link className="badge badge-warn" to={itemPath(i.conflictOf)} title="Open the original item">
+                    Conflict
+                  </Link>
+                )}
+                {i.localOnly && <span className="badge badge-danger">Not synced</span>}
+              </span>
+            )}
+          </li>
+        ))}
+        {unsupported.map((u) => (
+          <li key={u.id} className="unsupported">
+            <div className="item-row" aria-disabled="true">
+              <span className="item-mark" aria-hidden="true">
+                !
+              </span>
+              <span className="item-text">
+                <span className="item-name">
+                  {u.reason === "unsupported_payload"
+                    ? "Created by a newer version — update the app"
+                    : "Can't be decrypted on this device"}
+                </span>
+                <span className="item-sub">Read-only. It stays in your vault unchanged.</span>
+              </span>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {notice && (
+        <p className="list-notice" aria-live="polite">
+          {notice}
+        </p>
+      )}
+      {menu && (
+        <ContextMenu
+          key={menu.view}
+          x={menu.x}
+          y={menu.y}
+          label={menu.ids.length > 1 ? "Selected items" : "Item"}
+          entries={menuEntries(menu)}
+          onClose={closeMenu}
+        />
+      )}
+    </>
   );
 }

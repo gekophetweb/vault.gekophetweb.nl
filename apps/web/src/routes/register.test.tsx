@@ -56,6 +56,42 @@ describe("RegisterPage", () => {
     expect(server.paths()).toEqual([]);
   });
 
+  it("shows and hides each master password field with the eye", async () => {
+    const { user } = await setup();
+    const pw = screen.getByLabelText("Master password") as HTMLInputElement;
+    const pw2 = screen.getByLabelText("Repeat master password") as HTMLInputElement;
+    await user.type(pw, PW);
+    expect(pw.type).toBe("password");
+    const [eye, eye2] = screen.getAllByRole("button", { name: "Show password" });
+    await user.click(eye!);
+    expect(pw.type).toBe("text");
+    expect(pw2.type).toBe("password");
+    expect(eye!.getAttribute("aria-label")).toBe("Hide password");
+    expect(eye!.getAttribute("aria-pressed")).toBe("true");
+    await user.click(eye!);
+    expect(pw.type).toBe("password");
+    await user.click(eye2!);
+    expect(pw2.type).toBe("text");
+    // The typed secret never lands in the markup.
+    expect(pw.getAttribute("value")).toBeNull();
+  });
+
+  it("generates a passphrase, fills both fields and shows it", async () => {
+    const { user } = await setup();
+    await user.click(screen.getByRole("button", { name: /generate/i }));
+    const value = screen.getByTestId("generated").textContent ?? "";
+    expect(value.split("-").length).toBeGreaterThanOrEqual(5);
+    await user.click(screen.getByRole("button", { name: /use password/i }));
+    const pw = screen.getByLabelText("Master password") as HTMLInputElement;
+    const pw2 = screen.getByLabelText("Repeat master password") as HTMLInputElement;
+    expect(pw.value).toBe(value);
+    expect(pw2.value).toBe(value);
+    expect(pw.type).toBe("text");
+    expect(screen.queryByTestId("generated")).toBeNull();
+    await user.type(screen.getByLabelText("Email"), "new@example.com");
+    expect((screen.getByRole("button", { name: /create account/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("registers with recoveryAuth, never sends the secrets, and requires 'I saved it'", async () => {
     const { server, user } = await setup();
     await user.type(screen.getByLabelText("Email"), "new@example.com");
