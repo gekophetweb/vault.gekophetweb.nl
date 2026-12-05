@@ -48,7 +48,7 @@ function expectSecurityHeaders(res: Response) {
   expect(res.headers.get("x-frame-options")).toBe("DENY");
   expect(res.headers.get("referrer-policy")).toBe("no-referrer");
   expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-  expect(res.headers.get("permissions-policy")).toBe("camera=(), microphone=(), geolocation=()");
+  expect(res.headers.get("permissions-policy")).toBe("camera=(self), microphone=(), geolocation=()");
   expect(res.headers.get("cross-origin-opener-policy")).toBe("same-origin");
 }
 

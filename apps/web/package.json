@@ -17,6 +17,7 @@
     "@vault/vault-client": "workspace:*",
     "hash-wasm": "^4.13.0",
     "idb": "^8.0.4",
+    "jsqr": "^1.4.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

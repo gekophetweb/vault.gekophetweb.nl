@@ -919,6 +919,33 @@ span.folder-toggle {
 .totp-ending .totp-code {
   color: var(--danger);
 }
+.qr-scanner {
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+}
+.qr-viewport {
+  position: relative;
+  width: min(100%, 22rem);
+  aspect-ratio: 1;
+  border-radius: var(--r);
+  overflow: hidden;
+  background: #000;
+}
+.qr-viewport video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.qr-frame {
+  position: absolute;
+  inset: 15%;
+  border: 2px solid rgb(255 255 255 / 0.85);
+  border-radius: var(--r-small);
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.35);
+  pointer-events: none;
+}
 
 /* ---- generator ---- */
 
