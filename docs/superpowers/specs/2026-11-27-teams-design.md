@@ -327,7 +327,8 @@ POST   /api/items/:id/move-to-team        teamId, new wrappedItemKey, payloadEnc
     item will belong to the team.
   - Settings shows your own fingerprint.
 - **Extension and phone:** team items show up in lists, autofill and TOTP like personal ones, labelled with
-  the team name. No team management screens (§3).
+  the team name. The extension popup has a vault switcher like the web app's (main design spec §8.5). No team
+  management screens (§3).
 
 ## 10. Other behaviour
 

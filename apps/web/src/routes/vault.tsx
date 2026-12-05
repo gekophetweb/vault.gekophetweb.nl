@@ -455,7 +455,6 @@ export function VaultLayout() {
               draggable={!all}
               actions={itemActions}
               tree={folderNode ? { folderId: folderNode.id, children: folderNode.children } : undefined}
-              onOpenFolder={selectFolder}
               empty={
                 q
                   ? `Nothing matches "${q}".`
