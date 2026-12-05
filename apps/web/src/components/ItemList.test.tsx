@@ -178,6 +178,34 @@ describe("ItemList selection and context menu", () => {
     expect(a.onMove).toHaveBeenCalledWith(["1"], "f2");
   });
 
+  it("moves the ticked items to the trash with the Delete key", () => {
+    const a = actions();
+    renderWith(three(), a);
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(a.onTrash).not.toHaveBeenCalled(); // nothing ticked or open
+    fireEvent.click(box("a"));
+    fireEvent.click(box("c"));
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(a.onTrash).toHaveBeenCalledWith(["1", "3"]);
+  });
+
+  it("moves the open item to the trash with Delete or Cmd+Backspace, but not while typing", () => {
+    const a = actions();
+    render(
+      <MemoryRouter>
+        <ItemList items={three()} unsupported={[]} selectedId="2" actions={a} />
+        <input aria-label="Field" />
+      </MemoryRouter>,
+    );
+    fireEvent.keyDown(screen.getByLabelText("Field"), { key: "Delete" });
+    fireEvent.keyDown(window, { key: "Backspace" });
+    expect(a.onTrash).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Backspace", metaKey: true });
+    expect(a.onTrash).toHaveBeenCalledWith(["2"]);
+    fireEvent.keyDown(document.body, { key: "Delete" });
+    expect(a.onTrash).toHaveBeenCalledTimes(2);
+  });
+
   it("closes the menu on Escape without clearing the selection", () => {
     renderWith(three(), actions());
     fireEvent.click(box("a"));

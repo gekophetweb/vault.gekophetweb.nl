@@ -36,6 +36,13 @@ export function webHref(url: string): string | null {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** Focus is in something that edits text, where Delete/Backspace belong to the field. */
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  return target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset"].includes(target.type);
+}
+
 /** What can be done to the listed items (from the context menu and the selection bar). */
 export type ItemActions = {
   onFavorite: (ids: string[], favorite: boolean) => Promise<void> | void;
@@ -89,6 +96,30 @@ export function ItemList({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [anyPicked, menu]);
+
+  /**
+   * Delete (Cmd+Backspace on a Mac) moves the ticked items, or else the open one, to the trash.
+   * Not while typing in a field (the editor's fields delete text) or with a menu open.
+   */
+  const onDeleteKey = useRef<(e: KeyboardEvent) => void>(() => {});
+  onDeleteKey.current = (e) => {
+    const del = (e.key === "Delete" && !e.metaKey) || (e.key === "Backspace" && e.metaKey);
+    if (!del || e.repeat || e.ctrlKey || e.altKey || e.shiftKey || menu || !actions || e.defaultPrevented) return;
+    if (isTyping(e.target)) return;
+    const ids = anyPicked ? pickedIds : selectedId && order.includes(selectedId) ? [selectedId] : [];
+    if (ids.length === 0) return;
+    e.preventDefault();
+    void (async () => {
+      await actions.onTrash(ids);
+      setPicked((p) => new Set([...p].filter((id) => !ids.includes(id))));
+      setNotice(`${ids.length === 1 ? "Moved to" : `Moved ${plural(ids.length, "item")} to`} the trash.`);
+    })();
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onDeleteKey.current(e);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
