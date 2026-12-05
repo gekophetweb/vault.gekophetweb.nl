@@ -133,7 +133,19 @@ export function VaultLayout() {
   /** The view under dragged items ("all" or "none"), for its highlight. */
   const [viewOver, setViewOver] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
+  /** Narrow screens: the sidebar is a drawer behind the Menu button, closed again on every navigation. */
+  const [navOpen, setNavOpen] = useState(false);
   useKeepLinksInTab();
+  // The key changes on every navigation, also to the page already shown (tapping the current view).
+  useEffect(() => setNavOpen(false), [location.key]);
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNavOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [navOpen]);
   useEffect(() => {
     if (params.get("rejected") === "1") setShowRejected(true);
   }, [params]);
@@ -315,6 +327,15 @@ export function VaultLayout() {
       style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
     >
       <header className="topbar">
+        <button
+          type="button"
+          className="btn btn-quiet nav-toggle"
+          aria-expanded={navOpen}
+          aria-controls="sidebar"
+          onClick={() => setNavOpen((o) => !o)}
+        >
+          Menu
+        </button>
         <Link to="/vault" className="topbar-brand" aria-label="Vault home">
           <Brand />
         </Link>
@@ -348,7 +369,8 @@ export function VaultLayout() {
         </button>
       </header>
 
-      <aside className="sidebar">
+      {navOpen && <div className="nav-backdrop" aria-hidden="true" onClick={() => setNavOpen(false)} />}
+      <aside id="sidebar" className={`sidebar ${navOpen ? "open" : ""}`}>
         <SpaceSwitcher spaces={spaces} current={all ? ALL_SPACES : space.id} onSelect={selectSpace} />
         <nav aria-label="Views">
           <ul className="views">
