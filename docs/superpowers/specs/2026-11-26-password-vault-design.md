@@ -227,8 +227,22 @@ The request and response shapes are Zod schemas in `packages/api-client`, shared
 ### 8.5 Browser extension (WXT, MV3)
 - Unlock with the master password. Locks itself after a timeout the user sets.
 - The popup shows items that match the current tab's URL, the TOTP code, search and the generator.
+- **Suggested items:** a "Suggested for this site" section sits above the full list. It holds the items
+  with a URL whose match rule fits the current tab, ordered by match strength (`exact`, then `host`, then
+  `domain`), with favourites first among equal matches. Items whose only URLs are `never` are left out. Search
+  still covers the whole vault. The matching lives in `packages/core`, so web and phone can reuse it.
+- **Vault switcher:** the popup has the same switcher as the web app: "All vaults" (the default), "My vault"
+  and each team the user can see (teams spec §9). The list, search and suggestions follow the choice. The
+  inline autofill icon always looks in every vault, and each suggestion shows which vault it's in. The
+  choice is remembered per device.
+- **Adding an item from the popup** fills in the current tab's address as the first URL, with the `domain`
+  rule, and the user can edit or remove it. The new item goes into the vault picked in the switcher, or
+  "My vault" when "All vaults" is picked. A field on the form lets the user pick another vault they can
+  write to.
 - Autofill: fill on click from an inline icon in login fields, then fill TOTP on the next 2FA page.
-- Offers to save or update a login after the form is submitted.
+- Offers to save or update a login after the form is submitted. A new login is saved with the page's address
+  (`domain` rule), the username and the password, into the vault picked in the prompt (defaults as for adding
+  an item). An update changes the matching item in the vault it is already in.
 - Keys stay in the background service worker's memory or in session storage and never touch the page.
 
 ### 8.6 Phone app (Expo)
