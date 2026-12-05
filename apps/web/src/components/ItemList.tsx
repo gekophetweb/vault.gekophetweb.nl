@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { DecryptedItem, UnsupportedItem } from "@vault/vault-client";
 import { urlHost } from "@vault/vault-client";
 import { copyWithAutoClear } from "../clipboard";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { endDrag, startDrag } from "./dnd";
+import type { FolderNode } from "./FolderTree";
 
 /** Favourites first, then by name (case-insensitive), then newest first. */
 export function sortItems(items: readonly DecryptedItem[]): DecryptedItem[] {
@@ -14,6 +15,37 @@ export function sortItems(items: readonly DecryptedItem[]): DecryptedItem[] {
     return n !== 0 ? n : b.updatedAt.localeCompare(a.updatedAt);
   });
 }
+
+/** The folder a list shows, with its subfolders: their items are listed too, under their folder. */
+export type ItemTree = { folderId: string; children: readonly FolderNode[] };
+
+export type ListRow =
+  | { kind: "item"; item: DecryptedItem; depth: number }
+  | { kind: "folder"; folder: FolderNode; depth: number; count: number };
+
+/**
+ * The list as rows. Without a tree: the items, sorted. With one: the folder's own items first, then
+ * each subfolder (by name) as a heading followed by its items and its own subfolders, one level of
+ * indent deeper. Subfolders with nothing in them or below are left out.
+ */
+export function listRows(items: readonly DecryptedItem[], tree?: ItemTree): ListRow[] {
+  if (!tree) return sortItems(items).map((item) => ({ kind: "item", item, depth: 0 }));
+  const byFolder = new Map<string | null, DecryptedItem[]>();
+  for (const i of items) byFolder.set(i.folderId, [...(byFolder.get(i.folderId) ?? []), i]);
+  const own = (folderId: string, depth: number): ListRow[] =>
+    sortItems(byFolder.get(folderId) ?? []).map((item) => ({ kind: "item", item, depth }));
+  const below = (nodes: readonly FolderNode[], depth: number): ListRow[] =>
+    nodes.flatMap((folder) => {
+      const inside = [...own(folder.id, depth + 1), ...below(folder.children, depth + 1)];
+      const count = inside.filter((r) => r.kind === "item").length;
+      return count === 0 ? [] : [{ kind: "folder" as const, folder, depth, count }, ...inside];
+    });
+  return [...own(tree.folderId, 0), ...below(tree.children, 0)];
+}
+
+/** Indents a row of a folder tree. */
+const depthStyle = (depth: number): CSSProperties | undefined =>
+  depth > 0 ? ({ "--depth": depth } as CSSProperties) : undefined;
 
 export const itemPath = (id: string) => `/vault/item/${id}`;
 
@@ -36,6 +68,13 @@ export function webHref(url: string): string | null {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** Focus is in something that edits text, where Delete/Backspace belong to the field. */
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  return target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset"].includes(target.type);
+}
+
 /** What can be done to the listed items (from the context menu and the selection bar). */
 export type ItemActions = {
   onFavorite: (ids: string[], favorite: boolean) => Promise<void> | void;
@@ -56,6 +95,8 @@ export function ItemList({
   spaceOf,
   draggable = false,
   actions,
+  tree,
+  onOpenFolder,
 }: {
   items: readonly DecryptedItem[];
   unsupported: readonly UnsupportedItem[];
@@ -68,9 +109,15 @@ export function ItemList({
   /** Rows can be dragged onto folders (one space only). Shift/Ctrl-click picks several to drag at once. */
   draggable?: boolean;
   actions?: ItemActions;
+  /** Lists a folder and its subfolders as a tree; `items` holds everything in that folder and below. */
+  tree?: ItemTree;
+  /** A subfolder heading in the tree was clicked. */
+  onOpenFolder?: (folderId: string) => void;
 }) {
   const navigate = useNavigate();
-  const sorted = sortItems(items);
+  const rows = listRows(items, tree);
+  // In the order shown, so a Shift-click range follows the screen.
+  const sorted = rows.flatMap((r) => (r.kind === "item" ? [r.item] : []));
   const order = sorted.map((i) => i.id);
   const [pickedRaw, setPicked] = useState<ReadonlySet<string>>(new Set());
   // Picks that left the list (filtered out, moved away, deleted) don't count.
@@ -89,6 +136,30 @@ export function ItemList({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [anyPicked, menu]);
+
+  /**
+   * Delete (Cmd+Backspace on a Mac) moves the ticked items, or else the open one, to the trash.
+   * Not while typing in a field (the editor's fields delete text) or with a menu open.
+   */
+  const onDeleteKey = useRef<(e: KeyboardEvent) => void>(() => {});
+  onDeleteKey.current = (e) => {
+    const del = (e.key === "Delete" && !e.metaKey) || (e.key === "Backspace" && e.metaKey);
+    if (!del || e.repeat || e.ctrlKey || e.altKey || e.shiftKey || menu || !actions || e.defaultPrevented) return;
+    if (isTyping(e.target)) return;
+    const ids = anyPicked ? pickedIds : selectedId && order.includes(selectedId) ? [selectedId] : [];
+    if (ids.length === 0) return;
+    e.preventDefault();
+    void (async () => {
+      await actions.onTrash(ids);
+      setPicked((p) => new Set([...p].filter((id) => !ids.includes(id))));
+      setNotice(`${ids.length === 1 ? "Moved to" : `Moved ${plural(ids.length, "item")} to`} the trash.`);
+    })();
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onDeleteKey.current(e);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -271,10 +342,24 @@ export function ItemList({
         </div>
       )}
       <ul className="item-list">
-        {sorted.map((i) => (
+        {rows.map((r) => {
+          if (r.kind === "folder") {
+            const f = r.folder;
+            return (
+              <li key={`folder-${f.id}`} className="item-folder" style={depthStyle(r.depth)}>
+                <button type="button" className="item-folder-head" onClick={() => onOpenFolder?.(f.id)}>
+                  <span className="item-folder-name">{f.name}</span>{" "}
+                  <span className="count">{r.count}</span>
+                </button>
+              </li>
+            );
+          }
+          const i = r.item;
+          return (
           <li
             key={i.id}
             className={[i.id === selectedId ? "selected" : "", picked.has(i.id) ? "picked" : ""].filter(Boolean).join(" ")}
+            style={depthStyle(r.depth)}
           >
             <input
               type="checkbox"
@@ -333,7 +418,8 @@ export function ItemList({
               </span>
             )}
           </li>
-        ))}
+          );
+        })}
         {unsupported.map((u) => (
           <li key={u.id} className="unsupported">
             <div className="item-row" aria-disabled="true">

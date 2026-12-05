@@ -21,11 +21,21 @@ describe("Generator", () => {
   });
 
   it("switches to passphrases", () => {
-    render(<Generator onUse={() => {}} />);
-    fireEvent.click(screen.getByRole("radio", { name: /passphrase/i }));
-    expect(generated().split("-")).toHaveLength(5);
-    fireEvent.change(screen.getByLabelText(/words/i), { target: { value: "7" } });
-    expect(generated().split("-")).toHaveLength(7);
+    // Four EFF words contain "-" (drop-down, felt-tip, t-shirt, yo-yo), so splitting a random
+    // passphrase on "-" miscounts now and then. Draw zeros: every word is "abacus".
+    const spy = vi.spyOn(globalThis.crypto, "getRandomValues").mockImplementation((a) => {
+      (a as Uint32Array).fill(0);
+      return a;
+    });
+    try {
+      render(<Generator onUse={() => {}} />);
+      fireEvent.click(screen.getByRole("radio", { name: /passphrase/i }));
+      expect(generated()).toBe(Array(5).fill("abacus").join("-"));
+      fireEvent.change(screen.getByLabelText(/words/i), { target: { value: "7" } });
+      expect(generated()).toBe(Array(7).fill("abacus").join("-"));
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("hands the value to onUse", () => {

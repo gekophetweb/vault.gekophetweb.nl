@@ -369,15 +369,17 @@ fieldset {
   width: 1.6rem;
   height: 1.6rem;
 }
-.brand-mark rect:first-child {
+/* Masked lock: a padlock whose body shows the ••• of a hidden password. */
+.brand-mark .brand-tile,
+.brand-mark circle {
   fill: var(--accent);
 }
-.brand-mark circle {
+.brand-mark .brand-shackle {
   fill: none;
   stroke: var(--accent-ink);
   stroke-width: 3;
 }
-.brand-mark rect + circle + rect {
+.brand-mark .brand-body {
   fill: var(--accent-ink);
 }
 
@@ -640,6 +642,44 @@ span.folder-toggle {
   align-items: center;
   border-radius: var(--r);
   transition: background-color 0.12s ease;
+}
+/* A folder shown with its subfolders: rows indent one step per level, with a guide line. */
+.item-list li[style*="--depth"] {
+  margin-left: calc(var(--depth) * 1.1rem);
+  border-left: 1px solid var(--line);
+  border-radius: 0 var(--r) var(--r) 0;
+}
+.item-folder {
+  margin-top: 0.5rem;
+}
+.item-folder-head {
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.35rem 0.6rem;
+  border: 0;
+  border-radius: var(--r);
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.item-folder-head:hover {
+  background: var(--surface-2);
+  color: inherit;
+}
+.item-folder-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.item-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* The whole row (checkbox + link) is one surface: hover, selection and
    focus are drawn on the li, so the checkbox never sits outside the highlight. */

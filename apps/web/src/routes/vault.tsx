@@ -4,7 +4,7 @@ import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
-import { FolderTree, folderOptions } from "../components/FolderTree";
+import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
 import { currentDrag, endDrag } from "../components/dnd";
 import { ItemList, type ItemActions } from "../components/ItemList";
 import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
@@ -194,6 +194,9 @@ export function VaultLayout() {
   const unfiled = (i: DecryptedItem) => i.folderId === null || !liveFolders.has(i.folderId);
   const unfiledCount = items.filter((i) => i.deletedAt === null && unfiled(i)).length;
 
+  // A folder shows its subfolders' items too, as a tree under their folders.
+  const folderNode = all ? undefined : findFolder(buildTree(space.folders), folder);
+  const inFolder = new Set(folderNode ? subtreeIds(folderNode) : [folder]);
   const matching = filterItems(items, q).filter((i) =>
     folder === "all"
       ? true
@@ -201,7 +204,7 @@ export function VaultLayout() {
         ? i.payload.favorite
         : folder === "none"
           ? unfiled(i)
-          : i.folderId === folder,
+          : i.folderId !== null && inFolder.has(i.folderId),
   );
   const detailOpen = !!itemMatch || !!newMatch;
   const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || feedbackOpen;
@@ -451,6 +454,8 @@ export function VaultLayout() {
               spaceOf={all ? (id) => spaceOfItem.get(id) : undefined}
               draggable={!all}
               actions={itemActions}
+              tree={folderNode ? { folderId: folderNode.id, children: folderNode.children } : undefined}
+              onOpenFolder={selectFolder}
               empty={
                 q
                   ? `Nothing matches "${q}".`
