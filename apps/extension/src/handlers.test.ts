@@ -183,8 +183,12 @@ describe("handle", () => {
     await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Mine" }) });
     let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
     expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team One"]]);
+    const broadcast = vi.spyOn(browser.runtime, "sendMessage").mockResolvedValue(undefined);
     await ask(s, { type: "setVaultChoice", choice: "personal" });
     expect(await local.getVaultChoice()).toBe("personal");
+    // The open popup must be told, or it keeps showing the old choice.
+    expect(broadcast).toHaveBeenCalledWith({ type: "changed" });
+    broadcast.mockRestore();
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
     expect(view.items.map((r) => r.payload.name)).toEqual(["Mine"]);
     await ask(s, { type: "setVaultChoice", choice: "t1" });
