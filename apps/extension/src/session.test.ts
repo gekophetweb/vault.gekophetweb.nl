@@ -364,6 +364,21 @@ describe("ExtensionSession", () => {
     expect(s2.state().phase).toBe("anon");
   });
 
+  it("counts unsynced changes, unlocked and locked, and the sign-out then drops them", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    expect(await s.pendingCount()).toBe(0);
+    server.state.offline = true;
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Offline" }), null);
+    await s.account()!.personal.idle();
+    expect(await s.pendingCount()).toBeGreaterThan(0);
+    await s.lock();
+    expect(await s.pendingCount()).toBeGreaterThan(0);
+    await s.signOut();
+    expect(await s.pendingCount()).toBe(0);
+  });
+
   it("signs out offline too", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

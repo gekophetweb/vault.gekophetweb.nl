@@ -37,9 +37,23 @@ describe("Unlock", () => {
 
   it("signs out", async () => {
     const user = userEvent.setup();
+    sendMock.mockResolvedValue(0 as never);
     render(<Unlock state={locked()} />);
     await user.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(sendMock).toHaveBeenCalledWith({ type: "signOut" });
+    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "signOut" }));
+  });
+
+  it("asks before signing out with unsynced changes, and keeps the session on no", async () => {
+    const user = userEvent.setup();
+    sendMock.mockResolvedValue(3 as never);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<Unlock state={locked()} />);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("3 changes have not synced"));
+    expect(sendMock).not.toHaveBeenCalledWith({ type: "signOut" });
+    confirm.mockReturnValue(true);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "signOut" }));
   });
 
   it("offers the access button when the permission is missing", async () => {

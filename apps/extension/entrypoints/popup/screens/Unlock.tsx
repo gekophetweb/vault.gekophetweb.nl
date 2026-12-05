@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
+import { confirmedSignOut } from "../sign-out";
 import { Access } from "./Access";
 
 export function Unlock({ state }: { state: PopupState }) {
@@ -43,7 +44,7 @@ export function Unlock({ state }: { state: PopupState }) {
         </button>
       </form>
       <p className="alt">
-        <button type="button" className="link" onClick={() => void send({ type: "signOut" }).catch(() => undefined)}>
+        <button type="button" className="link" onClick={() => void confirmedSignOut().catch(() => undefined)}>
           Sign out
         </button>
       </p>

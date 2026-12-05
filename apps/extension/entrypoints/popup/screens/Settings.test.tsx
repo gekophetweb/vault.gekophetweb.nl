@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { send } from "../../../src/messages";
@@ -34,7 +34,20 @@ describe("Settings", () => {
     await user.click(screen.getByRole("button", { name: "Lock now" }));
     expect(sendMock).toHaveBeenCalledWith({ type: "lock" });
     await user.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(sendMock).toHaveBeenCalledWith({ type: "signOut" });
+    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "signOut" }));
+  });
+
+  it("asks before signing out with unsynced changes, and keeps the session on no", async () => {
+    const user = userEvent.setup();
+    sendMock.mockResolvedValue(1 as never);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<Settings state={state()} onBack={() => {}} />);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("1 change has not synced"));
+    expect(sendMock).not.toHaveBeenCalledWith({ type: "signOut" });
+    confirm.mockReturnValue(true);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "signOut" }));
   });
 
   it("links to the web vault and goes back", async () => {

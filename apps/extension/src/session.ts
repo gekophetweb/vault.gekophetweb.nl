@@ -1,6 +1,6 @@
 import { ApiError, createApiClient, type ApiClient, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { USER_KEYS_CHANGED, VaultAccount, type Vault } from "@vault/vault-client";
+import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -384,6 +384,21 @@ export class ExtensionSession {
   }
 
   // ---- sign out ----
+
+  /** Writes that have not synced yet, in every space (needs no key while locked). Sign-out would discard them. */
+  async pendingCount(): Promise<number> {
+    const account = this.acct;
+    if (account && this.st.phase === "unlocked") {
+      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + v.status().pending, 0);
+    }
+    const userId = this.st.userId;
+    if (!userId) return 0;
+    let n = 0;
+    for (const space of await this.deps.storage.listSpaces(userId)) {
+      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+    }
+    return n;
+  }
 
   /** Revokes the server session (best effort) and removes everything this browser holds for the user. */
   signOut(): Promise<void> {

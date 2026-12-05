@@ -111,6 +111,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       return session.unlock(req.password);
     case "lock":
       return session.lock();
+    case "pendingCount":
+      return session.pendingCount();
     case "signOut":
       return session.signOut();
     case "setServer":

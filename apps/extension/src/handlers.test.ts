@@ -89,6 +89,15 @@ describe("handle", () => {
     expect(folders).toEqual([]);
   });
 
+  it("reports the pending count", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(await ask<number>(s, { type: "pendingCount" })).toBe(0);
+    server.state.offline = true;
+    await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Offline" }) });
+    expect(await ask<number>(s, { type: "pendingCount" })).toBeGreaterThan(0);
+  });
+
   it("keeps an unverified team out of the vaults until acknowledged", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
