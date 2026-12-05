@@ -1,44 +1,34 @@
-// Writes solid-colour placeholder PNG icons (the accent green). Replace with real artwork later.
-import { deflateSync } from "node:zlib";
-import { writeFileSync, mkdirSync } from "node:fs";
-import { Buffer } from "node:buffer";
+// Renders the extension icons from the web app's logo (apps/web/public/favicon.svg) with Playwright's
+// Chromium, in the light colour scheme, on a transparent background. Run: node scripts/make-icons.mjs
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { URL } from "node:url";
+import { chromium } from "playwright";
 
-const crcTable = Array.from({ length: 256 }, (_, n) => {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  return c >>> 0;
-});
-const crc = (buf) => {
-  let c = 0xffffffff;
-  for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-};
-const chunk = (type, data) => {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length);
-  const body = Buffer.concat([Buffer.from(type), data]);
-  const sum = Buffer.alloc(4);
-  sum.writeUInt32BE(crc(body));
-  return Buffer.concat([len, body, sum]);
-};
-const png = (size, [r, g, b]) => {
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
-  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b]).flat())]);
-  const raw = Buffer.concat(Array.from({ length: size }, () => row));
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(raw)),
-    chunk("IEND", Buffer.alloc(0)),
-  ]);
-};
+const svg = readFileSync(new URL("../../web/public/favicon.svg", import.meta.url), "utf8");
+const outDir = new URL("../public/icon/", import.meta.url);
+mkdirSync(outDir, { recursive: true });
 
-mkdirSync(new URL("../public/icon/", import.meta.url), { recursive: true });
-for (const size of [16, 32, 48, 128]) {
-  writeFileSync(new URL(`../public/icon/${size}.png`, import.meta.url), png(size, [0x1f, 0x5c, 0x52]));
+// Prefer an installed Chrome or Edge, so no Playwright browser download is needed.
+const launch = async () => {
+  for (const channel of ["chrome", "msedge", undefined]) {
+    try {
+      return await chromium.launch({ channel });
+    } catch (e) {
+      if (channel === undefined) throw e;
+    }
+  }
+};
+const browser = await launch();
+try {
+  const page = await browser.newPage({ colorScheme: "light" });
+  for (const size of [16, 32, 48, 128]) {
+    await page.setViewportSize({ width: size, height: size });
+    await page.setContent(
+      `<style>html,body{margin:0;background:transparent}svg{display:block;width:${size}px;height:${size}px}</style>${svg}`,
+    );
+    const png = await page.screenshot({ omitBackground: true, clip: { x: 0, y: 0, width: size, height: size } });
+    writeFileSync(new URL(`${size}.png`, outDir), png);
+  }
+} finally {
+  await browser.close();
 }

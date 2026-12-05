@@ -2,6 +2,7 @@ import { browser } from "wxt/browser";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
 import type { Vault } from "@vault/vault-client";
+import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
 import type { FolderRow, ItemRow, ItemsView, PopupState, Request, Response, VaultOption } from "./messages";
@@ -120,7 +121,11 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     case "setAutoLock":
       return session.setAutoLockMinutes(req.minutes);
     case "setVaultChoice":
-      return local.setVaultChoice(req.choice);
+      // Storage has no listener: without this broadcast the popup keeps its old state, so the
+      // select snaps back and the list never changes.
+      await local.setVaultChoice(req.choice);
+      broadcastChanged();
+      return;
     case "acknowledgeTeam": {
       const account = session.account();
       if (!account) throw new VaultError("locked", "The vault is locked");
