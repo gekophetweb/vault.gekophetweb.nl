@@ -232,6 +232,33 @@ rows silently.
 Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
 every run).
 
+## More regions
+
+Every region is a full deployment of its own: its own host (or compose project), database, `.env`, secrets and
+tunnel. Accounts and vault data never leave their region, and regions never talk to each other. That is the point:
+a user picks where their data lives.
+
+For each region:
+
+1. Create a tunnel with its own public hostname (for example `usa.vault.gekophetweb.nl`) and deploy as in
+   steps 1-3 above.
+2. Generate **new** secrets. `JWT_SECRET`, `SERVER_ENC_KEY`, `PRELOGIN_SECRET` and `POSTGRES_PASSWORD` must differ
+   per region.
+3. Set `APP_ORIGIN` to the region's own address.
+4. Set the same `REGIONS` on every region, and `REGION` to the region's own id:
+
+   ```sh
+   REGIONS=eu=EU=https://vault.gekophetweb.nl,usa=USA=https://usa.vault.gekophetweb.nl
+   REGION=eu        # on vault.gekophetweb.nl; REGION=usa on usa.vault.gekophetweb.nl
+   ```
+
+   Each entry is `id=Name=origin`: an id of `a-z`, `0-9` and `-`, the name users see, and the https address with
+   no path. `REGION`'s address must equal `APP_ORIGIN`. The app refuses to start when the list is wrong.
+
+The web app and the browser extension read the list from `/api/regions` and show a "Region" choice on the sign-in
+pages. After adding a region, update `REGIONS` on **every** region and restart each `app`
+(`docker compose up -d app`). Without `REGIONS` the vault runs as a single region and shows no choice.
+
 ## Security checklist
 
 - [ ] Every secret in `.env` is freshly generated (not the dev values), `.env` is `chmod 600` and not in git.
