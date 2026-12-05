@@ -48,6 +48,12 @@ export const local = {
     await area.local.set({ refreshTokens: { ...all, [userId]: token } });
   },
   clearRefreshTokens: () => area.local.remove("refreshTokens"),
+  /** Drops every other user's refresh token (one signed-in user per browser profile). */
+  async retainRefreshToken(userId: string): Promise<void> {
+    const token = await local.getRefreshToken(userId);
+    if (token === null) await area.local.remove("refreshTokens");
+    else await area.local.set({ refreshTokens: { [userId]: token } });
+  },
 
   async getAutoLockMinutes(): Promise<number> {
     const v = await read<number>("local", "autoLockMinutes");

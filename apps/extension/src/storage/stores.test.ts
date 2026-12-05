@@ -19,6 +19,16 @@ describe("local store", () => {
     expect(await local.getLastUser()).toEqual({ userId: "A", email: "a@example.com" });
   });
 
+  it("retainRefreshToken keeps only one user's token", async () => {
+    await local.setRefreshToken("A", "ta");
+    await local.setRefreshToken("B", "tb");
+    await local.retainRefreshToken("B");
+    expect(await local.getRefreshToken("A")).toBeNull();
+    expect(await local.getRefreshToken("B")).toBe("tb");
+    await local.retainRefreshToken("C");
+    expect(await local.getRefreshToken("B")).toBeNull();
+  });
+
   it("keeps a refresh token per user; clearRefreshTokens removes all", async () => {
     expect(await local.getRefreshToken("A")).toBeNull();
     await local.setRefreshToken("A", "ta");

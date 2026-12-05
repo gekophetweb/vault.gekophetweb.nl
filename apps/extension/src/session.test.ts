@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
+import { VaultAccount } from "@vault/vault-client";
 import { ExtensionSession, deviceName } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
@@ -166,6 +167,155 @@ describe("ExtensionSession", () => {
     expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER });
     expect(s.account()).not.toBe(first);
     expect(first.personal.isClosed()).toBe(true);
+    // Only the signed-in user's refresh token is kept.
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    expect(await local.getRefreshToken(OTHER)).toBe("refresh-1");
+  });
+
+  it("drops other users' refresh tokens at sign-in", async () => {
+    const server = await fakeServer();
+    await local.setRefreshToken("someone-else", "old");
+    await signedIn(server);
+    expect(await local.getRefreshToken("someone-else")).toBeNull();
+    expect(await local.getRefreshToken(USER_ID)).toBe("refresh-1");
+  });
+
+  it("restarts locked when storage.session holds another user's key", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    await signedIn(server, storage);
+    await session.setUnlocked({ userId: "someone-else", accountKey: new Uint8Array(32).fill(7), accessToken: "x" });
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", userId: USER_ID });
+    expect(s2.account()).toBeNull();
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("sign out during unlock leaves nothing open", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    await s.lock();
+    const unlocking = s.unlock(server.password);
+    const signingOut = s.signOut();
+    await Promise.allSettled([unlocking, signingOut]);
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+    expect(s.account()).toBeNull();
+    expect(await browser.storage.session.get()).toEqual({});
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    expect(await storage.getAccount(USER_ID)).toBeNull();
+  });
+
+  it("two unlocks at once open one account, and lock locks it", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    await (await signedIn(server, storage)).lock();
+    // After a restart while locked there is no kept account: each unlock would open one.
+    const s = newSession(server.fetch, storage);
+    await s.ready;
+    const open = vi.spyOn(VaultAccount, "open");
+    await Promise.all([s.unlock(server.password), s.unlock(server.password)]);
+    expect(open).toHaveBeenCalledTimes(1);
+    const account = s.account()!;
+    await s.lock();
+    expect(() => account.personal.items()).toThrow();
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("lock during unlock ends locked", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    const unlocking = s.unlock(server.password);
+    await s.lock();
+    await unlocking;
+    expect(s.state().phase).toBe("locked");
+    expect(s.account()).toBeNull();
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("lock during sign-in ends locked", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    const signingIn = s.signIn(EMAIL, server.password);
+    await s.lock();
+    await signingIn;
+    expect(s.state().phase).toBe("locked");
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("a refresh finishing during sign-out puts no token back", async () => {
+    const server = await fakeServer();
+    let armed = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && path === "/api/sync" && new Headers(init?.headers).get("Authorization") !== "Bearer access-2") {
+        return unauthorized();
+      }
+      if (armed && path === "/api/auth/refresh") await gate;
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    armed = true;
+    s.syncNow();
+    await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/refresh")).toBe(true));
+    const signingOut = s.signOut();
+    release();
+    await signingOut;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    expect(await browser.storage.local.get("refreshTokens")).toEqual({});
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  describe("a failure after the server accepted the login ends that session", () => {
+    async function expectAborted(server: Server, s: ExtensionSession, error: unknown) {
+      await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject(error as object);
+      expect(server.paths()).toContain("/api/auth/logout");
+      expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+      expect(s.account()).toBeNull();
+      expect(await local.getRefreshToken(USER_ID)).toBeNull();
+      expect(await browser.storage.session.get()).toEqual({});
+    }
+    const rewriteLogin = (server: Server, patch: Record<string, unknown>) =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await server.fetch(input, init);
+        if (pathOf(input) !== "/api/auth/login" || !res.ok) return res;
+        const body = (await res.json()) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ...body, ...patch }), { status: 200, headers: { "content-type": "application/json" } });
+      });
+
+    it("a wrapped key that does not open", async () => {
+      const server = await fakeServer();
+      const other = await fakeServer({ password: "another password entirely" });
+      const s = newSession(rewriteLogin(server, { wrappedAccountKey: other.state.acct.registration.wrappedAccountKey }));
+      await expectAborted(server, s, { code: "wrong_password" });
+    });
+
+    it("weak KDF params in the login answer", async () => {
+      const server = await fakeServer();
+      const s = newSession(rewriteLogin(server, { kdf: { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 } }));
+      await expectAborted(server, s, { name: "KdfParamsError" });
+    });
+
+    it("the cache cannot be written", async () => {
+      const server = await fakeServer();
+      const storage = freshStorage();
+      vi.spyOn(storage, "putAccount").mockRejectedValue(new Error("disk full"));
+      const s = newSession(server.fetch, storage);
+      await expectAborted(server, s, { message: "disk full" });
+    });
+
+    it("the keypair changed on another device", async () => {
+      const server = await fakeServer();
+      server.state.keys = null;
+      server.state.keysConflict = true;
+      const s = newSession(server.fetch);
+      await expectAborted(server, s, { code: "user_keys_changed" });
+    });
   });
 
   it("unlocks after a restart while locked (offline, from the account record)", async () => {
