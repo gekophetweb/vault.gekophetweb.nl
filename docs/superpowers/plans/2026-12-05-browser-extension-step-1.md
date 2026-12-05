@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Manifest V3 for both builds; minimum Chrome 116, Firefox 115 (`browser_specific_settings.gecko.strict_min_version: "115.0"`).
-- Permissions: `storage`, `alarms`, `activeTab`, `scripting`, `clipboardWrite`, plus `offscreen` in the Chrome build only. `host_permissions`: `https://vault.gekophetweb.nl/*`. `optional_host_permissions`: `http://*/*`, `https://*/*` (other servers). No `<all_urls>`, no content scripts.
+- Permissions: `storage`, `alarms`, `activeTab`, `scripting`, `clipboardWrite`, plus `offscreen` in the Chrome build only. `host_permissions`: `https://vault.gekophetweb.nl/*`. `optional_host_permissions`: `http://*/*`, `https://*/*` (other servers; if the Firefox 115 floor doesn't support that key, put the patterns in `optional_permissions` for the Firefox build and say so in the README). No `<all_urls>`, no content scripts.
 - Extension page CSP: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`.
 - Default server `https://vault.gekophetweb.nl`. `deviceType: "extension"`. Device name `"<Browser> extension"` (`Chrome extension`, `Firefox extension`, `Edge extension`).
 - Auto-lock choices `[1, 5, 15, 60, 0]` minutes (0 = never), default 15. Clipboard clear after 30 000 ms. Sync every 60 s while unlocked, and 1 000 ms after a write.
@@ -138,6 +138,7 @@ expect(siteOrigin("file:///C:/x.html")).toBeNull();
   - `setServer(origin: string): Promise<void>` (only while `anon`)
   - `account(): VaultAccount | null` (non-null only while unlocked)
   - `syncNow(): void`
+  - `deviceName(userAgent: string): string` (exported helper) — `"Firefox extension"` when the UA has `Firefox/`, `"Edge extension"` for `Edg/`, else `"Chrome extension"`; used when `deps.deviceName` is absent.
 - Behaviour pinned by the spec: after opening, `session.setUnlocked({ userId, accountKey, accessToken })`; every new token pair writes the refresh token to `storage.local` before anything else and the access token to `storage.session`; `onLoggedOut` → wipe keys, phase `anon`, `notice = "Your session ended. Sign in again."`; a failure after login calls `api.logout` and leaves `anon` (as the web `abortLogin`); the copy of the account key passed to `VaultAccount` is wiped after open, the one in `storage.session` stays until lock.
 
 - [ ] **Step 1: Write failing tests** (fakeBrowser, fake-indexeddb, `fakeServer()` fetch):
@@ -237,10 +238,10 @@ expect(siteOrigin("file:///C:/x.html")).toBeNull();
 - Consumes: `send`, `PopupState` (Task 6).
 - Produces: `usePopupState(): PopupState | null` — `send({type:"state"})` on mount and on every `{ type: "changed" }` runtime message.
 - Screens (copy texts from the web app's login/unlock screens where they exist):
-  - **SignIn:** email, master password, "Sign in"; after `totpRequired` a "2FA code" field and "Verify". "Advanced" fold with the server address: on save, `permissions.request({ origins: [origin + "/*"] })` (in the click handler), then `setServer`. Before signing in, `permissions.contains` for the server; when missing (Firefox withheld it) a "Allow access to <host>" button that requests it. Links "Create an account" and "Forgot password" open `<server>/register` and `<server>/recover` in a new tab (check the web app's route names). Shows `notice`.
+  - **SignIn:** email, master password, "Sign in"; after `totpRequired` a "2FA code" field and "Verify". "Advanced" fold with the server address: on save, `permissions.request({ origins: [origin + "/*"] })` (in the click handler), then `setServer`. Before signing in, `permissions.contains` for the server; when missing (Firefox withheld it) a "Allow access to <host>" button that requests it. Links "Create an account" and "Forgot password" open `<server>/register` and `<server>/recover` in a new tab (these are the web app's routes). An `email_unverified` error shows "Confirm your email address first" with a link to `<server>/login`. Shows `notice`.
   - **Unlock:** email shown, master password, "Unlock", "Sign out". Same permission check.
   - **Settings** (from a menu on the main screen): auto-lock select (1, 5, 15, 60 minutes, Never), "Lock now", "Sign out", "Open web vault", version.
-- [ ] **Step 1: Write failing tests** (mock `send`): SignIn submits `signIn` with email and password; after a state with `totpRequired: true` the 2FA field shows and submits `submitTotp`; an error `wrong_password` shows the web app's wrong-password message; Unlock submits `unlock`; the permission button appears when `permissions.contains` resolves false.
+- [ ] **Step 1: Write failing tests** (mock `send`): SignIn submits `signIn` with email and password; after a state with `totpRequired: true` the 2FA field shows and submits `submitTotp`; an error `wrong_password` shows the web app's wrong-password message; `email_unverified` shows the confirm-email message; Unlock submits `unlock`; the permission button appears when `permissions.contains` resolves false.
 - [ ] **Step 2: Run, expect FAIL**; implement; run, expect PASS.
 - [ ] **Step 3: Commit** — `feat(extension): popup sign-in, 2FA, unlock and settings`.
 
