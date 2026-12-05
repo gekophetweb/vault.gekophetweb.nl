@@ -71,23 +71,26 @@ export const local = {
   setGeneratorOptions: (g: GeneratorSettings) => area.local.set({ generatorOptions: g }),
 };
 
-/** Unlocked state: lives in `storage.session` only (memory, cleared when the browser closes). */
+/**
+ * Unlocked state: lives in `storage.session` only (memory, cleared when the browser closes). The access
+ * token has its own key so a token write never rewrites (and so never resurrects) the account key.
+ */
 export const session = {
   async getUnlocked(): Promise<Unlocked | null> {
-    const v = await read<{ userId: string; accountKey: string; accessToken: string | null }>("session", "unlocked");
+    const v = await read<{ userId: string; accountKey: string }>("session", "unlocked");
     if (!v) return null;
-    return { userId: v.userId, accountKey: fromB64url(v.accountKey), accessToken: v.accessToken };
+    const accessToken = (await read<string>("session", "accessToken")) ?? null;
+    return { userId: v.userId, accountKey: fromB64url(v.accountKey), accessToken };
   },
-  setUnlocked: (v: Unlocked) =>
-    area.session.set({
-      unlocked: { userId: v.userId, accountKey: toB64url(v.accountKey), accessToken: v.accessToken },
-    }),
+  async setUnlocked(v: Unlocked): Promise<void> {
+    await area.session.set({ unlocked: { userId: v.userId, accountKey: toB64url(v.accountKey) } });
+    await session.setAccessToken(v.accessToken);
+  },
   async setAccessToken(token: string | null): Promise<void> {
-    const v = await read<{ userId: string; accountKey: string; accessToken: string | null }>("session", "unlocked");
-    if (!v) return;
-    await area.session.set({ unlocked: { ...v, accessToken: token } });
+    if (token === null) await area.session.remove("accessToken");
+    else await area.session.set({ accessToken: token });
   },
-  clearUnlocked: () => area.session.remove("unlocked"),
+  clearUnlocked: () => area.session.remove(["unlocked", "accessToken"]),
 
   async getLockDeadline(): Promise<number | null> {
     return (await read<number>("session", "lockDeadline")) ?? null;

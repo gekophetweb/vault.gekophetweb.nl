@@ -80,8 +80,20 @@ describe("session store", () => {
 
   it("keeps the key in storage.session, never storage.local", async () => {
     await session.setUnlocked({ userId: "A", accountKey: new Uint8Array(32).fill(1), accessToken: "at" });
-    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("accountKey");
+    const localDump = JSON.stringify(await browser.storage.local.get());
+    expect(localDump).not.toContain("accountKey");
+    expect(localDump).not.toContain("accessToken");
+    expect(localDump).not.toContain("\"at\"");
     expect(JSON.stringify(await browser.storage.session.get())).toContain("accountKey");
+  });
+
+  it("a token write racing a lock does not bring the unlocked record back", async () => {
+    await session.setUnlocked({ userId: "A", accountKey: new Uint8Array(32).fill(2), accessToken: "old" });
+    const pending = session.setAccessToken("late");
+    await session.clearUnlocked();
+    await pending;
+    expect(await session.getUnlocked()).toBeNull();
+    expect(JSON.stringify(await browser.storage.session.get())).not.toContain("accountKey");
   });
 
   it("stores the lock deadline", async () => {
