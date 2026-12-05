@@ -84,7 +84,7 @@ async function items(session: ExtensionSession, query: string, tabUrl: string | 
     const name = options.find((o) => o.id === id)!.name;
     for (const i of vaults.get(id)!.items()) {
       if (i.deletedAt !== null) continue;
-      rows.push({ id: i.id, vault: id, vaultName: name, folderId: i.folderId, payload: i.payload, match: null });
+      rows.push({ id: i.id, vault: id, vaultName: name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
     }
   }
   return buildItemsView(rows, query, tabUrl);
@@ -131,7 +131,11 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     case "folders":
       return folders(session, req.vault);
     case "saveItem": {
-      const id = await vaultOf(session, req.vault).saveItem(req.id, req.payload, req.folderId);
+      if (req.builtOn && req.builtOn.id !== req.id) throw new VaultError("invalid_argument", "builtOn is a different item");
+      const vault = vaultOf(session, req.vault);
+      const id = req.builtOn
+        ? await vault.saveItem(req.id, req.payload, req.folderId, { builtOn: { ...req.builtOn, deletedAt: null } })
+        : await vault.saveItem(req.id, req.payload, req.folderId);
       session.syncSoon();
       return id;
     }

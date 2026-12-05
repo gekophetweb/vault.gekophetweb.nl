@@ -8,7 +8,7 @@ const byFavouriteThenName = (a: ItemRow, b: ItemRow) =>
 
 /** Adapts a row to what `filterItems` reads, so search keeps one definition. */
 function asItem(r: ItemRow): DecryptedItem {
-  return { id: r.id, folderId: r.folderId, revision: 0, updatedAt: "", deletedAt: null, version: "", payload: r.payload };
+  return { id: r.id, folderId: r.folderId, revision: r.revision, updatedAt: r.updatedAt, deletedAt: null, version: r.version, payload: r.payload };
 }
 
 /**

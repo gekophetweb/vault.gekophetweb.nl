@@ -309,6 +309,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
         if (m && init?.method === "PUT") {
           if (state.rejectItems) return json(400, { code: "validation", message: "Over the storage quota" });
+          // Like the server: a write built on a stale revision answers 409 with the current copy.
+          const cur = state.items.get(m[1]!);
+          if (cur && body.baseRevision !== cur.revision) return json(409, { code: "conflict", message: "The server has a different version", current: cur });
           const row = {
             id: m[1]!,
             folderId: body.folderId ?? null,

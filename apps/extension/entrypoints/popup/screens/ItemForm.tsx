@@ -1,6 +1,6 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { newItemPayload, parseTotpInput, siteOrigin, type ItemPayload, type TotpConfig } from "@vault/core";
-import { send, type FolderRow, type ItemRow, type VaultOption } from "../../../src/messages";
+import { send, type BuiltOn, type FolderRow, type ItemRow, type VaultOption } from "../../../src/messages";
 import { Generator } from "../components/Generator";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
@@ -86,12 +86,22 @@ function folderLabels(folders: FolderRow[]): { id: string; label: string }[] {
   return out;
 }
 
+/** The version of the item this form was opened on: a change made elsewhere since then becomes a conflict copy. */
+const builtOnOf = (r: ItemRow): BuiltOn => ({
+  id: r.id,
+  revision: r.revision,
+  version: r.version,
+  updatedAt: r.updatedAt,
+  folderId: r.folderId,
+  payload: r.payload,
+});
+
 const opt = (s: string) => (s === "" ? undefined : s);
 
 /**
  * Add (`target` null) or edit an item. The fields start from the item once, when the form opens;
- * `item` is the live row afterwards, used only to pass unedited parts (custom fields, history)
- * through and to notice that the item is gone. The password history entry for a changed password
+ * `item` is the live row afterwards, used only to notice that the item is gone; saves carry the
+ * opening row as `builtOn`. The password history entry for a changed password
  * is added by the vault client when it saves (it compares with the stored item).
  */
 export function ItemForm({
@@ -161,10 +171,10 @@ export function ItemForm({
         return;
       }
     }
-    // Everything not edited here (custom fields, history, unknown keys) comes from the stored item.
-    const base = item?.payload ?? start?.payload;
+    // Everything not edited here (custom fields, history, unknown keys) comes from the item as it was
+    // when the form opened, the same snapshot the edited fields started from.
     const payload = newItemPayload({
-      ...base,
+      ...start?.payload,
       name: draft.name.trim(),
       username: opt(draft.username),
       password: opt(draft.password),
@@ -176,7 +186,7 @@ export function ItemForm({
     setSaving(true);
     setError(null);
     try {
-      const saved = await send<string>({ type: "saveItem", id: target?.id ?? null, vault: draft.vault, folderId: draft.folderId, payload });
+      const saved = await send<string>({ type: "saveItem", id: target?.id ?? null, vault: draft.vault, folderId: draft.folderId, payload, ...(start ? { builtOn: builtOnOf(start) } : {}) });
       onSaved({ vault: draft.vault, id: typeof saved === "string" ? saved : (target?.id ?? "") });
     } catch (err) {
       setError(describeError(err));

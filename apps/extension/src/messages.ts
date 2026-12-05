@@ -18,7 +18,7 @@ export type Request =
   | { type: "acknowledgeTeam"; teamId: string }
   | { type: "items"; query: string; tabUrl: string | null }
   | { type: "folders"; vault: string }
-  | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload }
+  | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
   | { type: "deleteItem"; id: string; vault: string }
   | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean; site?: string }
   | { type: "copied" };
@@ -49,11 +49,17 @@ export type PopupState = SessionState & {
   status: { pending: number; lastError: string | null };
 };
 
+/** The version of an item an edit was made from; a save on top of a newer one becomes a conflict copy. */
+export type BuiltOn = { id: string; revision: number; version: string; updatedAt: string; folderId: string | null; payload: ItemPayload };
+
 export type ItemRow = {
   id: string;
   vault: string;
   vaultName: string;
   folderId: string | null;
+  revision: number;
+  version: string;
+  updatedAt: string;
   payload: ItemPayload;
   match: UrlMatch | null;
 };

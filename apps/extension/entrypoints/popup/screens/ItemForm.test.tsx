@@ -211,6 +211,39 @@ describe("ItemForm - edit", () => {
     expect(saves()[0]?.payload).toMatchObject({ password: "brand-new", passwordHistory: existing.payload.passwordHistory });
   });
 
+  it("saves on top of the version it was opened on, with the opened payload as the base", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<ItemForm {...edit()} />);
+    // A remote change arrives while the form is open: the live row differs from the opened one.
+    const live = itemRow("a", {
+      vault: "t1",
+      vaultName: "Team Blue",
+      revision: 2,
+      version: "v-remote",
+      payload: { name: "GitHub", username: "remote", fields: [{ name: "Remote", value: "x", hidden: false }] },
+    });
+    rerender(<ItemForm {...edit({ item: live })} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(saves()[0]?.builtOn).toEqual({
+      id: "a",
+      revision: existing.revision,
+      version: existing.version,
+      updatedAt: existing.updatedAt,
+      folderId: "ft",
+      payload: existing.payload,
+    });
+    expect(saves()[0]?.payload).toMatchObject({ fields: existing.payload.fields, passwordHistory: existing.payload.passwordHistory });
+  });
+
+  it("sends no builtOn when adding", async () => {
+    const user = userEvent.setup();
+    render(<ItemForm {...add()} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(saves()[0]).not.toHaveProperty("builtOn");
+  });
+
   it("removes the stored TOTP secret on request", async () => {
     const user = userEvent.setup();
     render(<ItemForm {...edit()} />);

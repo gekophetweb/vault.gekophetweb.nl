@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { newItemPayload } from "@vault/core";
+import { CONFLICT_FIELD } from "@vault/vault-client";
 import { handle } from "./handlers";
-import type { ItemsView, PopupState, Request } from "./messages";
+import type { BuiltOn, ItemsView, PopupState, Request } from "./messages";
 import { ExtensionSession } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local } from "./storage/stores";
@@ -129,6 +130,38 @@ describe("handle", () => {
     const del = vi.spyOn(teamVault, "deleteItem").mockResolvedValue();
     await ask(s, { type: "deleteItem", id: "new-id", vault: "t1" });
     expect(del).toHaveBeenCalledWith("new-id");
+  });
+
+  it("an edit carries the version it started from: a remote change in between becomes a conflict copy", async () => {
+    const server = await fakeServer();
+    const a = await signedIn(server);
+    const b = await signedIn(server);
+    const id = await ask<string>(a, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Bank", password: "base" }) });
+    await a.account()!.personal.sync();
+    await b.account()!.personal.sync();
+    // The popup opens the item on A ...
+    const row = (await ask<ItemsView>(a, { type: "items", query: "", tabUrl: null })).items.find((r) => r.id === id)!;
+    const builtOn: BuiltOn = { id, revision: row.revision, version: row.version, updatedAt: row.updatedAt, folderId: row.folderId, payload: row.payload };
+    // ... a remote edit from B lands and A pulls it ...
+    await ask(b, { type: "saveItem", id, vault: "personal", folderId: null, payload: newItemPayload({ name: "Bank", password: "from-b" }) });
+    await b.account()!.personal.sync();
+    await a.account()!.personal.sync();
+    // ... then the form saves.
+    await ask(a, { type: "saveItem", id, vault: "personal", folderId: null, payload: newItemPayload({ name: "Bank", password: "draft-a" }), builtOn });
+    await a.account()!.personal.sync();
+    await a.account()!.personal.sync();
+    const items = (await ask<ItemsView>(a, { type: "items", query: "", tabUrl: null })).items;
+    expect(items.find((r) => r.id === id)!.payload.password).toBe("from-b");
+    const copies = items.filter((r) => r.payload.fields.some((f) => f.name === CONFLICT_FIELD && f.value === id));
+    expect(copies.map((c) => c.payload.password)).toEqual(["draft-a"]);
+  });
+
+  it("refuses a builtOn that belongs to another item", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const payload = newItemPayload({ name: "X" });
+    const res = await handle(s, { type: "saveItem", id: "a", vault: "personal", folderId: null, payload, builtOn: { id: "b", revision: 1, version: "v", updatedAt: "", folderId: null, payload } }, own());
+    expect(res).toMatchObject({ ok: false, code: "invalid_argument" });
   });
 
   it("follows the stored vault choice", async () => {
