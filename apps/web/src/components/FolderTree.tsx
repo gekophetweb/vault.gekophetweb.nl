@@ -36,6 +36,21 @@ export function buildTree(folders: readonly DecryptedFolder[]): FolderNode[] {
   return roots.sort(byName);
 }
 
+/** The node of a folder in a tree from buildTree, or undefined when it isn't there (deleted, unknown). */
+export function findFolder(nodes: readonly FolderNode[], id: string): FolderNode | undefined {
+  for (const n of nodes) {
+    if (n.id === id) return n;
+    const below = findFolder(n.children, id);
+    if (below) return below;
+  }
+  return undefined;
+}
+
+/** A folder's id and the ids of every folder below it. */
+export function subtreeIds(node: FolderNode): string[] {
+  return [node.id, ...node.children.flatMap(subtreeIds)];
+}
+
 /** Flattened, indented options for a "Move to" select. */
 export function folderOptions(folders: readonly DecryptedFolder[]): { id: string; label: string }[] {
   const out: { id: string; label: string }[] = [];

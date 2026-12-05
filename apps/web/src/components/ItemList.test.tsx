@@ -3,7 +3,8 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { newItemPayload } from "@vault/core";
 import type { DecryptedItem } from "@vault/vault-client";
-import { ItemList, sortItems, webHref, type ItemActions } from "./ItemList";
+import { ItemList, listRows, sortItems, webHref, type ItemActions } from "./ItemList";
+import type { FolderNode } from "./FolderTree";
 
 const ORIG = "0190a000-0000-7000-8000-00000000000a";
 const COPY = "0190a000-0000-7000-8000-00000000000b";
@@ -48,6 +49,46 @@ describe("ItemList", () => {
     renderList([], [{ id: ORIG, reason: "unsupported_payload" }]);
     expect(screen.getByText(/created by a newer version/i)).toBeTruthy();
     expect(screen.queryByRole("link", { name: /created by a newer version/i })).toBeNull();
+  });
+
+  it("lists a folder as a tree: own items, then each subfolder with its items, empty ones left out", () => {
+    const folder = (id: string, name: string, depth: number, children: FolderNode[] = []): FolderNode => ({
+      id,
+      name,
+      parentId: null,
+      revision: 1,
+      version: id,
+      updatedAt: "2026-11-27T10:00:00Z",
+      deletedAt: null,
+      depth,
+      children,
+    } as FolderNode);
+    // Children come sorted by name, as buildTree makes them.
+    const tree = {
+      folderId: "work",
+      children: [
+        folder("a", "Admin", 1, [folder("empty", "Empty", 2)]),
+        folder("b", "Banking", 1, [folder("deep", "Deep", 2)]),
+      ],
+    };
+    const rows = listRows(
+      [
+        item("1", "Zed", { folderId: "work" }),
+        item("2", "Bank", { folderId: "b" }),
+        item("3", "Vault", { folderId: "deep" }),
+        item("4", "Portal", { folderId: "a" }),
+      ],
+      tree,
+    );
+    expect(rows.map((r) => (r.kind === "item" ? `${r.depth}:${r.item.payload.name}` : `${r.depth}:[${r.folder.name} ${r.count}]`))).toEqual([
+      "0:Zed",
+      "0:[Admin 1]",
+      "1:Portal",
+      "0:[Banking 2]",
+      "1:Bank",
+      "1:[Deep 1]",
+      "2:Vault",
+    ]);
   });
 
   it("puts favourites first, then sorts by name", () => {
