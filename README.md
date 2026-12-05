@@ -18,7 +18,7 @@ TypeScript everywhere, in a pnpm monorepo:
 |---|---|
 | `apps/server` | API: Hono + PostgreSQL (Drizzle) |
 | `apps/web` | Web app: React |
-| `apps/extension` | Browser extension (Chrome, Firefox): WXT, Manifest V3 |
+| `apps/extension` | Browser extension (Chrome, Firefox): WXT, Manifest V3. See [docs/browser-extension-install.md](docs/browser-extension-install.md) to install it by hand |
 | `packages/core` | Shared crypto, item model, TOTP, generator, import / export |
 | `packages/vault-client` | Client-side vault logic shared by every client |
 | `packages/api-client` | Typed client for the server API |

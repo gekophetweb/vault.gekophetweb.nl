@@ -13,6 +13,8 @@ pnpm --filter @vault/extension test
 
 ## Load unpacked
 
+Step-by-step install for everyday use, including keeping it in Firefox: [docs/browser-extension-install.md](../../docs/browser-extension-install.md).
+
 - **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), enable Developer mode, "Load unpacked", pick `apps/extension/.output/chrome-mv3`. Minimum Chrome 116. On Chrome 116 to 119 the clipboard is cleared after about 60 seconds instead of 30, because those versions round `alarms` delays under a minute up to a minute.
 - **Firefox:** open `about:debugging#/runtime/this-firefox`, "Load Temporary Add-on...", pick `apps/extension/.output/firefox-mv3/manifest.json`. Minimum Firefox 115.
 
