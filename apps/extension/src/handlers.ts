@@ -3,6 +3,7 @@ import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
 import type { Vault } from "@vault/vault-client";
 import { scheduleClipboardClear } from "./clipboard";
+import { fillTab } from "./fill-handler";
 import type { FolderRow, ItemRow, ItemsView, PopupState, Request, Response, VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
@@ -136,8 +137,11 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       await vaultOf(session, req.vault).deleteItem(req.id);
       session.syncSoon();
       return;
-    case "fill":
-      throw new VaultError("not_implemented", "Fill is not available yet");
+    case "fill": {
+      const item = vaultOf(session, req.vault).items().find((i) => i.id === req.id && i.deletedAt === null);
+      if (!item) throw new VaultError("unknown_item", "That item no longer exists");
+      return fillTab(item.payload, req);
+    }
     case "copied":
       return scheduleClipboardClear();
     default:

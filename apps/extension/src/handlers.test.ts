@@ -164,13 +164,26 @@ describe("handle", () => {
     expect(JSON.stringify(wrong)).not.toContain("at ");
   });
 
-  it("answers fill as not implemented, and schedules the clipboard clear on copied", async () => {
+  it("fills a saved item into the tab, and refuses unknown items and vaults", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
-    expect(await handle(s, { type: "fill", id: "a", vault: "personal", tabId: 1, confirmed: false }, own())).toMatchObject({
-      ok: false,
-      code: "not_implemented",
+    const id = await ask<string>(s, {
+      type: "saveItem", id: null, vault: "personal", folderId: null,
+      payload: newItemPayload({ name: "Ex", password: "pw", urls: [{ url: "https://example.com/" }] }),
     });
+    vi.spyOn(browser.tabs, "get").mockResolvedValue({ id: 3, url: "https://example.com/" } as never);
+    const exec = vi.fn().mockResolvedValue([{ result: "filled" }]);
+    (browser.scripting as unknown as { executeScript: unknown }).executeScript = exec;
+    expect(await ask(s, { type: "fill", id, vault: "personal", tabId: 3, confirmed: false })).toEqual({ filled: true });
+    expect(await handle(s, { type: "fill", id: "nope", vault: "personal", tabId: 3, confirmed: false }, own())).toMatchObject({ ok: false, code: "unknown_item" });
+    expect(await handle(s, { type: "fill", id, vault: "nope", tabId: 3, confirmed: false }, own())).toMatchObject({ ok: false, code: "unknown_vault" });
+    await ask(s, { type: "deleteItem", id, vault: "personal" });
+    expect(await handle(s, { type: "fill", id, vault: "personal", tabId: 3, confirmed: false }, own())).toMatchObject({ ok: false, code: "unknown_item" });
+  });
+
+  it("schedules the clipboard clear on copied", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
     await ask(s, { type: "copied" });
     expect(await browser.alarms.get(CLIPBOARD_ALARM)).toBeTruthy();
   });
