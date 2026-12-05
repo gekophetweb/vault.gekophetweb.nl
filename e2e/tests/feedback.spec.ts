@@ -81,6 +81,10 @@ test("feedback: bug report, operator reply with status, user reply, close", asyn
   });
 
   await test.step("A sees the badge, the reply and the status, and answers", async () => {
+    // Leave the thread first: an open thread refetches on focus too, and that fetch marks it read,
+    // racing the badge back to 0.
+    await page.getByRole("link", { name: "Vault home" }).click();
+    await expect(page.getByRole("link", { name: "Back to feedback" })).toHaveCount(0);
     // The badge refreshes when the tab regains focus: simulate that.
     await page.evaluate(() => {
       window.dispatchEvent(new Event("focus"));

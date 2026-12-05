@@ -131,6 +131,34 @@ describe("app flows", () => {
     session.dispose();
   });
 
+  it("the Menu button opens the sidebar drawer, which closes on a pick, the backdrop or Escape", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const user = userEvent.setup();
+    const { container } = renderAt(session, "/vault");
+    const menu = await screen.findByRole("button", { name: "Menu" });
+    const sidebar = container.querySelector("#sidebar")!;
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+    expect(sidebar.classList.contains("open")).toBe(false);
+
+    await user.click(menu);
+    expect(menu.getAttribute("aria-expanded")).toBe("true");
+    expect(sidebar.classList.contains("open")).toBe(true);
+    // Picking a view navigates, also when it is the view already shown, and closes the drawer.
+    await user.click(screen.getByRole("button", { name: /^All items/ }));
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+
+    await user.click(menu);
+    await user.click(container.querySelector(".nav-backdrop")!);
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+
+    await user.click(menu);
+    await user.keyboard("{Escape}");
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".nav-backdrop")).toBeNull();
+    session.dispose();
+  });
+
   it("a folder view lists its subfolders' items too, under their folder, which collapses on click", async () => {
     const server = await fakeServer();
     const session = await signedIn(server);

@@ -1132,31 +1132,34 @@ button.pill {
 
 /* ---- narrow screens: one pane at a time ---- */
 
+/* The Menu button and its backdrop exist only on narrow screens. */
+.nav-toggle,
+.nav-backdrop {
+  display: none;
+}
+
 @media (max-width: 860px) {
   .app,
   .app.wide {
     height: auto;
     min-height: 100vh;
-    grid-template-rows: auto auto 1fr;
+    min-height: 100dvh;
+    grid-template-rows: auto 1fr;
     grid-template-columns: 1fr;
     grid-template-areas:
       "top"
-      "side"
       "list";
   }
   .app.wide {
     grid-template-areas:
       "top"
-      "side"
       "main";
   }
   .app.detail-open {
-    grid-template-rows: auto 1fr;
     grid-template-areas:
       "top"
       "detail";
   }
-  .app.detail-open .sidebar,
   .app.detail-open .list-pane {
     display: none;
   }
@@ -1166,22 +1169,43 @@ button.pill {
   .sidebar-resizer {
     display: none;
   }
+  /* The sidebar becomes a drawer from the left, so the item list is the first thing on screen. */
+  .nav-toggle {
+    display: inline-flex;
+    padding-inline: 0.6rem;
+  }
   .sidebar {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    padding: 0.5rem;
-    gap: 0.5rem;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 30;
+    width: min(20rem, 85vw);
+    padding: max(1rem, env(safe-area-inset-top)) 0.6rem max(1rem, env(safe-area-inset-bottom))
+      max(0.6rem, env(safe-area-inset-left));
+    background: var(--bg);
+    overscroll-behavior: contain;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform 0.2s ease,
+      visibility 0.2s;
   }
-  .views {
-    display: flex;
-    flex-wrap: wrap;
+  .sidebar.open {
+    transform: none;
+    visibility: visible;
+    box-shadow: 0 0 32px rgb(0 0 0 / 0.3);
   }
+  .nav-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 29;
+    background: rgb(0 0 0 / 0.4);
+  }
+  /* Finger-sized rows in the drawer. */
   .views button,
-  .views a {
-    width: auto;
-  }
-  .views-bottom {
-    margin-top: 0;
+  .views a,
+  .folder-name {
+    padding-block: 0.6rem;
   }
   .list-pane {
     border-right: 0;
@@ -1194,6 +1218,10 @@ button.pill {
   .topbar {
     flex-wrap: wrap;
     gap: 0.5rem;
+    padding: 0.5rem max(0.75rem, env(safe-area-inset-right)) 0.5rem max(0.75rem, env(safe-area-inset-left));
+  }
+  .topbar-brand {
+    margin-right: auto;
   }
   .search {
     order: 5;
@@ -1203,6 +1231,9 @@ button.pill {
   .hide-narrow {
     display: none;
   }
+  .list-head {
+    padding: 0.75rem 1rem;
+  }
   .detail,
   .page {
     padding: 1rem;
@@ -1210,10 +1241,31 @@ button.pill {
   .custom-field {
     grid-template-columns: 1fr 1fr;
   }
+  .setting {
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+  }
+  .panel {
+    top: 1rem;
+    max-height: calc(100dvh - 2rem);
+  }
+  .toast {
+    bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* Phones zoom the page in when a field under 16px gets focus; keep every field at 16px there. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: max(1rem, 1em);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .totp-ring-fill {
+  .totp-ring-fill,
+  .sidebar {
     transition: none;
   }
 }
