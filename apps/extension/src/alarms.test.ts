@@ -123,6 +123,18 @@ describe("auto-lock, sync and clipboard alarms", () => {
     expect(await alarm("auto-lock")).toBeUndefined();
   });
 
+  it("unlock overwrites a stale expired deadline instead of deadlocking on it", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, clock);
+    await s.lock();
+    await session.setLockDeadline(clock.t - MIN); // left behind by a worker that died mid-lock
+    const guard = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("unlock deadlocked")), 3000));
+    await Promise.race([s.unlock(server.password), guard]);
+    expect(s.state().phase).toBe("unlocked");
+    expect(await session.getLockDeadline()).toBe(clock.t + 15 * MIN);
+    expect((await alarm("auto-lock"))?.scheduledTime).toBe(clock.t + 15 * MIN);
+  });
+
   it("touch does nothing while locked", async () => {
     const server = await fakeServer();
     const s = await signedIn(server, clock);

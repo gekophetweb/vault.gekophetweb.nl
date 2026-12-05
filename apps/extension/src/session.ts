@@ -311,15 +311,28 @@ export class ExtensionSession {
    */
   async touch(): Promise<void> {
     if (this.st.phase !== "unlocked") return;
-    const gen = this.timerGen;
-    // Still the same unlocked stretch? Checked after every await.
-    const live = () => this.st.phase === "unlocked" && gen === this.timerGen;
     const stored = await session.getLockDeadline();
     if (stored !== null && this.now() >= stored) {
       // Expired but not locked yet (a late alarm): activity must not extend it.
       await this.lockIfExpired();
       return;
     }
+    await this.armTimers();
+  }
+
+  /**
+   * Writes a fresh deadline and alarm, unconditionally. Unqueued, so the queued unlock/restore may call
+   * it (a successful unlock is fresh activity: a stale deadline is overwritten, not honoured).
+   */
+  private async armTimers(): Promise<void> {
+    if (this.st.phase !== "unlocked") return;
+    const gen = this.timerGen;
+    // Still the same unlocked stretch? Checked after every await.
+    const live = () => this.st.phase === "unlocked" && gen === this.timerGen;
+    // A lock since: it cleared the timers. A newer unlock since: its timers are not ours to clear.
+    const undo = async () => {
+      if (this.st.phase !== "unlocked") await this.clearDeadline();
+    };
     const minutes = await local.getAutoLockMinutes();
     if (!live()) return;
     if (minutes === 0) {
@@ -328,10 +341,9 @@ export class ExtensionSession {
     }
     const deadline = this.now() + minutes * 60_000;
     await session.setLockDeadline(deadline);
-    if (!live()) return void (await this.clearDeadline());
+    if (!live()) return void (await undo());
     await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
-    // A lock during the write above has already cleared; undo what landed after it.
-    if (!live()) await this.clearDeadline();
+    if (!live()) await undo();
   }
 
   async setAutoLockMinutes(minutes: number): Promise<void> {
@@ -519,7 +531,7 @@ export class ExtensionSession {
     }
     this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
     // A restart keeps the stored deadline (and re-arms its alarm); a fresh unlock starts a new one.
-    if (remember) await this.touch();
+    if (remember) await this.armTimers();
     else await this.rearm();
     await browser.alarms.create(SYNC_ALARM, { periodInMinutes: 1 });
     this.syncNow();
@@ -528,7 +540,7 @@ export class ExtensionSession {
   /** After a restart: the alarm for the stored deadline (a missing deadline is a new one). */
   private async rearm(): Promise<void> {
     const deadline = await session.getLockDeadline();
-    if (deadline === null) await this.touch();
+    if (deadline === null) await this.armTimers();
     else await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
   }
 
