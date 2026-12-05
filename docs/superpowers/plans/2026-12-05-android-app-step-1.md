@@ -224,7 +224,8 @@ it("a corrupt slot file loads as null", async () => { /* writeText garbage; load
     constructor(deps: SessionDeps);
     readonly ready: Promise<void>;
     state(): SessionState; subscribe(fn: () => void): () => void; account(): VaultAccount | null;
-    setServer(input: string): Promise<void>;
+    setServer(input: string): Promise<void>;   // only while anon; drops a login waiting for its 2FA code
+    regions(): Promise<RegionsInfo | null>;    // api.regions(), cached in Settings as { server, info }; on failure the cached list of the same server, else null
     signIn(email: string, password: string): Promise<void>; submitTotp(code: string): Promise<void>; cancelSignIn(): Promise<void>;
     unlock(password: string): Promise<void>;
     lock(): Promise<void>;
@@ -250,7 +251,7 @@ it.each([["http://10.0.2.2:3000", false], ["http://example.com", true], ["ftp://
   "refuses %s", (input, dev) => expect(normalizeServer(input, dev).ok).toBe(false));
 ```
 
-`session.test.ts` — port the matching cases of `apps/extension/src/session.test.ts` (fake server, `installFastArgon2`, Node fs temp dir, `FakeSecrets`), adapted to the names above: sign in without 2FA → `unlocked`; sign in with 2FA → `totpRequired` then `unlocked`, KDF ran once; wrong password → `WrongPasswordError`; `deviceType: "android"` and the given `deviceName` reach the server; restart (`new MobileSession` on the same storage/secrets) → `locked`; offline unlock (fetch rejects) with the right password → `unlocked` from the cache; lock → `account()` is null; sign out → refresh token and cache gone, server revoke called (and still signs out when it fails); session ended by the server (refresh refused) → `anon`, `notice === SESSION_ENDED_NOTICE`, refresh token deleted, cache with pending writes kept; signing in again as the same user pushes the kept pending write. Plus:
+`session.test.ts` — port the matching cases of `apps/extension/src/session.test.ts` (fake server, `installFastArgon2`, Node fs temp dir, `FakeSecrets`), adapted to the names above: sign in without 2FA → `unlocked`; sign in with 2FA → `totpRequired` then `unlocked`, KDF ran once; wrong password → `WrongPasswordError`; `deviceType: "android"` and the given `deviceName` reach the server; restart (`new MobileSession` on the same storage/secrets) → `locked`; offline unlock (fetch rejects) with the right password → `unlocked` from the cache; lock → `account()` is null; sign out → refresh token and cache gone, server revoke called (and still signs out when it fails); session ended by the server (refresh refused) → `anon`, `notice === SESSION_ENDED_NOTICE`, refresh token deleted, cache with pending writes kept; signing in again as the same user pushes the kept pending write. Port the extension's region tests (`regions()` caches per server and falls back only to the cache of the same server; `setServer` while a 2FA login waits drops it and clears `totpRequired`). Plus:
 
 ```ts
 it("offline sign-in is a network error", async () => {
@@ -374,6 +375,8 @@ it("backgrounded during unlock ends locked", async () => {
 
 - [ ] **Step 1: Write the failing tests** (Jest, RNTL, a fake session object):
   - sign-in: submitting email + password calls `signIn`; `totpRequired` shows a code field whose submit calls `submitTotp`; `WrongPasswordError` shows "Wrong master password"; `NetworkError` shows "Can't reach the server"; the "Advanced" fold sets the server via `setServer` and shows its error message; "Create an account" opens `webAppUrl(server, "register")` with `Linking.openURL`.
+  - sign-in region dropdown: shown when `regions()` has two or more regions and the current server is in the list, current one selected; picking another calls `setServer(origin)`; hidden when `regions()` is null or the server isn't listed (same rules as `apps/extension/entrypoints/popup/screens/SignIn.tsx`).
+  - unlock: shows the region name when known.
   - unlock: with `biometric === "on"` the biometric unlock is called once on mount; "Use master password" shows the password field; `password_required` shows no biometric button and the line "Enter your master password (required every 14 days)".
 - [ ] **Step 2:** Run `pnpm --filter @vault/mobile exec jest app/sign-in.test.tsx app/unlock.test.tsx` — FAIL.
 - [ ] **Step 3:** Implement. `_layout.tsx`: builds one `MobileSession` (deps: `FileVaultStorage(new ExpoFs(), "vault")`, `ExpoSecrets`, `Settings`, `deviceName = Device.modelName ?? "Android phone"`, `allowDevHttp = extra.devHttp`), calls `preventScreenCaptureAsync()` once (FLAG_SECURE), forwards `AppState` changes to `session.onAppState`, forwards touches (root `onTouchStart`) to `session.touch()`, and redirects by phase: `anon` → `/sign-in`, `locked` → `/unlock`, `unlocked` → `/(vault)`; `loading` shows a splash.
@@ -492,7 +495,7 @@ Session tests: `saveItem` new item goes into the chosen vault and syncs; edit ca
 **Interfaces:**
 - Consumes: `Settings.generator`, `MobileSession.setAutoLock`, `enableBiometrics`/`disableBiometrics`, `lock`, `signOut`, `pendingCount`, `account().myFingerprint()`, `webAppUrl`.
 
-- [ ] **Step 1: Write the failing tests.** Generator: options as the extension's `Generator` (length, sets, skip look-alikes, minimums; passphrase words, separator, capitals, number); a change is saved to `Settings.generator` and restored on the next mount; "Use this password" returns the value to the form. Settings: auto-lock picker lists exactly `Immediately, 1 minute, 5 minutes, 15 minutes, 1 hour, Never` with 5 minutes selected by default; biometric switch hidden when `biometricsAvailable()` is false; sign out with `pendingCount() > 0` asks first (copy from the extension's `SignOutButton`); shows email, server, app version, own fingerprint; web links open `webAppUrl(server, …)` for change password, import, export, feedback.
+- [ ] **Step 1: Write the failing tests.** Generator: options as the extension's `Generator` (length, sets, skip look-alikes, minimums; passphrase words, separator, capitals, number); a change is saved to `Settings.generator` and restored on the next mount; "Use this password" returns the value to the form. Settings: auto-lock picker lists exactly `Immediately, 1 minute, 5 minutes, 15 minutes, 1 hour, Never` with 5 minutes selected by default; biometric switch hidden when `biometricsAvailable()` is false; sign out with `pendingCount() > 0` asks first (copy from the extension's `SignOutButton`); shows email, server with the region name when known, app version, own fingerprint; web links open `webAppUrl(server, …)` for change password, import, export, feedback.
 - [ ] **Step 2:** Run `pnpm --filter @vault/mobile exec jest src/ui/Generator.test.tsx "app/(vault)/settings.test.tsx"` — FAIL.
 - [ ] **Step 3:** Implement on `@vault/core`'s `generatePassword`/`generatePassphrase`.
 - [ ] **Step 4:** Run the tests — PASS.

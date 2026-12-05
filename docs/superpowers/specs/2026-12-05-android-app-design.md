@@ -194,6 +194,13 @@ packages/core, vault-client, api-client   used as they are
 - **Sign in:** email and master password; on `totp_required` a 2FA code field. `deviceType: "android"`,
   device name the phone's model from `expo-device` (e.g. "Pixel 8"), falling back to "Android phone"
   *(my call)*. Errors as in the web app.
+- **Regions** (added 2026-12-06, after [2026-12-05-vault-regions-design.md](2026-12-05-vault-regions-design.md)
+  landed): the sign-in screen has a region dropdown filled from `GET /api/regions` of the current server,
+  exactly as the extension's ("Browser extension" there): the list is cached with the server it came from,
+  hidden when there is no list or the current server isn't in its own list, and picking a region runs
+  `setServer` with its origin (dropping a login waiting for its 2FA code). The unlock screen and settings
+  show the region name. "Advanced → Server address" stays *(Claude's ruling during implementation: the
+  regions spec left the app for later; doing it now keeps the three apps alike)*.
 - **Links to the web app** ("Create an account", "Forgot password", "Change master password", "Import",
   "Export", "Feedback") open the web app on the configured server in the browser.
 - **Unlock screen:** biometrics first when on (the prompt opens by itself when the app comes to the front),
