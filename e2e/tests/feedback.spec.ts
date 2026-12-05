@@ -113,7 +113,11 @@ test("feedback: bug report, operator reply with status, user reply, close", asyn
     await nav(page, /^Feedback/).click();
     await expect(page.getByRole("link", { name: new RegExp(TITLE) })).toHaveCount(0);
     await expect(page.getByText("1 closed hidden")).toBeVisible();
-    await page.getByLabel("Show closed").check();
+    // Not .check(): the box mirrors ?closed=1, and React Router applies URL updates in a
+    // transition, so right after the click it is briefly still unchecked. Wait for it instead.
+    const showClosed = page.getByLabel("Show closed");
+    await showClosed.click();
+    await expect(showClosed).toBeChecked();
     await page.getByRole("link", { name: new RegExp(TITLE) }).click();
     await expect(page.getByLabel("Reply")).toHaveCount(0);
     await expect(
