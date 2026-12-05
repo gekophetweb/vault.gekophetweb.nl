@@ -3,7 +3,7 @@
 A free, zero-knowledge password manager with built-in TOTP (2FA codes). Most mainstream vaults
 charge for TOTP; Vault gives you password storage and TOTP for free, in the same item.
 
-- **Items** hold a name, username, password, URLs, an optional TOTP secret, notes and custom fields
+- **Items** hold a name, username, password, URLs, an optional TOTP secret (typed, pasted, or read from a QR code with the camera or a screenshot), notes and custom fields
 - **Nested folders**, a **password generator** (random characters and passphrases), and
   **import / export** from and to other password managers and authenticator apps
 - **Teams** for sharing a vault within a company

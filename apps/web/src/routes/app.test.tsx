@@ -10,6 +10,13 @@ import { IdbStorage } from "../idb-storage";
 import { AUTO_LOCK_KEY, Session } from "../session";
 import { SessionProvider } from "../session-context";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
+import { decodeQrImage } from "../qr";
+
+// jsdom has no canvas: the image decode is stubbed here and covered with real pixels in qr.test.ts.
+vi.mock("../qr", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../qr")>()),
+  decodeQrImage: vi.fn(),
+}));
 
 type Server = Awaited<ReturnType<typeof fakeServer>>;
 
@@ -80,6 +87,30 @@ describe("app flows", () => {
     const saved = session.vault!.items()[0]!;
     expect(saved.payload).toMatchObject({ username: "bob", password: "pw-123" });
     expect(await screen.findByRole("button", { name: "Save changes" })).toBeTruthy();
+    session.dispose();
+  });
+
+  it("the item editor loads a two-factor secret from an uploaded QR image", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const user = userEvent.setup();
+    const decode = vi.mocked(decodeQrImage);
+    renderAt(session, "/vault/new");
+    await user.type(await screen.findByLabelText("Name"), "Mail");
+    const file = new File(["png"], "qr.png", { type: "image/png" });
+
+    decode.mockResolvedValueOnce("https://example.com");
+    await user.upload(screen.getByLabelText("QR code image"), file);
+    expect((await screen.findByRole("alert")).textContent).toContain("isn't a two-factor setup code");
+
+    decode.mockResolvedValueOnce("otpauth://totp/Mail:bob?secret=JBSWY3DPEHPK3PXP&issuer=Mail");
+    await user.upload(screen.getByLabelText("QR code image"), file);
+    expect(await screen.findByText("Two-factor code")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save item" }));
+    await waitFor(() => expect(session.vault!.items()).toHaveLength(1));
+    expect(session.vault!.items()[0]!.payload.totp).toMatchObject({ secret: "JBSWY3DPEHPK3PXP", issuer: "Mail", label: "bob" });
     session.dispose();
   });
 

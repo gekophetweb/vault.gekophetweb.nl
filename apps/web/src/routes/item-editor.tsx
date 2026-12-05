@@ -7,9 +7,11 @@ import { folderOptions } from "../components/FolderTree";
 import { itemPath } from "../components/ItemList";
 import { MoveToTeam } from "../components/MoveToTeam";
 import { PasswordField } from "../components/PasswordField";
+import { QrScanner } from "../components/QrScanner";
 import { SecretInput } from "../components/SecretInput";
 import { TotpCode } from "../components/TotpCode";
 import { describeError } from "../errors";
+import { decodeQrImage, totpFromQrText } from "../qr";
 import { PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
 
 type Url = ItemPayload["urls"][number];
@@ -61,9 +63,20 @@ function toPayload(d: Draft, base: ItemPayload | undefined): ItemPayload {
 
 function TotpEditor({ value, onChange }: { value: TotpConfig | undefined; onChange: (v: TotpConfig | undefined) => void }) {
   const id = useId();
+  const fileRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [reading, setReading] = useState(false);
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  const accept = (config: TotpConfig) => {
+    onChange(config);
+    setError(null);
+    setInput("");
+    setScanning(false);
+    setEditing(false);
+  };
 
   const apply = () => {
     if (!input.trim()) {
@@ -71,12 +84,32 @@ function TotpEditor({ value, onChange }: { value: TotpConfig | undefined; onChan
       return;
     }
     try {
-      onChange(parseTotpInput(input));
-      setError(null);
-      setInput("");
-      setEditing(false);
+      accept(parseTotpInput(input));
     } catch {
       setError("That isn't a valid setup key or otpauth:// link.");
+    }
+  };
+
+  const fromQrText = (text: string) => {
+    const r = totpFromQrText(text);
+    if (r.ok) accept(r.config);
+    else {
+      setScanning(false);
+      setError(r.error);
+    }
+  };
+
+  const fromImage = async (blob: Blob) => {
+    setReading(true);
+    setError(null);
+    try {
+      const text = await decodeQrImage(blob);
+      if (text) fromQrText(text);
+      else setError("No QR code was found in that image. Try a sharper or tighter crop.");
+    } catch {
+      setError("That image couldn't be read.");
+    } finally {
+      setReading(false);
     }
   };
 
@@ -111,19 +144,69 @@ function TotpEditor({ value, onChange }: { value: TotpConfig | undefined; onChan
               apply();
             }
           }}
+          onPaste={(e) => {
+            const image = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
+            if (image) {
+              e.preventDefault();
+              void fromImage(image);
+            }
+          }}
           placeholder="Setup key or otpauth:// link"
         />
         <button type="button" className="btn" disabled={!input.trim()} onClick={apply}>
           Add
         </button>
       </div>
+      <div className="actions actions-tight">
+        <button
+          type="button"
+          className="btn btn-small"
+          aria-pressed={scanning}
+          onClick={() => {
+            setError(null);
+            setScanning((s) => !s);
+          }}
+        >
+          {scanning ? "Stop scanning" : "Scan QR code"}
+        </button>
+        <button type="button" className="btn btn-small" disabled={reading} onClick={() => fileRef.current?.click()}>
+          {reading ? "Reading image…" : "Upload QR image"}
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          hidden
+          aria-label="QR code image"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void fromImage(file);
+          }}
+        />
+      </div>
+      {scanning && <QrScanner onScan={fromQrText} />}
       {error ? (
-        <p className="field-error">{error}</p>
+        <p className="field-error" role="alert">
+          {error}
+        </p>
       ) : (
-        <p className="hint">Paste the text key the site shows next to its QR code, then choose Add. Codes are generated on this device.</p>
+        !scanning && (
+          <p className="hint">
+            Scan the site&apos;s QR code, upload or paste a screenshot of it, or paste the text key shown next to it.
+            Codes are generated on this device.
+          </p>
+        )
       )}
       {value && (
-        <button type="button" className="btn btn-small btn-quiet" onClick={() => setEditing(false)}>
+        <button
+          type="button"
+          className="btn btn-small btn-quiet"
+          onClick={() => {
+            setScanning(false);
+            setEditing(false);
+          }}
+        >
           Keep the current secret
         </button>
       )}

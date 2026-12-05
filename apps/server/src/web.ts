@@ -22,7 +22,7 @@ export function securityHeaders(opts: { production: boolean }): MiddlewareHandle
     ["X-Frame-Options", "DENY"],
     ["Referrer-Policy", "no-referrer"],
     ["X-Content-Type-Options", "nosniff"],
-    ["Permissions-Policy", "camera=(), microphone=(), geolocation=()"],
+    ["Permissions-Policy", "camera=(self), microphone=(), geolocation=()"],
     ["Cross-Origin-Opener-Policy", "same-origin"],
     ...(opts.production ? [["Strict-Transport-Security", "max-age=31536000; includeSubDomains"] as [string, string]] : []),
   ];
