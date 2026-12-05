@@ -11,7 +11,7 @@ const payload = newItemPayload({
   urls: [{ url: "https://example.com/login", match: "domain" }],
 });
 const local = newItemPayload({ name: "Dev", username: "me", password: "pw", urls: [{ url: "http://localhost:3000/", match: "host" }] });
-const req = (confirmed = false) => ({ tabId: 7, confirmed });
+const req = (confirmed = false, site?: string) => ({ tabId: 7, confirmed, ...(site ? { site } : {}) });
 
 let exec: ReturnType<typeof vi.fn>;
 const tab = (url: string | undefined) => vi.spyOn(browser.tabs, "get").mockResolvedValue({ id: 7, url } as never);
@@ -41,7 +41,7 @@ describe("fillTab", () => {
 
   it("runs a non-matching tab once confirmed", async () => {
     tab("https://evil.test/");
-    expect(await fillTab(payload, req(true))).toEqual({ filled: true });
+    expect(await fillTab(payload, req(true, "evil.test"))).toEqual({ filled: true });
     expect(exec).toHaveBeenCalledOnce();
   });
 
@@ -80,7 +80,7 @@ describe("fillTab", () => {
     const bare = newItemPayload({ name: "Bare", password: "pw" });
     tab("https://example.com/");
     expect(await fillTab(bare, req())).toMatchObject({ reason: "needs_confirm", itemSite: "" });
-    expect(await fillTab(bare, req(true))).toEqual({ filled: true });
+    expect(await fillTab(bare, req(true, "example.com"))).toEqual({ filled: true });
   });
 
   it("maps no_form and a rejected injection to no_form; a closed tab too", async () => {
@@ -103,6 +103,12 @@ describe("fillTab", () => {
     tab("https://example.com/");
     exec.mockResolvedValueOnce([{ result: "wrong_site" }]);
     expect(await fillTab(payload, req())).toEqual({ filled: false, reason: "wrong_site" });
+  });
+
+  it("treats a confirmation without a site as not confirmed", async () => {
+    tab("https://evil.test/");
+    expect(await fillTab(payload, req(true))).toMatchObject({ filled: false, reason: "needs_confirm", tabSite: "evil.test" });
+    expect(exec).not.toHaveBeenCalled();
   });
 
   it("binds a confirmation to the site the user was shown", async () => {

@@ -1,6 +1,7 @@
 import { browser } from "wxt/browser";
 import { vi } from "vitest";
-import type { PopupState } from "../../../src/messages";
+import { newItemPayload } from "@vault/core";
+import type { ItemRow, PopupState } from "../../../src/messages";
 
 export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
 
@@ -30,4 +31,23 @@ export function stubPermissions(contains = true, request = true) {
     contains: vi.spyOn(perms, "contains").mockResolvedValue(contains),
     request: vi.spyOn(perms, "request").mockResolvedValue(request),
   };
+}
+
+/** An `ItemRow` for the list and detail tests. */
+export function itemRow(id: string, over: Omit<Partial<ItemRow>, "payload"> & { payload?: Parameters<typeof newItemPayload>[0] } = {}): ItemRow {
+  const { payload, ...rest } = over;
+  return {
+    id,
+    vault: "personal",
+    vaultName: "My vault",
+    folderId: null,
+    match: null,
+    ...rest,
+    payload: newItemPayload({ name: `Item ${id}`, ...payload }),
+  };
+}
+
+/** Makes `tabs.query` answer with one active tab. */
+export function stubTab(url: string | undefined, id = 5) {
+  return vi.spyOn(browser.tabs, "query").mockResolvedValue([{ id, url }] as never);
 }

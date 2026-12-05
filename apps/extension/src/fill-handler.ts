@@ -22,8 +22,8 @@ export async function fillTab(payload: ItemPayload, req: { tabId: number; confir
     const origin = tab.url ? siteOrigin(tab.url) : null;
     if (!tab.url || origin === null) return { filled: false, reason: "not_web" };
     const tabSite = siteOf(origin);
-    // A confirmation is bound to the site the user was shown; a different tab site asks again.
-    const confirmed = req.confirmed && (req.site === undefined || req.site === tabSite);
+    // A confirmation must name the site the user was shown; no site or a different tab site asks again.
+    const confirmed = req.confirmed && req.site === tabSite;
     if (!confirmed) {
       const matches = matchItem(tab.url, payload.urls) !== null;
       const insecure = origin.startsWith("http:") && !isLocalHost(tabSite);
