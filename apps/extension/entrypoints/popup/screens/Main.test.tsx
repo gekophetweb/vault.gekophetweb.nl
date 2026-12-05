@@ -183,13 +183,14 @@ describe("Main", () => {
     await user.click(more);
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const menu = screen.getByRole("menu", { name: "More for Grafana" });
-    expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Copy username", "Copy password", "Copy 2FA code"]);
+    expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Copy username", "Copy password", "Copy 2FA code", "Edit"]);
     // A row without a 2FA secret doesn't offer the code.
     await user.click(screen.getByRole("button", { name: "More for GitLab" }));
     expect(screen.queryByRole("menu", { name: "More for Grafana" })).toBeNull();
     expect(within(screen.getByRole("menu", { name: "More for GitLab" })).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
       "Copy username",
       "Copy password",
+      "Edit",
     ]);
   });
 
@@ -228,10 +229,23 @@ describe("Main", () => {
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement?.textContent).toBe("Copy password");
     await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.textContent).toBe("Edit");
+    await user.keyboard("{ArrowDown}");
     expect(document.activeElement?.textContent).toBe("Copy username");
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).toBeNull();
     expect(document.activeElement).toBe(more);
+  });
+
+  it("opens the edit form straight from the row menu, and Back leads to the item's details", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "More for GitLab" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect((await screen.findByLabelText("Username") as HTMLInputElement).value).toBe("bob");
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("heading", { name: "GitLab" })).toBeTruthy();
   });
 
   it("closes the row menu on a click outside", async () => {

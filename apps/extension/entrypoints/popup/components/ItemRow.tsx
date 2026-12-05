@@ -14,6 +14,7 @@ export function ItemRow({
   showVault,
   tabId,
   onOpen,
+  onEdit,
   now = Date.now,
 }: {
   row: Row;
@@ -21,6 +22,7 @@ export function ItemRow({
   /** Set when the current tab is a web page: only then can anything be filled. */
   tabId: number | undefined;
   onOpen: () => void;
+  onEdit: () => void;
   now?: () => number;
 }) {
   const { name, username, password, totp } = row.payload;
@@ -37,6 +39,7 @@ export function ItemRow({
     ...(username ? [{ label: "Copy username", run: copy("Username", () => username) }] : []),
     ...(password ? [{ label: "Copy password", run: copy("Password", () => password) }] : []),
     ...(totp ? [{ label: "Copy 2FA code", run: copy("2FA code", () => generateTotp(totp, now())) }] : []),
+    { label: "Edit", run: onEdit },
   ];
 
   return (

@@ -207,6 +207,7 @@ export function Main({
         tabId={tab?.id}
         now={now}
         onOpen={() => setScreen({ kind: "detail", vault: row.vault, id: row.id })}
+        onEdit={() => setScreen({ kind: "form", item: { vault: row.vault, id: row.id } })}
       />
   );
 
