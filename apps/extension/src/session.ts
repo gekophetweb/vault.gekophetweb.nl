@@ -2,7 +2,12 @@ import { ApiError, createApiClient, type ApiClient, type Tokens, type UserKeysDt
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
 import { USER_KEYS_CHANGED, VaultAccount, type Vault } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
-import { local, session } from "./storage/stores";
+import { browser } from "wxt/browser";
+import { AUTO_LOCK_CHOICES, local, session } from "./storage/stores";
+
+const AUTO_LOCK_ALARM = "auto-lock";
+const SYNC_ALARM = "sync";
+const SYNC_SOON_MS = 1000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = {
@@ -79,6 +84,7 @@ export class ExtensionSession {
   private queue: Promise<unknown> = Promise.resolve();
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: SessionDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -283,7 +289,59 @@ export class ExtensionSession {
     this.set({ ...this.st, phase: "locked" });
     this.acct?.lock();
     this.accessToken = null;
+    await this.stopTimers();
     await session.clearUnlocked();
+  }
+
+  /** The auto-lock alarm: locks when the stored deadline has passed (a later `touch` moved it otherwise). */
+  lockIfExpired(): Promise<void> {
+    return this.run(async () => {
+      const deadline = await session.getLockDeadline();
+      if (deadline !== null && this.now() >= deadline) await this.doLock();
+    });
+  }
+
+  // ---- auto-lock ----
+
+  /**
+   * Use of the extension: moves the lock deadline to now + the auto-lock time (none for "never").
+   * Not queued: it only writes the deadline and the alarm, and does nothing unless unlocked.
+   */
+  async touch(): Promise<void> {
+    if (this.st.phase !== "unlocked") return;
+    const minutes = await local.getAutoLockMinutes();
+    if (minutes === 0) {
+      await this.clearDeadline();
+      return;
+    }
+    const deadline = this.now() + minutes * 60_000;
+    await session.setLockDeadline(deadline);
+    await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
+  }
+
+  async setAutoLockMinutes(minutes: number): Promise<void> {
+    if (!(AUTO_LOCK_CHOICES as readonly number[]).includes(minutes)) {
+      throw new VaultError("invalid_auto_lock", "Pick one of the offered auto-lock times");
+    }
+    await local.setAutoLockMinutes(minutes);
+    await this.touch();
+  }
+
+  private async clearDeadline(): Promise<void> {
+    await browser.alarms.clear(AUTO_LOCK_ALARM);
+    await session.setLockDeadline(null);
+  }
+
+  /** Clears the alarms and the deadline (lock, sign-out, session ended). Best effort. */
+  private async stopTimers(): Promise<void> {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = null;
+    try {
+      await browser.alarms.clear(SYNC_ALARM);
+      await this.clearDeadline();
+    } catch {
+      // Storage unavailable: nothing more to clear.
+    }
   }
 
   // ---- sign out ----
@@ -318,12 +376,22 @@ export class ExtensionSession {
       }
     };
     if (account) await attempt(() => closeAccount(account));
+    await attempt(() => this.stopTimers());
     await attempt(() => session.clearUnlocked());
     await attempt(() => this.tokenWrite(() => local.clearRefreshTokens()));
     if (userId) await attempt(() => this.deps.storage.wipeUser(userId));
   }
 
   // ---- sync ----
+
+  /** Syncs 1 000 ms after the last call (after a write). A stopped background loses it: the minute alarm covers that. */
+  syncSoon(): void {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null;
+      this.syncNow();
+    }, SYNC_SOON_MS);
+  }
 
   /** Syncs every space now. Failures are recorded in each vault's status; never rejects. */
   syncNow(): void {
@@ -347,6 +415,7 @@ export class ExtensionSession {
     if (!last || !refresh || !rec) {
       unlocked?.accountKey.fill(0);
       if (unlocked) await session.clearUnlocked();
+      await this.stopTimers();
       this.set({ ...this.st, phase: "anon", userId: null, email: null });
       return;
     }
@@ -354,6 +423,16 @@ export class ExtensionSession {
     if (!unlocked || unlocked.userId !== last.userId) {
       unlocked?.accountKey.fill(0);
       if (unlocked) await session.clearUnlocked();
+      await this.stopTimers();
+      this.set({ ...this.st, phase: "locked" });
+      return;
+    }
+    const deadline = await session.getLockDeadline();
+    if (deadline !== null && this.now() >= deadline) {
+      // The deadline passed while the background was stopped.
+      unlocked.accountKey.fill(0);
+      await this.stopTimers();
+      await session.clearUnlocked().catch(() => undefined);
       this.set({ ...this.st, phase: "locked" });
       return;
     }
@@ -423,7 +502,18 @@ export class ExtensionSession {
       throw e;
     }
     this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
+    // A restart keeps the stored deadline (and re-arms its alarm); a fresh unlock starts a new one.
+    if (remember) await this.touch();
+    else await this.rearm();
+    await browser.alarms.create(SYNC_ALARM, { periodInMinutes: 1 });
     this.syncNow();
+  }
+
+  /** After a restart: the alarm for the stored deadline (a missing deadline is a new one). */
+  private async rearm(): Promise<void> {
+    const deadline = await session.getLockDeadline();
+    if (deadline === null) await this.touch();
+    else await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
   }
 
   /** Keeps the keypair upload in the account record for offline unlocks (best effort). */
@@ -456,6 +546,7 @@ export class ExtensionSession {
     this.signingIn = null;
     this.newApi(this.st.server);
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice });
+    await this.stopTimers();
     await session.clearUnlocked().catch(() => undefined);
     await this.tokenWrite(() => local.clearRefreshTokens()).catch(() => undefined);
   }
@@ -521,6 +612,7 @@ export class ExtensionSession {
     this.newApi(this.st.server);
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: SESSION_ENDED_NOTICE });
     try {
+      await this.stopTimers();
       await session.clearUnlocked();
       await this.tokenWrite(async () => {
         if (presented !== undefined && (await local.getRefreshToken(userId)) === presented) await local.clearRefreshTokens();
