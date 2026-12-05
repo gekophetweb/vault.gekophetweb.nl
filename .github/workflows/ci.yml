@@ -36,9 +36,9 @@ jobs:
     env:
       TEST_DATABASE_URL: postgres://vault:vault@localhost:5432/vault_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: corepack enable
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -52,11 +52,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Builds the production image, starts app + db + mailpit and runs Playwright inside the
       # Docker network (docker/e2e.sh). Nothing is published on host ports.
       - run: sh docker/e2e.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: playwright-report
