@@ -131,7 +131,7 @@ describe("app flows", () => {
     session.dispose();
   });
 
-  it("a folder view lists its subfolders' items too, under their folder", async () => {
+  it("a folder view lists its subfolders' items too, under their folder, which collapses on click", async () => {
     const server = await fakeServer();
     const session = await signedIn(server);
     const vault = session.vault!;
@@ -149,9 +149,13 @@ describe("app flows", () => {
     expect(screen.queryByText("Loose")).toBeNull();
     const sub = screen.getByRole("button", { name: "Banking 1" });
     expect(sub.closest("ul")?.className).toBe("item-list");
+    // Clicking the subfolder folds it away; the folder view stays.
     await user.click(sub);
-    expect(await screen.findByRole("heading", { name: "Banking" })).toBeTruthy();
-    expect(screen.queryByText("Intranet")).toBeNull();
+    expect(sub.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Bank")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Work" })).toBeTruthy();
+    expect(screen.getByText("Intranet")).toBeTruthy();
+    await user.click(sub);
     expect(screen.getByText("Bank")).toBeTruthy();
     session.dispose();
   });
