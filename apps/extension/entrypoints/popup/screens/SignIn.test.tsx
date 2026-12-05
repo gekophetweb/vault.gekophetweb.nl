@@ -104,6 +104,35 @@ describe("SignIn", () => {
     expect(sendMock).not.toHaveBeenCalled();
   });
 
+  it("refuses http for a remote host and accepts it for localhost", async () => {
+    const user = userEvent.setup();
+    render(<SignIn state={popupState()} />);
+    await user.click(screen.getByText("Advanced"));
+    const field = screen.getByLabelText("Server address");
+    await user.clear(field);
+    await user.type(field, "http://example.com");
+    await user.click(screen.getByRole("button", { name: "Save server" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("https");
+    expect(perms.request).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalled();
+    await user.clear(field);
+    await user.type(field, "http://localhost:3000");
+    await user.click(screen.getByRole("button", { name: "Save server" }));
+    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "setServer", origin: "http://localhost:3000" }));
+  });
+
+  it("sends cancelSignIn from the 2FA step with Start over", async () => {
+    const user = userEvent.setup();
+    render(<SignIn state={popupState({ totpRequired: true })} />);
+    await user.click(screen.getByRole("button", { name: "Start over" }));
+    expect(sendMock).toHaveBeenCalledWith({ type: "cancelSignIn" });
+  });
+
+  it("does not offer Start over on the first step", () => {
+    render(<SignIn state={popupState()} />);
+    expect(screen.queryByRole("button", { name: "Start over" })).toBeNull();
+  });
+
   it("rejects an address that is not http(s)", async () => {
     const user = userEvent.setup();
     render(<SignIn state={popupState()} />);

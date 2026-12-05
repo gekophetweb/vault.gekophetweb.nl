@@ -60,6 +60,19 @@ describe("ExtensionSession", () => {
     expect(argon.n).toBe(1);
   });
 
+  it("starts over from the 2FA step", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().totpRequired).toBe(true);
+    await s.cancelSignIn();
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+    await s.cancelSignIn(); // no attempt: no-op
+    expect(s.state().phase).toBe("anon");
+  });
+
   it("asks for the 2FA code", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server.fetch);
@@ -436,6 +449,21 @@ describe("ExtensionSession", () => {
     expect(server.fetch.mock.calls[0]![0]).toBe("http://localhost:8787/api/auth/prelogin");
     await expect(s.setServer("https://other.example")).rejects.toThrow();
     expect(s.state().server).toBe("http://localhost:8787");
+  });
+
+  it("accepts http only for localhost addresses", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    await s.ready;
+    for (const bad of ["http://example.com", "ftp://localhost", "not a url"]) {
+      await expect(s.setServer(bad)).rejects.toMatchObject({ code: "bad_server" });
+    }
+    expect(s.state().server).not.toBe("http://example.com");
+    await s.setServer("https://example.com");
+    for (const ok of ["http://localhost:3000", "http://127.0.0.1:8787", "http://[::1]:8787"]) {
+      await s.setServer(ok);
+      expect(s.state().server).toBe(ok);
+    }
   });
 
   it("tells subscribers about changes", async () => {

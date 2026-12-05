@@ -1,14 +1,15 @@
 import { useState, type FormEvent } from "react";
 import { browser } from "wxt/browser";
+import { isAllowedServer } from "../../../src/server-url";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
 import { Access } from "./Access";
 
-/** "https://host:port" for an http(s) address, otherwise null. */
+/** "https://host:port" for an https address (http only for localhost), otherwise null. */
 function parseOrigin(input: string): string | null {
   try {
     const u = new URL(input.trim());
-    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+    return isAllowedServer(u.origin) ? u.origin : null;
   } catch {
     return null;
   }
@@ -45,11 +46,21 @@ export function SignIn({ state }: { state: PopupState }) {
     }
   };
 
+  const startOver = async () => {
+    setError(null);
+    setCode("");
+    try {
+      await send({ type: "cancelSignIn" });
+    } catch (err) {
+      fail(err);
+    }
+  };
+
   const saveServer = async () => {
     setError(null);
     const origin = parseOrigin(serverInput);
     if (!origin) {
-      setError({ code: "", text: "Enter an address that starts with http:// or https://." });
+      setError({ code: "", text: "Use an https:// address. http:// is only allowed for localhost." });
       return;
     }
     try {
@@ -118,6 +129,11 @@ export function SignIn({ state }: { state: PopupState }) {
         <button type="submit" className="btn btn-primary btn-wide" disabled={busy}>
           {busy ? "Signing in…" : totpRequired ? "Verify" : "Sign in"}
         </button>
+        {totpRequired && (
+          <button type="button" className="btn btn-wide" onClick={() => void startOver()}>
+            Start over
+          </button>
+        )}
       </form>
       <p className="alt">
         <a href={`${server}/register`} target="_blank" rel="noreferrer">

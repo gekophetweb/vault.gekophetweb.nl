@@ -150,6 +150,16 @@ describe("handle", () => {
     expect(view.items.map((r) => r.payload.name)).toEqual(["Team item"]);
   });
 
+  it("cancels a sign-in that waits for its 2FA code", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
+    await s.ready;
+    await ask(s, { type: "signIn", email: EMAIL, password: server.password });
+    expect((await ask<PopupState>(s, { type: "state" })).totpRequired).toBe(true);
+    await ask(s, { type: "cancelSignIn" });
+    expect((await ask<PopupState>(s, { type: "state" })).totpRequired).toBe(false);
+  });
+
   it("maps errors to codes without a stack", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

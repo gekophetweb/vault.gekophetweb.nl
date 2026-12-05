@@ -3,6 +3,7 @@ import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, op
 import { USER_KEYS_CHANGED, VaultAccount, type Vault } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
+import { isAllowedServer } from "./server-url";
 import { AUTO_LOCK_CHOICES, local, session } from "./storage/stores";
 
 import { AUTO_LOCK_ALARM, SYNC_ALARM } from "./alarm-names";
@@ -133,6 +134,7 @@ export class ExtensionSession {
   }
 
   private async doSetServer(origin: string): Promise<void> {
+    if (!isAllowedServer(origin)) throw new VaultError("bad_server", "Use an https:// address (http:// only for localhost)");
     if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
     await local.setServer(origin);
     this.newApi(origin);
@@ -184,6 +186,15 @@ export class ExtensionSession {
       throw e;
     }
     this.attempt = null; // completeLogin wiped its wrapKey
+  }
+
+  /** Leaves the 2FA step: the kept attempt is wiped and the sign-in form is back. */
+  cancelSignIn(): Promise<void> {
+    return this.run(async () => {
+      if (!this.attempt && !this.st.totpRequired) return;
+      this.dropAttempt();
+      if (this.st.phase === "anon") this.set({ ...this.st, totpRequired: false });
+    });
   }
 
   private dropAttempt(): void {

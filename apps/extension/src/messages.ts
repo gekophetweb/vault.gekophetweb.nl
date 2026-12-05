@@ -8,6 +8,7 @@ export type Request =
   | { type: "state" }
   | { type: "signIn"; email: string; password: string }
   | { type: "submitTotp"; code: string }
+  | { type: "cancelSignIn" }
   | { type: "unlock"; password: string }
   | { type: "lock" }
   | { type: "signOut" }
@@ -23,7 +24,7 @@ export type Request =
   | { type: "copied" };
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
-  "state", "signIn", "submitTotp", "unlock", "lock", "signOut", "setServer", "setAutoLock",
+  "state", "signIn", "submitTotp", "cancelSignIn", "unlock", "lock", "signOut", "setServer", "setAutoLock",
   "setVaultChoice", "acknowledgeTeam", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
 ]);
 
