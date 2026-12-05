@@ -100,6 +100,31 @@ describe("app flows", () => {
     session.dispose();
   });
 
+  it("a folder view lists its subfolders' items too, under their folder", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const vault = session.vault!;
+    const work = await vault.saveFolder(null, "Work", null);
+    const banking = await vault.saveFolder(null, "Banking", work);
+    await vault.saveFolder(null, "Elsewhere", null);
+    await vault.saveItem(null, newItemPayload({ name: "Intranet" }), work);
+    await vault.saveItem(null, newItemPayload({ name: "Bank" }), banking);
+    await vault.saveItem(null, newItemPayload({ name: "Loose" }), null);
+    const user = userEvent.setup();
+    renderAt(session, `/vault?folder=${work}`);
+    expect(await screen.findByRole("heading", { name: "Work" })).toBeTruthy();
+    expect(screen.getByText("Intranet")).toBeTruthy();
+    expect(screen.getByText("Bank")).toBeTruthy();
+    expect(screen.queryByText("Loose")).toBeNull();
+    const sub = screen.getByRole("button", { name: "Banking 1" });
+    expect(sub.closest("ul")?.className).toBe("item-list");
+    await user.click(sub);
+    expect(await screen.findByRole("heading", { name: "Banking" })).toBeTruthy();
+    expect(screen.queryByText("Intranet")).toBeNull();
+    expect(screen.getByText("Bank")).toBeTruthy();
+    session.dispose();
+  });
+
   it("shows a notice when the item changes elsewhere, and saves built on the version it opened", async () => {
     const server = await fakeServer();
     const session = await signedIn(server);
