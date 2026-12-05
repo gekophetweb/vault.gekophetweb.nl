@@ -1,8 +1,23 @@
+import { useEffect, useState } from "react";
 import { send, type PopupState } from "../../../src/messages";
 
-/** "All vaults", every vault the user can see, and the teams that still need "I know this team". */
-export function VaultSwitcher({ state }: { state: PopupState }) {
-  const quiet = (p: Promise<unknown>) => void p.catch(() => undefined);
+/**
+ * "All vaults", every vault the user can see, and the teams that still need "I know this team".
+ * After a change it asks for the state again itself (`onStateChanged`); the select shows the pick at
+ * once instead of waiting for that answer.
+ */
+export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; onStateChanged?: () => void }) {
+  const [picked, setPicked] = useState<string | null>(null);
+  // The background's answer wins once it arrives.
+  useEffect(() => setPicked(null), [state.vaultChoice]);
+  const then = (p: Promise<unknown>) =>
+    void p.then(
+      () => onStateChanged?.(),
+      () => {
+        setPicked(null);
+        onStateChanged?.();
+      },
+    );
   return (
     <>
       <div className="vault-switcher">
@@ -11,8 +26,11 @@ export function VaultSwitcher({ state }: { state: PopupState }) {
         </label>
         <select
           id="vault-switcher"
-          value={state.vaultChoice}
-          onChange={(e) => quiet(send({ type: "setVaultChoice", choice: e.target.value }))}
+          value={picked ?? state.vaultChoice}
+          onChange={(e) => {
+            setPicked(e.target.value);
+            then(send({ type: "setVaultChoice", choice: e.target.value }));
+          }}
         >
           <option value="all">All vaults</option>
           {state.vaults.map((v) => (
@@ -31,7 +49,7 @@ export function VaultSwitcher({ state }: { state: PopupState }) {
             {state.teamsToConfirm.map((t) => (
               <li key={t.id} className="team-row">
                 <span>{t.name ?? "A team you were in before"}</span>
-                <button type="button" className="btn btn-small" onClick={() => quiet(send({ type: "acknowledgeTeam", teamId: t.id }))}>
+                <button type="button" className="btn btn-small" onClick={() => then(send({ type: "acknowledgeTeam", teamId: t.id }))}>
                   I know this team
                 </button>
               </li>

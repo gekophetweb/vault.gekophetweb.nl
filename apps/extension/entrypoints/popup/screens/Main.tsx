@@ -63,7 +63,18 @@ function useActiveTab(): Tab | null {
   return tab;
 }
 
-export function Main({ state, onSettings, now }: { state: PopupState; onSettings: () => void; now?: () => number }) {
+export function Main({
+  state,
+  onSettings,
+  onStateChanged,
+  now,
+}: {
+  state: PopupState;
+  onSettings: () => void;
+  /** Asks the background for its state again, after a change made here (vault choice). */
+  onStateChanged?: () => void;
+  now?: () => number;
+}) {
   const tab = useActiveTab();
   const [screen, setScreen] = useState<Screen>({ kind: "list" });
   const [query, setQuery] = useState("");
@@ -194,7 +205,6 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
         row={row}
         showVault={showVault}
         tabId={tab?.id}
-        suggested={suggested}
         now={now}
         onOpen={() => setScreen({ kind: "detail", vault: row.vault, id: row.id })}
       />
@@ -203,7 +213,7 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
   return (
     <main className="screen main-screen">
       <header className="main-head">
-        <VaultSwitcher state={state} />
+        <VaultSwitcher state={state} onStateChanged={onStateChanged} />
         <button type="button" className="btn btn-small" aria-label="Add item" title="Add item" onClick={() => setScreen({ kind: "form", item: null })}>
           +
         </button>

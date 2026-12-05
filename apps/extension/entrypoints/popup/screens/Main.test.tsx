@@ -97,6 +97,34 @@ describe("Main", () => {
     expect(sendMock).toHaveBeenCalledWith({ type: "setVaultChoice", choice: "t1" });
   });
 
+  it("shows the picked vault at once and asks for the state again itself, without waiting for a broadcast", async () => {
+    answer({ suggested: [], items: [] });
+    const user = userEvent.setup();
+    const onStateChanged = vi.fn();
+    render(<Main state={unlocked({ vaultChoice: "all" })} onSettings={() => undefined} onStateChanged={onStateChanged} />);
+    const select = screen.getByRole("combobox", { name: "Vault" }) as HTMLSelectElement;
+    await user.selectOptions(select, "t1");
+    expect(select.value).toBe("t1");
+    await waitFor(() => expect(onStateChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it("reloads the items for the new vault once the state follows", async () => {
+    let choice = "all";
+    sendMock.mockImplementation((async (req: { type: string; choice?: string }) => {
+      if (req.type === "setVaultChoice") choice = req.choice!;
+      if (req.type === "items") return { suggested: [], items: choice === "t1" ? [mail] : [gitlab, mail] };
+      return undefined;
+    }) as never);
+    const user = userEvent.setup();
+    const { rerender } = render(<Main state={unlocked({ vaultChoice: "all" })} onSettings={() => undefined} />);
+    const all = await screen.findByRole("region", { name: "All items" });
+    await within(all).findByText("GitLab");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Vault" }), "t1");
+    rerender(<Main state={unlocked({ vaultChoice: "t1" })} onSettings={() => undefined} />);
+    await waitFor(() => expect(within(all).queryByText("GitLab")).toBeNull());
+    expect(within(all).getByText("Mail")).toBeTruthy();
+  });
+
   it("shows the vault name on each row only when all vaults are shown", async () => {
     answer({ suggested: [], items: [mail] });
     const { unmount } = render(<Main state={unlocked({ vaultChoice: "all" })} onSettings={() => undefined} />);
@@ -133,32 +161,87 @@ describe("Main", () => {
     expect(sendMock).toHaveBeenCalledWith({ type: "items", query: "", tabUrl: null });
   });
 
-  it("fills a suggested row; only suggested rows have Fill", async () => {
+  it("fills a suggested row; every row on a web page has Fill", async () => {
     answer({ suggested: [github], items: [github, gitlab] }, { filled: false, reason: "no_form" });
     const user = userEvent.setup();
     render(<Main state={unlocked()} onSettings={() => undefined} />);
     const suggested = await screen.findByRole("region", { name: "Suggested for this site" });
-    expect(screen.getAllByRole("button", { name: /^Fill/ })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: /^Fill/ })).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Fill GitLab" })).toBeTruthy();
     await user.click(within(suggested).getByRole("button", { name: "Fill GitHub" }));
     expect(sendMock).toHaveBeenCalledWith({ type: "fill", id: "a", vault: "personal", tabId: 5, confirmed: false });
     expect(await screen.findByText("No login form found on this page")).toBeTruthy();
   });
 
-  it("copies a password from a row", async () => {
+  it("has no copy buttons on a row, only a menu that names what it copies", async () => {
+    answer({ suggested: [], items: [deep, gitlab] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    const more = await screen.findByRole("button", { name: "More for Grafana" });
+    expect(screen.queryByRole("button", { name: /^Copy/ })).toBeNull();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    await user.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    const menu = screen.getByRole("menu", { name: "More for Grafana" });
+    expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Copy username", "Copy password", "Copy 2FA code"]);
+    // A row without a 2FA secret doesn't offer the code.
+    await user.click(screen.getByRole("button", { name: "More for GitLab" }));
+    expect(screen.queryByRole("menu", { name: "More for Grafana" })).toBeNull();
+    expect(within(screen.getByRole("menu", { name: "More for GitLab" })).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
+      "Copy username",
+      "Copy password",
+    ]);
+  });
+
+  it("copies a password from the row menu and says what was copied", async () => {
     answer({ suggested: [], items: [gitlab] });
     const user = userEvent.setup();
     render(<Main state={unlocked()} onSettings={() => undefined} />);
     const write = vi.spyOn(navigator.clipboard, "writeText");
-    await user.click(await screen.findByRole("button", { name: "Copy password for GitLab" }));
+    await user.click(await screen.findByRole("button", { name: "More for GitLab" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy password" }));
     expect(write).toHaveBeenCalledWith("gl-pw");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(await screen.findByText("Password copied")).toBeTruthy();
     await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "copied" }));
   });
 
-  it("labels the password and 2FA copy buttons differently", async () => {
+  it("copies a 2FA code from the row menu", async () => {
     answer({ suggested: [], items: [deep] });
-    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
-    expect((await screen.findByRole("button", { name: "Copy password for Grafana" })).textContent).toBe("Password");
-    expect(screen.getByRole("button", { name: "Copy code for Grafana" }).textContent).toBe("2FA");
+    const user = userEvent.setup();
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} now={() => 0} />);
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(await screen.findByRole("button", { name: "More for Grafana" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy 2FA code" }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(expect.stringMatching(/^\d{6}$/)));
+    expect(await screen.findByText("2FA code copied")).toBeTruthy();
+  });
+
+  it("works the row menu with the keyboard", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    const more = await screen.findByRole("button", { name: "More for GitLab" });
+    more.focus();
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.textContent).toBe("Copy username");
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.textContent).toBe("Copy password");
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.textContent).toBe("Copy username");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(more);
+  });
+
+  it("closes the row menu on a click outside", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "More for GitLab" }));
+    expect(screen.getByRole("menu")).toBeTruthy();
+    await user.click(screen.getByRole("heading", { name: "All items" }));
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("shows items in their folders, folders closed until opened", async () => {

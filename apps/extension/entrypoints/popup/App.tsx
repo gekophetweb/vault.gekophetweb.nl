@@ -6,7 +6,7 @@ import { Unlock } from "./screens/Unlock";
 import { usePopupState } from "./usePopupState";
 
 export function App() {
-  const { state, failed } = usePopupState();
+  const { state, failed, refresh } = usePopupState();
   const [view, setView] = useState<"main" | "settings">("main");
   const phase = state?.phase;
   // A lock (auto-lock, sign-out) ends the settings view: unlocking again lands on the main screen.
@@ -18,5 +18,5 @@ export function App() {
   if (state.phase === "anon") return <SignIn state={state} />;
   if (state.phase === "locked") return <Unlock state={state} />;
   if (view === "settings") return <Settings state={state} onBack={() => setView("main")} />;
-  return <Main state={state} onSettings={() => setView("settings")} />;
+  return <Main state={state} onSettings={() => setView("settings")} onStateChanged={refresh} />;
 }
