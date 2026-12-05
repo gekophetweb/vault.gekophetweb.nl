@@ -1,6 +1,6 @@
 import { browser } from "wxt/browser";
+import { CLIPBOARD_ALARM } from "./alarm-names";
 
-export const CLIPBOARD_ALARM = "clipboard";
 export const CLIPBOARD_CLEAR_MS = 30_000;
 export const CLEAR_CLIPBOARD_MESSAGE = "clear-clipboard";
 const OFFSCREEN_URL = "offscreen.html";

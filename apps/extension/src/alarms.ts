@@ -1,10 +1,9 @@
 import type { ExtensionSession } from "./session";
-import { CLIPBOARD_ALARM, clearClipboard } from "./clipboard";
+import { AUTO_LOCK_ALARM, CLIPBOARD_ALARM, SYNC_ALARM } from "./alarm-names";
+import { clearClipboard } from "./clipboard";
 
 export { CLIPBOARD_CLEAR_MS, clearClipboard, scheduleClipboardClear } from "./clipboard";
 
-export const AUTO_LOCK_ALARM = "auto-lock";
-export const SYNC_ALARM = "sync";
 
 /** Runs what an alarm stands for. `clear` is injectable for tests. */
 export async function handleAlarm(

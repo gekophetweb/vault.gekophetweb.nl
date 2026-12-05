@@ -5,8 +5,7 @@ import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { AUTO_LOCK_CHOICES, local, session } from "./storage/stores";
 
-const AUTO_LOCK_ALARM = "auto-lock";
-const SYNC_ALARM = "sync";
+import { AUTO_LOCK_ALARM, SYNC_ALARM } from "./alarm-names";
 const SYNC_SOON_MS = 1000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
@@ -84,6 +83,8 @@ export class ExtensionSession {
   private queue: Promise<unknown> = Promise.resolve();
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
+  /** Bumped whenever the timers are stopped (lock, sign-out): a `touch` that started before must not write after. */
+  private timerGen = 0;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: SessionDeps) {
@@ -287,6 +288,7 @@ export class ExtensionSession {
     if (this.st.phase !== "unlocked") return;
     // The phase changes first: a token write racing this lock sees "locked" and skips storage.session.
     this.set({ ...this.st, phase: "locked" });
+    this.timerGen++;
     this.acct?.lock();
     this.accessToken = null;
     await this.stopTimers();
@@ -309,14 +311,27 @@ export class ExtensionSession {
    */
   async touch(): Promise<void> {
     if (this.st.phase !== "unlocked") return;
+    const gen = this.timerGen;
+    // Still the same unlocked stretch? Checked after every await.
+    const live = () => this.st.phase === "unlocked" && gen === this.timerGen;
+    const stored = await session.getLockDeadline();
+    if (stored !== null && this.now() >= stored) {
+      // Expired but not locked yet (a late alarm): activity must not extend it.
+      await this.lockIfExpired();
+      return;
+    }
     const minutes = await local.getAutoLockMinutes();
+    if (!live()) return;
     if (minutes === 0) {
       await this.clearDeadline();
       return;
     }
     const deadline = this.now() + minutes * 60_000;
     await session.setLockDeadline(deadline);
+    if (!live()) return void (await this.clearDeadline());
     await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
+    // A lock during the write above has already cleared; undo what landed after it.
+    if (!live()) await this.clearDeadline();
   }
 
   async setAutoLockMinutes(minutes: number): Promise<void> {
@@ -334,6 +349,7 @@ export class ExtensionSession {
 
   /** Clears the alarms and the deadline (lock, sign-out, session ended). Best effort. */
   private async stopTimers(): Promise<void> {
+    this.timerGen++;
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = null;
     try {

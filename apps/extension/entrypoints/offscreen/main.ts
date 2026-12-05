@@ -6,13 +6,16 @@ async function clear(): Promise<void> {
   try {
     await navigator.clipboard.writeText("");
   } catch {
-    // No focus: the legacy copy of a one-space selection replaces the clipboard content.
+    // No focus, so writeText rejects. The legacy copy replaces the clipboard with the selection; an
+    // empty selection copies nothing, hence the single space.
     const box = document.createElement("textarea");
     box.value = " ";
     document.body.append(box);
     box.select();
-    document.execCommand("copy");
+    const ok = document.execCommand("copy");
     box.remove();
+    // Never report success while the secret may still be on the clipboard.
+    if (!ok) throw new Error("Could not clear the clipboard");
   }
 }
 

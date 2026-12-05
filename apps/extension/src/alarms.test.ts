@@ -100,6 +100,29 @@ describe("auto-lock, sync and clipboard alarms", () => {
     expect(s.state().phase).toBe("unlocked");
   });
 
+  it("touch racing a lock leaves no alarm or deadline behind", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, clock);
+    await Promise.all([s.touch(), s.lock()]);
+    expect(s.state().phase).toBe("locked");
+    expect(await alarm("auto-lock")).toBeUndefined();
+    expect(await session.getLockDeadline()).toBeNull();
+    const s2 = await signedIn(server, clock);
+    await Promise.all([s2.lock(), s2.touch(), s2.touch()]);
+    expect(await alarm("auto-lock")).toBeUndefined();
+    expect(await session.getLockDeadline()).toBeNull();
+  });
+
+  it("touch does not extend an expired deadline: it locks", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, clock);
+    clock.t += 16 * MIN;
+    await s.touch();
+    expect(s.state().phase).toBe("locked");
+    expect(await session.getLockDeadline()).toBeNull();
+    expect(await alarm("auto-lock")).toBeUndefined();
+  });
+
   it("touch does nothing while locked", async () => {
     const server = await fakeServer();
     const s = await signedIn(server, clock);
