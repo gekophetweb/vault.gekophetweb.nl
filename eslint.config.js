@@ -26,7 +26,7 @@ const restrictedGlobals = {
 };
 
 export default tseslint.config(
-  { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**"] },
+  { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**", "**/.output/**", "**/.wxt/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   // @vault/core, @vault/vault-client and @vault/api-client run in browsers, workers, the extension and React Native:

@@ -1,0 +1,95 @@
+/*
+ * Vault: spruce and mist. Calm, cool neutrals with one deep green accent; the two-factor code is
+ * the one loud element (large tabular digits with a countdown ring).
+ */
+:root {
+  color-scheme: light;
+  --bg: #eef2f0;
+  --surface: #ffffff;
+  --surface-2: #e4eae7;
+  --ink: #15221e;
+  --ink-2: #4b5c56;
+  --line: #cdd7d3;
+  --accent: #1f5c52;
+  --accent-hover: #174a42;
+  --accent-ink: #ffffff;
+  --accent-soft: #d6e8e2;
+  --warn: #7a4f00;
+  --warn-soft: #fbedd0;
+  --danger: #a3322b;
+  --danger-soft: #f8dedb;
+  --ok: #2b6b3d;
+  --focus: #2e7bd6;
+
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  --r-small: 6px;
+  --r: 10px;
+  --r-large: 16px;
+  --step--1: 0.8125rem;
+  --step-0: 0.9375rem;
+  --step-1: 1.125rem;
+  --step-2: 1.375rem;
+  --step-3: 1.75rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0e1513;
+    --surface: #151f1c;
+    --surface-2: #1d2a26;
+    --ink: #e3ece8;
+    --ink-2: #9cb0a9;
+    --line: #2b3a35;
+    --accent: #7cc4b1;
+    --accent-hover: #9ad6c6;
+    --accent-ink: #0e1513;
+    --accent-soft: #1f3a33;
+    --warn: #f0c46b;
+    --warn-soft: #3a2f17;
+    --danger: #f08a80;
+    --danger-soft: #3d201d;
+    --ok: #8fd19e;
+    --focus: #7db6ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: var(--step-0);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2 {
+  line-height: 1.2;
+  margin: 0;
+  letter-spacing: -0.01em;
+}
+h1 {
+  font-size: var(--step-3);
+  font-weight: 650;
+}
+h2 {
+  font-size: var(--step-1);
+  font-weight: 620;
+}
+
+a {
+  color: var(--accent);
+}
+
