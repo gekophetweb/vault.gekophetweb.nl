@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PopupError, send, type ItemsView } from "../../../src/messages";
+import { PopupError, send, type ItemRow as Row, type ItemsView } from "../../../src/messages";
 import { Main } from "./Main";
 import { itemRow, popupState, stubTab } from "./test-helpers";
 
@@ -203,5 +203,42 @@ describe("Main", () => {
     rerender(<Main state={unlocked()} onSettings={() => undefined} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Can't reach the server.");
     expect(screen.queryByText("GitLab")).toBeNull();
+  });
+
+  it("keeps an open edit form, with Save disabled, when its item disappears", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const username = await screen.findByLabelText("Username");
+    await user.clear(username);
+    await user.type(username, "typing");
+    answer({ suggested: [], items: [] });
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(await screen.findByText("This item was removed or is unavailable.")).toBeTruthy();
+    expect((screen.getByLabelText("Username") as HTMLInputElement).value).toBe("typing");
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows the details of the saved item, also a new one that wasn't in the list yet", async () => {
+    const saved = itemRow("new-id", { payload: { name: "example.com", username: "ann", password: "pw" } });
+    let items: Row[] = [gitlab];
+    sendMock.mockImplementation((async (req: { type: string }) => {
+      if (req.type === "items") return { suggested: [], items };
+      if (req.type === "folders") return [];
+      if (req.type === "saveItem") {
+        items = [gitlab, saved];
+        return "new-id";
+      }
+      return undefined;
+    }) as never);
+    const user = userEvent.setup();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await screen.findByText("GitLab");
+    await user.click(screen.getByRole("button", { name: "Add item" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("heading", { name: "example.com" })).toBeTruthy();
+    expect(screen.getByText("ann")).toBeTruthy();
   });
 });

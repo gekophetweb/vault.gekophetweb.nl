@@ -13,7 +13,7 @@ const EMPTY: ItemsView = { suggested: [], items: [] };
 type Tab = { url: string | null; id: number | undefined };
 
 /**
- * Where Main is: the list, one item's details, or the add/edit form (Task 10 fills in the form).
+ * Where Main is: the list, one item's details, or the add/edit form.
  * Details and the editor hold only the item's key; the row itself comes from the latest list, so
  * they never show a stale password and fall back to the list when the item is gone.
  */
@@ -79,8 +79,9 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
   const find = (key: { vault: string; id: string } | null): Row | null =>
     key && ([...view.items, ...view.suggested].find((r) => r.vault === key.vault && r.id === key.id) ?? null);
   const current = screen.kind === "detail" ? find(screen) : screen.kind === "form" && screen.item ? find(screen.item) : null;
-  const gone = (screen.kind === "detail" || (screen.kind === "form" && screen.item !== null)) && current === null;
-  // The item vanished (deleted or synced away): back to the list.
+  // The item vanished (deleted or synced away): the details go back to the list. An open form keeps
+  // the user's edits and says so itself.
+  const gone = screen.kind === "detail" && current === null;
   useEffect(() => {
     if (gone) setScreen({ kind: "list" });
   }, [gone]);
@@ -90,6 +91,19 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
   }, [screen.kind]);
 
   const toList = () => setScreen({ kind: "list" });
+  // After a save, refresh the list first: a new item isn't in it yet, and a detail screen whose item
+  // isn't found would fall straight back to the list.
+  const showSaved = async (saved: { vault: string; id: string }) => {
+    if (tab) {
+      try {
+        const v = await send<ItemsView>({ type: "items", query, tabUrl: tab.url });
+        if (Array.isArray(v?.suggested) && Array.isArray(v?.items)) setView(v);
+      } catch {
+        // The next refresh reports it; show the details with the list we have.
+      }
+    }
+    setScreen({ kind: "detail", ...saved });
+  };
   if (!unlocked) return null;
   if (screen.kind === "detail" && current) {
     return (
@@ -103,7 +117,21 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
       />
     );
   }
-  if (screen.kind === "form" && (screen.item === null || current)) return <ItemForm item={current} tabUrl={tab?.url ?? null} onBack={toList} />;
+  if (screen.kind === "form") {
+    return (
+      <ItemForm
+        // A fresh form for each opening; the live row only tells it whether the item is still there.
+        key={screen.item ? `${screen.item.vault}/${screen.item.id}` : "new"}
+        target={screen.item}
+        item={current}
+        tabUrl={tab?.url ?? null}
+        vaults={state.vaults}
+        vaultChoice={state.vaultChoice}
+        onBack={() => setScreen(screen.item ? { kind: "detail", ...screen.item } : { kind: "list" })}
+        onSaved={showSaved}
+      />
+    );
+  }
 
   const showVault = state.vaultChoice === "all";
   const rows = (list: Row[], suggested: boolean) =>
