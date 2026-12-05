@@ -23,6 +23,12 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "Unlock" })).toBeTruthy();
   });
 
+  it("says so when the background does not answer", async () => {
+    sendMock.mockRejectedValue(new Error("no receiver"));
+    render(<App />);
+    expect((await screen.findByRole("alert")).textContent).toContain("did not answer");
+  });
+
   it("shows the sign-in form again after Start over", async () => {
     const user = userEvent.setup();
     sendMock.mockImplementation((async (req: { type: string }) => {

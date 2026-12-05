@@ -458,7 +458,20 @@ export class ExtensionSession {
 
   // ---- internals ----
 
+  /** A storage failure while restoring must not leave `ready` rejected for good: fall back to locked (known user) or signed out. */
   private async restore(): Promise<void> {
+    try {
+      await this.restoreFromStorage();
+    } catch {
+      await this.stopTimers().catch(() => undefined);
+      await session.clearUnlocked().catch(() => undefined);
+      this.acct = null;
+      this.accessToken = null;
+      this.set({ ...this.st, phase: this.st.userId ? "locked" : "anon" });
+    }
+  }
+
+  private async restoreFromStorage(): Promise<void> {
     const server = await local.getServer();
     this.newApi(server);
     this.st = { ...this.st, server };

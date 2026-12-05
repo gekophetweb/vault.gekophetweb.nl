@@ -379,6 +379,30 @@ describe("ExtensionSession", () => {
     expect(await s.pendingCount()).toBe(0);
   });
 
+  it("recovers to locked when restoring from storage throws", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = await signedIn(server, storage);
+    const spy = vi.spyOn(session, "getLockDeadline").mockRejectedValueOnce(new Error("storage broke"));
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state().phase).toBe("locked");
+    expect(await session.getUnlocked()).toBeNull();
+    spy.mockRestore();
+    await s2.unlock(server.password);
+    expect(s2.state().phase).toBe("unlocked");
+    void s1;
+  });
+
+  it("recovers to signed out when the very first storage read throws", async () => {
+    const server = await fakeServer();
+    const spy = vi.spyOn(local, "getLastUser").mockRejectedValueOnce(new Error("storage broke"));
+    const s = newSession(server.fetch);
+    await s.ready;
+    expect(s.state().phase).toBe("anon");
+    spy.mockRestore();
+  });
+
   it("signs out offline too", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

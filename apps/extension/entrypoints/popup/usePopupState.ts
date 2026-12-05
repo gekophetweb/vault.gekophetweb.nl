@@ -3,8 +3,9 @@ import { browser } from "wxt/browser";
 import { send, type PopupState } from "../../src/messages";
 
 /** The background's state: asked for on mount and again on every `{ type: "changed" }` broadcast. */
-export function usePopupState(): PopupState | null {
+export function usePopupState(): { state: PopupState | null; failed: boolean } {
   const [state, setState] = useState<PopupState | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
     let latest = 0;
@@ -12,9 +13,14 @@ export function usePopupState(): PopupState | null {
       const n = ++latest;
       send<PopupState>({ type: "state" }).then(
         (s) => {
-          if (live && n === latest) setState(s);
+          if (live && n === latest) {
+            setState(s);
+            setFailed(false);
+          }
         },
-        () => undefined,
+        () => {
+          if (live && n === latest) setFailed(true);
+        },
       );
     };
     const onMessage = (m: unknown) => {
@@ -27,5 +33,5 @@ export function usePopupState(): PopupState | null {
       browser.runtime.onMessage.removeListener(onMessage);
     };
   }, []);
-  return state;
+  return { state, failed };
 }
