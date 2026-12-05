@@ -1,0 +1,83 @@
+import { browser } from "wxt/browser";
+import type { ItemPayload, UrlMatch } from "@vault/core";
+import type { SessionState } from "./session";
+import type { VaultChoice } from "./storage/stores";
+
+/** Popup -> background requests (spec §6). */
+export type Request =
+  | { type: "state" }
+  | { type: "signIn"; email: string; password: string }
+  | { type: "submitTotp"; code: string }
+  | { type: "unlock"; password: string }
+  | { type: "lock" }
+  | { type: "signOut" }
+  | { type: "setServer"; origin: string }
+  | { type: "setAutoLock"; minutes: number }
+  | { type: "setVaultChoice"; choice: VaultChoice }
+  | { type: "acknowledgeTeam"; teamId: string }
+  | { type: "items"; query: string; tabUrl: string | null }
+  | { type: "folders"; vault: string }
+  | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload }
+  | { type: "deleteItem"; id: string; vault: string }
+  | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean }
+  | { type: "copied" };
+
+export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
+  "state", "signIn", "submitTotp", "unlock", "lock", "signOut", "setServer", "setAutoLock",
+  "setVaultChoice", "acknowledgeTeam", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
+]);
+
+export function isRequest(m: unknown): m is Request {
+  return typeof m === "object" && m !== null && REQUEST_TYPES.has((m as { type?: unknown }).type as string);
+}
+
+export type Response<T> = { ok: true; value: T } | { ok: false; code: string; message: string };
+
+/** Background -> popup broadcast: something changed, ask again. */
+export type Broadcast = { type: "changed" };
+
+/** `id` is "personal" or a team id; `name` is "My vault" or the team name. */
+export type VaultOption = { id: string; name: string };
+
+export type PopupState = SessionState & {
+  autoLockMinutes: number;
+  vaultChoice: VaultChoice;
+  vaults: VaultOption[];
+  /** Unverified teams (with their name) and teams that were dropped and listed again (no name). */
+  teamsToConfirm: { id: string; name: string | null }[];
+  status: { pending: number; lastError: string | null };
+};
+
+export type ItemRow = {
+  id: string;
+  vault: string;
+  vaultName: string;
+  folderId: string | null;
+  payload: ItemPayload;
+  match: UrlMatch | null;
+};
+export type ItemsView = { suggested: ItemRow[]; items: ItemRow[] };
+export type FolderRow = { id: string; name: string; parentId: string | null };
+
+export type FillResult =
+  | { filled: true }
+  | { filled: false; reason: "needs_confirm"; itemSite: string; tabSite: string }
+  | { filled: false; reason: "no_form" | "not_web" };
+
+export class PopupError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PopupError";
+  }
+}
+
+/** Sends a request to the background; throws `PopupError` when it answers `ok: false`. */
+export async function send<T>(req: Request): Promise<T> {
+  const res = (await browser.runtime.sendMessage(req)) as Response<T> | undefined;
+  if (!res) throw new PopupError("no_response", "The extension did not answer");
+  if (!res.ok) throw new PopupError(res.code, res.message);
+  return res.value;
+}

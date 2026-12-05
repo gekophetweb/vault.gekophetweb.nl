@@ -1,13 +1,22 @@
 import { browser } from "wxt/browser";
 import { handleAlarm } from "../src/alarms";
+import { watchChanges } from "../src/changes";
+import { handle } from "../src/handlers";
+import { isRequest } from "../src/messages";
 import { ExtensionSession } from "../src/session";
 import { IdbStorage } from "../src/storage/idb";
 
-// Message handlers and the sync status are added in later tasks.
 export default defineBackground(() => {
   const session = new ExtensionSession({ storage: new IdbStorage() });
   // Registered synchronously at start: a background woken by an alarm must see its listener.
   browser.alarms.onAlarm.addListener((alarm) => {
     void session.ready.then(() => handleAlarm(session, alarm)).catch((e) => console.warn("Alarm failed", alarm.name, e));
+  });
+  watchChanges(session);
+  // Answers with sendResponse (a returned promise only works in Firefox).
+  browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (!isRequest(message)) return undefined;
+    void handle(session, message, sender).then(sendResponse);
+    return true;
   });
 });

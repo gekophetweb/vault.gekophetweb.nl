@@ -1,0 +1,184 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { browser } from "wxt/browser";
+import { newItemPayload } from "@vault/core";
+import { handle } from "./handlers";
+import type { ItemsView, PopupState, Request } from "./messages";
+import { ExtensionSession } from "./session";
+import { IdbStorage } from "./storage/idb";
+import { local } from "./storage/stores";
+import { fakeServer, installFastArgon2 } from "./test/fake-server";
+import { CLIPBOARD_ALARM } from "./alarm-names";
+
+let db = 0;
+const EMAIL = "a@example.com";
+const own = () => ({ id: browser.runtime.id });
+type Server = Awaited<ReturnType<typeof fakeServer>>;
+
+async function signedIn(server: Server) {
+  const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch, deviceName: "Chrome extension" });
+  await s.ready;
+  await s.signIn(EMAIL, server.password);
+  await s.account()!.personal.idle();
+  return s;
+}
+const ask = async <T>(s: ExtensionSession, req: Request): Promise<T> => {
+  const res = await handle(s, req, own());
+  if (!res.ok) throw new Error(`${res.code}: ${res.message}`);
+  return res.value as T;
+};
+
+/** A fake team over the real account: only what the handlers read. */
+function addTeam(s: ExtensionSession, opts: { id: string; name: string; unverified: boolean; rejoined?: string[] }) {
+  const acct = s.account()!;
+  const vault = acct.personal; // stand-in; replaced below by a distinct object
+  const teamVault = Object.create(vault) as typeof vault;
+  const view = { id: opts.id, name: opts.name, unverified: opts.unverified, vault: teamVault };
+  let teams = [view];
+  vi.spyOn(acct, "teams").mockImplementation(() => teams as never);
+  vi.spyOn(acct, "team").mockImplementation((id) => teams.find((t) => t.id === id) as never);
+  vi.spyOn(acct, "rejoinedTeams").mockImplementation(() => opts.rejoined ?? []);
+  vi.spyOn(acct, "acknowledgeTeam").mockImplementation(async (id) => {
+    teams = teams.map((t) => (t.id === id ? { ...t, unverified: false } : t));
+  });
+  return teamVault;
+}
+
+describe("handle", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("refuses requests from a tab or another extension", async () => {
+    const server = await fakeServer();
+    const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
+    const fromTab = await handle(s, { type: "state" }, { id: browser.runtime.id, tab: { id: 1 } } as never);
+    expect(fromTab).toMatchObject({ ok: false, code: "forbidden" });
+    const other = await handle(s, { type: "state" }, { id: "someone-else" });
+    expect(other).toMatchObject({ ok: false, code: "forbidden" });
+  });
+
+  it("reports the anon state", async () => {
+    const server = await fakeServer();
+    const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st).toMatchObject({ phase: "anon", autoLockMinutes: 15, vaultChoice: "all", teamsToConfirm: [] });
+    expect(st.vaults).toEqual([]);
+  });
+
+  it("signs in, lists and saves personal items", async () => {
+    const server = await fakeServer();
+    const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch, deviceName: "Chrome extension" });
+    await ask(s, { type: "signIn", email: EMAIL, password: server.password });
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.phase).toBe("unlocked");
+    expect(st.vaults).toEqual([{ id: "personal", name: "My vault" }]);
+    const id = await ask<string>(s, {
+      type: "saveItem", id: null, vault: "personal", folderId: null,
+      payload: newItemPayload({ name: "Example", urls: [{ url: "https://example.com/" }] }),
+    });
+    const view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: "https://example.com/x" });
+    expect(view.items.map((r) => r.id)).toEqual([id]);
+    expect(view.suggested[0]).toMatchObject({ id, vault: "personal", vaultName: "My vault", match: "domain" });
+    await ask(s, { type: "deleteItem", id, vault: "personal" });
+    expect((await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null })).items).toEqual([]);
+    const folders = await ask<unknown[]>(s, { type: "folders", vault: "personal" });
+    expect(folders).toEqual([]);
+  });
+
+  it("keeps an unverified team out of the vaults until acknowledged", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const teamVault = addTeam(s, { id: "t1", name: "Team One", unverified: true });
+    vi.spyOn(teamVault, "items").mockReturnValue([
+      { id: "ti", folderId: null, revision: 1, updatedAt: "", deletedAt: null, version: "v", payload: newItemPayload({ name: "Team item" }) },
+    ]);
+    let st = await ask<PopupState>(s, { type: "state" });
+    expect(st.vaults.map((v) => v.id)).toEqual(["personal"]);
+    expect(st.teamsToConfirm).toEqual([{ id: "t1", name: "Team One" }]);
+    let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
+    expect(view.items).toEqual([]);
+
+    await ask(s, { type: "acknowledgeTeam", teamId: "t1" });
+    st = await ask<PopupState>(s, { type: "state" });
+    expect(st.vaults).toEqual([{ id: "personal", name: "My vault" }, { id: "t1", name: "Team One" }]);
+    expect(st.teamsToConfirm).toEqual([]);
+    view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
+    expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team One" }]);
+  });
+
+  it("lists a rejoined team to confirm without a name", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    vi.spyOn(s.account()!, "rejoinedTeams").mockReturnValue(["t9"]);
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
+  });
+
+  it("saves into a team's vault", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const teamVault = addTeam(s, { id: "t1", name: "Team One", unverified: false });
+    const save = vi.spyOn(teamVault, "saveItem").mockResolvedValue("new-id");
+    const payload = newItemPayload({ name: "X" });
+    const id = await ask<string>(s, { type: "saveItem", id: null, vault: "t1", folderId: null, payload });
+    expect(id).toBe("new-id");
+    expect(save).toHaveBeenCalledWith(null, payload, null);
+    const del = vi.spyOn(teamVault, "deleteItem").mockResolvedValue();
+    await ask(s, { type: "deleteItem", id: "new-id", vault: "t1" });
+    expect(del).toHaveBeenCalledWith("new-id");
+  });
+
+  it("follows the stored vault choice", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const teamVault = addTeam(s, { id: "t1", name: "Team One", unverified: false });
+    vi.spyOn(teamVault, "items").mockReturnValue([
+      { id: "ti", folderId: null, revision: 1, updatedAt: "", deletedAt: null, version: "v", payload: newItemPayload({ name: "Team item" }) },
+    ]);
+    await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Mine" }) });
+    let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
+    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team One"]]);
+    await ask(s, { type: "setVaultChoice", choice: "personal" });
+    expect(await local.getVaultChoice()).toBe("personal");
+    view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
+    expect(view.items.map((r) => r.payload.name)).toEqual(["Mine"]);
+    await ask(s, { type: "setVaultChoice", choice: "t1" });
+    view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
+    expect(view.items.map((r) => r.payload.name)).toEqual(["Team item"]);
+  });
+
+  it("maps errors to codes without a stack", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const res = await handle(s, { type: "saveItem", id: null, vault: "nope", folderId: null, payload: newItemPayload({ name: "X" }) }, own());
+    expect(res).toMatchObject({ ok: false, code: "unknown_vault" });
+    const bad = await handle(s, { type: "unlock", password: "x" }, own());
+    expect(bad.ok).toBe(true); // already unlocked: no-op
+    const locked = await handle(s, { type: "lock" }, own());
+    expect(locked.ok).toBe(true);
+    const wrong = await handle(s, { type: "unlock", password: "wrong" }, own());
+    expect(wrong).toMatchObject({ ok: false, code: "wrong_password" });
+    expect(JSON.stringify(wrong)).not.toContain("at ");
+  });
+
+  it("answers fill as not implemented, and schedules the clipboard clear on copied", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(await handle(s, { type: "fill", id: "a", vault: "personal", tabId: 1, confirmed: false }, own())).toMatchObject({
+      ok: false,
+      code: "not_implemented",
+    });
+    await ask(s, { type: "copied" });
+    expect(await browser.alarms.get(CLIPBOARD_ALARM)).toBeTruthy();
+  });
+
+  it("touches the session for every request except state", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const touch = vi.spyOn(s, "touch");
+    await ask(s, { type: "state" });
+    expect(touch).not.toHaveBeenCalled();
+    await ask(s, { type: "items", query: "", tabUrl: null });
+    expect(touch).toHaveBeenCalledTimes(1);
+  });
+});
