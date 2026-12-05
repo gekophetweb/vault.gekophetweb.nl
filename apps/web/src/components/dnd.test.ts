@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecryptedFolder } from "@vault/vault-client";
-import { canDrop, canMoveFolder, canMoveFolders, isWithin, topFolders } from "./dnd";
+import { canDrop, canMoveFolder, canMoveFolders, isWithin, scrollStep, topFolders } from "./dnd";
 
 const folder = (id: string, parentId: string | null): DecryptedFolder => ({
   id,
@@ -63,5 +63,23 @@ describe("folder moves", () => {
     expect(canMoveFolders(folders, ["acme", "home"], null)).toBe(true);
     expect(canMoveFolders(folders, ["clients", "acme"], "home")).toBe(true);
     expect(canMoveFolders(folders, [], null)).toBe(false);
+  });
+});
+
+describe("scrolling while dragging", () => {
+  it("scrolls up near the top, down near the bottom, faster at the edge, not in between", () => {
+    // A 300px area from 100 to 400: 48px edge zones.
+    expect(scrollStep(250, 100, 400)).toBe(0);
+    expect(scrollStep(100, 100, 400)).toBe(-18);
+    expect(scrollStep(130, 100, 400)).toBeLessThan(0);
+    expect(scrollStep(130, 100, 400)).toBeGreaterThan(-18);
+    expect(scrollStep(400, 100, 400)).toBe(18);
+    expect(scrollStep(370, 100, 400)).toBeGreaterThan(0);
+    expect(scrollStep(50, 100, 400)).toBe(0); // outside the area
+  });
+
+  it("keeps the edge zones to a third of a small area", () => {
+    expect(scrollStep(140, 100, 160)).toBe(0); // middle of a 60px area
+    expect(scrollStep(105, 100, 160)).toBeLessThan(0);
   });
 });
