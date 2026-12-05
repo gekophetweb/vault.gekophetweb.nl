@@ -17,7 +17,7 @@ function Probe() {
   return <p>{r === undefined ? "loading" : (r?.current.name ?? "none")}</p>;
 }
 
-async function show(regions: Parameters<typeof fakeServer>[0]["regions"]) {
+async function show(regions: NonNullable<Parameters<typeof fakeServer>[0]>["regions"]) {
   const server = await fakeServer({ regions });
   const session = new Session({ storage: new IdbStorage(`r-${Math.random()}`), local: localStorage, fetch: server.fetch, baseUrl: "" });
   render(
