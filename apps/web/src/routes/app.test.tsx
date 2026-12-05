@@ -83,6 +83,23 @@ describe("app flows", () => {
     session.dispose();
   });
 
+  it("the No folder view lists only items outside any folder", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    const vault = session.vault!;
+    const work = await vault.saveFolder(null, "Work", null);
+    await vault.saveItem(null, newItemPayload({ name: "Loose" }), null);
+    await vault.saveItem(null, newItemPayload({ name: "Filed" }), work);
+    const user = userEvent.setup();
+    renderAt(session, "/vault");
+    const view = await screen.findByRole("button", { name: "No folder 1" });
+    await user.click(view);
+    expect(await screen.findByRole("heading", { name: "No folder" })).toBeTruthy();
+    expect(screen.getByText("Loose")).toBeTruthy();
+    expect(screen.queryByText("Filed")).toBeNull();
+    session.dispose();
+  });
+
   it("shows a notice when the item changes elsewhere, and saves built on the version it opened", async () => {
     const server = await fakeServer();
     const session = await signedIn(server);
