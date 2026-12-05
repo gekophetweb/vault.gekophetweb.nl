@@ -4,9 +4,12 @@ export function Brand() {
   return (
     <span className="brand">
       <svg viewBox="0 0 32 32" aria-hidden="true" className="brand-mark">
-        <rect width="32" height="32" rx="8" />
-        <circle cx="16" cy="16" r="8" />
-        <rect x="15" y="9" width="2" height="7" rx="1" />
+        <rect className="brand-tile" width="32" height="32" rx="8" />
+        <path className="brand-shackle" d="M11 14v-2.5a5 5 0 0 1 10 0V14" />
+        <rect className="brand-body" x="7" y="14" width="18" height="12" rx="3" />
+        <circle cx="11.5" cy="20" r="1.8" />
+        <circle cx="16" cy="20" r="1.8" />
+        <circle cx="20.5" cy="20" r="1.8" />
       </svg>
       Vault
     </span>
