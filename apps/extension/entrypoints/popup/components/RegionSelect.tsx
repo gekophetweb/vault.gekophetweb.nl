@@ -9,7 +9,7 @@ import { currentRegion, useRegions } from "../useRegions";
  * (the click is the user gesture), then points the extension at it. Accounts are separate per
  * region. Hidden without a list of two or more regions that holds the current server.
  */
-export function RegionSelect({ state }: { state: PopupState }) {
+export function RegionSelect({ state, disabled = false }: { state: PopupState; disabled?: boolean }) {
   const info = useRegions(state.server);
   const current = currentRegion(info, state.server);
   const [error, setError] = useState<string | null>(null);
@@ -36,7 +36,7 @@ export function RegionSelect({ state }: { state: PopupState }) {
     <div className="field">
       <label htmlFor="si-region">Region</label>
       {/* Controlled by the state's server: a refused or failed switch shows the current region again. */}
-      <select id="si-region" value={current.id} onChange={(e) => void pick(e.target.value)}>
+      <select id="si-region" value={current.id} disabled={disabled} onChange={(e) => void pick(e.target.value)}>
         {info.regions.map((r) => (
           <option key={r.id} value={r.id}>
             {r.name}

@@ -596,3 +596,22 @@ describe("ExtensionSession.regions", () => {
     expect(s.state().phase).toBe("unlocked");
   });
 });
+
+describe("ExtensionSession: changing server mid sign-in", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("drops a pending 2FA login, so its credential never reaches the new server", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().totpRequired).toBe(true);
+    await s.setServer("https://usa.vault.example.test");
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false, server: "https://usa.vault.example.test" });
+    const before = server.fetch.mock.calls.length;
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+    expect(server.fetch.mock.calls.slice(before).map((c) => String(c[0]))).not.toContain("https://usa.vault.example.test/api/auth/login");
+  });
+});

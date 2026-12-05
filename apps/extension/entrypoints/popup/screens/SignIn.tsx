@@ -81,7 +81,7 @@ export function SignIn({ state }: { state: PopupState }) {
   return (
     <main className="screen">
       <h1>{totpRequired ? "Two-step verification" : "Sign in"}</h1>
-      {!totpRequired && <RegionSelect state={state} />}
+      {!totpRequired && <RegionSelect state={state} disabled={busy} />}
       <form onSubmit={submit} noValidate>
         {totpRequired ? (
           <div className="field">

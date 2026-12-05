@@ -152,9 +152,11 @@ export class ExtensionSession {
   private async doSetServer(origin: string): Promise<void> {
     if (!isAllowedServer(origin)) throw new VaultError("bad_server", "Use an https:// address (http:// only for localhost)");
     if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
+    // A login waiting for its 2FA code belongs to the old server: its credential must never go to this one.
+    this.dropAttempt();
     await local.setServer(origin);
     this.newApi(origin);
-    this.set({ ...this.st, server: origin });
+    this.set({ ...this.st, server: origin, totpRequired: false });
   }
 
   // ---- sign in ----

@@ -86,3 +86,24 @@ describe("region name after sign-in", () => {
     expect(await screen.findByText("Region: EU")).toBeTruthy();
   });
 });
+
+describe("region dropdown while signing in", () => {
+  it("cannot be changed while the sign-in runs", async () => {
+    stubPermissions();
+    let finish: () => void = () => {};
+    sendMock.mockImplementation((async (req: Request) => {
+      if (req.type === "regions") return TWO;
+      if (req.type === "signIn") await new Promise<void>((r) => (finish = r));
+      return undefined;
+    }) as never);
+    const user = userEvent.setup();
+    render(<SignIn state={popupState()} />);
+    const select = (await screen.findByLabelText("Region")) as HTMLSelectElement;
+    await user.type(screen.getByLabelText("Email"), "ann@example.com");
+    await user.type(screen.getByLabelText("Master password"), "x");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(select.disabled).toBe(true);
+    finish();
+    await waitFor(() => expect(select.disabled).toBe(false));
+  });
+});
