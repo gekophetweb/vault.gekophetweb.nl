@@ -1,0 +1,319 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { browser } from "wxt/browser";
+import { KdfParamsError, newItemPayload } from "@vault/core";
+import { ExtensionSession, deviceName } from "./session";
+import { IdbStorage } from "./storage/idb";
+import { local, session } from "./storage/stores";
+import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
+
+let dbCounter = 0;
+const freshStorage = () => new IdbStorage(`ext-session-test-${++dbCounter}`);
+type Server = Awaited<ReturnType<typeof fakeServer>>;
+const EMAIL = "a@example.com";
+
+const pathOf = (input: unknown) => new URL(String(input), "http://x").pathname;
+const unauthorized = () =>
+  new Response(JSON.stringify({ code: "unauthorized", message: "no" }), {
+    status: 401,
+    headers: { "content-type": "application/json" },
+  });
+
+function newSession(fetch: typeof globalThis.fetch, storage = freshStorage()) {
+  return new ExtensionSession({ storage, fetch, deviceName: "Chrome extension" });
+}
+
+async function signedIn(server: Server, storage = freshStorage(), fetch: typeof globalThis.fetch = server.fetch) {
+  const s = newSession(fetch, storage);
+  await s.ready;
+  await s.signIn(EMAIL, server.password);
+  // Let the first background sync settle.
+  await s.account()!.personal.idle();
+  return s;
+}
+
+describe("ExtensionSession", () => {
+  let argon: { n: number };
+  beforeEach(() => {
+    argon = installFastArgon2();
+  });
+
+  it("signs in and opens the account", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    await s.ready;
+    argon.n = 0;
+    expect(s.state()).toMatchObject({ phase: "anon", server: "https://vault.gekophetweb.nl", notice: null });
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: USER_ID, email: EMAIL, totpRequired: false });
+    expect(s.account()).not.toBeNull();
+    const login = server.state.requests.find((r) => r.path === "/api/auth/login")!;
+    expect(login.body).toMatchObject({ deviceType: "extension", deviceName: "Chrome extension" });
+    expect(server.fetch.mock.calls[0]![0]).toBe("https://vault.gekophetweb.nl/api/auth/prelogin");
+    const unlocked = await session.getUnlocked();
+    expect(unlocked).toMatchObject({ userId: USER_ID, accessToken: "access-1" });
+    expect(unlocked!.accountKey).toHaveLength(32);
+    expect(await local.getRefreshToken(USER_ID)).toBe("refresh-1");
+    expect(await local.getLastUser()).toEqual({ userId: USER_ID, email: EMAIL });
+    // No key material in persistent storage.
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("access-1");
+    expect(argon.n).toBe(1);
+  });
+
+  it("asks for the 2FA code", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    argon.n = 0;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: true });
+    expect(argon.n).toBe(1);
+    await expect(s.submitTotp("000000")).rejects.toMatchObject({ code: "totp_invalid" });
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: true });
+    await s.submitTotp("123456");
+    expect(s.state()).toMatchObject({ phase: "unlocked", totpRequired: false });
+    expect(argon.n).toBe(1);
+    const logins = server.state.requests.filter((r) => r.path === "/api/auth/login");
+    expect(logins).toHaveLength(3);
+    expect(logins[2]!.body.authKey).toBe(logins[0]!.body.authKey);
+    expect(logins[2]!.body.totpCode).toBe("123456");
+  });
+
+  it("refuses weak KDF params", async () => {
+    const server = await fakeServer({ kdf: { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 } });
+    const s = newSession(server.fetch);
+    await s.ready;
+    argon.n = 0;
+    await expect(s.signIn(EMAIL, server.password)).rejects.toBeInstanceOf(KdfParamsError);
+    expect(server.paths()).not.toContain("/api/auth/login");
+    expect(argon.n).toBe(0);
+    expect(s.state().phase).toBe("anon");
+  });
+
+  it("a wrong password at sign-in is refused by the server and leaves anon", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    await s.ready;
+    await expect(s.signIn(EMAIL, "wrong")).rejects.toMatchObject({ code: "invalid_credentials" });
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    expect(await session.getUnlocked()).toBeNull();
+  });
+
+  it("reopens after the background restarts", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = await signedIn(server, storage);
+    await s1.account()!.personal.saveItem(null, newItemPayload({ name: "Mail" }), null);
+    await s1.account()!.personal.idle();
+
+    // The browser stopped the background: a new session over the same stores.
+    const before = server.state.requests.length;
+    const s2 = newSession(server.fetch, storage);
+    expect(s2.state().phase).toBe("loading");
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "unlocked", userId: USER_ID, email: EMAIL });
+    expect(s2.account()!.personal.items().map((i) => i.payload.name)).toEqual(["Mail"]);
+    const after = server.state.requests.slice(before).map((r) => r.path);
+    expect(after).not.toContain("/api/auth/login");
+    expect(after).not.toContain("/api/auth/prelogin");
+    // The key stays in storage.session until lock.
+    expect(await session.getUnlocked()).not.toBeNull();
+  });
+
+  it("restarts locked when the key is gone from storage.session (browser restarted)", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    await signedIn(server, storage);
+    await browser.storage.session.clear();
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", userId: USER_ID, email: EMAIL });
+    expect(s2.account()).toBeNull();
+  });
+
+  it("unlock after lock", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    expect(s.state()).toMatchObject({ phase: "locked", userId: USER_ID });
+    expect(s.account()).toBeNull();
+    expect(await session.getUnlocked()).toBeNull();
+    expect(await browser.storage.session.get()).toEqual({});
+
+    server.state.offline = true;
+    await expect(s.unlock("wrong password")).rejects.toMatchObject({ code: "wrong_password" });
+    expect(s.state().phase).toBe("locked");
+    await s.unlock(server.password);
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.account()).not.toBeNull();
+    expect(await session.getUnlocked()).toMatchObject({ userId: USER_ID });
+  });
+
+  it("a sign-in as another user from the lock screen does not reuse the locked account", async () => {
+    const server = await fakeServer();
+    const OTHER = "0190a000-0000-7000-8000-0000000000ff";
+    let other = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await server.fetch(input, init);
+      if (!other || pathOf(input) !== "/api/auth/login" || !res.ok) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, userId: OTHER }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    const first = s.account()!;
+    await s.lock();
+    other = true;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER });
+    expect(s.account()).not.toBe(first);
+    expect(first.personal.isClosed()).toBe(true);
+  });
+
+  it("unlocks after a restart while locked (offline, from the account record)", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = await signedIn(server, storage);
+    await s1.lock();
+    server.state.offline = true;
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state().phase).toBe("locked");
+    await s2.unlock(server.password);
+    expect(s2.state().phase).toBe("unlocked");
+  });
+
+  it("sign out wipes this browser", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Mail" }), null);
+    await s.account()!.personal.idle();
+    await s.signOut();
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null, email: null, notice: null });
+    expect(s.account()).toBeNull();
+    expect(server.paths()).toContain("/api/auth/logout");
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    expect(await session.getUnlocked()).toBeNull();
+    expect(await storage.getAccount(USER_ID)).toBeNull();
+    expect(await storage.load(USER_ID, "personal")).toBeNull();
+    // A restart stays signed out.
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state().phase).toBe("anon");
+  });
+
+  it("signs out offline too", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    server.state.offline = true;
+    await s.signOut();
+    expect(s.state().phase).toBe("anon");
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+  });
+
+  it("server ends the session", async () => {
+    const server = await fakeServer();
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && (path === "/api/auth/refresh" || path === "/api/sync")) return unauthorized();
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    armed = true;
+    s.syncNow();
+    await vi.waitFor(() => expect(s.state().phase).toBe("anon"));
+    expect(s.state()).toMatchObject({ userId: null, notice: "Your session ended. Sign in again." });
+    expect(s.account()).toBeNull();
+    await vi.waitFor(async () => expect(await session.getUnlocked()).toBeNull());
+    await vi.waitFor(async () => expect(await local.getRefreshToken(USER_ID)).toBeNull());
+    // The next sign-in clears the notice.
+    armed = false;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: null });
+  });
+
+  it("a refresh that finishes after lock writes no access token", async () => {
+    const server = await fakeServer();
+    let armed = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && path === "/api/sync") {
+        const auth = new Headers(init?.headers).get("Authorization");
+        if (auth !== "Bearer access-2") return unauthorized();
+      }
+      if (armed && path === "/api/auth/refresh") await gate;
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    armed = true;
+    s.syncNow();
+    await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/refresh")).toBe(true));
+    await s.lock();
+    release();
+    // The rotated refresh token is still stored (the user is signed in, only locked) ...
+    await vi.waitFor(async () => expect(await local.getRefreshToken(USER_ID)).toBe("refresh-2"));
+    // ... but nothing lands in storage.session.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("refreshed tokens go to storage while unlocked", async () => {
+    const server = await fakeServer();
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (armed && pathOf(input) === "/api/sync" && new Headers(init?.headers).get("Authorization") !== "Bearer access-2") {
+        return unauthorized();
+      }
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    armed = true;
+    s.syncNow();
+    await vi.waitFor(async () => expect((await session.getUnlocked())?.accessToken).toBe("access-2"));
+    expect(await local.getRefreshToken(USER_ID)).toBe("refresh-2");
+  });
+
+  it("changes the server only while signed out", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.setServer("http://localhost:8787");
+    expect(s.state().server).toBe("http://localhost:8787");
+    expect(await local.getServer()).toBe("http://localhost:8787");
+    await s.signIn(EMAIL, server.password);
+    expect(server.fetch.mock.calls[0]![0]).toBe("http://localhost:8787/api/auth/prelogin");
+    await expect(s.setServer("https://other.example")).rejects.toThrow();
+    expect(s.state().server).toBe("http://localhost:8787");
+  });
+
+  it("tells subscribers about changes", async () => {
+    const server = await fakeServer();
+    const s = newSession(server.fetch);
+    const fn = vi.fn();
+    const off = s.subscribe(fn);
+    await s.ready;
+    expect(fn).toHaveBeenCalled();
+    fn.mockClear();
+    await s.signIn(EMAIL, server.password);
+    expect(fn).toHaveBeenCalled();
+    off();
+    fn.mockClear();
+    await s.lock();
+    expect(fn).not.toHaveBeenCalled();
+  });
+});
+
+describe("deviceName", () => {
+  it("names the browser", () => {
+    expect(deviceName("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")).toBe("Firefox extension");
+    expect(
+      deviceName("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"),
+    ).toBe("Edge extension");
+    expect(deviceName("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")).toBe(
+      "Chrome extension",
+    );
+    expect(deviceName("")).toBe("Chrome extension");
+  });
+});
