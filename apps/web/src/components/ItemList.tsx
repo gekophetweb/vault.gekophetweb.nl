@@ -21,14 +21,19 @@ export type ItemTree = { folderId: string; children: readonly FolderNode[] };
 
 export type ListRow =
   | { kind: "item"; item: DecryptedItem; depth: number }
-  | { kind: "folder"; folder: FolderNode; depth: number; count: number };
+  | { kind: "folder"; folder: FolderNode; depth: number; count: number; collapsed: boolean };
 
 /**
  * The list as rows. Without a tree: the items, sorted. With one: the folder's own items first, then
  * each subfolder (by name) as a heading followed by its items and its own subfolders, one level of
- * indent deeper. Subfolders with nothing in them or below are left out.
+ * indent deeper. Subfolders with nothing in them or below are left out. A collapsed subfolder keeps its
+ * heading (and count) but hides what is in it.
  */
-export function listRows(items: readonly DecryptedItem[], tree?: ItemTree): ListRow[] {
+export function listRows(
+  items: readonly DecryptedItem[],
+  tree?: ItemTree,
+  collapsed: ReadonlySet<string> = new Set(),
+): ListRow[] {
   if (!tree) return sortItems(items).map((item) => ({ kind: "item", item, depth: 0 }));
   const byFolder = new Map<string | null, DecryptedItem[]>();
   for (const i of items) byFolder.set(i.folderId, [...(byFolder.get(i.folderId) ?? []), i]);
@@ -38,7 +43,9 @@ export function listRows(items: readonly DecryptedItem[], tree?: ItemTree): List
     nodes.flatMap((folder) => {
       const inside = [...own(folder.id, depth + 1), ...below(folder.children, depth + 1)];
       const count = inside.filter((r) => r.kind === "item").length;
-      return count === 0 ? [] : [{ kind: "folder" as const, folder, depth, count }, ...inside];
+      if (count === 0) return [];
+      const shut = collapsed.has(folder.id);
+      return [{ kind: "folder" as const, folder, depth, count, collapsed: shut }, ...(shut ? [] : inside)];
     });
   return [...own(tree.folderId, 0), ...below(tree.children, 0)];
 }
@@ -96,7 +103,6 @@ export function ItemList({
   draggable = false,
   actions,
   tree,
-  onOpenFolder,
 }: {
   items: readonly DecryptedItem[];
   unsupported: readonly UnsupportedItem[];
@@ -111,11 +117,18 @@ export function ItemList({
   actions?: ItemActions;
   /** Lists a folder and its subfolders as a tree; `items` holds everything in that folder and below. */
   tree?: ItemTree;
-  /** A subfolder heading in the tree was clicked. */
-  onOpenFolder?: (folderId: string) => void;
 }) {
   const navigate = useNavigate();
-  const rows = listRows(items, tree);
+  // Subfolder headings in the tree fold their contents away (and open them again).
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const toggleFolder = (id: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const rows = listRows(items, tree, collapsed);
   // In the order shown, so a Shift-click range follows the screen.
   const sorted = rows.flatMap((r) => (r.kind === "item" ? [r.item] : []));
   const order = sorted.map((i) => i.id);
@@ -347,7 +360,15 @@ export function ItemList({
             const f = r.folder;
             return (
               <li key={`folder-${f.id}`} className="item-folder" style={depthStyle(r.depth)}>
-                <button type="button" className="item-folder-head" onClick={() => onOpenFolder?.(f.id)}>
+                <button
+                  type="button"
+                  className="item-folder-head"
+                  aria-expanded={!r.collapsed}
+                  onClick={() => toggleFolder(f.id)}
+                >
+                  <span className="item-folder-caret" aria-hidden="true">
+                    {r.collapsed ? "▸" : "▾"}
+                  </span>
                   <span className="item-folder-name">{f.name}</span>{" "}
                   <span className="count">{r.count}</span>
                 </button>
