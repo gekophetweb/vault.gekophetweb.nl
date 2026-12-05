@@ -125,23 +125,39 @@ describe("ItemDetail", () => {
   });
 
   it("asks before filling a different site and re-sends bound to the site shown", async () => {
-    fills = [{ filled: false, reason: "needs_confirm", itemSite: "github.com", tabSite: "evil.test" }, { filled: true }];
+    fills = [{ filled: false, reason: "needs_confirm", itemSite: "https://github.com", tabSite: "https://evil.test" }, { filled: true }];
     const user = userEvent.setup();
     render(<ItemDetail {...base} tabUrl="https://evil.test/" />);
     await user.click(screen.getByRole("button", { name: "Fill GitHub" }));
-    expect(await screen.findByText("This item is for github.com. Fill it into evil.test?")).toBeTruthy();
+    expect(await screen.findByText("This item is for https://github.com. Fill it into https://evil.test?")).toBeTruthy();
     const close = vi.spyOn(window, "close").mockImplementation(() => undefined);
     await user.click(screen.getByRole("button", { name: "Fill" }));
-    expect(sendMock).toHaveBeenLastCalledWith({ type: "fill", id: "a", vault: "personal", tabId: 5, confirmed: true, site: "evil.test" });
+    expect(sendMock).toHaveBeenLastCalledWith({ type: "fill", id: "a", vault: "personal", tabId: 5, confirmed: true, site: "https://evil.test" });
     await waitFor(() => expect(close).toHaveBeenCalled());
   });
 
-  it("cancels the question without filling", async () => {
-    fills = [{ filled: false, reason: "needs_confirm", itemSite: "github.com", tabSite: "evil.test" }, { filled: true }];
+  it("says the page is not secure for an http page", async () => {
+    fills = [{ filled: false, reason: "needs_confirm", itemSite: "https://github.com", tabSite: "http://github.com" }];
+    const user = userEvent.setup();
+    render(<ItemDetail {...base} tabUrl="http://github.com/" />);
+    await user.click(screen.getByRole("button", { name: "Fill GitHub" }));
+    expect(await screen.findByText("This page is not secure (http://github.com). This item is for https://github.com. Fill it anyway?")).toBeTruthy();
+  });
+
+  it("says so when the item has no website", async () => {
+    fills = [{ filled: false, reason: "needs_confirm", itemSite: "", tabSite: "https://evil.test" }];
     const user = userEvent.setup();
     render(<ItemDetail {...base} tabUrl="https://evil.test/" />);
     await user.click(screen.getByRole("button", { name: "Fill GitHub" }));
-    await screen.findByText(/Fill it into evil\.test/);
+    expect(await screen.findByText("This item has no website. Fill it into https://evil.test?")).toBeTruthy();
+  });
+
+  it("cancels the question without filling", async () => {
+    fills = [{ filled: false, reason: "needs_confirm", itemSite: "https://github.com", tabSite: "https://evil.test" }, { filled: true }];
+    const user = userEvent.setup();
+    render(<ItemDetail {...base} tabUrl="https://evil.test/" />);
+    await user.click(screen.getByRole("button", { name: "Fill GitHub" }));
+    await screen.findByText(/Fill it into https:\/\/evil\.test/);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText(/Fill it into/)).toBeNull();
     expect(sendMock.mock.calls.filter(([r]) => r.type === "fill")).toHaveLength(1);

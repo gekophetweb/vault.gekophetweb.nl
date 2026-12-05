@@ -14,6 +14,15 @@ const MESSAGES = {
   wrong_site: "The page changed. Try again.",
 } as const;
 
+/** The question for a site that differs from the item's, or for a page that is not https. */
+export function askText(itemSite: string, tabSite: string): string {
+  const item = itemSite === "" ? "This item has no website." : `This item is for ${itemSite}.`;
+  if (tabSite.toLowerCase().startsWith("http://")) {
+    return `This page is not secure (${tabSite}). ${itemSite === tabSite ? "" : `${item} `}Fill it anyway?`;
+  }
+  return `${item} Fill it into ${tabSite}?`;
+}
+
 /**
  * The Fill button with its answers: the site question (with Fill / Cancel), a short message, or
  * closing the popup on success. Render it only when the tab is a web page (`tabId` known).
@@ -58,7 +67,7 @@ export function FillControl({ row, tabId }: { row: ItemRow; tabId: number }) {
       </button>
       {phase.kind === "ask" && (
         <div className="fill-ask" role="alertdialog" aria-label="Fill into another site?">
-          <p>{`This item is for ${phase.itemSite}. Fill it into ${phase.tabSite}?`}</p>
+          <p>{askText(phase.itemSite, phase.tabSite)}</p>
           <button type="button" className="btn btn-small btn-primary" onClick={() => void run(phase.tabSite)}>
             Fill
           </button>

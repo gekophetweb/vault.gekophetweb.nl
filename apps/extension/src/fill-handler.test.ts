@@ -33,21 +33,21 @@ describe("fillTab", () => {
     expect(await fillTab(payload, req())).toEqual({
       filled: false,
       reason: "needs_confirm",
-      itemSite: "example.com",
-      tabSite: "evil.test",
+      itemSite: "https://example.com",
+      tabSite: "https://evil.test",
     });
     expect(exec).not.toHaveBeenCalled();
   });
 
   it("runs a non-matching tab once confirmed", async () => {
     tab("https://evil.test/");
-    expect(await fillTab(payload, req(true, "evil.test"))).toEqual({ filled: true });
+    expect(await fillTab(payload, req(true, "https://evil.test"))).toEqual({ filled: true });
     expect(exec).toHaveBeenCalledOnce();
   });
 
   it("asks for confirmation on a matching http page", async () => {
     tab("http://example.com/");
-    expect(await fillTab(payload, req())).toMatchObject({ filled: false, reason: "needs_confirm", tabSite: "example.com" });
+    expect(await fillTab(payload, req())).toMatchObject({ filled: false, reason: "needs_confirm", itemSite: "https://example.com", tabSite: "http://example.com" });
     expect(exec).not.toHaveBeenCalled();
   });
 
@@ -80,7 +80,7 @@ describe("fillTab", () => {
     const bare = newItemPayload({ name: "Bare", password: "pw" });
     tab("https://example.com/");
     expect(await fillTab(bare, req())).toMatchObject({ reason: "needs_confirm", itemSite: "" });
-    expect(await fillTab(bare, req(true, "example.com"))).toEqual({ filled: true });
+    expect(await fillTab(bare, req(true, "https://example.com"))).toEqual({ filled: true });
   });
 
   it("maps no_form and a rejected injection to no_form; a closed tab too", async () => {
@@ -107,21 +107,29 @@ describe("fillTab", () => {
 
   it("treats a confirmation without a site as not confirmed", async () => {
     tab("https://evil.test/");
-    expect(await fillTab(payload, req(true))).toMatchObject({ filled: false, reason: "needs_confirm", tabSite: "evil.test" });
+    expect(await fillTab(payload, req(true))).toMatchObject({ filled: false, reason: "needs_confirm", tabSite: "https://evil.test" });
     expect(exec).not.toHaveBeenCalled();
   });
 
   it("binds a confirmation to the site the user was shown", async () => {
     tab("https://evil.test/");
-    expect(await fillTab(payload, { ...req(true), site: "other.test" })).toMatchObject({ reason: "needs_confirm", tabSite: "evil.test" });
+    expect(await fillTab(payload, { ...req(true), site: "https://other.test" })).toMatchObject({ reason: "needs_confirm", tabSite: "https://evil.test" });
     expect(exec).not.toHaveBeenCalled();
-    expect(await fillTab(payload, { ...req(true), site: "evil.test" })).toEqual({ filled: true });
+    expect(await fillTab(payload, { ...req(true), site: "https://evil.test" })).toEqual({ filled: true });
   });
 
-  it("shows only the host of the item url", async () => {
+  it("does not let a confirmation given for https cover the same host on http", async () => {
+    const p = newItemPayload({ name: "x", password: "pw", urls: [{ url: "https://other.org/", match: "host" }] });
+    tab("http://other.org/");
+    expect(await fillTab(p, req(true, "https://other.org"))).toMatchObject({ reason: "needs_confirm", tabSite: "http://other.org" });
+    expect(exec).not.toHaveBeenCalled();
+    expect(await fillTab(p, req(true, "http://other.org"))).toEqual({ filled: true });
+  });
+
+  it("shows only the origin of the item url", async () => {
     const p = newItemPayload({ name: "x", password: "pw", urls: [{ url: "https://example.com/a/b?token=1", match: "domain" }] });
     tab("https://evil.test/");
-    expect(await fillTab(p, req())).toMatchObject({ itemSite: "example.com" });
+    expect(await fillTab(p, req())).toMatchObject({ itemSite: "https://example.com" });
     const q = newItemPayload({ name: "x", password: "pw", urls: [{ url: "not a url/secret?x=1", match: "domain" }] });
     expect(await fillTab(q, req())).toMatchObject({ itemSite: "" });
   });

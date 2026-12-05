@@ -3,8 +3,8 @@ import { matchItem, siteOrigin, type ItemPayload } from "@vault/core";
 import { fillLogin } from "./fill";
 import type { FillResult } from "./messages";
 
-/** "example.com" / "localhost:3000": the origin without its scheme. */
-const siteOf = (url: string): string => (siteOrigin(url) ?? url).replace(/^[a-z]+:\/\//i, "");
+/** The origin without its scheme ("example.com", "localhost:3000"). */
+const bareHost = (origin: string): string => origin.replace(/^[a-z]+:\/\//i, "");
 
 /** Plain http is only fine for localhost and literal IP addresses (IPv6 literals count as IP) (no DNS to spoof). */
 function isLocalHost(site: string): boolean {
@@ -21,16 +21,17 @@ export async function fillTab(payload: ItemPayload, req: { tabId: number; confir
     const tab = await browser.tabs.get(req.tabId);
     const origin = tab.url ? siteOrigin(tab.url) : null;
     if (!tab.url || origin === null) return { filled: false, reason: "not_web" };
-    const tabSite = siteOf(origin);
-    // A confirmation must name the site the user was shown; no site or a different tab site asks again.
+    // The full origin, scheme included: a "yes" given for https://x does not cover http://x.
+    const tabSite = origin;
+    // A confirmation must name the origin the user was shown; no site or a different tab origin asks again.
     const confirmed = req.confirmed && req.site === tabSite;
     if (!confirmed) {
       const matches = matchItem(tab.url, payload.urls) !== null;
-      const insecure = origin.startsWith("http:") && !isLocalHost(tabSite);
+      const insecure = origin.startsWith("http:") && !isLocalHost(bareHost(origin));
       if (!matches || insecure) {
         const first = payload.urls[0]?.url;
         const itemOrigin = first ? siteOrigin(first) : null;
-        return { filled: false, reason: "needs_confirm", itemSite: itemOrigin ? siteOf(itemOrigin) : "", tabSite };
+        return { filled: false, reason: "needs_confirm", itemSite: itemOrigin ?? "", tabSite };
       }
     }
     const results = await browser.scripting.executeScript({
