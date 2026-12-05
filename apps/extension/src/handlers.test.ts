@@ -303,3 +303,18 @@ describe("handle: confirmation and locked states", () => {
     expect(res).toMatchObject({ ok: false, code: "forbidden" });
   });
 });
+
+describe("handle: regions", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("answers with the session's region list", async () => {
+    const server = await fakeServer();
+    const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch, deviceName: "Chrome extension" });
+    await s.ready;
+    const list = { current: "eu", regions: [{ id: "eu", name: "EU", origin: "https://vault.gekophetweb.nl" }] };
+    vi.spyOn(s, "regions").mockResolvedValue(list);
+    expect(await ask(s, { type: "regions" })).toEqual(list);
+  });
+});

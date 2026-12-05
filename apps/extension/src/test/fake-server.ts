@@ -1,5 +1,6 @@
 import { createAccount, deriveRecoveryAuth, setArgon2id, type KdfParams } from "@vault/core";
 import { vi } from "vitest";
+import type { RegionsInfo } from "@vault/api-client";
 
 /**
  * A fast stand-in for Argon2id (SHA-256 of password and salt) so tests don't spend seconds in
@@ -143,7 +144,9 @@ function feedbackRoute(fb: FeedbackState, url: URL, init: RequestInit | undefine
 }
 
 /** An in-memory server with one account, enough for the auth flows. */
-export async function fakeServer(opts: { password?: string; totp?: string; kdf?: KdfParams } = {}) {
+const ONE_REGION: RegionsInfo = { current: "default", regions: [{ id: "default", name: "vault.gekophetweb.nl", origin: "https://vault.gekophetweb.nl" }] };
+
+export async function fakeServer(opts: { password?: string; totp?: string; kdf?: KdfParams; regions?: RegionsInfo | "fail" | "404" } = {}) {
   const password = opts.password ?? "correct horse battery staple";
   const acct = await createAccount(password, STRONG_KDF);
   const state = {
@@ -153,6 +156,8 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     totp: opts.totp,
     requests: [] as { path: string; body: Json }[],
     offline: false,
+    /** GET /api/regions: this list, 500 for "fail", 404 for "404" (an older server). */
+    regions: (opts.regions ?? ONE_REGION) as RegionsInfo | "fail" | "404",
     /** Paths whose next request fails with a network error. */
     failOnce: new Set<string>(),
     /** While set, /api/sync waits for it before answering (a slow sync). */
@@ -207,6 +212,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     state.requests.push({ path: url.pathname, body });
     const r = state.acct.registration;
     switch (url.pathname) {
+      case "/api/regions":
+        if (state.regions === "fail") return json(500, { code: "internal", message: "down" });
+        if (state.regions === "404") return json(404, { code: "not_found", message: "Not found" });
+        return json(200, state.regions);
       case "/api/auth/prelogin":
         return json(200, { kdf: state.preloginKdf, salt: state.newSalt ?? r.salt });
       case "/api/auth/login":
