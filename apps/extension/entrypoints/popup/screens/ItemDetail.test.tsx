@@ -77,7 +77,8 @@ describe("ItemDetail", () => {
   it("shows the TOTP code with the seconds remaining and copies it", async () => {
     const user = userEvent.setup();
     render(<ItemDetail {...base} />);
-    expect((await screen.findByTestId("totp-code")).textContent).toBe("287082");
+    // The code is computed asynchronously: the placeholder dots show first.
+    await waitFor(() => expect(screen.getByTestId("totp-code").textContent).toBe("287082"));
     expect(screen.getByLabelText("1 seconds left")).toBeTruthy();
     const write = vi.spyOn(navigator.clipboard, "writeText");
     await user.click(screen.getByRole("button", { name: "Copy code" }));
