@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
 import type { LoginAttempt } from "../session";
@@ -72,6 +73,7 @@ export function LoginPage() {
       <form onSubmit={submit} noValidate>
         {!needCode ? (
           <>
+            <RegionPicker />
             <div className="field">
               <label htmlFor="login-email">Email</label>
               <input

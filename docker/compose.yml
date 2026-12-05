@@ -18,6 +18,9 @@ services:
       SMTP_URL: ${SMTP_URL:?set SMTP_URL in .env}
       MAIL_FROM: ${MAIL_FROM:?set MAIL_FROM in .env}
       APP_ORIGIN: ${APP_ORIGIN:?set APP_ORIGIN in .env}
+      # Optional: every region of this vault and which one this is (docs/deploy.md, "More regions").
+      REGIONS: ${REGIONS:-}
+      REGION: ${REGION:-}
     depends_on:
       db:
         condition: service_healthy

@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
 import { SignOutButton } from "../components/SignOutButton";
+import { RegionLine } from "../components/RegionSelect";
 import { Access } from "./Access";
 
 export function Unlock({ state }: { state: PopupState }) {
@@ -28,6 +29,7 @@ export function Unlock({ state }: { state: PopupState }) {
     <main className="screen">
       <h1>Unlock your vault</h1>
       {state.email && <p className="lead">Signed in as {state.email}.</p>}
+      <RegionLine server={state.server} />
       <form onSubmit={submit} noValidate>
         <div className="field">
           <label htmlFor="un-pw">Master password</label>

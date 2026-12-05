@@ -1,4 +1,4 @@
-import { ApiError, createApiClient, type ApiClient, type Tokens, type UserKeysDto } from "@vault/api-client";
+import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
 import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
@@ -128,6 +128,22 @@ export class ExtensionSession {
 
   // ---- server ----
 
+  /**
+   * The current server's region list, kept per server. When the server cannot answer, the kept list
+   * of that same server; otherwise null. Not queued behind sign-in work.
+   */
+  async regions(): Promise<RegionsInfo | null> {
+    const server = this.st.server;
+    try {
+      const info = await this.api.regions();
+      await local.setRegions({ server, info });
+      return info;
+    } catch {
+      const kept = await local.getRegions();
+      return kept?.server === server ? kept.info : null;
+    }
+  }
+
   /** Another server (only while signed out). */
   setServer(origin: string): Promise<void> {
     return this.run(() => this.doSetServer(origin));
@@ -136,9 +152,11 @@ export class ExtensionSession {
   private async doSetServer(origin: string): Promise<void> {
     if (!isAllowedServer(origin)) throw new VaultError("bad_server", "Use an https:// address (http:// only for localhost)");
     if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
+    // A login waiting for its 2FA code belongs to the old server: its credential must never go to this one.
+    this.dropAttempt();
     await local.setServer(origin);
     this.newApi(origin);
-    this.set({ ...this.st, server: origin });
+    this.set({ ...this.st, server: origin, totpRequired: false });
   }
 
   // ---- sign in ----

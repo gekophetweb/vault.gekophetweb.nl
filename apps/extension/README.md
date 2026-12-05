@@ -22,6 +22,10 @@ Step-by-step install for everyday use, including keeping it in Firefox: [docs/br
 
 The default server is `https://vault.gekophetweb.nl`. To use another one, open the sign-in screen, expand "Advanced" and enter the address. For the dev stack (`docker compose -f docker/compose.dev.yml up -d`) that is `http://localhost:3000`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`; every other server must use `https`.
 
+## Regions
+
+When the server lists more than one region (`GET /api/regions`, see `docs/deploy.md`), the sign-in screen shows a "Region" dropdown. Picking a region asks the browser for access to that region's address, then signs in there. Accounts are separate per region. The list is kept per server, so the dropdown still shows when the server cannot be reached. A server that is not in its own list (a self-hosted address under "Advanced") shows no dropdown.
+
 ## Zip for the stores
 
 ```sh

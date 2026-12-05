@@ -118,6 +118,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       return session.signOut();
     case "setServer":
       return session.setServer(req.origin);
+    case "regions":
+      return session.regions();
     case "setAutoLock":
       return session.setAutoLockMinutes(req.minutes);
     case "setVaultChoice":

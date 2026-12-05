@@ -138,6 +138,11 @@ export type SessionDto = z.infer<typeof SessionDto>;
 
 // ---- auth ----
 
+/** One deployment of the vault (data residency); accounts are separate per region. */
+export const RegionDto = z.object({ id: z.string(), name: z.string(), origin: z.string() });
+export const RegionsResponse = z.object({ current: z.string(), regions: z.array(RegionDto) });
+export type RegionsInfo = z.infer<typeof RegionsResponse>;
+
 export const PreloginRequest = z.object({ email: z.string().email() });
 export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 

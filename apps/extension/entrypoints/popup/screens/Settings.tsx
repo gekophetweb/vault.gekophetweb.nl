@@ -1,4 +1,5 @@
 import { send, type PopupState } from "../../../src/messages";
+import { RegionLine } from "../components/RegionSelect";
 import { SignOutButton } from "../components/SignOutButton";
 import { AUTO_LOCK_CHOICES } from "../../../src/storage/stores";
 
@@ -33,6 +34,7 @@ export function Settings({ state, onBack }: { state: PopupState; onBack: () => v
         Lock now
       </button>
       <SignOutButton className="btn btn-wide" />
+      <RegionLine server={state.server} />
       <p className="alt">
         <a href={`${state.server}/vault`} target="_blank" rel="noreferrer">
           Open web vault

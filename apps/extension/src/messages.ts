@@ -14,6 +14,7 @@ export type Request =
   | { type: "signOut" }
   | { type: "pendingCount" }
   | { type: "setServer"; origin: string }
+  | { type: "regions" }
   | { type: "setAutoLock"; minutes: number }
   | { type: "setVaultChoice"; choice: VaultChoice }
   | { type: "acknowledgeTeam"; teamId: string }
@@ -25,7 +26,7 @@ export type Request =
   | { type: "copied" };
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
-  "state", "signIn", "submitTotp", "cancelSignIn", "unlock", "lock", "signOut", "pendingCount", "setServer", "setAutoLock",
+  "state", "signIn", "submitTotp", "cancelSignIn", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
   "setVaultChoice", "acknowledgeTeam", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
 ]);
 

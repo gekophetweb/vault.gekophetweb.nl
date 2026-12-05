@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
@@ -119,6 +120,7 @@ export function RecoverPage() {
       lead="Enter the recovery key you saved when you created your account."
     >
       <form onSubmit={checkKey} noValidate>
+        <RegionPicker />
         <div className="field">
           <label htmlFor="rec-email">Email</label>
           <input

@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { VaultError } from "@vault/core";
 import { USER_KEYS_CHANGED, VaultLockedError } from "@vault/vault-client";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { RegionLine } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
 import { useSession, useSessionState } from "../session-context";
@@ -48,6 +49,7 @@ export function UnlockPage() {
 
   return (
     <AuthShell title="Unlock your vault" lead={email ? `Signed in as ${email}.` : undefined}>
+      <RegionLine />
       {pending > 0 && (
         <p className="notice" role="status">
           {pending === 1 ? "1 change is" : `${pending} changes are`} waiting to sync.

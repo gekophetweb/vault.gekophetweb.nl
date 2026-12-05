@@ -3,6 +3,8 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { toB64url, type AccountSetup } from "@vault/core";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "../App";
 import { RegisterPage } from "./register";
 import { SessionProvider } from "../session-context";
 import { Session } from "../session";
@@ -31,11 +33,13 @@ async function setup() {
     baseUrl: "",
   });
   render(
-    <SessionProvider session={session}>
-      <MemoryRouter>
-        <RegisterPage />
-      </MemoryRouter>
-    </SessionProvider>,
+    <QueryClientProvider client={createQueryClient()}>
+      <SessionProvider session={session}>
+        <MemoryRouter>
+          <RegisterPage />
+        </MemoryRouter>
+      </SessionProvider>
+    </QueryClientProvider>,
   );
   return { server, user: userEvent.setup() };
 }
@@ -53,7 +57,7 @@ describe("RegisterPage", () => {
     await user.type(screen.getByLabelText("Master password"), "hunter2");
     await user.type(screen.getByLabelText("Repeat master password"), "hunter2");
     expect((screen.getByRole("button", { name: /create account/i }) as HTMLButtonElement).disabled).toBe(true);
-    expect(server.paths()).toEqual([]);
+    expect(server.paths().filter((p) => p !== "/api/regions")).toEqual([]); // nothing about the account
   });
 
   it("shows and hides each master password field with the eye", async () => {

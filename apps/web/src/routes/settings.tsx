@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AUTO_LOCK_CHOICES, getAutoLockMinutes, setAutoLockMinutes } from "../session";
+import { useRegions } from "../regions";
 import { useSession, useSessionState } from "../session-context";
 import { confirmLogout } from "./shared";
 import {
@@ -84,7 +85,23 @@ export function SettingsPage() {
           </button>
         </div>
       </Block>
+      <RegionSection />
       <DeleteSection email={email} twoFactorEnabled={info?.twoFactorEnabled ?? false} />
     </section>
+  );
+}
+
+/** Where this account's data lives; only shown when the vault has more than one region. */
+function RegionSection() {
+  const regions = useRegions();
+  if (!regions || regions.regions.length < 2) return null;
+  const { name, origin } = regions.current;
+  return (
+    <Block title="Region">
+      <p className="hint">
+        Your data is stored in the {name} region ({new URL(origin).host}). Accounts are separate per region. To use another region,
+        sign out and create an account there.
+      </p>
+    </Block>
   );
 }

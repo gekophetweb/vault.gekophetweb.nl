@@ -213,6 +213,7 @@ export function createApiClient(opts: ApiClientOptions) {
   type Out<T extends z.ZodTypeAny> = z.infer<T>;
 
   return {
+    regions: (): Promise<Out<typeof S.RegionsResponse>> => call("GET", "/api/regions", undefined, S.RegionsResponse, false),
     prelogin: (b: In<typeof S.PreloginRequest>): Promise<Out<typeof S.PreloginResponse>> =>
       call("POST", "/api/auth/prelogin", b, S.PreloginResponse, false),
     register: (b: In<typeof S.RegisterRequest>): Promise<Out<typeof S.RegisterResponse>> =>
