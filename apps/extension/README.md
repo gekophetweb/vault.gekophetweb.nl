@@ -18,7 +18,7 @@ pnpm --filter @vault/extension test
 
 ## Use a local server
 
-The default server is `https://vault.gekophetweb.nl`. To use another one (for example the dev stack), open the sign-in screen, expand "Advanced" and enter the address, such as `http://localhost:<port>`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`; every other server must use `https`.
+The default server is `https://vault.gekophetweb.nl`. To use another one, open the sign-in screen, expand "Advanced" and enter the address. For the dev stack (`docker compose -f docker/compose.dev.yml up -d`) that is `http://localhost:3000`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`; every other server must use `https`.
 
 ## Zip for the stores
 
