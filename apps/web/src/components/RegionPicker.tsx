@@ -32,3 +32,10 @@ export function RegionPicker({ storageNote = false }: { storageNote?: boolean })
     </div>
   );
 }
+
+/** "Region: EU" where switching is not possible (the user already has an account here). */
+export function RegionLine() {
+  const regions = useRegions();
+  if (!regions || regions.regions.length < 2) return null;
+  return <p className="hint">Region: {regions.current.name}</p>;
+}
