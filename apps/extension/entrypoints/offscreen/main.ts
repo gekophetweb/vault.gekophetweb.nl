@@ -19,7 +19,12 @@ async function clear(): Promise<void> {
   }
 }
 
-browser.runtime.onMessage.addListener((message: unknown) => {
+// Chrome only treats `return true` plus sendResponse as an async reply (a returned Promise is ignored).
+browser.runtime.onMessage.addListener((message: unknown, _sender, sendResponse: (r: boolean) => void) => {
   if ((message as { type?: string } | null)?.type !== CLEAR_CLIPBOARD_MESSAGE) return undefined;
-  return clear().then(() => true);
+  clear().then(
+    () => sendResponse(true),
+    () => sendResponse(false),
+  );
+  return true;
 });

@@ -13,12 +13,12 @@ pnpm --filter @vault/extension test
 
 ## Load unpacked
 
-- **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), enable Developer mode, "Load unpacked", pick `apps/extension/.output/chrome-mv3`. Minimum Chrome 116.
+- **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), enable Developer mode, "Load unpacked", pick `apps/extension/.output/chrome-mv3`. Minimum Chrome 116. On Chrome 116 to 119 the clipboard is cleared after about 60 seconds instead of 30, because those versions round `alarms` delays under a minute up to a minute.
 - **Firefox:** open `about:debugging#/runtime/this-firefox`, "Load Temporary Add-on...", pick `apps/extension/.output/firefox-mv3/manifest.json`. Minimum Firefox 115.
 
 ## Use a local server
 
-The default server is `https://vault.gekophetweb.nl`. To use another one, open the sign-in screen, expand "Advanced" and enter the address. For the dev stack (`docker compose -f docker/compose.dev.yml up -d`) that is `http://localhost:3000`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`; every other server must use `https`.
+The default server is `https://vault.gekophetweb.nl`. To use another one, open the sign-in screen, expand "Advanced" and enter the address. For the dev stack (`docker compose -f docker/compose.dev.yml up -d`) that is `http://localhost:3000`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`; every other server must use `https`.
 
 ## Zip for the stores
 

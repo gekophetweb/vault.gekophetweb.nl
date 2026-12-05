@@ -28,5 +28,6 @@ export async function clearClipboard(): Promise<void> {
       justification: "Clear copied passwords from the clipboard after 30 seconds",
     });
   }
-  await browser.runtime.sendMessage({ type: CLEAR_CLIPBOARD_MESSAGE });
+  const cleared: unknown = await browser.runtime.sendMessage({ type: CLEAR_CLIPBOARD_MESSAGE });
+  if (cleared === false) throw new Error("Could not clear the clipboard");
 }
