@@ -10,7 +10,7 @@ import type { DecryptedFolder } from "@vault/vault-client";
 export const ITEMS_MIME = "application/x-vault-items";
 export const FOLDER_MIME = "application/x-vault-folder";
 
-export type Drag = { kind: "items"; ids: string[] } | { kind: "folder"; id: string };
+export type Drag = { kind: "items"; ids: string[] } | { kind: "folders"; ids: string[] };
 
 let current: Drag | null = null;
 
@@ -18,7 +18,7 @@ export function startDrag(e: DragEvent, drag: Drag): void {
   current = drag;
   e.dataTransfer.clearData();
   if (drag.kind === "items") e.dataTransfer.setData(ITEMS_MIME, JSON.stringify(drag.ids));
-  else e.dataTransfer.setData(FOLDER_MIME, drag.id);
+  else e.dataTransfer.setData(FOLDER_MIME, JSON.stringify(drag.ids));
   e.dataTransfer.effectAllowed = "move";
 }
 
@@ -51,9 +51,38 @@ export function canMoveFolder(folders: readonly DecryptedFolder[], id: string, p
   return parentId === null || !isWithin(folders, parentId, id);
 }
 
+/**
+ * The folders of `ids` that move themselves: a folder whose ancestor is also in `ids` travels
+ * along with that ancestor, so it is left out (as are ids that aren't folders here).
+ */
+export function topFolders(folders: readonly DecryptedFolder[], ids: readonly string[]): string[] {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const set = new Set(ids);
+  return ids.filter((id) => {
+    if (!byId.has(id)) return false;
+    const seen = new Set<string>([id]);
+    for (let p = byId.get(id)?.parentId ?? null; p !== null && !seen.has(p); p = byId.get(p)?.parentId ?? null) {
+      if (set.has(p)) return false;
+      seen.add(p);
+    }
+    return true;
+  });
+}
+
+/**
+ * Whether folders `ids` may move under `parentId` (null: the top level) together: none into
+ * itself or below, and at least one not already there.
+ */
+export function canMoveFolders(folders: readonly DecryptedFolder[], ids: readonly string[], parentId: string | null): boolean {
+  const top = topFolders(folders, ids);
+  if (top.length === 0) return false;
+  if (parentId !== null && top.some((id) => isWithin(folders, parentId, id))) return false;
+  return top.some((id) => folders.find((f) => f.id === id)?.parentId !== parentId);
+}
+
 /** Whether `drag` may land on folder `target` (null: the top level / no folder). */
 export function canDrop(folders: readonly DecryptedFolder[], drag: Drag | null, target: string | null): boolean {
   if (!drag) return false;
   if (drag.kind === "items") return drag.ids.length > 0;
-  return canMoveFolder(folders, drag.id, target);
+  return canMoveFolders(folders, drag.ids, target);
 }
