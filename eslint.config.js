@@ -4,7 +4,9 @@ import tseslint from "typescript-eslint";
 
 // Every Node builtin, both bare ("fs", "fs/promises") and prefixed ("node:fs").
 const NODE_BUILTIN_NAMES = [...new Set(builtinModules.flatMap((m) => [m, m.replace(/^node:/, "")]))];
-const nodeBuiltinPaths = NODE_BUILTIN_NAMES.flatMap((name) => [name, `node:${name}`]).map((name) => ({
+// Newer Node versions list some modules only as "node:x" (node:sqlite, node:test ...): the Set keeps each path
+// once, since ESLint rejects duplicate entries.
+const nodeBuiltinPaths = [...new Set(NODE_BUILTIN_NAMES.flatMap((name) => [name, `node:${name}`.replace(/^node:node:/, "node:")]))].map((name) => ({
   name,
   message: "@vault/core must not import Node built-ins.",
 }));
@@ -24,7 +26,7 @@ const restrictedGlobals = {
 };
 
 export default tseslint.config(
-  { ignores: ["**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**"] },
+  { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**", "**/.output/**", "**/.wxt/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   // @vault/core, @vault/vault-client and @vault/api-client run in browsers, workers, the extension and React Native:
