@@ -1,6 +1,7 @@
-import { useEffect, useState, type DragEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
 import type { DecryptedFolder } from "@vault/vault-client";
-import { canDrop, canMoveFolder, currentDrag, endDrag, isWithin, startDrag, type Drag } from "./dnd";
+import { ContextMenu, type MenuEntry } from "./ContextMenu";
+import { canDrop, canMoveFolders, currentDrag, endDrag, startDrag, topFolders, type Drag } from "./dnd";
 
 export type FolderNode = DecryptedFolder & { children: FolderNode[]; depth: number };
 
@@ -78,11 +79,7 @@ function useCollapsed(): [Set<string>, (id: string) => void] {
   return [collapsed, toggle];
 }
 
-type Editing =
-  | { kind: "new"; parentId: string | null }
-  | { kind: "rename"; id: string }
-  | { kind: "move"; id: string }
-  | null;
+type Editing = { kind: "new"; parentId: string | null } | { kind: "rename"; id: string } | null;
 
 /** Where a dragged item or folder lands: a folder id, or null for the top level / no folder. */
 export type DropTarget = string | null;
@@ -96,57 +93,17 @@ type Props = {
   onDelete: (id: string) => Promise<void> | void;
   /** Items dropped on a folder (null: dropped on the "Folders" heading, out of any folder). */
   onMoveItems?: (ids: string[], folderId: string | null) => Promise<void> | void;
-  /** A folder dropped on another folder, or moved with "Move to" (null: the top level). */
-  onMoveFolder?: (id: string, parentId: string | null) => Promise<void> | void;
+  /**
+   * Folders dropped on another folder, or moved with "Move to" (null: the top level). `ids` holds
+   * only the top folders of a selection: subfolders travel with their parent.
+   */
+  onMoveFolders?: (ids: string[], parentId: string | null) => Promise<void> | void;
 };
 
-function MoveForm({
-  folders,
-  id,
-  onSubmit,
-  onCancel,
-}: {
-  folders: readonly DecryptedFolder[];
-  id: string;
-  onSubmit: (parentId: string | null) => void;
-  onCancel: () => void;
-}) {
-  const current = folders.find((f) => f.id === id)?.parentId ?? null;
-  const [to, setTo] = useState(current ?? "");
-  const options = folderOptions(folders).filter((o) => !isWithin(folders, o.id, id));
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    const parentId = to === "" ? null : to;
-    if (canMoveFolder(folders, id, parentId)) onSubmit(parentId);
-    else onCancel();
-  };
-  return (
-    <form className="folder-form" onSubmit={submit}>
-      <select
-        aria-label="Move folder to"
-        value={to}
-        autoFocus
-        onChange={(e) => setTo(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onCancel();
-        }}
-      >
-        <option value="">Top level</option>
-        {options.map((o) => (
-          <option key={o.id} value={o.id}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-      <button type="submit" className="btn btn-small btn-primary">
-        Move
-      </button>
-      <button type="button" className="btn btn-small btn-quiet" onClick={onCancel}>
-        Cancel
-      </button>
-    </form>
-  );
-}
+/** The open context menu: on some folders, or on the "Folders" heading (ids empty). */
+type Menu = { x: number; y: number; ids: string[]; view: "main" | "move"; trigger: HTMLElement | null };
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function NameForm({
   initial,
@@ -186,18 +143,74 @@ function NameForm({
   );
 }
 
-/** Nested folders: select, add a subfolder, rename, delete (items move up to the parent). */
-export function FolderTree({ folders, selected, onSelect, onCreate, onRename, onDelete, onMoveItems, onMoveFolder }: Props) {
+/**
+ * Nested folders: select, add a subfolder, rename, move, delete (items move up to the parent).
+ * Right click (or ⋯, the menu key, Shift+F10) opens the folder's menu. Ctrl/Cmd-click picks
+ * folders, Shift-click a range; picked folders drag and move together.
+ */
+export function FolderTree({ folders, selected, onSelect, onCreate, onRename, onDelete, onMoveItems, onMoveFolders }: Props) {
   const [editing, setEditing] = useState<Editing>(null);
-  const [menu, setMenu] = useState<string | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
   /** The drop target under the pointer ("" for the top level), for its highlight. */
   const [over, setOver] = useState<string | null>(null);
   const [collapsed, toggleCollapsed] = useCollapsed();
+  const [pickedRaw, setPicked] = useState<Set<string>>(() => new Set());
+  const anchor = useRef<string | null>(null);
   const tree = buildTree(folders);
-  const dndOn = !!onMoveItems || !!onMoveFolder;
+  const dndOn = !!onMoveItems || !!onMoveFolders;
+
+  /** Folders in screen order (collapsed subfolders left out), for Shift ranges. */
+  const order: string[] = [];
+  const visit = (nodes: FolderNode[]) => {
+    for (const n of nodes) {
+      order.push(n.id);
+      if (!collapsed.has(n.id)) visit(n.children);
+    }
+  };
+  visit(tree);
+  // Folders deleted or hidden meanwhile drop out of the selection.
+  const picked = new Set(order.filter((id) => pickedRaw.has(id)));
+  const pickedIds = order.filter((id) => picked.has(id));
+  const nameOf = (id: string) => folders.find((f) => f.id === id)?.name ?? "";
+
+  const toggle = (id: string, range: boolean) => {
+    const next = new Set(picked);
+    const from = anchor.current ? order.indexOf(anchor.current) : -1;
+    if (range && from >= 0) {
+      const to = order.indexOf(id);
+      for (const x of order.slice(Math.min(from, to), Math.max(from, to) + 1)) next.add(x);
+    } else {
+      if (!next.delete(id)) next.add(id);
+      anchor.current = id;
+    }
+    setPicked(next);
+  };
+
+  const onNameClick = (e: MouseEvent, id: string) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      // The folder that was open counts as picked, so Ctrl-click adds to it.
+      if (picked.size === 0 && selected && selected !== id && order.includes(selected) && !e.shiftKey) {
+        setPicked(new Set([selected, id]));
+        anchor.current = id;
+        return;
+      }
+      if (e.shiftKey && !anchor.current && selected) anchor.current = selected;
+      toggle(id, e.shiftKey);
+      return;
+    }
+    anchor.current = id;
+    if (pickedRaw.size > 0) setPicked(new Set());
+    onSelect(id);
+  };
 
   const accepts = (drag: Drag | null, target: DropTarget) =>
-    !!drag && (drag.kind === "items" ? !!onMoveItems : !!onMoveFolder) && canDrop(folders, drag, target);
+    !!drag && (drag.kind === "items" ? !!onMoveItems : !!onMoveFolders) && canDrop(folders, drag, target);
+
+  const moveFolders = (ids: string[], parentId: string | null) => {
+    const top = topFolders(folders, ids);
+    if (canMoveFolders(folders, top, parentId)) void onMoveFolders?.(top, parentId);
+  };
 
   /** Drop-target handlers for a folder row (or the heading, with target null). */
   const dropZone = (target: DropTarget) => {
@@ -220,9 +233,113 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
         if (!accepts(drag, target)) return;
         e.preventDefault();
         if (drag!.kind === "items") void onMoveItems?.(drag!.ids, target);
-        else void onMoveFolder?.(drag!.id, target);
+        else moveFolders(drag!.ids, target);
       },
     };
+  };
+
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  /** Closes the menu and puts focus back where it was opened from. */
+  const closeMenu = useCallback(() => {
+    const trigger = menuRef.current?.trigger;
+    setMenu(null);
+    if (trigger?.isConnected) trigger.focus();
+  }, []);
+
+  /** Right click (or the menu key / Shift+F10): on a picked folder it acts on all picked ones. */
+  const openMenu = (e: MouseEvent<HTMLElement>, id: string | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let { clientX: x, clientY: y } = e;
+    if (x === 0 && y === 0) {
+      // From the keyboard: no pointer position, so open under the row.
+      const r = e.currentTarget.getBoundingClientRect();
+      x = r.left + 16;
+      y = r.bottom;
+    }
+    const ids = id === null ? [] : picked.has(id) ? pickedIds : [id];
+    const trigger = (e.target as HTMLElement).closest<HTMLElement>("button") ?? e.currentTarget;
+    setMenu({ x, y, ids, view: "main", trigger });
+  };
+
+  /** Runs a menu choice: the menu closes first, so focus is back on the folder. */
+  const choose = (fn: () => unknown) => () => {
+    closeMenu();
+    void fn();
+  };
+
+  const menuEntries = (m: Menu): MenuEntry[] => {
+    const out: MenuEntry[] = [];
+    if (m.ids.length === 0) {
+      out.push({ kind: "item", label: "New folder", onSelect: choose(() => setEditing({ kind: "new", parentId: null })) });
+      if (picked.size > 0) {
+        out.push({ kind: "separator" }, { kind: "item", label: "Clear selection", onSelect: choose(() => setPicked(new Set())) });
+      }
+      return out;
+    }
+    const ids = m.ids.filter((id) => folders.some((f) => f.id === id));
+    if (ids.length === 0) return [];
+    const many = ids.length > 1;
+    const what = many ? plural(ids.length, "folder") : `"${nameOf(ids[0]!)}"`;
+
+    if (m.view === "move" && onMoveFolders) {
+      out.push({ kind: "heading", label: `Move ${what} to` });
+      out.push({
+        kind: "item",
+        label: "Top level",
+        disabled: !canMoveFolders(folders, ids, null),
+        onSelect: choose(() => moveFolders(ids, null)),
+      });
+      for (const f of folderOptions(folders)) {
+        out.push({
+          kind: "item",
+          label: f.label.replace(/^ +/, (s) => " ".repeat(s.length * 2)),
+          disabled: !canMoveFolders(folders, ids, f.id),
+          onSelect: choose(() => moveFolders(ids, f.id)),
+        });
+      }
+      out.push({ kind: "separator" }, { kind: "item", label: "‹ Back", onSelect: () => setMenu({ ...m, view: "main" }) });
+      return out;
+    }
+
+    if (many) {
+      out.push({ kind: "heading", label: `${plural(ids.length, "folder")} selected` });
+    } else {
+      const id = ids[0]!;
+      const hasChildren = folders.some((f) => f.parentId === id && f.deletedAt === null);
+      out.push(
+        { kind: "item", label: "Open", onSelect: choose(() => onSelect(id)) },
+        { kind: "item", label: "Add subfolder", onSelect: choose(() => setEditing({ kind: "new", parentId: id })) },
+        { kind: "item", label: "Rename", onSelect: choose(() => setEditing({ kind: "rename", id })) },
+      );
+      if (hasChildren) {
+        out.push({
+          kind: "item",
+          label: collapsed.has(id) ? "Expand" : "Collapse",
+          onSelect: choose(() => toggleCollapsed(id)),
+        });
+      }
+    }
+    if (onMoveFolders) out.push({ kind: "item", label: "Move to…", onSelect: () => setMenu({ ...m, view: "move" }) });
+    out.push(
+      { kind: "separator" },
+      {
+        kind: "item",
+        label: many ? `Delete ${plural(ids.length, "folder")}` : "Delete",
+        danger: true,
+        onSelect: choose(async () => {
+          const question = many
+            ? `Delete ${plural(ids.length, "folder")}? Their items and subfolders move up one level.`
+            : `Delete the folder ${what}? Its items and subfolders move up one level.`;
+          if (!window.confirm(question)) return;
+          for (const id of ids) await onDelete(id);
+          setPicked((p) => new Set([...p].filter((x) => !ids.includes(x))));
+        }),
+      },
+    );
+    if (many) out.push({ kind: "separator" }, { kind: "item", label: "Clear selection", onSelect: choose(() => setPicked(new Set())) });
+    return out;
   };
 
   const render = (nodes: FolderNode[]) => (
@@ -241,7 +358,15 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
             />
           ) : (
             <div
-              className={`folder-row ${selected === n.id ? "selected" : ""} ${over === n.id ? "drop-over" : ""}`}
+              className={[
+                "folder-row",
+                selected === n.id ? "selected" : "",
+                picked.has(n.id) ? "picked" : "",
+                over === n.id ? "drop-over" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              onContextMenu={(e) => openMenu(e, n.id)}
               {...dropZone(n.id)}
             >
               {n.children.length > 0 ? (
@@ -261,12 +386,14 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
                 type="button"
                 className="folder-name"
                 aria-current={selected === n.id ? "true" : undefined}
-                onClick={() => onSelect(n.id)}
-                draggable={!!onMoveFolder}
+                aria-pressed={picked.size > 0 ? picked.has(n.id) : undefined}
+                onClick={(e) => onNameClick(e, n.id)}
+                onAuxClick={(e) => e.preventDefault()}
+                draggable={!!onMoveFolders}
                 onDragStart={(e) => {
-                  if (!onMoveFolder) return;
+                  if (!onMoveFolders) return;
                   setMenu(null);
-                  startDrag(e, { kind: "folder", id: n.id });
+                  startDrag(e, { kind: "folders", ids: picked.has(n.id) ? topFolders(folders, pickedIds) : [n.id] });
                 }}
                 onDragEnd={() => {
                   endDrag();
@@ -280,72 +407,17 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
                 type="button"
                 className="btn btn-icon btn-quiet"
                 aria-label={`Actions for ${n.name}`}
-                aria-expanded={menu === n.id}
-                onClick={() => setMenu(menu === n.id ? null : n.id)}
+                aria-haspopup="menu"
+                aria-expanded={!!menu && menu.ids.includes(n.id)}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const ids = picked.has(n.id) ? pickedIds : [n.id];
+                  setMenu({ x: r.left, y: r.bottom, ids, view: "main", trigger: e.currentTarget });
+                }}
               >
                 ⋯
               </button>
             </div>
-          )}
-          {menu === n.id && (
-            <div className="folder-menu" role="menu">
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenu(null);
-                  setEditing({ kind: "new", parentId: n.id });
-                }}
-              >
-                Add subfolder
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenu(null);
-                  setEditing({ kind: "rename", id: n.id });
-                }}
-              >
-                Rename
-              </button>
-              {onMoveFolder && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenu(null);
-                    setEditing({ kind: "move", id: n.id });
-                  }}
-                >
-                  Move to…
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                className="danger"
-                onClick={async () => {
-                  setMenu(null);
-                  if (window.confirm(`Delete the folder "${n.name}"? Its items and subfolders move up one level.`)) {
-                    await onDelete(n.id);
-                  }
-                }}
-              >
-                Delete
-              </button>
-            </div>
-          )}
-          {editing?.kind === "move" && editing.id === n.id && (
-            <MoveForm
-              folders={folders}
-              id={n.id}
-              onCancel={() => setEditing(null)}
-              onSubmit={async (parentId) => {
-                setEditing(null);
-                await onMoveFolder?.(n.id, parentId);
-              }}
-            />
           )}
           {editing?.kind === "new" && editing.parentId === n.id && (
             <NameForm
@@ -365,10 +437,17 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
   );
 
   return (
-    <nav className="folders" aria-label="Folders">
+    <nav
+      className="folders"
+      aria-label="Folders"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && picked.size > 0) setPicked(new Set());
+      }}
+    >
       <div
         className={`folders-head ${over === "" ? "drop-over" : ""}`}
         {...dropZone(null)}
+        onContextMenu={(e) => openMenu(e, null)}
         title={dndOn ? "Drop here to move to the top level" : undefined}
       >
         <h2>Folders</h2>
@@ -392,6 +471,27 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
         />
       )}
       {tree.length > 0 ? render(tree) : <p className="hint">No folders yet.</p>}
+      {/* Below the list, so picking a folder doesn't shift the rows under the pointer. */}
+      {picked.size > 0 && (
+        <div className="folder-pick-bar">
+          <span role="status">
+            {plural(picked.size, "folder")} selected{onMoveFolders ? ", drag to move" : ""}
+          </span>
+          <button type="button" className="btn btn-small btn-quiet" onClick={() => setPicked(new Set())}>
+            Clear
+          </button>
+        </div>
+      )}
+      {menu && (
+        <ContextMenu
+          key={`${menu.view}:${menu.ids.join(",")}:${menu.x},${menu.y}`}
+          x={menu.x}
+          y={menu.y}
+          label={menu.ids.length === 0 ? "Folders" : menu.ids.length > 1 ? "Selected folders" : "Folder"}
+          entries={menuEntries(menu)}
+          onClose={closeMenu}
+        />
+      )}
     </nav>
   );
 }

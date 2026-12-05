@@ -586,29 +586,25 @@ fieldset {
 span.folder-toggle {
   cursor: default;
 }
-.folder-menu {
-  display: grid;
-  margin: 0.2rem 0 0.4rem 0.8rem;
-  background: var(--surface);
-  border: 1px solid var(--line);
+.folder-row.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
   border-radius: var(--r-small);
-  overflow: hidden;
 }
-.folder-menu button {
-  font: inherit;
-  text-align: left;
-  background: none;
-  border: 0;
-  padding: 0.45rem 0.7rem;
-  color: inherit;
-  cursor: pointer;
+.folder-row.picked .folder-name {
+  color: var(--accent);
 }
-.folder-menu button:hover,
-.folder-menu button:focus-visible {
-  background: var(--surface-2);
-}
-.folder-menu .danger {
-  color: var(--danger);
+.folder-pick-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.3rem;
+  padding: 0.2rem 0.3rem 0.2rem 0.6rem;
+  font-size: var(--step--1);
+  color: var(--ink-2);
+  background: var(--accent-soft);
+  border-radius: var(--r-small);
 }
 .folder-form {
   display: flex;
