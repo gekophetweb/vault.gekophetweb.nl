@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
 import { siteOrigin } from "@vault/core";
-import { send, type ItemRow as Row, type ItemsView, type PopupState } from "../../../src/messages";
+import { send, type FolderRow, type ItemRow as Row, type ItemsView, type PopupState } from "../../../src/messages";
+import { FolderTree } from "../components/FolderTree";
 import { ItemRow } from "../components/ItemRow";
 import { describeError } from "../errors";
 import { VaultSwitcher } from "../components/VaultSwitcher";
@@ -9,6 +10,29 @@ import { ItemDetail } from "./ItemDetail";
 import { ItemForm } from "./ItemForm";
 
 const EMPTY: ItemsView = { suggested: [], items: [] };
+
+type Layout = "folders" | "list";
+const LAYOUT_KEY = "vault.listLayout";
+
+/** How "All items" is shown, remembered across popup openings. */
+function useLayout(): [Layout, (l: Layout) => void] {
+  const [layout, setLayout] = useState<Layout>(() => {
+    try {
+      return localStorage.getItem(LAYOUT_KEY) === "list" ? "list" : "folders";
+    } catch {
+      return "folders";
+    }
+  });
+  const set = (l: Layout) => {
+    setLayout(l);
+    try {
+      localStorage.setItem(LAYOUT_KEY, l);
+    } catch {
+      // Not remembered; it still applies now.
+    }
+  };
+  return [layout, set];
+}
 
 type Tab = { url: string | null; id: number | undefined };
 
@@ -47,6 +71,35 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
   const [error, setError] = useState<string | null>(null);
   const unlocked = state.phase === "unlocked";
   const search = useRef<HTMLInputElement>(null);
+  const [layout, setLayout] = useLayout();
+  const [folders, setFolders] = useState<Record<string, FolderRow[]>>({});
+  // The vaults on show: the chosen one, or all of them (also when the choice is gone).
+  const shownVaults =
+    state.vaultChoice !== "all" && state.vaults.some((v) => v.id === state.vaultChoice)
+      ? state.vaults.filter((v) => v.id === state.vaultChoice)
+      : state.vaults;
+
+  // Folders of the shown vaults, asked again on every background change (sync, vault choice).
+  useEffect(() => {
+    if (!unlocked || layout !== "folders") {
+      setFolders({});
+      return;
+    }
+    let live = true;
+    const ids = shownVaults.map((v) => v.id);
+    Promise.all(
+      ids.map((id) =>
+        send<FolderRow[]>({ type: "folders", vault: id }).then(
+          (f) => [id, Array.isArray(f) ? f : []] as const,
+          () => [id, [] as FolderRow[]] as const,
+        ),
+      ),
+    ).then((entries) => live && setFolders(Object.fromEntries(entries)));
+    return () => {
+      live = false;
+    };
+    // `shownVaults` is derived from `state`.
+  }, [unlocked, layout, state]);
 
   // Ask again whenever the search, the tab or the background's state (vault choice, sync) changes.
   useEffect(() => {
@@ -134,8 +187,8 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
   }
 
   const showVault = state.vaultChoice === "all";
-  const rows = (list: Row[], suggested: boolean) =>
-    list.map((row) => (
+  const rows = (list: Row[], suggested: boolean) => list.map((row) => rowOf(row, suggested));
+  const rowOf = (row: Row, suggested: boolean) => (
       <ItemRow
         key={`${suggested ? "s" : "a"}-${row.vault}-${row.id}`}
         row={row}
@@ -145,7 +198,7 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
         now={now}
         onOpen={() => setScreen({ kind: "detail", vault: row.vault, id: row.id })}
       />
-    ));
+  );
 
   return (
     <main className="screen main-screen">
@@ -187,11 +240,23 @@ export function Main({ state, onSettings, now }: { state: PopupState; onSettings
         </section>
       )}
       <section aria-labelledby="all-h">
-        <h2 id="all-h" className="section-title">
-          All items
-        </h2>
+        <div className="section-head">
+          <h2 id="all-h" className="section-title">
+            All items
+          </h2>
+          <div className="layout-switch" role="group" aria-label="Show items as">
+            <button type="button" aria-pressed={layout === "folders"} onClick={() => setLayout("folders")}>
+              Folders
+            </button>
+            <button type="button" aria-pressed={layout === "list"} onClick={() => setLayout("list")}>
+              List
+            </button>
+          </div>
+        </div>
         {view.items.length === 0 ? (
           <p className="lead">{query ? "Nothing matches your search." : "No items yet."}</p>
+        ) : layout === "folders" ? (
+          <FolderTree vaults={shownVaults} folders={folders} rows={view.items} searching={query.trim() !== ""} renderRow={(r) => rowOf(r, false)} />
         ) : (
           <ul className="plain-list">{rows(view.items, false)}</ul>
         )}

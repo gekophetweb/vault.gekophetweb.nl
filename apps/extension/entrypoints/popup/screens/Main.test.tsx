@@ -32,8 +32,24 @@ function answer(view: ItemsView, fill?: unknown) {
 
 beforeEach(() => {
   sendMock.mockReset();
+  localStorage.clear();
   stubTab("https://github.com/login");
 });
+
+const work = itemRow("w", { folderId: "f1", payload: { name: "Jira", username: "ann", password: "j-pw" } });
+const deep = itemRow("d", { folderId: "f2", payload: { name: "Grafana", username: "ann", password: "g-pw", totp: { secret: "JBSWY3DPEHPK3PXP" } } });
+const FOLDERS = [
+  { id: "f1", name: "Work", parentId: null },
+  { id: "f2", name: "Monitoring", parentId: "f1" },
+];
+
+function answerWithFolders(view: ItemsView) {
+  sendMock.mockImplementation((async (req: { type: string; vault?: string }) => {
+    if (req.type === "items") return view;
+    if (req.type === "folders") return req.vault === "personal" ? FOLDERS : [];
+    return undefined;
+  }) as never);
+}
 
 const names = (root: HTMLElement) => [...root.querySelectorAll(".row-name")].map((e) => e.textContent);
 
@@ -136,6 +152,59 @@ describe("Main", () => {
     await user.click(await screen.findByRole("button", { name: "Copy password for GitLab" }));
     expect(write).toHaveBeenCalledWith("gl-pw");
     await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "copied" }));
+  });
+
+  it("labels the password and 2FA copy buttons differently", async () => {
+    answer({ suggested: [], items: [deep] });
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    expect((await screen.findByRole("button", { name: "Copy password for Grafana" })).textContent).toBe("Password");
+    expect(screen.getByRole("button", { name: "Copy code for Grafana" }).textContent).toBe("2FA");
+  });
+
+  it("shows items in their folders, folders closed until opened", async () => {
+    answerWithFolders({ suggested: [], items: [gitlab, work, deep] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    const all = await screen.findByRole("region", { name: "All items" });
+    const workFolder = await within(all).findByRole("button", { name: /Work/ });
+    expect(workFolder.getAttribute("aria-expanded")).toBe("false");
+    expect(names(all)).toEqual(["GitLab"]);
+    await user.click(workFolder);
+    expect(names(all)).toEqual(["Jira", "GitLab"]);
+    await user.click(within(all).getByRole("button", { name: /Monitoring/ }));
+    expect(names(all)).toEqual(["Grafana", "Jira", "GitLab"]);
+  });
+
+  it("groups by vault when all vaults are shown", async () => {
+    answerWithFolders({ suggested: [], items: [gitlab, mail] });
+    render(<Main state={unlocked({ vaultChoice: "all" })} onSettings={() => undefined} />);
+    const all = await screen.findByRole("region", { name: "All items" });
+    expect((await within(all).findByRole("button", { name: /My vault/ })).getAttribute("aria-expanded")).toBe("true");
+    expect(within(all).getByRole("button", { name: /Team Blue/ }).getAttribute("aria-expanded")).toBe("true");
+    expect(names(all)).toEqual(["GitLab", "Mail"]);
+  });
+
+  it("opens every matching folder while searching", async () => {
+    answerWithFolders({ suggested: [], items: [deep] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    await user.type(screen.getByRole("searchbox", { name: "Search" }), "graf");
+    const all = screen.getByRole("region", { name: "All items" });
+    await waitFor(() => expect(names(all)).toEqual(["Grafana"]));
+  });
+
+  it("switches to a flat list and remembers it", async () => {
+    answerWithFolders({ suggested: [], items: [gitlab, work] });
+    const user = userEvent.setup();
+    const { unmount } = render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    await screen.findByRole("button", { name: /Work/ });
+    await user.click(screen.getByRole("button", { name: "List" }));
+    const all = screen.getByRole("region", { name: "All items" });
+    expect(names(all)).toEqual(["GitLab", "Jira"]);
+    expect(within(all).queryByRole("button", { name: /Work/ })).toBeNull();
+    unmount();
+    render(<Main state={unlocked({ vaultChoice: "personal" })} onSettings={() => undefined} />);
+    expect((await screen.findByRole("button", { name: "List" })).getAttribute("aria-pressed")).toBe("true");
   });
 
   it("shows the sync status line", async () => {

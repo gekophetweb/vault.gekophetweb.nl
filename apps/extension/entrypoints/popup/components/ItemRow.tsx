@@ -32,8 +32,8 @@ export function ItemRow({
       </div>
       <div className="row-actions">
         {suggested && tabId !== undefined && <FillControl row={row} tabId={tabId} />}
-        {password && <CopyButton label={`Copy password for ${name}`} value={() => password} />}
-        {totp && <CopyButton label={`Copy code for ${name}`} value={() => generateTotp(totp, now())} />}
+        {password && <CopyButton label={`Copy password for ${name}`} text="Password" value={() => password} />}
+        {totp && <CopyButton label={`Copy code for ${name}`} text="2FA" value={() => generateTotp(totp, now())} />}
       </div>
     </li>
   );
