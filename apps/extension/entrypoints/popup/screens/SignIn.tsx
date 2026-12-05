@@ -3,6 +3,7 @@ import { browser } from "wxt/browser";
 import { isAllowedServer } from "../../../src/server-url";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
+import { RegionSelect } from "../components/RegionSelect";
 import { Access } from "./Access";
 
 /** "https://host:port" for an https address (http only for localhost), otherwise null. */
@@ -80,6 +81,7 @@ export function SignIn({ state }: { state: PopupState }) {
   return (
     <main className="screen">
       <h1>{totpRequired ? "Two-step verification" : "Sign in"}</h1>
+      {!totpRequired && <RegionSelect state={state} />}
       <form onSubmit={submit} noValidate>
         {totpRequired ? (
           <div className="field">

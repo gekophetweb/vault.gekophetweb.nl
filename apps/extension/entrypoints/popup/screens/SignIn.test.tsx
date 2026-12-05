@@ -101,7 +101,7 @@ describe("SignIn", () => {
     await user.type(field, "http://localhost:5173");
     await user.click(screen.getByRole("button", { name: "Save server" }));
     expect((await screen.findByRole("alert")).textContent).toContain("access");
-    expect(sendMock).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: "setServer" }));
   });
 
   it("refuses http for a remote host and accepts it for localhost", async () => {
@@ -114,7 +114,7 @@ describe("SignIn", () => {
     await user.click(screen.getByRole("button", { name: "Save server" }));
     expect((await screen.findByRole("alert")).textContent).toContain("https");
     expect(perms.request).not.toHaveBeenCalled();
-    expect(sendMock).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: "setServer" }));
     await user.clear(field);
     await user.type(field, "http://localhost:3000");
     await user.click(screen.getByRole("button", { name: "Save server" }));
