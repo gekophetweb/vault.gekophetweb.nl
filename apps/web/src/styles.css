@@ -676,6 +676,10 @@ span.folder-toggle {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+.item-folder-caret {
+  flex: none;
+  width: 0.8em;
+}
 .item-folder-name {
   overflow: hidden;
   text-overflow: ellipsis;
