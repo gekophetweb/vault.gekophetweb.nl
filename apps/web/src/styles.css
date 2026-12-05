@@ -369,15 +369,17 @@ fieldset {
   width: 1.6rem;
   height: 1.6rem;
 }
-.brand-mark rect:first-child {
+/* Masked lock: a padlock whose body shows the ••• of a hidden password. */
+.brand-mark .brand-tile,
+.brand-mark circle {
   fill: var(--accent);
 }
-.brand-mark circle {
+.brand-mark .brand-shackle {
   fill: none;
   stroke: var(--accent-ink);
   stroke-width: 3;
 }
-.brand-mark rect + circle + rect {
+.brand-mark .brand-body {
   fill: var(--accent-ink);
 }
 
