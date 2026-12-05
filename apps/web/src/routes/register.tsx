@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { RegionPicker } from "../components/RegionPicker";
 import { Generator } from "../components/Generator";
 import { RevealToggle } from "../components/RevealToggle";
 import { SecretInput } from "../components/SecretInput";
@@ -110,6 +111,7 @@ export function RegisterPage() {
       lead="Your master password encrypts everything on this device. We never see it and can't recover it."
     >
       <form onSubmit={submit} noValidate>
+        <RegionPicker storageNote />
         <div className="field">
           <label htmlFor="reg-email">Email</label>
           <input
