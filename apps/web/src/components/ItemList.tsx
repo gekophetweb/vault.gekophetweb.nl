@@ -39,11 +39,14 @@ export function listRows(
   for (const i of items) byFolder.set(i.folderId, [...(byFolder.get(i.folderId) ?? []), i]);
   const own = (folderId: string, depth: number): ListRow[] =>
     sortItems(byFolder.get(folderId) ?? []).map((item) => ({ kind: "item", item, depth }));
+  // Items in a folder and everything below it, collapsed or not.
+  const total = (folder: FolderNode): number =>
+    (byFolder.get(folder.id)?.length ?? 0) + folder.children.reduce((n, c) => n + total(c), 0);
   const below = (nodes: readonly FolderNode[], depth: number): ListRow[] =>
     nodes.flatMap((folder) => {
-      const inside = [...own(folder.id, depth + 1), ...below(folder.children, depth + 1)];
-      const count = inside.filter((r) => r.kind === "item").length;
+      const count = total(folder);
       if (count === 0) return [];
+      const inside = [...own(folder.id, depth + 1), ...below(folder.children, depth + 1)];
       const shut = collapsed.has(folder.id);
       return [{ kind: "folder" as const, folder, depth, count, collapsed: shut }, ...(shut ? [] : inside)];
     });
