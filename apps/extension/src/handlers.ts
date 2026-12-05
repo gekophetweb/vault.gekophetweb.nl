@@ -41,6 +41,7 @@ function spaces(session: ExtensionSession): Spaces {
 }
 
 function vaultOf(session: ExtensionSession, id: string): Vault {
+  if (!session.account()) throw new VaultError("locked", "The vault is locked");
   const v = spaces(session).vaults.get(id);
   if (!v) throw new VaultError("unknown_vault", "That vault is not available");
   return v;
@@ -118,6 +119,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     case "acknowledgeTeam": {
       const account = session.account();
       if (!account) throw new VaultError("locked", "The vault is locked");
+      const offered = new Set([...account.teams().filter((t) => t.unverified).map((t) => t.id), ...account.rejoinedTeams()]);
+      if (!offered.has(req.teamId)) throw new VaultError("unknown_team", "That team is not waiting for confirmation");
       return account.acknowledgeTeam(req.teamId);
     }
     case "items":
@@ -144,6 +147,7 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
 
 /** Answers one popup request. Only the extension's own pages may ask (spec §6). */
 export async function handle(session: ExtensionSession, req: Request, sender: Sender): Promise<Response<unknown>> {
+  // A popup opened as a tab (sender.tab set) is refused on purpose.
   if (sender.id !== browser.runtime.id || sender.tab) return fail("forbidden", "Not allowed");
   try {
     await session.ready;

@@ -34,10 +34,13 @@ function addTeam(s: ExtensionSession, opts: { id: string; name: string; unverifi
   const teamVault = Object.create(vault) as typeof vault;
   const view = { id: opts.id, name: opts.name, unverified: opts.unverified, vault: teamVault };
   let teams = [view];
+  let rejoined = [...(opts.rejoined ?? [])];
   vi.spyOn(acct, "teams").mockImplementation(() => teams as never);
   vi.spyOn(acct, "team").mockImplementation((id) => teams.find((t) => t.id === id) as never);
-  vi.spyOn(acct, "rejoinedTeams").mockImplementation(() => opts.rejoined ?? []);
+  vi.spyOn(acct, "rejoinedTeams").mockImplementation(() => rejoined);
   vi.spyOn(acct, "acknowledgeTeam").mockImplementation(async (id) => {
+    if (!teams.some((t) => t.id === id) && !rejoined.includes(id)) throw new Error("unknown space");
+    rejoined = rejoined.filter((r) => r !== id);
     teams = teams.map((t) => (t.id === id ? { ...t, unverified: false } : t));
   });
   return teamVault;
@@ -180,5 +183,54 @@ describe("handle", () => {
     expect(touch).not.toHaveBeenCalled();
     await ask(s, { type: "items", query: "", tabUrl: null });
     expect(touch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("handle: confirmation and locked states", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("refuses to acknowledge a team the popup did not offer", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    addTeam(s, { id: "t1", name: "Team One", unverified: false });
+    const ack = s.account()!.acknowledgeTeam as unknown as ReturnType<typeof vi.fn>;
+    for (const teamId of ["t1", "waiting-team"]) {
+      expect(await handle(s, { type: "acknowledgeTeam", teamId }, own())).toMatchObject({ ok: false, code: "unknown_team" });
+    }
+    expect(ack).not.toHaveBeenCalled();
+  });
+
+  it("acknowledging a rejoined team removes it from teamsToConfirm", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    addTeam(s, { id: "t1", name: "Team One", unverified: false, rejoined: ["t9"] });
+    expect((await ask<PopupState>(s, { type: "state" })).teamsToConfirm).toEqual([{ id: "t9", name: null }]);
+    await ask(s, { type: "acknowledgeTeam", teamId: "t9" });
+    expect((await ask<PopupState>(s, { type: "state" })).teamsToConfirm).toEqual([]);
+  });
+
+  it("answers locked, not data, while locked or signed out", async () => {
+    const server = await fakeServer();
+    const anon = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
+    const s = await signedIn(server);
+    await ask(s, { type: "lock" });
+    const reqs: Request[] = [
+      { type: "items", query: "", tabUrl: null },
+      { type: "folders", vault: "personal" },
+      { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "X" }) },
+      { type: "deleteItem", id: "a", vault: "personal" },
+    ];
+    for (const sess of [anon, s]) {
+      for (const req of reqs) expect(await handle(sess, req, own())).toMatchObject({ ok: false, code: "locked" });
+    }
+  });
+
+  it("refuses a data request from a tab", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const res = await handle(s, { type: "items", query: "", tabUrl: null }, { id: browser.runtime.id, tab: { id: 1 } } as never);
+    expect(res).toMatchObject({ ok: false, code: "forbidden" });
   });
 });
