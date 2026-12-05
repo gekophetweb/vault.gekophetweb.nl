@@ -25,7 +25,7 @@ describe("fillTab", () => {
   it("fills a matching https tab in the top frame only", async () => {
     tab("https://www.example.com/");
     expect(await fillTab(payload, req())).toEqual({ filled: true });
-    expect(exec).toHaveBeenCalledWith({ target: { tabId: 7, frameIds: [0] }, func: fillLogin, args: ["me", "pw"] });
+    expect(exec).toHaveBeenCalledWith({ target: { tabId: 7, frameIds: [0] }, func: fillLogin, args: ["me", "pw", "https://www.example.com"] });
   });
 
   it("asks for confirmation when the site does not match, without running a script", async () => {
@@ -96,6 +96,27 @@ describe("fillTab", () => {
   it("passes null for missing credentials", async () => {
     tab("https://example.com/");
     await fillTab(newItemPayload({ name: "x", urls: [{ url: "https://example.com/" }] }), req());
-    expect(exec.mock.calls[0]![0].args).toEqual([null, null]);
+    expect(exec.mock.calls[0]![0].args).toEqual([null, null, "https://example.com"]);
+  });
+
+  it("reports wrong_site when the page changed before injection", async () => {
+    tab("https://example.com/");
+    exec.mockResolvedValueOnce([{ result: "wrong_site" }]);
+    expect(await fillTab(payload, req())).toEqual({ filled: false, reason: "wrong_site" });
+  });
+
+  it("binds a confirmation to the site the user was shown", async () => {
+    tab("https://evil.test/");
+    expect(await fillTab(payload, { ...req(true), site: "other.test" })).toMatchObject({ reason: "needs_confirm", tabSite: "evil.test" });
+    expect(exec).not.toHaveBeenCalled();
+    expect(await fillTab(payload, { ...req(true), site: "evil.test" })).toEqual({ filled: true });
+  });
+
+  it("shows only the host of the item url", async () => {
+    const p = newItemPayload({ name: "x", password: "pw", urls: [{ url: "https://example.com/a/b?token=1", match: "domain" }] });
+    tab("https://evil.test/");
+    expect(await fillTab(p, req())).toMatchObject({ itemSite: "example.com" });
+    const q = newItemPayload({ name: "x", password: "pw", urls: [{ url: "not a url/secret?x=1", match: "domain" }] });
+    expect(await fillTab(q, req())).toMatchObject({ itemSite: "" });
   });
 });

@@ -19,7 +19,7 @@ export type Request =
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload }
   | { type: "deleteItem"; id: string; vault: string }
-  | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean }
+  | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean; site?: string }
   | { type: "copied" };
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
@@ -62,7 +62,7 @@ export type FolderRow = { id: string; name: string; parentId: string | null };
 export type FillResult =
   | { filled: true }
   | { filled: false; reason: "needs_confirm"; itemSite: string; tabSite: string }
-  | { filled: false; reason: "no_form" | "not_web" };
+  | { filled: false; reason: "no_form" | "not_web" | "wrong_site" };
 
 export class PopupError extends Error {
   constructor(
