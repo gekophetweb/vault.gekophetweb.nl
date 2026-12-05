@@ -5,6 +5,7 @@ import { CopyButton } from "../components/CopyButton";
 import { FillControl } from "../components/FillControl";
 import { TotpCode } from "../components/TotpCode";
 import { describeError } from "../errors";
+import { webUrl } from "../web-url";
 
 function Field({ label, children, copy }: { label: string; children: ReactNode; copy?: { label: string; value: string } }) {
   return (
@@ -66,7 +67,7 @@ export function ItemDetail({
     };
   }, [row.folderId, row.vault]);
 
-  const firstUrl = payload.urls[0]?.url;
+  const openUrl = payload.urls[0] ? webUrl(payload.urls[0].url) : null;
   async function remove() {
     try {
       await send({ type: "deleteItem", id: row.id, vault: row.vault });
@@ -84,11 +85,11 @@ export function ItemDetail({
       <h1>{payload.name}</h1>
       <div className="detail-actions">
         {tabUrl !== null && tabId !== undefined && <FillControl row={row} tabId={tabId} />}
-        {firstUrl && (
+        {openUrl && (
           <button
             type="button"
             className="btn btn-small"
-            onClick={() => void browser.tabs.create({ url: /^[a-z][a-z0-9+.-]*:/i.test(firstUrl) ? firstUrl : `https://${firstUrl}` })}
+            onClick={() => void browser.tabs.create({ url: openUrl })}
           >
             Open
           </button>

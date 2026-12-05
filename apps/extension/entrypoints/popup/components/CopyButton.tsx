@@ -5,7 +5,7 @@ import { send } from "../../../src/messages";
  * Copies `value()` to the clipboard, then tells the background so it arms the 30 s clipboard clear
  * (the popup may be gone by then). `value` may be async (a TOTP code is computed on click).
  */
-export function CopyButton({ value, label, className }: { value: () => string | Promise<string>; label: string; className?: string }) {
+export function CopyButton({ value, label, className, disabled }: { value: () => string | Promise<string>; label: string; className?: string; disabled?: boolean }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (state === "idle") return;
@@ -18,6 +18,7 @@ export function CopyButton({ value, label, className }: { value: () => string | 
       className={`btn btn-small ${className ?? ""}`}
       aria-label={label}
       title={label}
+      disabled={disabled}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(await value());

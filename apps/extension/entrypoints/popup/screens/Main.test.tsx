@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { send, type ItemsView } from "../../../src/messages";
+import { PopupError, send, type ItemsView } from "../../../src/messages";
 import { Main } from "./Main";
 import { itemRow, popupState, stubTab } from "./test-helpers";
 
@@ -164,5 +164,44 @@ describe("Main", () => {
     expect(onSettings).toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Add item" }));
     expect(screen.getByRole("heading", { name: "Add item" })).toBeTruthy();
+  });
+
+  it("follows the live list: a changed item shows its new value, a removed one returns to the list", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    expect(screen.getByText("bob")).toBeTruthy();
+    const renamed = itemRow("b", { payload: { name: "GitLab", username: "robert", password: "new-pw" } });
+    answer({ suggested: [], items: [renamed] });
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(await screen.findByText("robert")).toBeTruthy();
+    answer({ suggested: [], items: [] });
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(await screen.findByRole("searchbox", { name: "Search" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "GitLab" })).toBeNull();
+  });
+
+  it("drops the rows and the screen when the vault locks, even if still mounted", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const user = userEvent.setup();
+    const { rerender, container } = render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    rerender(<Main state={unlocked({ phase: "locked" })} onSettings={() => undefined} />);
+    expect(container.textContent).toBe("");
+    answer({ suggested: [], items: [] });
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(await screen.findByRole("searchbox", { name: "Search" })).toBeTruthy();
+    expect(screen.queryByText("GitLab")).toBeNull();
+  });
+
+  it("clears the rows and shows the error when a refresh fails", async () => {
+    answer({ suggested: [], items: [gitlab] });
+    const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await screen.findByText("GitLab");
+    sendMock.mockRejectedValue(new PopupError("network", "x"));
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Can't reach the server.");
+    expect(screen.queryByText("GitLab")).toBeNull();
   });
 });

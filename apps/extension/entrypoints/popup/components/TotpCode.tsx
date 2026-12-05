@@ -47,7 +47,7 @@ export function TotpCode({ config, now = Date.now }: { config: TotpConfig; now?:
       <span className="totp-seconds" aria-label={`${remaining} seconds left`}>
         {remaining}s
       </span>
-      <CopyButton label="Copy code" value={() => current ?? ""} />
+      <CopyButton label="Copy code" disabled={current === null} value={() => current ?? ""} />
     </div>
   );
 }

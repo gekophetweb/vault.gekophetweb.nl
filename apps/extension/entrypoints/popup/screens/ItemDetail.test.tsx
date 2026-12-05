@@ -92,6 +92,23 @@ describe("ItemDetail", () => {
     expect(create).toHaveBeenCalledWith({ url: "https://github.com/login" });
   });
 
+  it("reads a scheme-less host:port as https", async () => {
+    const create = vi.spyOn(browser.tabs, "create").mockResolvedValue({} as never);
+    const user = userEvent.setup();
+    const r = itemRow("x", { payload: { name: "Nas", urls: [{ url: "example.com:8080/login", match: "host" }] } });
+    render(<ItemDetail {...base} row={r} />);
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    expect(create).toHaveBeenCalledWith({ url: "https://example.com:8080/login" });
+  });
+
+  it.each(["data:text/html,<b>x</b>", "file:///x", "javascript:alert(1)", "chrome://settings"])("never opens %s", (url) => {
+    const create = vi.spyOn(browser.tabs, "create").mockResolvedValue({} as never);
+    const r = itemRow("x", { payload: { name: "Bad", urls: [{ url, match: "host" }] } });
+    render(<ItemDetail {...base} row={r} />);
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("hides Fill on a page that is not a web page", () => {
     render(<ItemDetail {...base} tabUrl={null} tabId={5} />);
     expect(screen.queryByRole("button", { name: /^Fill/ })).toBeNull();
