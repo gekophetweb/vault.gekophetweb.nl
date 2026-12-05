@@ -106,3 +106,4 @@ export {
   type RotateTeamInput,
   type RotateTeamBody,
 } from "./team.js";
+export { MATCH_RANK, isWebUrl, matchItem, matchUrl, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
