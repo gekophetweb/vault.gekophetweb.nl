@@ -284,6 +284,7 @@ select {
   align-items: center;
 }
 .fill-ask,
+.confirm-ask,
 .fill-message {
   flex-basis: 100%;
   margin: 0.25rem 0;
@@ -294,10 +295,12 @@ select {
   font-size: var(--step--1);
 }
 .fill-ask p,
+.confirm-ask p,
 .fill-message {
   margin: 0 0 0.25rem;
 }
-.fill-ask .btn {
+.fill-ask .btn,
+.confirm-ask .btn {
   margin-right: 0.25rem;
 }
 .sync-status {

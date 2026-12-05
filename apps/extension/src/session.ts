@@ -467,6 +467,9 @@ export class ExtensionSession {
       await session.clearUnlocked().catch(() => undefined);
       this.acct = null;
       this.accessToken = null;
+      // The throw may have come before the api client existed (reading the server failed): sign-in and
+      // unlock need one, so build it for the server the state still names (the default before restore).
+      if (!this.api) this.newApi(this.st.server);
       this.set({ ...this.st, phase: this.st.userId ? "locked" : "anon" });
     }
   }

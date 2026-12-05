@@ -1,5 +1,5 @@
 import { send, type PopupState } from "../../../src/messages";
-import { confirmedSignOut } from "../sign-out";
+import { SignOutButton } from "../components/SignOutButton";
 import { AUTO_LOCK_CHOICES } from "../../../src/storage/stores";
 
 declare const __APP_VERSION__: string;
@@ -32,9 +32,7 @@ export function Settings({ state, onBack }: { state: PopupState; onBack: () => v
       <button type="button" className="btn btn-wide" onClick={() => quiet(send({ type: "lock" }))}>
         Lock now
       </button>
-      <button type="button" className="btn btn-wide" onClick={() => quiet(confirmedSignOut())}>
-        Sign out
-      </button>
+      <SignOutButton className="btn btn-wide" />
       <p className="alt">
         <a href={`${state.server}/vault`} target="_blank" rel="noreferrer">
           Open web vault

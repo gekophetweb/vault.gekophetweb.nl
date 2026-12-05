@@ -403,6 +403,17 @@ describe("ExtensionSession", () => {
     spy.mockRestore();
   });
 
+  it("can still sign in when reading the stored server throws during restore", async () => {
+    const server = await fakeServer();
+    const spy = vi.spyOn(local, "getServer").mockRejectedValueOnce(new Error("storage broke"));
+    const s = newSession(server.fetch);
+    await s.ready;
+    expect(s.state().phase).toBe("anon");
+    spy.mockRestore();
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().phase).toBe("unlocked");
+  });
+
   it("signs out offline too", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

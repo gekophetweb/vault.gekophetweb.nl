@@ -46,13 +46,13 @@ describe("Unlock", () => {
   it("asks before signing out with unsynced changes, and keeps the session on no", async () => {
     const user = userEvent.setup();
     sendMock.mockResolvedValue(3 as never);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     render(<Unlock state={locked()} />);
     await user.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("3 changes have not synced"));
+    expect((await screen.findByRole("alertdialog")).textContent).toContain("3 changes have not synced");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(sendMock).not.toHaveBeenCalledWith({ type: "signOut" });
-    confirm.mockReturnValue(true);
     await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await user.click(await screen.findByRole("button", { name: "Sign out anyway" }));
     await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "signOut" }));
   });
 
