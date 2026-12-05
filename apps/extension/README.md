@@ -16,17 +16,29 @@ pnpm --filter @vault/extension test
 - **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), enable Developer mode, "Load unpacked", pick `apps/extension/.output/chrome-mv3`. Minimum Chrome 116.
 - **Firefox:** open `about:debugging#/runtime/this-firefox`, "Load Temporary Add-on...", pick `apps/extension/.output/firefox-mv3/manifest.json`. Minimum Firefox 115.
 
+## Use a local server
+
+The default server is `https://vault.gekophetweb.nl`. To use another one (for example the dev stack), open the sign-in screen, expand "Advanced" and enter the address, such as `http://localhost:<port>`. The browser then asks for permission to reach that host; allow it. Plain `http` is accepted only for `localhost`; every other server must use `https`.
+
 ## Zip for the stores
 
 ```sh
-pnpm --filter @vault/extension zip           # .output/vault-<version>-chrome.zip
-pnpm --filter @vault/extension zip:firefox   # .output/vault-<version>-firefox.zip (+ sources zip)
+pnpm --filter @vault/extension zip           # .output/vaultextension-<version>-chrome.zip
+pnpm --filter @vault/extension zip:firefox   # .output/vaultextension-<version>-firefox.zip + -sources.zip
 ```
+
+Firefox review needs the sources zip. The `.output` folder is git-ignored.
+
+## Before publishing
+
+The Firefox add-on id in `wxt.config.ts` is the placeholder `vault@gekophetweb.nl`. Replace it with the real id first. The icons in `public/icon` are placeholders too.
 
 ## Permissions
 
 `storage`, `alarms`, `activeTab`, `scripting`, `clipboardWrite` (+ `offscreen` in the Chrome build only), host permission for `https://vault.gekophetweb.nl/*`, no content scripts. Other servers are requested at runtime: Chrome lists the patterns `http://*/*` and `https://*/*` under `optional_host_permissions`; the Firefox build puts the same patterns in `optional_permissions`, because Firefox 115 has no `optional_host_permissions` key.
 
-The Firefox add-on id in `wxt.config.ts` is a placeholder; set the real one before publishing.
+`node scripts/make-icons.mjs` regenerates the placeholder icons.
 
-The icons in `public/icon` are placeholders (`node scripts/make-icons.mjs` regenerates them).
+## Step 2
+
+Step 1 is the popup: sign in, unlock, suggestions, search, details with copy and TOTP, add and edit, generator, fill the current page. Step 2 adds the in-page parts: the icon in login fields, TOTP fill on the next 2FA page, the save/update-login prompt, QR scanning and iframe filling. That needs content scripts on all sites, so the store listings and permission prompts change then.
