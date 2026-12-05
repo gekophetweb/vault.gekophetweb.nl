@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
@@ -130,7 +130,8 @@ export function VaultLayout() {
   const online = useOnline();
   const [showRejected, setShowRejected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [allOver, setAllOver] = useState(false);
+  /** The view under dragged items ("all" or "none"), for its highlight. */
+  const [viewOver, setViewOver] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
   useKeepLinksInTab();
   useEffect(() => {
@@ -185,16 +186,35 @@ export function VaultLayout() {
   const shown = all ? spaces : [space];
   const items = shown.flatMap((s) => s.items);
   const spaceOfItem = new Map(shown.flatMap((s) => s.items.map((i) => [i.id, s.name] as const)));
-  const folder = all ? (params.get("folder") === "fav" ? "fav" : "all") : (params.get("folder") ?? "all");
+  const rawFolder = params.get("folder");
+  // Folders belong to one space: across all spaces only the views that aren't a folder apply.
+  const folder = all ? (rawFolder === "fav" || rawFolder === "none" ? rawFolder : "all") : (rawFolder ?? "all");
+  // "No folder": items outside any folder, or in a folder that is gone.
+  const liveFolders = new Set(shown.flatMap((s) => s.folders.filter((f) => f.deletedAt === null).map((f) => f.id)));
+  const unfiled = (i: DecryptedItem) => i.folderId === null || !liveFolders.has(i.folderId);
+  const unfiledCount = items.filter((i) => i.deletedAt === null && unfiled(i)).length;
 
   const matching = filterItems(items, q).filter((i) =>
-    folder === "all" ? true : folder === "fav" ? i.payload.favorite : i.folderId === folder,
+    folder === "all"
+      ? true
+      : folder === "fav"
+        ? i.payload.favorite
+        : folder === "none"
+          ? unfiled(i)
+          : i.folderId === folder,
   );
   const detailOpen = !!itemMatch || !!newMatch;
   const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || feedbackOpen;
   const folderName = space.folders.find((f) => f.id === folder)?.name;
   const allHeading = all || space.id === PERSONAL ? "All items" : space.name;
-  const heading = folder === "all" ? allHeading : folder === "fav" ? "Favourites" : (folderName ?? "Folder");
+  const heading =
+    folder === "all"
+      ? allHeading
+      : folder === "fav"
+        ? "Favourites"
+        : folder === "none"
+          ? "No folder"
+          : (folderName ?? "Folder");
   const listSearch = location.search;
   // Pages of one space (trash, import, export) follow the current space; "All items" means personal.
   const pageSearch = spaceSearch(all ? PERSONAL : space.id);
@@ -261,6 +281,26 @@ export function VaultLayout() {
       }
     });
 
+  /** Drop handlers for a view that takes dropped items out of their folder ("All items", "No folder"). */
+  const unfileZone = (view: string) => ({
+    className: viewOver === view ? "drop-over" : undefined,
+    onDragOver: (e: DragEvent) => {
+      if (all || currentDrag(e)?.kind !== "items") return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setViewOver(view);
+    },
+    onDragLeave: () => setViewOver(null),
+    onDrop: (e: DragEvent) => {
+      const drag = currentDrag(e);
+      setViewOver(null);
+      endDrag();
+      if (all || drag?.kind !== "items") return;
+      e.preventDefault();
+      void moveItems(drag.ids, null);
+    },
+  });
+
   const selectSpace = (id: string) => {
     // Folders belong to one space: the filter starts over.
     navigate({ pathname: "/vault", search: id === PERSONAL ? "" : `?space=${encodeURIComponent(id)}` });
@@ -312,25 +352,10 @@ export function VaultLayout() {
             <li>
               <button
                 type="button"
-                className={allOver ? "drop-over" : undefined}
                 aria-current={!wide && folder === "all" ? "true" : undefined}
                 onClick={() => selectFolder("all")}
                 // Items dropped here leave their folder.
-                onDragOver={(e) => {
-                  if (all || currentDrag(e)?.kind !== "items") return;
-                  e.preventDefault();
-                  e.dataTransfer.dropEffect = "move";
-                  setAllOver(true);
-                }}
-                onDragLeave={() => setAllOver(false)}
-                onDrop={(e) => {
-                  const drag = currentDrag(e);
-                  setAllOver(false);
-                  endDrag();
-                  if (all || drag?.kind !== "items") return;
-                  e.preventDefault();
-                  void moveItems(drag.ids, null);
-                }}
+                {...unfileZone("all")}
               >
                 {allHeading} <span className="count">{items.filter((i) => i.deletedAt === null).length}</span>
               </button>
@@ -338,6 +363,16 @@ export function VaultLayout() {
             <li>
               <button type="button" aria-current={!wide && folder === "fav" ? "true" : undefined} onClick={() => selectFolder("fav")}>
                 Favourites
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                aria-current={!wide && folder === "none" ? "true" : undefined}
+                onClick={() => selectFolder("none")}
+                {...unfileZone("none")}
+              >
+                No folder <span className="count">{unfiledCount}</span>
               </button>
             </li>
           </ul>
