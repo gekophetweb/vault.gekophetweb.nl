@@ -66,4 +66,9 @@ describe("MATCH_RANK, isWebUrl, siteOrigin", () => {
     expect(siteOrigin("https://example.com:443/x")).toBe("https://example.com");
     expect(siteOrigin("file:///C:/x.html")).toBeNull();
   });
+  it("reads a backslash like a slash, as browsers do", () => {
+    expect(siteOrigin("https://evil.test\\@bank.com/x")).toBe("https://evil.test");
+    expect(matchUrl("https://evil.test\\@bank.com/", "https://bank.com", "domain")).toBeNull();
+    expect(matchUrl("https://bank.com\\path", "https://bank.com/path", "exact")).toBe("exact");
+  });
 });

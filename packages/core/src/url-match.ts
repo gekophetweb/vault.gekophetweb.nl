@@ -28,7 +28,8 @@ function parse(input: string): Parts | null {
     scheme = "https";
   }
   if (scheme !== "http" && scheme !== "https") return null;
-  s = s.split(/[?#]/)[0] ?? "";
+  // Browsers read a backslash as a slash in http(s) URLs: `https://evil.test\@bank.com` is evil.test.
+  s = (s.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
   const slash = s.indexOf("/");
   let auth = slash >= 0 ? s.slice(0, slash) : s;
   const path = slash >= 0 ? s.slice(slash) : "";
