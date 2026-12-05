@@ -46,6 +46,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      - run: pnpm --filter @vault/extension build
+      - run: pnpm --filter @vault/extension build:firefox
 
   e2e:
     needs: check

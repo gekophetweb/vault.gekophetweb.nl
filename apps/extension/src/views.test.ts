@@ -1,0 +1,65 @@
+import { describe, expect, it } from "vitest";
+import { newItemPayload } from "@vault/core";
+import { buildItemsView } from "./views";
+import type { ItemRow } from "./messages";
+
+let n = 0;
+function row(name: string, urls: { url: string; match?: "domain" | "host" | "exact" | "never" }[], favorite = false): ItemRow {
+  return {
+    id: `id-${++n}`,
+    vault: "personal",
+    vaultName: "My vault",
+    revision: 1,
+    version: "v",
+    updatedAt: "",
+    folderId: null,
+    payload: newItemPayload({ name, urls, favorite }),
+    match: null,
+  };
+}
+const names = (rows: ItemRow[]) => rows.map((r) => r.payload.name);
+const TAB = "https://login.example.com/signin";
+
+describe("buildItemsView", () => {
+  it("orders suggestions exact > host > domain", () => {
+    const domain = row("A domain", [{ url: "https://example.com/" }]);
+    const host = row("B host", [{ url: "https://login.example.com/other", match: "host" }]);
+    const exact = row("C exact", [{ url: TAB, match: "exact" }]);
+    const view = buildItemsView([domain, host, exact], "", TAB);
+    expect(names(view.suggested)).toEqual(["C exact", "B host", "A domain"]);
+    expect(view.suggested.map((r) => r.match)).toEqual(["exact", "host", "domain"]);
+  });
+
+  it("puts a favourite before a non-favourite of the same match, then by name", () => {
+    const a = row("Alpha", [{ url: "https://example.com/" }]);
+    const b = row("Beta", [{ url: "https://example.com/" }], true);
+    const c = row("charlie", [{ url: "https://example.com/" }]);
+    const view = buildItemsView([c, a, b], "", TAB);
+    expect(names(view.suggested)).toEqual(["Beta", "Alpha", "charlie"]);
+    expect(names(view.items)).toEqual(["Beta", "Alpha", "charlie"]);
+  });
+
+  it("suggests nothing for a non-web tab or no tab", () => {
+    const a = row("Alpha", [{ url: "https://example.com/" }]);
+    expect(buildItemsView([a], "", "chrome://newtab/").suggested).toEqual([]);
+    expect(buildItemsView([a], "", "about:blank").suggested).toEqual([]);
+    expect(buildItemsView([a], "", null).suggested).toEqual([]);
+    expect(buildItemsView([a], "", null).items).toHaveLength(1);
+  });
+
+  it("does not suggest a never URL", () => {
+    const a = row("Alpha", [{ url: "https://example.com/", match: "never" }]);
+    const view = buildItemsView([a], "", TAB);
+    expect(view.suggested).toEqual([]);
+    expect(view.items).toHaveLength(1);
+  });
+
+  it("filters suggested and items by the query", () => {
+    const git = row("GitHub", [{ url: "https://github.com/" }]);
+    const gitEx = row("Git mirror", [{ url: "https://example.com/" }]);
+    const other = row("Other", [{ url: "https://example.com/" }]);
+    const view = buildItemsView([git, gitEx, other], "git", TAB);
+    expect(names(view.suggested)).toEqual(["Git mirror"]);
+    expect(names(view.items)).toEqual(["Git mirror", "GitHub"]);
+  });
+});
