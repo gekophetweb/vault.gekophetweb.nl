@@ -24,8 +24,17 @@ export class FakeSecrets implements Secrets {
     this.values.delete(`refresh.${userId}`);
   };
 
+  /** setBiometricKey calls, and whether they fail (after deleting the old key, as the native module does). */
+  setCalls = 0;
+  failSet = false;
+
   setBiometricKey = async (userId: string, key: Uint8Array): Promise<void> => {
+    this.setCalls++;
     if (!this.available) throw new Error("No strong biometric enrolled");
+    if (this.failSet) {
+      this.values.delete(`bio.${userId}`);
+      throw new Error("Biometric prompt ended: cancelled");
+    }
     this.lastSet = key;
     this.values.set(`bio.${userId}`, toB64url(key));
   };

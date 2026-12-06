@@ -926,23 +926,54 @@ describe("MobileSession: biometric unlock", () => {
 
   it("offers biometrics once after the first password unlock", async () => {
     const server = await fakeServer();
+    // The sign-in is the first master-password entry on this phone: the offer shows.
     const s = await signedIn(server);
-    expect(s.state()).toMatchObject({ biometric: "off", offerBiometrics: false });
-    await s.lock();
-    env.secrets.available = false;
-    await s.unlock(server.password);
-    // No strong biometric on the phone: nothing to offer yet, and the one offer is not used up.
-    expect(s.state().offerBiometrics).toBe(false);
-    await s.lock();
-    env.secrets.available = true;
-    await s.unlock(server.password);
-    expect(s.state().offerBiometrics).toBe(true);
+    expect(s.state()).toMatchObject({ biometric: "off", offerBiometrics: true });
+    expect(await prefs()).toMatchObject({ enabled: false, offered: true });
     await s.declineBiometricOffer();
     expect(s.state().offerBiometrics).toBe(false);
     await s.lock();
     await s.unlock(server.password);
     expect(s.state().offerBiometrics).toBe(false);
-    expect(await prefs()).toMatchObject({ enabled: false, offered: true });
+    await s.account()!.personal.idle();
+    // A sign-out forgets the user, the offer included: the next sign-in offers again.
+    await s.signOut();
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().offerBiometrics).toBe(true);
+    await s.account()!.personal.idle();
+  });
+
+  it("without a strong biometric nothing is offered, and the one offer is not used up", async () => {
+    const server = await fakeServer();
+    env.secrets.available = false;
+    const s = await signedIn(server);
+    expect(s.state().offerBiometrics).toBe(false);
+    expect(await prefs()).toMatchObject({ offered: false });
+    await s.lock();
+    env.secrets.available = true;
+    await s.unlock(server.password);
+    expect(s.state().offerBiometrics).toBe(true);
+    await s.lock();
+    await s.unlock(server.password);
+    expect(s.state().offerBiometrics).toBe(false);
+  });
+
+  it("turning biometrics on while on is a no-op; a failed turn-on leaves them off", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.enableBiometrics();
+    const stored = env.secrets.values.get(bioKey);
+    const sets = env.secrets.setCalls;
+    await s.enableBiometrics();
+    expect(env.secrets.setCalls).toBe(sets);
+    expect(env.secrets.values.get(bioKey)).toBe(stored);
+    expect(s.state().biometric).toBe("on");
+    await s.disableBiometrics();
+    env.secrets.failSet = true;
+    await expect(s.enableBiometrics()).rejects.toThrow();
+    expect(s.state().biometric).toBe("off");
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    expect(await prefs()).toMatchObject({ enabled: false });
   });
 
   it("biometric unlock opens the vault without Argon2", async () => {
@@ -1113,15 +1144,16 @@ describe("MobileSession: biometric unlock", () => {
     await s.signIn(EMAIL, server.password);
     expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER, biometric: "off" });
     expect(env.secrets.values.has(bioKey)).toBe(false);
-    expect(await prefs()).toMatchObject({ enabled: false, offered: false });
+    // The new user gets the one-time offer on their own sign-in.
+    expect(await prefs()).toMatchObject({ enabled: false, offered: true });
+    expect(s.state().offerBiometrics).toBe(true);
     await s.account()!.personal.idle();
   });
 
-  it("a sign-in restarts the 14 days but does not offer biometrics", async () => {
+  it("a sign-in restarts the 14 days", async () => {
     const server = await fakeServer();
     const t = Date.UTC(2026, 11, 1);
-    const s = await signedIn(server, server.fetch, () => t);
-    expect(s.state().offerBiometrics).toBe(false);
-    expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t, offered: false });
+    await signedIn(server, server.fetch, () => t);
+    expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t });
   });
 });

@@ -6,7 +6,9 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import androidx.annotation.RequiresApi
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricPrompt
@@ -14,10 +16,12 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
-import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -25,12 +29,15 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * The account key behind strong biometrics (spec §7.3). Each user's value is encrypted with its
- * own AES-256-GCM key in the Android Keystore that
+ * own AES-256-GCM key in the Android Keystore (StrongBox when the phone has one) that
  * - needs user authentication for every single use (setUserAuthenticationRequired, no validity
  *   duration), by a strong (class 3) biometric only: never the device PIN, pattern or password;
  * - is invalidated when a biometric is enrolled or all are removed (setInvalidatedByBiometricEnrollment).
  * The prompt is a BiometricPrompt with a CryptoObject, limited to BIOMETRIC_STRONG. The IV and the
  * ciphertext live in this module's own SharedPreferences (the app has allowBackup=false).
+ *
+ * Threads: the Keystore and SharedPreferences work runs on the module's background queue and on
+ * `worker` (the prompt's callbacks); only creating and showing the BiometricPrompt runs on main.
  *
  * Keys cross to JS as base64url. `read` never rejects: it resolves `{ ok: true, key }` or
  * `{ ok: false, reason }` with reason invalidated, cancelled, lockout, unavailable or missing.
@@ -39,6 +46,9 @@ class VaultKeystoreModule : Module() {
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
+  /** Runs the prompt's callbacks (decrypt or encrypt, then SharedPreferences) off the main thread. */
+  private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+
   override fun definition() = ModuleDefinition {
     Name("VaultKeystore")
 
@@ -46,17 +56,24 @@ class VaultKeystoreModule : Module() {
       strongBiometricStatus() == BiometricManager.BIOMETRIC_SUCCESS
     }
 
-    // BiometricPrompt must be created and shown on the main thread.
     AsyncFunction("set") { userId: String, keyB64: String, title: String, negative: String, promise: Promise ->
       set(alias(userId), keyB64, title, negative, promise)
-    }.runOnQueue(Queues.MAIN)
+    }
 
     AsyncFunction("read") { userId: String, title: String, negative: String, promise: Promise ->
-      read(alias(userId), title, negative, promise)
-    }.runOnQueue(Queues.MAIN)
+      try {
+        read(alias(userId), title, negative, promise)
+      } catch (e: Exception) {
+        promise.resolve(failure("unavailable"))
+      }
+    }
 
     AsyncFunction("delete") { userId: String ->
       delete(alias(userId))
+    }
+
+    OnDestroy {
+      worker.shutdown()
     }
   }
 
@@ -100,24 +117,37 @@ class VaultKeystoreModule : Module() {
   }
 
   private fun read(alias: String, title: String, negative: String, promise: Promise) {
-    val stored = prefs().getString(alias, null)?.split(".")
     val key = try {
       keyStore().getKey(alias, null) as? SecretKey
     } catch (e: Exception) {
-      null
+      // The Keystore itself failed: nothing is known to be wrong with the stored key.
+      return promise.resolve(failure("unavailable"))
     }
-    if (stored == null || stored.size != 2 || key == null) {
+    // Malformed stored data can never open: it goes, so it doesn't read as "unavailable" for ever.
+    val parts = prefs().getString(alias, null)?.split(".")
+    val iv: ByteArray
+    val ct: ByteArray
+    try {
+      if (key == null || parts == null || parts.size != 2) throw IllegalArgumentException("Nothing stored")
+      iv = unb64(parts[0])
+      ct = unb64(parts[1])
+    } catch (e: IllegalArgumentException) {
       delete(alias)
       return promise.resolve(failure("missing"))
     }
-    val ct = unb64(stored[1])
-    val cipher = Cipher.getInstance(TRANSFORMATION)
-    try {
-      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, unb64(stored[0])))
+    val cipher = try {
+      Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv)) }
     } catch (e: KeyPermanentlyInvalidatedException) {
       // Biometrics changed (one added, or all removed): this key can never be used again.
       delete(alias)
       return promise.resolve(failure("invalidated"))
+    } catch (e: InvalidAlgorithmParameterException) {
+      // A malformed IV.
+      delete(alias)
+      return promise.resolve(failure("missing"))
+    } catch (e: IllegalArgumentException) {
+      delete(alias)
+      return promise.resolve(failure("missing"))
     } catch (e: Exception) {
       return promise.resolve(failure("unavailable"))
     }
@@ -140,6 +170,7 @@ class VaultKeystoreModule : Module() {
     }, onError = { reason -> promise.resolve(failure(reason)) })
   }
 
+  /** Creates and shows the prompt on the main thread; its callbacks run on `worker`. */
   private fun prompt(
     activity: FragmentActivity,
     title: String,
@@ -166,8 +197,13 @@ class VaultKeystoreModule : Module() {
       }
       // onAuthenticationFailed (a finger not recognised): the prompt stays open and counts toward lockout.
     }
-    BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
-      .authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    ContextCompat.getMainExecutor(activity).execute {
+      try {
+        BiometricPrompt(activity, worker, callback).authenticate(info, BiometricPrompt.CryptoObject(cipher))
+      } catch (e: Exception) {
+        worker.execute { onError("unavailable") }
+      }
+    }
   }
 
   private fun reasonOf(code: Int): String = when (code) {
@@ -179,7 +215,22 @@ class VaultKeystoreModule : Module() {
     else -> "unavailable"
   }
 
+  /** StrongBox when the phone has one, otherwise the regular (TEE) Keystore. */
   private fun createKey(alias: String): SecretKey {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      createStrongBoxKey(alias)?.let { return it }
+    }
+    return generateKey(alias) {}
+  }
+
+  @RequiresApi(Build.VERSION_CODES.P)
+  private fun createStrongBoxKey(alias: String): SecretKey? = try {
+    generateKey(alias) { setIsStrongBoxBacked(true) }
+  } catch (e: StrongBoxUnavailableException) {
+    null
+  }
+
+  private fun generateKey(alias: String, extra: KeyGenParameterSpec.Builder.() -> Unit): SecretKey {
     val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
       .setKeySize(256)
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -192,6 +243,7 @@ class VaultKeystoreModule : Module() {
           setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
         }
         // Before Android 11, a key without a validity duration needs a biometric for every use (the default).
+        extra()
       }
       .build()
     return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {

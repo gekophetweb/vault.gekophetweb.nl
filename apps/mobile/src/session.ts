@@ -331,7 +331,7 @@ export class MobileSession {
       } finally {
         accountKey.fill(0);
       }
-      await this.passwordUsed(false);
+      await this.passwordUsed();
     } catch (e) {
       if (epoch === this.epoch) await this.abortLogin();
       throw e;
@@ -366,12 +366,12 @@ export class MobileSession {
       wrapKey.fill(0);
     }
     await this.openCached(userId, accountKey, rec);
-    await this.passwordUsed(true);
+    await this.passwordUsed();
   }
 
-  /** The master password opened the account: the 14 days start over; after an unlock, the one-time offer may show. */
-  private async passwordUsed(offer: boolean): Promise<void> {
-    const offerNow = await this.bio.passwordUsed(offer);
+  /** The master password opened the account (unlock or sign-in): the 14 days start over; the one-time offer may show. */
+  private async passwordUsed(): Promise<void> {
+    const offerNow = await this.bio.passwordUsed();
     if (this.st.phase === "unlocked") this.set({ ...this.st, biometric: this.bio.status(), offerBiometrics: offerNow });
   }
 
@@ -425,6 +425,8 @@ export class MobileSession {
     return this.run(async () => {
       const userId = this.st.userId;
       if (this.st.phase !== "unlocked" || !userId || !this.accountKey) throw new VaultError("locked", "Unlock first");
+      // Already on: storing again would replace a working key (and a cancelled prompt would lose it).
+      if (this.bio.status() === "on") return;
       await this.bio.enable(userId, this.accountKey, this.autoLock.hold());
       if (this.st.phase !== "unlocked" || this.st.userId !== userId) {
         // The server ended the session meanwhile: its key must not stay.

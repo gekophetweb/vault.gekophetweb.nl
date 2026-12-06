@@ -70,14 +70,13 @@ export class BiometricUnlock {
   }
 
   /**
-   * A master-password unlock (or sign-in) succeeded: the 14 days start over. Returns whether to
-   * offer biometrics now: once only, after an unlock (`offer`), when they are off and the phone has
-   * a strong biometric. Best effort: a failure here never fails the unlock.
+   * A master-password unlock or sign-in succeeded: the 14 days start over. Returns whether to offer
+   * biometrics now: once only, when they are off and the phone has a strong biometric. Best effort:
+   * a failure here never fails the unlock.
    */
-  async passwordUsed(offer: boolean): Promise<boolean> {
+  async passwordUsed(): Promise<boolean> {
     const next = { ...this.prefs, lastPasswordUnlockAt: this.now() };
     const offerNow =
-      offer &&
       !next.enabled &&
       !next.offered &&
       (await this.secrets.biometricsAvailable().catch(() => false));
@@ -104,7 +103,13 @@ export class BiometricUnlock {
       if (!(await this.secrets.biometricsAvailable())) {
         throw new VaultError("biometrics_unavailable", "No strong biometric is set up on this phone");
       }
-      await this.secrets.setBiometricKey(userId, accountKey);
+      try {
+        await this.secrets.setBiometricKey(userId, accountKey);
+      } catch (e) {
+        // A failed store may have removed the old key (the native module replaces it): never "on" without one.
+        if (this.prefs.enabled) await this.save({ ...this.prefs, enabled: false }).catch(() => undefined);
+        throw e;
+      }
     } finally {
       release();
     }

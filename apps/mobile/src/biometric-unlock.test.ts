@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { PASSWORD_EVERY_MS, biometricStatus, readFailure } from "./biometric-unlock";
+import { BiometricUnlock, PASSWORD_EVERY_MS, biometricStatus, readFailure } from "./biometric-unlock";
+import { DEFAULT_SETTINGS, type Settings, type SettingsValues } from "./platform/settings";
+import { FakeSecrets } from "./test/fake-secrets";
 
 describe("biometricStatus", () => {
   const t = Date.UTC(2026, 11, 1);
@@ -29,5 +31,32 @@ describe("readFailure", () => {
     expect(readFailure("cancelled")).toEqual({ turnOff: false, notice: null });
     expect(readFailure("lockout").turnOff).toBe(false);
     expect(readFailure("unavailable").turnOff).toBe(false);
+  });
+});
+
+describe("BiometricUnlock.enable", () => {
+  class MemorySettings implements Settings {
+    v: SettingsValues = JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as SettingsValues;
+    get = async () => this.v;
+    update = async (patch: Partial<SettingsValues>) => {
+      this.v = { ...this.v, ...patch };
+    };
+  }
+
+  it("a failed store leaves biometrics off, also when they were marked on", async () => {
+    const t = Date.UTC(2026, 11, 1);
+    const secrets = new FakeSecrets();
+    const settings = new MemorySettings();
+    const bio = new BiometricUnlock(secrets, settings, () => t);
+    // Marked on, but due for the master password: enable goes ahead and replaces the key.
+    bio.load({ enabled: true, lastPasswordUnlockAt: null, offered: true });
+    await secrets.setBiometricKey("u", new Uint8Array(32));
+    secrets.failSet = true;
+    let released = 0;
+    await expect(bio.enable("u", new Uint8Array(32), () => released++)).rejects.toThrow();
+    expect(released).toBe(1);
+    expect(secrets.values.has("bio.u")).toBe(false);
+    expect(bio.status()).toBe("off");
+    expect(settings.v.biometric.enabled).toBe(false);
   });
 });
