@@ -2,7 +2,7 @@ import * as Clipboard from "expo-clipboard";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Switch, Text, View } from "react-native";
-import { applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
+import { MATCH_RULES, applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
 import { listenForScan } from "../../src/scan-channel";
 import { folderOutline, PERSONAL } from "../../src/views";
 import { Button, ErrorText, Field, Heading } from "../../src/ui/components";
@@ -46,11 +46,11 @@ export default function ItemEditScreen() {
   const t = useTheme();
 
   const writable = useMemo(() => session.writableVaults(), [session]);
-  // What the form started from. Saving it back carries this revision and version.
-  const started = useMemo(() => {
+  // The item as the form opens on it (taken once): saving builds on this snapshot, as in the extension.
+  const [started] = useState(() => {
     const row = id && vault ? session.item(vault, id) : null;
-    return row ? { row, existing: { id: row.id, vault: row.vault, revision: row.revision, version: row.version } } : null;
-  }, [session, id, vault]);
+    return row ? { row } : null;
+  });
   const [values, setValues] = useState<ItemFormValues>(() => {
     if (started) return formFromRow(started.row);
     const d = newItemDefaults(state.vaultChoice);
@@ -131,7 +131,7 @@ export default function ItemEditScreen() {
     setSaving(true);
     setError(null);
     try {
-      await session.saveItem(current, started?.existing);
+      await session.saveItem(current, started?.row);
       router.back();
     } catch (e) {
       setError(describeError(e));
@@ -179,11 +179,14 @@ export default function ItemEditScreen() {
       <View style={{ gap: 8 }}>
         <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: "600" }}>Websites</Text>
         {values.urls.map((u, i) => (
-          <View key={i} style={{ flexDirection: "row", gap: 8, alignItems: "flex-end" }}>
-            <View style={{ flex: 1 }}>
-              <Field label={`Website ${i + 1}`} value={u.url} keyboardType="url" onChangeText={(url) => set({ urls: values.urls.map((x, j) => (j === i ? { ...x, url } : x)) })} />
+          <View key={i} style={{ gap: 8 }}>
+            <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-end" }}>
+              <View style={{ flex: 1 }}>
+                <Field label={`Website ${i + 1}`} value={u.url} keyboardType="url" onChangeText={(url) => set({ urls: values.urls.map((x, j) => (j === i ? { ...x, url } : x)) })} />
+              </View>
+              <Button title={`Remove website ${i + 1}`} onPress={() => set({ urls: values.urls.filter((_, j) => j !== i) })} />
             </View>
-            <Button title={`Remove website ${i + 1}`} onPress={() => set({ urls: values.urls.filter((_, j) => j !== i) })} />
+            <Choice label={`Match rule ${i + 1}`} value={u.match} options={MATCH_RULES} onChange={(match) => set({ urls: values.urls.map((x, j) => (j === i ? { ...x, match } : x)) })} />
           </View>
         ))}
         <Button title="Add website" onPress={() => set({ urls: [...values.urls, { url: "", match: "domain" }] })} />

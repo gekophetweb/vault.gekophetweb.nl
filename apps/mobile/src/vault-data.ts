@@ -1,7 +1,7 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
-import { PERSONAL, type FolderRow, type ItemRow } from "./views";
+import { PERSONAL, type EditStart, type FolderRow, type ItemRow } from "./views";
 
 export { PERSONAL };
 
@@ -106,20 +106,18 @@ export class VaultData {
   }
 
   /**
-   * Creates an item (no `existing`) or saves an edit of one. An edit carries the revision and version the form
-   * started from, so a change that landed meanwhile (a sync, another device) turns this save into a conflict copy
-   * instead of overwriting it. What the form has no field for stays as the item has it. The caller syncs soon after.
+   * Creates an item (no `start`) or saves an edit of one. An edit is built on the snapshot the form opened on
+   * (`start`, as in the extension): the fields the form has no field for come from it, and its revision and version
+   * go along, so a change that landed meanwhile (a sync, another device) turns this save into a conflict copy
+   * instead of an overwrite. The caller syncs soon after.
    */
-  async saveItem(values: ItemFormValues, existing?: { id: string; vault: string; revision: number; version: string }): Promise<string> {
+  async saveItem(values: ItemFormValues, start?: EditStart): Promise<string> {
     if (!this.account()) throw new VaultError("locked", "The vault is locked");
-    const vault = existing ? existing.vault : values.vault;
-    const s = this.spaces().get(vault);
+    const s = this.spaces().get(start ? start.vault : values.vault);
     if (!s) throw new VaultError("unknown_vault", "That vault is not available");
-    if (!existing) return s.vault.saveItem(null, payloadFromValues(values), values.folderId);
-    const now = this.item(vault, existing.id);
-    if (!now) throw new VaultError("unknown_item", "That item no longer exists");
-    const builtOn = { id: existing.id, folderId: now.folderId, revision: existing.revision, updatedAt: now.updatedAt, deletedAt: null, version: existing.version, payload: now.payload };
-    return s.vault.saveItem(existing.id, payloadFromValues(values, now.payload), values.folderId, { builtOn });
+    if (!start) return s.vault.saveItem(null, payloadFromValues(values), values.folderId);
+    const builtOn = { id: start.id, folderId: start.folderId, revision: start.revision, updatedAt: start.updatedAt, deletedAt: null, version: start.version, payload: start.payload };
+    return s.vault.saveItem(start.id, payloadFromValues(values, start.payload), values.folderId, { builtOn });
   }
 
   /** Unverified teams, and teams that were dropped from this phone and are listed again (their name is not trusted). */

@@ -152,19 +152,21 @@ describe("VaultData", () => {
     await expect(d.saveItem({ ...newItemDefaults("all"), name: "X", vault: "nope" })).rejects.toMatchObject({ code: "unknown_vault" });
   });
 
-  it("saveItem of an edit passes the revision and version the form started from, and the item's other data", async () => {
-    const base = newItemPayload({ name: "Old", fields: [{ name: "PIN", value: "1", hidden: true }] });
-    const t = new FakeVault([item("t1", "Old", { revision: 5, version: "v-now", payload: base, folderId: "tf" })]);
+  it("saveItem of an edit is built on the snapshot the form opened on, not on what a sync brought meanwhile", async () => {
+    const opened = newItemPayload({ name: "Old", password: "p", fields: [{ name: "PIN", value: "1", hidden: true }], passwordHistory: [{ password: "p0", changedAt: "2026-01-01T00:00:00.000Z" }] });
+    const t = new FakeVault([item("t1", "Old", { revision: 4, version: "v-then", payload: opened, folderId: "tf" })]);
     const d = setup(new FakeAccount(new FakeVault([]), [{ id: "team1", name: "Crew", unverified: false, vault: t }]));
-    // The form was opened on revision 4, version "v-then"; the item has moved on to 5 since.
-    await d.saveItem({ ...newItemDefaults("team1"), name: "New", folderId: "tf" }, { id: "t1", vault: "team1", revision: 4, version: "v-then" });
-    expect(t.saveItem).toHaveBeenCalledWith(
-      "t1",
-      expect.objectContaining({ name: "New", fields: base.fields }),
-      "tf",
-      { builtOn: expect.objectContaining({ id: "t1", revision: 4, version: "v-then", deletedAt: null }) },
-    );
-    await expect(d.saveItem({ ...newItemDefaults("all"), name: "X" }, { id: "gone", vault: "team1", revision: 1, version: "v" })).rejects.toMatchObject({ code: "unknown_item" });
+    const start = d.item("team1", "t1")!;
+    // A remote change lands while the form is open: another custom field, a new revision, a new version.
+    const remote = newItemPayload({ name: "Old", password: "p", fields: [{ name: "PIN", value: "2", hidden: true }, { name: "Extra", value: "x", hidden: false }] });
+    t.itemsList = [item("t1", "Old", { revision: 5, version: "v-now", payload: remote, folderId: "other" })];
+    await d.saveItem({ ...newItemDefaults("team1"), name: "New", folderId: "tf" }, start);
+    const [id, payload, folderId, opts] = t.saveItem.mock.calls[0]!;
+    expect(id).toBe("t1");
+    // The kept fields are the opened ones, not the remote ones.
+    expect(payload).toMatchObject({ name: "New", fields: opened.fields, passwordHistory: opened.passwordHistory });
+    expect(folderId).toBe("tf");
+    expect(opts).toEqual({ builtOn: { id: "t1", folderId: "tf", revision: 4, updatedAt: "2026-01-01T00:00:00.000Z", deletedAt: null, version: "v-then", payload: opened } });
   });
 
   it("syncStatus adds pending and rejected over the usable vaults and shows the first error", () => {

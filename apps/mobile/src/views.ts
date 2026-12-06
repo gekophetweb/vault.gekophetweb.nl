@@ -18,6 +18,9 @@ export type ItemRow = {
   payload: ItemPayload;
 };
 
+/** The item as a form was opened on it: an edit saves against this snapshot, not against whatever a sync brought later. */
+export type EditStart = Pick<ItemRow, "id" | "vault" | "revision" | "version" | "updatedAt" | "folderId" | "payload">;
+
 export type FolderRow = { id: string; name: string; parentId: string | null; vault: string };
 
 const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });

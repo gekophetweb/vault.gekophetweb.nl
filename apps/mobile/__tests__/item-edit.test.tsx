@@ -116,6 +116,37 @@ describe("adding an item", () => {
   });
 });
 
+describe("websites", () => {
+  it("saves the match rule chosen for each website, and a new website starts as Same domain", async () => {
+    const { fake } = await setup();
+    await fireEvent.changeText(screen.getByLabelText("Name"), "Mail");
+    await fireEvent.press(screen.getByRole("button", { name: "Add website" }));
+    await fireEvent.changeText(screen.getByLabelText("Website 1"), "https://mail.example");
+    expect(screen.getByRole("button", { name: "Match rule 1: Same domain" }).props.accessibilityState.selected).toBe(true);
+    await fireEvent.press(screen.getByRole("button", { name: "Match rule 1: Exact address" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Add website" }));
+    await fireEvent.changeText(screen.getByLabelText("Website 2"), "https://other.example");
+    await fireEvent.press(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fake.saveItem).toHaveBeenCalled());
+    expect(fake.saveItem.mock.calls[0]![0].urls).toEqual([
+      { url: "https://mail.example", match: "exact" },
+      { url: "https://other.example", match: "domain" },
+    ]);
+  });
+
+  it("changes the rule of an existing website when editing", async () => {
+    Object.assign(mockParams, { id: "m", vault: "personal" });
+    const row = fakeRow("m", { name: "Mail", urls: ["https://mail.example"] });
+    const { fake } = await setup((f) => {
+      f.rowData = [row];
+    });
+    await fireEvent.press(screen.getByRole("button", { name: "Match rule 1: Never" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fake.saveItem).toHaveBeenCalled());
+    expect(fake.saveItem.mock.calls[0]![0].urls).toEqual([{ url: "https://mail.example", match: "never" }]);
+  });
+});
+
 describe("Pick a picture", () => {
   it("holds the auto-lock while the picker is open and releases it after, taking the code from the picture", async () => {
     let finish: (v: unknown) => void = () => {};
@@ -182,7 +213,7 @@ describe("editing an item", () => {
     await waitFor(() => expect(fake.saveItem).toHaveBeenCalledTimes(1));
     expect(fake.saveItem).toHaveBeenCalledWith(
       expect.objectContaining({ name: "Mail", password: "new", folderId: "f1", vault: "personal" }),
-      { id: "m", vault: "personal", revision: 7, version: "v-7" },
+      row,
     );
   });
 

@@ -1259,7 +1259,6 @@ describe("MobileSession: saving items", () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     await expect(s.saveItem(valuesOf("X", { vault: "nope" }))).rejects.toMatchObject({ code: "unknown_vault" });
-    await expect(s.saveItem(valuesOf("X"), { id: "gone", vault: "personal", revision: 1, version: "v" })).rejects.toMatchObject({ code: "unknown_item" });
     await s.account()!.personal.idle();
     await s.lock();
     await expect(s.saveItem(valuesOf("X"))).rejects.toMatchObject({ code: "locked" });
@@ -1274,7 +1273,7 @@ describe("MobileSession: saving items", () => {
       null,
     );
     const row = s.item("personal", id)!;
-    await s.saveItem({ ...formFromRow(row), password: "p2" }, { id, vault: "personal", revision: row.revision, version: row.version });
+    await s.saveItem({ ...formFromRow(row), password: "p2" }, row);
     const after = s.item("personal", id)!.payload;
     expect(after.password).toBe("p2");
     expect(after.fields).toEqual([{ name: "PIN", value: "1234", hidden: true }]);
@@ -1298,11 +1297,11 @@ describe("MobileSession: saving items", () => {
     const form = { ...formFromRow(row), password: "draft-a" };
     // ... a remote edit from B lands and A pulls it ...
     const rowB = b.item("personal", id)!;
-    await b.saveItem({ ...formFromRow(rowB), password: "from-b" }, { id, vault: "personal", revision: rowB.revision, version: rowB.version });
+    await b.saveItem({ ...formFromRow(rowB), password: "from-b" }, rowB);
     await b.account()!.personal.sync();
     await a.account()!.personal.sync();
     // ... then the form saves.
-    await a.saveItem(form, { id, vault: "personal", revision: row.revision, version: row.version });
+    await a.saveItem(form, row);
     await a.account()!.personal.sync();
     await a.account()!.personal.sync();
     const rows = a.rows("all");

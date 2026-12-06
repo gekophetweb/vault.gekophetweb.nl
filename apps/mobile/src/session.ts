@@ -9,7 +9,7 @@ import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
 import { VaultData, totpNow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
-import type { FolderRow, ItemRow } from "./views";
+import type { EditStart, FolderRow, ItemRow } from "./views";
 
 const SYNC_SOON_MS = 1000;
 const SYNC_LOOP_MS = 60_000;
@@ -588,9 +588,9 @@ export class MobileSession {
     return this.data.writableVaults();
   }
 
-  /** Creates an item, or saves an edit of `existing` (the revision and version the form started from), and syncs soon. */
-  async saveItem(values: ItemFormValues, existing?: { id: string; vault: string; revision: number; version: string }): Promise<string> {
-    const id = await this.data.saveItem(values, existing);
+  /** Creates an item, or saves an edit of `start` (the snapshot the form opened on), and syncs soon. */
+  async saveItem(values: ItemFormValues, start?: EditStart): Promise<string> {
+    const id = await this.data.saveItem(values, start);
     this.syncSoon();
     return id;
   }

@@ -7,6 +7,14 @@ import { PERSONAL, type ItemRow } from "./views";
 
 export type UrlMatchRule = ItemPayload["urls"][number]["match"];
 
+/** The match rules of a website, with the extension's labels. */
+export const MATCH_RULES: { id: UrlMatchRule; name: string }[] = [
+  { id: "domain", name: "Same domain" },
+  { id: "host", name: "Same host" },
+  { id: "exact", name: "Exact address" },
+  { id: "never", name: "Never" },
+];
+
 export type ItemFormValues = {
   name: string;
   username: string;
