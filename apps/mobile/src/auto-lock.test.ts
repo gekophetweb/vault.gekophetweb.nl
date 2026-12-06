@@ -116,6 +116,33 @@ describe("AutoLock", () => {
     expect(lock.due()).toBe(true);
   });
 
+  it("a second foreground does not extend the inactivity lock", () => {
+    const { clock, lock } = make(1);
+    lock.touch();
+    clock.t += 50_000;
+    lock.foreground();
+    clock.t += 10_000;
+    expect(lock.due()).toBe(true);
+  });
+
+  it("a hold released while still in the background starts the clock then", () => {
+    const { clock, lock } = make(5);
+    const release = lock.hold();
+    lock.background();
+    clock.t += 10 * MIN;
+    release();
+    clock.t += 5 * MIN - 1;
+    lock.foreground();
+    expect(lock.due()).toBe(false);
+
+    const again = lock.hold();
+    lock.background();
+    again();
+    clock.t += 5 * MIN;
+    lock.foreground();
+    expect(lock.due()).toBe(true);
+  });
+
   it("reset forgets an expired lock", () => {
     const { clock, lock } = make("immediately");
     lock.background();

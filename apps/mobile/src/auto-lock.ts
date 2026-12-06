@@ -16,7 +16,9 @@ const MINUTE_MS = 60_000;
 export class AutoLock {
   private readonly now: () => number;
   private choice: AutoLockChoice;
-  /** When the app went to the background; null in the foreground or when a hold ignored it. */
+  /** Whether the app is in the background (a hold may keep the clock from running meanwhile). */
+  private inBackground = false;
+  /** When the background clock started; null in the foreground or while a hold keeps it stopped. */
   private backgroundAt: number | null = null;
   /** The background period that just ended was long enough: still due after `foreground()`. */
   private expired = false;
@@ -39,11 +41,15 @@ export class AutoLock {
   }
 
   background(): void {
+    this.inBackground = true;
     this.backgroundAt = this.holds > 0 ? null : this.now();
   }
 
   foreground(): void {
+    // A second "active" while already in front changes nothing (it must not extend the idle clock).
+    if (!this.inBackground) return;
     if (this.backgroundAt !== null && this.elapsedDue(this.backgroundAt)) this.expired = true;
+    this.inBackground = false;
     this.backgroundAt = null;
     this.lastTouch = this.now();
   }
@@ -56,13 +62,15 @@ export class AutoLock {
       if (released) return;
       released = true;
       this.holds--;
+      // Released while still in the background: the clock starts now.
+      if (this.holds === 0 && this.inBackground && this.backgroundAt === null) this.backgroundAt = this.now();
     };
   }
 
   /** Forgets what made the lock due (after the lock happened or a new unlock). */
   reset(): void {
     this.expired = false;
-    this.backgroundAt = null;
+    this.backgroundAt = this.inBackground && this.holds === 0 ? this.now() : null;
     this.lastTouch = this.now();
   }
 

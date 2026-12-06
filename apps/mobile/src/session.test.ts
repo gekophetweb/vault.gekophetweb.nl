@@ -719,17 +719,113 @@ describe("MobileSession: auto-lock and the sync loop", () => {
     expect(syncsOf(server)).toBe(base + 3);
   });
 
-  it("a lock stops the sync interval and the inactivity timer", async () => {
-    const server = await fakeServer();
-    const s = await signedIn(server);
-    await s.setAutoLock(15);
+  it("timers run while unlocked and in front, and a lock, a sign-out or a server-ended session stops them", async () => {
     vi.useFakeTimers();
-    await s.lock();
-    const base = syncsOf(server);
+    const server = await fakeServer();
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && (path === "/api/auth/refresh" || path === "/api/sync")) return unauthorized();
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, fetch);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const running = vi.getTimerCount();
+    s.onAppState("active");
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(running);
+
+    s.onAppState("background");
     expect(vi.getTimerCount()).toBe(0);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(running);
+
+    await s.lock();
+    expect(vi.getTimerCount()).toBe(0);
+    const base = syncsOf(server);
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(syncsOf(server)).toBe(base);
+
+    await s.unlock(server.password);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await s.signOut();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await s.signIn(EMAIL, server.password);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    armed = true;
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Queued" }), null);
+    await s.account()!.personal.idle();
+    s.syncNow();
+    await vi.waitFor(() => expect(s.state().phase).toBe("anon"));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a second active event does not extend the foreground inactivity lock", async () => {
+    vi.useFakeTimers();
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(1);
+    s.touch();
+    await vi.advanceTimersByTimeAsync(50_000);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(s.state().phase).toBe("locked");
+  });
+
+  it("a sign-out during the inactivity time ends signed out with no timers, even when logout is slow", async () => {
+    vi.useFakeTimers();
+    const server = await fakeServer();
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (armed && pathOf(input) === "/api/auth/logout") await gate;
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, fetch);
+    await s.setAutoLock(1);
+    s.touch();
+    await vi.advanceTimersByTimeAsync(59_000);
+    armed = true;
+    const out = s.signOut();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vi.getTimerCount()).toBe(0);
+    open();
+    await out;
+    expect(s.state().phase).toBe("anon");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("an unlock that was waiting while time passed ends unlocked with fresh timers, then the inactivity lock locks it", async () => {
+    vi.useFakeTimers();
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(1);
+    await vi.advanceTimersByTimeAsync(59_000);
+    await s.lock();
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const { setArgon2id } = await import("@vault/core");
+    setArgon2id(async ({ password, salt }) => {
+      await gate;
+      const buf = new Uint8Array(password.length + salt.length);
+      buf.set(password);
+      buf.set(salt, password.length);
+      return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+    });
+    const unlocking = s.unlock(server.password);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vi.getTimerCount()).toBe(0);
+    open();
+    await unlocking;
+    expect(s.state().phase).toBe("unlocked");
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.state().phase).toBe("locked");
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("locks in the foreground after the time without a touch", async () => {
@@ -798,8 +894,11 @@ describe("MobileSession: auto-lock and the sync loop", () => {
     });
     const unlocking = s.unlock(server.password);
     s.onAppState("background");
+    const before = syncsOf(server);
     open();
     await unlocking;
+    await s.account()!.personal.idle();
+    expect(syncsOf(server)).toBe(before);
     s.onAppState("active");
     await vi.waitFor(() => expect(s.state().phase).toBe("locked"));
     expect(s.account()).toBeNull();

@@ -9,6 +9,7 @@ import type { AccountRecord, FileVaultStorage } from "./storage";
 
 const SYNC_SOON_MS = 1000;
 const SYNC_LOOP_MS = 60_000;
+const IDLE_REARM_MS = 1000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = {
@@ -103,6 +104,8 @@ export class MobileSession {
   private syncLoop: ReturnType<typeof setInterval> | null = null;
   /** The foreground inactivity lock: fires when the auto-lock time passed without a touch. */
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the idle timer was last set: touches re-arm it at most once a second (its callback re-checks). */
+  private idleArmedAt = 0;
   private readonly autoLock: AutoLock;
   /** Whether the app is in front (the app starts in front). */
   private active = true;
@@ -400,6 +403,7 @@ export class MobileSession {
 
   private async doSignOut(): Promise<void> {
     this.dropAttempt();
+    this.stopTimers();
     const userId = this.st.userId;
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
@@ -477,7 +481,7 @@ export class MobileSession {
   /** User activity in the foreground: the inactivity clock starts over. */
   touch(): void {
     this.autoLock.touch();
-    if (this.st.phase === "unlocked") this.armIdleTimer();
+    if (this.st.phase === "unlocked" && this.now() - this.idleArmedAt >= IDLE_REARM_MS) this.armIdleTimer();
   }
 
   /**
@@ -570,7 +574,8 @@ export class MobileSession {
     }
     this.autoLock.touch();
     this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
-    this.syncNow();
+    // Not while in the background (spec §8.10); coming back to the front syncs.
+    if (this.active) this.syncNow();
     this.startLoops();
   }
 
@@ -713,6 +718,7 @@ export class MobileSession {
   }
 
   private armIdleTimer(): void {
+    this.idleArmedAt = this.now();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     if (this.st.phase !== "unlocked" || !this.active) return;
