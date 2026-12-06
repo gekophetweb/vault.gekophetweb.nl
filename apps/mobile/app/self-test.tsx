@@ -9,14 +9,22 @@ type Run = { results: VectorResult[]; ms: number };
 export default function SelfTestScreen() {
   const [running, setRunning] = useState(false);
   const [run, setRun] = useState<Run | null>(null);
+  const [crash, setCrash] = useState<string | null>(null);
 
   async function start() {
     setRunning(true);
     setRun(null);
-    const t0 = performance.now();
-    const results = await runVectors();
-    setRun({ results, ms: performance.now() - t0 });
-    setRunning(false);
+    setCrash(null);
+    try {
+      const t0 = performance.now();
+      const results = await runVectors();
+      setRun({ results, ms: performance.now() - t0 });
+    } catch (e) {
+      // runVectors reports failing vectors itself; this is the harness breaking (e.g. a missing native module).
+      setCrash(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
   }
 
   const failures = run?.results.filter((r) => !r.ok) ?? [];
@@ -26,6 +34,11 @@ export default function SelfTestScreen() {
     <ScrollView contentContainerStyle={styles.container}>
       <Button title="Run" onPress={start} disabled={running} testID="selftest-run" />
       {running && <ActivityIndicator />}
+      {crash !== null && (
+        <Text testID="selftest-crash" style={styles.failure}>
+          Run failed: {crash}
+        </Text>
+      )}
       {run && (
         <View style={styles.result}>
           <Text testID="selftest-summary" style={styles.summary}>

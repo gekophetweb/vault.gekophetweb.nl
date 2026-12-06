@@ -1,7 +1,8 @@
 // The shared crypto vectors (packages/core/test-vectors), checked through @vault/core's public API on whatever
 // platform this runs on. On the phone that proves quick-crypto's WebCrypto and the native Argon2id give the same
-// bytes as Node and the browser. AEAD and seal vectors are checked by opening them: sealing with a fixed IV or
-// ephemeral key is not part of the public API (core's own tests cover that direction).
+// bytes as Node and the browser, in both directions: core's fixed-IV encrypt and fixed-ephemeral seal are not
+// public, so the encrypt direction is checked with WebCrypto directly against the vectors' ciphertext, and the
+// seal direction by sealing on the device and opening with the vector's key.
 import {
   base32Encode,
   decrypt,
@@ -13,6 +14,7 @@ import {
   hkdf,
   hotp,
   openSealed,
+  seal,
   toB64url,
   utf8,
   type KdfParams,
@@ -63,25 +65,66 @@ function hkdfChecks(): Check[] {
   ];
 }
 
+// Copy into a plain-ArrayBuffer-backed view, as WebCrypto's BufferSource type requires.
+const buf = (b: Uint8Array): Uint8Array<ArrayBuffer> => new Uint8Array(b);
+
+/**
+ * The encrypt direction, which core's fixed-IV encrypt (not public) would check: AES-256-GCM through WebCrypto
+ * with the vector's key, IV and AAD must give exactly the ciphertext in the vector's "v1.<iv>.<ct>" string.
+ */
+async function encryptMatches(v: (typeof aeadVectors)[number]): Promise<void> {
+  const [version, ivPart, ctPart, ...rest] = v.enc.split(".");
+  if (version !== "v1" || ivPart === undefined || ctPart === undefined || rest.length > 0) {
+    throw new Error(`malformed vector ${v.enc}`);
+  }
+  expectEqual("iv", toHex(fromB64url(ivPart)), v.ivHex);
+  const { subtle } = globalThis.crypto;
+  const key = await subtle.importKey("raw", buf(hex(v.keyHex)), "AES-GCM", false, ["encrypt"]);
+  const params = { name: "AES-GCM", iv: buf(hex(v.ivHex)), additionalData: buf(hex(v.aadHex)) };
+  const ct = new Uint8Array(await subtle.encrypt(params, key, buf(hex(v.plaintextHex))));
+  expectEqual("ciphertext", toHex(ct), toHex(fromB64url(ctPart)));
+}
+
 function aeadChecks(): Check[] {
-  return aeadVectors.map((v) => ({
-    suite: "aead",
-    run: async () => {
-      const pt = await decrypt(hex(v.keyHex), v.enc, hex(v.aadHex));
-      expectEqual("plaintext", toHex(pt), v.plaintextHex);
-    },
-  }));
+  return [
+    ...aeadVectors.map(
+      (v): Check => ({
+        suite: "aead",
+        run: async () => {
+          const pt = await decrypt(hex(v.keyHex), v.enc, hex(v.aadHex));
+          expectEqual("plaintext", toHex(pt), v.plaintextHex);
+        },
+      }),
+    ),
+    ...aeadVectors.map((v): Check => ({ suite: "aead", run: () => encryptMatches(v) })),
+  ];
 }
 
 function sealChecks(): Check[] {
+  const keyPairOf = (v: (typeof sealVectors.cases)[number]) => ({
+    publicKey: hex(v.recipientPubHex),
+    privateKey: hex(v.recipientPrivHex),
+  });
   return [
     ...sealVectors.cases.map(
       (v): Check => ({
         suite: "seal",
         run: async () => {
-          const keyPair = { publicKey: hex(v.recipientPubHex), privateKey: hex(v.recipientPrivHex) };
-          const pt = await openSealed(keyPair, v.sealed, hex(v.aadHex));
+          const pt = await openSealed(keyPairOf(v), v.sealed, hex(v.aadHex));
           expectEqual("plaintext", toHex(pt), v.plaintextHex);
+        },
+      }),
+    ),
+    // The seal direction (fixed-ephemeral sealing is not public): seal to the vector's recipient on this
+    // device, then open with the vector's private key. Opening a vector above proves HKDF, AES-GCM decrypt
+    // and X25519 match; this adds random ephemeral keys and AES-GCM encrypt through seal().
+    ...sealVectors.cases.map(
+      (v): Check => ({
+        suite: "seal",
+        run: async () => {
+          const sealed = await seal(hex(v.recipientPubHex), hex(v.plaintextHex), hex(v.aadHex));
+          const pt = await openSealed(keyPairOf(v), sealed, hex(v.aadHex));
+          expectEqual("round-trip plaintext", toHex(pt), v.plaintextHex);
         },
       }),
     ),
