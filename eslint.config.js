@@ -26,9 +26,23 @@ const restrictedGlobals = {
 };
 
 export default tseslint.config(
-  { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**", "**/.output/**", "**/.wxt/**"] },
+  { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**", "**/.output/**", "**/.wxt/**", "apps/mobile/android/**", "apps/mobile/ios/**", "apps/mobile/.expo/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
+  // Node scripts at the repo root.
+  {
+    files: ["scripts/**/*.mjs"],
+    languageOptions: { globals: { console: "readonly", process: "readonly" } },
+  },
+  // Expo, Metro, Babel and Jest load these configs as CommonJS under Node.
+  {
+    files: ["apps/mobile/*.config.js"],
+    languageOptions: {
+      sourceType: "commonjs",
+      globals: { require: "readonly", module: "writable", __dirname: "readonly" },
+    },
+    rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
   // @vault/core, @vault/vault-client and @vault/api-client run in browsers, workers, the extension and React Native:
   // no Node built-ins, no DOM/Node globals.
   ...[
