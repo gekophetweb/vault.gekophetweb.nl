@@ -59,10 +59,17 @@ export default function VaultScreen() {
         </Pressable>
       )}
       {(status.pending > 0 || status.rejected > 0 || status.error) && (
-        <View testID="sync-status" accessibilityLiveRegion="polite" style={{ gap: 2 }}>
-          {status.pending > 0 && <Hint>{plural(status.pending, "change", "changes")} waiting to sync.</Hint>}
-          {status.rejected > 0 && <Hint>{plural(status.rejected, "change", "changes")} the server refused.</Hint>}
-          {status.error && <Hint>{status.error}</Hint>}
+        <View testID="sync-status" accessibilityLiveRegion="polite">
+          {/* The extension's wording: "N change(s) waiting to sync. <last error>"; the refused count is added. */}
+          <Hint>
+            {[
+              status.pending > 0 ? `${plural(status.pending, "change", "changes")} waiting to sync.` : "",
+              status.rejected > 0 ? `${plural(status.rejected, "change", "changes")} the server refused.` : "",
+              status.error ?? "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+          </Hint>
         </View>
       )}
     </View>

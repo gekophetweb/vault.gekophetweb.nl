@@ -141,6 +141,30 @@ describe("ClipboardGuard", () => {
     expect(clip.text).toBe("");
   });
 
+  it("clearNow with an unreadable (empty) clipboard keeps the secret and clears it on the next foreground", async () => {
+    let readable = false;
+    g = new ClipboardGuard({ set: clip.set, get: async () => (readable ? clip.text : ""), now: () => Date.now() });
+    await g.copy("hunter2", true);
+    await g.clearNow();
+    expect(clip.text).toBe("hunter2");
+    readable = true;
+    vi.setSystemTime(Date.now() + 31_000);
+    await g.onForeground();
+    expect(clip.text).toBe("");
+  });
+
+  it("onForeground with an unreadable (empty) clipboard keeps the secret and tries again", async () => {
+    let readable = false;
+    g = new ClipboardGuard({ set: clip.set, get: async () => (readable ? clip.text : ""), now: () => Date.now() });
+    await g.copy("hunter2", true);
+    vi.setSystemTime(Date.now() + 31_000);
+    await g.onForeground();
+    expect(clip.text).toBe("hunter2");
+    readable = true;
+    await g.onForeground();
+    expect(clip.text).toBe("");
+  });
+
   it("a failing copy is not remembered", async () => {
     const failing = new ClipboardGuard({ set: async () => { throw new Error("no"); }, get: clip.get, now: () => Date.now() });
     await expect(failing.copy("x", true)).rejects.toThrow("no");

@@ -34,20 +34,20 @@ export class ClipboardGuard {
     const ours = this.ours;
     if (!ours) return;
     const left = ours.at + CLIPBOARD_CLEAR_MS - this.deps.now();
-    if (left <= 0) await this.clearIfOurs(true);
+    if (left <= 0) await this.clearIfOurs();
     else this.arm(left);
   }
 
   /** On lock and sign-out: clears the secret now, if it is still ours. */
   async clearNow(): Promise<void> {
-    await this.clearIfOurs(true);
+    await this.clearIfOurs();
   }
 
   private arm(ms: number): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.clearIfOurs(false).catch(() => undefined);
+      this.clearIfOurs().catch(() => undefined);
     }, ms);
   }
 
@@ -58,10 +58,12 @@ export class ClipboardGuard {
   }
 
   /**
-   * `certain`: the app is known to be in front, so an empty read means the clipboard really is empty. From the timer
-   * it may mean "in the background, not allowed to read": the secret is kept for the next `onForeground`.
+   * An empty read is never proof that the clipboard is empty: on Android 10+ an app without focus reads nothing
+   * (lock in the background, or AppState "active" before the window has focus). So an empty read keeps the secret
+   * for the next `onForeground` or `clearNow`. We do not write "" blindly either: that could wipe something the
+   * user copied that we are not allowed to see. Only a readable clipboard with other text drops it.
    */
-  private async clearIfOurs(certain: boolean): Promise<void> {
+  private async clearIfOurs(): Promise<void> {
     const ours = this.ours;
     if (!ours) return;
     let current: string;
@@ -71,7 +73,7 @@ export class ClipboardGuard {
       return; // Cannot read now (background): try again when the app is back.
     }
     if (this.ours !== ours) return; // Copied again while reading.
-    if (current === "" && !certain) return;
+    if (current === "") return;
     this.forget();
     if (current === ours.text) await this.deps.set("", false);
   }
