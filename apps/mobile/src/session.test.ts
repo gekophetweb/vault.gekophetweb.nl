@@ -417,23 +417,61 @@ describe("MobileSession", () => {
     let armed = false;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
+    let releaseLogout!: () => void;
+    const logoutGate = new Promise<void>((r) => (releaseLogout = r));
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = pathOf(input);
       if (armed && path === "/api/sync" && new Headers(init?.headers).get("Authorization") !== "Bearer access-2") {
         return unauthorized();
       }
       if (armed && path === "/api/auth/refresh") await gate;
+      if (armed && path === "/api/auth/logout") await logoutGate;
       return server.fetch(input, init);
     });
     const s = await signedIn(server, fetch);
     armed = true;
     s.syncNow();
     await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/refresh")).toBe(true));
+    // The refresh answers while the sign-out waits for its logout: the user is still "unlocked" in
+    // the state, so only the epoch (a new ApiClient) keeps the stale token from being written.
+    const writes = vi.spyOn(env.secrets, "setRefreshToken");
     const signingOut = s.signOut();
+    await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/logout")).toBe(true));
+    expect(s.state().phase).toBe("unlocked");
     release();
+    await vi.waitFor(() => expect(server.paths()).toContain("/api/auth/refresh"));
+    await new Promise((r) => setTimeout(r, 50));
+    releaseLogout();
     await signingOut;
-    await new Promise((r) => setTimeout(r, 20));
+    expect(writes.mock.calls.map((c) => c[1])).not.toContain("refresh-2");
     expect(env.secrets.values.size).toBe(0);
+  });
+
+  it("stores the user before its refresh token, and reads the token from Secrets only on restore", async () => {
+    const server = await fakeServer();
+    const order: string[] = [];
+    const update = env.settings.update.bind(env.settings);
+    vi.spyOn(env.settings, "update").mockImplementation(async (p) => {
+      if (p.userId) order.push("settings.userId");
+      await update(p);
+    });
+    const set = vi.spyOn(env.secrets, "setRefreshToken");
+    set.mockImplementation(async (u, t) => {
+      order.push("secrets.refresh");
+      env.secrets.values.set(`refresh.${u}`, t);
+    });
+    const get = vi.spyOn(env.secrets, "getRefreshToken");
+    const s = await signedIn(server);
+    expect(order).toEqual(["settings.userId", "secrets.refresh"]);
+    s.syncNow();
+    await s.account()!.personal.idle();
+    await s.lock();
+    await s.unlock(server.password);
+    await s.account()!.personal.idle();
+    expect(get).not.toHaveBeenCalled();
+    const s2 = newSession({ fetch: server.fetch });
+    await s2.ready;
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("a rotated refresh token is stored, also when the refresh finishes after lock", async () => {

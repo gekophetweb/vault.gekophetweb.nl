@@ -97,6 +97,10 @@ export class MobileSession {
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The refresh token in memory (the source while running); Secrets is read only when it isn't here. */
+  private refresh: { userId: string; token: string } | null = null;
+  /** Bumped by every refresh-token write or delete: a Secrets read that raced one is not cached. */
+  private refreshGen = 0;
 
   constructor(private readonly deps: SessionDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -118,6 +122,27 @@ export class MobileSession {
     const result = this.tokenWrites.then(fn);
     this.tokenWrites = result.catch(() => undefined);
     return result;
+  }
+
+  private async getRefresh(userId: string): Promise<string | null> {
+    if (this.refresh?.userId === userId) return this.refresh.token;
+    const gen = this.refreshGen;
+    const token = await this.deps.secrets.getRefreshToken(userId);
+    if (token !== null && gen === this.refreshGen) this.refresh = { userId, token };
+    return token;
+  }
+
+  private async setRefresh(userId: string, token: string): Promise<void> {
+    // Memory first: a rotated token is the only valid one, even if the Secrets write fails.
+    this.refreshGen++;
+    this.refresh = { userId, token };
+    await this.deps.secrets.setRefreshToken(userId, token);
+  }
+
+  private async deleteRefresh(userId: string): Promise<void> {
+    this.refreshGen++;
+    if (this.refresh?.userId === userId) this.refresh = null;
+    await this.deps.secrets.deleteRefreshToken(userId);
   }
 
   state(): SessionState {
@@ -252,7 +277,12 @@ export class MobileSession {
       this.accessToken = res.accessToken;
       // Not announced yet: listeners hear "unlocked" once the account is open.
       this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
-      await this.tokenWrite(() => this.deps.secrets.setRefreshToken(res.userId, res.refreshToken));
+      // One signed-in user per phone: the previous user's refresh token goes. The user is stored
+      // before its token, so a kill in between never leaves a token SecureStore can't list.
+      const previous = (await this.deps.settings.get()).userId;
+      if (previous && previous !== res.userId) await this.tokenWrite(() => this.deleteRefresh(previous));
+      await this.deps.settings.update({ userId: res.userId });
+      await this.tokenWrite(() => this.setRefresh(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
       let accountKey: Uint8Array;
       try {
@@ -270,10 +300,6 @@ export class MobileSession {
           wrappedAccountKey: res.wrappedAccountKey,
           keys: res.keys,
         });
-        // One signed-in user per phone: the previous user's refresh token goes.
-        const previous = (await this.deps.settings.get()).userId;
-        if (previous && previous !== res.userId) await this.tokenWrite(() => this.deps.secrets.deleteRefreshToken(previous));
-        await this.deps.settings.update({ userId: res.userId });
         await this.openAccount(res.userId, accountKey, res.keys);
       } finally {
         accountKey.fill(0);
@@ -433,7 +459,7 @@ export class MobileSession {
     this.newApi(settings.server);
     this.st = { ...this.st, server: settings.server };
     const userId = settings.userId;
-    const refresh = userId ? await this.deps.secrets.getRefreshToken(userId) : null;
+    const refresh = userId ? await this.getRefresh(userId) : null;
     if (!userId || !refresh) {
       this.set({ ...this.st, phase: "anon", userId: null, email: null });
       return;
@@ -530,7 +556,7 @@ export class MobileSession {
   private async forgetUsers(userId: string | null): Promise<void> {
     const stored = await this.deps.settings.get().then((s) => s.userId, () => null);
     for (const u of new Set([userId, stored])) {
-      if (u) await this.tokenWrite(() => this.deps.secrets.deleteRefreshToken(u)).catch(() => undefined);
+      if (u) await this.tokenWrite(() => this.deleteRefresh(u)).catch(() => undefined);
     }
     await this.deps.settings.update({ userId: null });
   }
@@ -552,7 +578,7 @@ export class MobileSession {
 
   private async tokens(): Promise<Tokens | null> {
     const userId = this.st.userId;
-    const refreshToken = userId ? await this.deps.secrets.getRefreshToken(userId) : null;
+    const refreshToken = userId ? await this.getRefresh(userId) : null;
     if (!refreshToken) return null;
     // No access token yet (after lock or a restart): send none, the 401 refreshes.
     return { accessToken: this.accessToken ?? "", refreshToken };
@@ -573,7 +599,7 @@ export class MobileSession {
     if (!userId || !signedIn()) return;
     if (this.st.phase !== "locked") this.accessToken = t.accessToken;
     await this.tokenWrite(async () => {
-      if (signedIn()) await this.deps.secrets.setRefreshToken(userId, t.refreshToken);
+      if (signedIn()) await this.setRefresh(userId, t.refreshToken);
     });
   }
 
@@ -596,8 +622,8 @@ export class MobileSession {
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: SESSION_ENDED_NOTICE });
     try {
       await this.tokenWrite(async () => {
-        if (presented !== undefined && (await this.deps.secrets.getRefreshToken(userId)) === presented) {
-          await this.deps.secrets.deleteRefreshToken(userId);
+        if (presented !== undefined && (await this.getRefresh(userId)) === presented) {
+          await this.deleteRefresh(userId);
         }
       });
     } catch {

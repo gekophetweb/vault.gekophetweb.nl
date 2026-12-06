@@ -66,6 +66,29 @@ describe("FileSettings", () => {
     expect(v.generator).toEqual({ ...DEFAULT_GENERATOR_SETTINGS, mode: "passphrase" });
   });
 
+  it("checks the type of every generator option and of the kept region list", async () => {
+    const region = { id: "eu", name: "EU", origin: "https://vault.gekophetweb.nl" };
+    await writeFile(
+      path,
+      JSON.stringify({
+        generator: { mode: "password", password: { length: "20", upper: false, digits: null }, passphrase: { words: 7, separator: 3 } },
+        regions: { server: "https://vault.gekophetweb.nl", info: { current: "eu", regions: [region, { id: 1 }] } },
+      }),
+    );
+    const v = await new FileSettings(new NodeFs(), path).get();
+    expect(v.generator.password).toEqual({ ...DEFAULT_GENERATOR_SETTINGS.password, upper: false });
+    expect(v.generator.passphrase).toEqual({ ...DEFAULT_GENERATOR_SETTINGS.passphrase, words: 7 });
+    expect(v.regions).toBeNull();
+
+    await writeFile(path, JSON.stringify({ regions: { server: "https://vault.gekophetweb.nl", info: { current: "eu", regions: [region] } } }));
+    expect((await new FileSettings(new NodeFs(), path).get()).regions).toEqual({
+      server: "https://vault.gekophetweb.nl",
+      info: { current: "eu", regions: [region] },
+    });
+    await writeFile(path, JSON.stringify({ regions: { server: "x", info: { current: 1, regions: [] } } }));
+    expect((await new FileSettings(new NodeFs(), path).get()).regions).toBeNull();
+  });
+
   it("returns copies: changing a result does not change the stored settings", async () => {
     const s = new FileSettings(new NodeFs(), path);
     const v = await s.get();

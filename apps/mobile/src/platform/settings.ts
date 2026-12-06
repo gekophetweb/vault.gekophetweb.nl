@@ -59,13 +59,33 @@ const isObj = (v: unknown): v is Obj => v !== null && typeof v === "object" && !
 // JSON round trip: the values are plain JSON, and Hermes need not have structuredClone.
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
+/** `defaults` with each field of `raw` that has the same type as the default's. */
+function sameTypes<T extends object>(defaults: T, raw: unknown): T {
+  const out = { ...defaults } as Record<string, unknown>;
+  if (isObj(raw)) {
+    for (const [k, d] of Object.entries(defaults)) {
+      if (typeof raw[k] === typeof d && (typeof d !== "number" || Number.isFinite(raw[k]))) out[k] = raw[k];
+    }
+  }
+  return out as T;
+}
+
+const isRegion = (r: unknown): boolean =>
+  isObj(r) && typeof r["id"] === "string" && typeof r["name"] === "string" && typeof r["origin"] === "string";
+
+function regionsOf(raw: unknown): { server: string; info: RegionsInfo } | null {
+  if (!isObj(raw) || typeof raw["server"] !== "string" || !isObj(raw["info"])) return null;
+  const info = raw["info"];
+  if (typeof info["current"] !== "string" || !Array.isArray(info["regions"]) || !info["regions"].every(isRegion)) return null;
+  return { server: raw["server"], info: info as RegionsInfo };
+}
+
 /** Every field checked on its own: a bad one falls back to its default, the rest are kept. */
 function sanitize(raw: unknown): SettingsValues {
   const v = isObj(raw) ? raw : {};
   const d = DEFAULT_SETTINGS;
   const gen = isObj(v["generator"]) ? v["generator"] : {};
   const bio = isObj(v["biometric"]) ? v["biometric"] : {};
-  const regions = v["regions"];
   return clone({
     server: typeof v["server"] === "string" && v["server"] ? v["server"] : d.server,
     userId: typeof v["userId"] === "string" && v["userId"] ? v["userId"] : null,
@@ -73,18 +93,15 @@ function sanitize(raw: unknown): SettingsValues {
     vaultChoice: typeof v["vaultChoice"] === "string" && v["vaultChoice"] ? v["vaultChoice"] : d.vaultChoice,
     generator: {
       mode: gen["mode"] === "passphrase" ? "passphrase" : "password",
-      password: { ...d.generator.password, ...(isObj(gen["password"]) ? gen["password"] : {}) },
-      passphrase: { ...d.generator.passphrase, ...(isObj(gen["passphrase"]) ? gen["passphrase"] : {}) },
+      password: sameTypes(d.generator.password, gen["password"]),
+      passphrase: sameTypes(d.generator.passphrase, gen["passphrase"]),
     },
     biometric: {
       enabled: bio["enabled"] === true,
       lastPasswordUnlockAt: typeof bio["lastPasswordUnlockAt"] === "number" ? bio["lastPasswordUnlockAt"] : null,
       offered: bio["offered"] === true,
     },
-    regions:
-      isObj(regions) && typeof regions["server"] === "string" && isObj(regions["info"])
-        ? (regions as { server: string; info: RegionsInfo })
-        : null,
+    regions: regionsOf(v["regions"]),
   });
 }
 
