@@ -36,6 +36,10 @@ describe("app.config", () => {
     expect(buildProperties).toEqual(["expo-build-properties", { android: { usesCleartextTraffic: false } }]);
   });
 
+  it("registers the plugin that makes every window secure from the first frame", async () => {
+    expect((await load()).plugins).toContain("./plugins/with-flag-secure");
+  });
+
   it("allows plain http only in development builds", async () => {
     vi.stubEnv("APP_VARIANT", "");
     expect((await load()).extra?.devHttp).toBe(false);

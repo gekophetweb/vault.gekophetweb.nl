@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Button, ErrorText, Field, Heading, Hint, LinkText, Notice, Screen } from "../src/ui/components";
 import { describeError } from "../src/ui/errors";
@@ -15,9 +15,12 @@ export default function SignInScreen() {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A ref, not `busy`: the button and onSubmitEditing can fire in the same tick, before a re-render.
+  const working = useRef(false);
 
   const submit = async () => {
-    if (busy) return;
+    if (working.current) return;
+    working.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -31,17 +34,22 @@ export default function SignInScreen() {
     } catch (e) {
       setError(describeError(e));
     } finally {
+      working.current = false;
       setBusy(false);
     }
   };
 
   const startOver = async () => {
+    if (working.current) return;
+    working.current = true;
     setError(null);
     setCode("");
     try {
       await session.cancelSignIn();
     } catch (e) {
       setError(describeError(e));
+    } finally {
+      working.current = false;
     }
   };
 
@@ -101,16 +109,20 @@ function RegionSelect({ disabled }: { disabled: boolean }) {
   const info = useRegions(session, state.server);
   const current = currentRegion(info, state.server);
   const [error, setError] = useState<string | null>(null);
+  const switching = useRef(false);
   if (!info || !current) return null;
 
   const pick = async (id: string) => {
     const to = info.regions.find((r) => r.id === id);
-    if (!to || to.id === current.id) return;
+    if (!to || to.id === current.id || switching.current) return;
+    switching.current = true;
     setError(null);
     try {
       await session.setServer(to.origin);
     } catch (e) {
       setError(describeError(e));
+    } finally {
+      switching.current = false;
     }
   };
 
@@ -147,14 +159,25 @@ function Advanced() {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState(state.server);
   const [error, setError] = useState<string | null>(null);
+  const saving = useRef(false);
+
+  // The server changes from outside too (the region picker): the field shows the current one, not the first.
+  useEffect(() => {
+    setInput(state.server);
+    setError(null);
+  }, [state.server]);
 
   const save = async () => {
+    if (saving.current) return;
+    saving.current = true;
     setError(null);
     try {
       await session.setServer(input);
       setInput(session.state().server);
     } catch (e) {
       setError(describeError(e));
+    } finally {
+      saving.current = false;
     }
   };
 

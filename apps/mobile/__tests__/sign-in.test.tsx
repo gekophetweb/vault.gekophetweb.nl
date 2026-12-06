@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { Linking } from "react-native";
 
 import SignInScreen from "../app/sign-in";
@@ -93,6 +93,31 @@ describe("sign-in", () => {
   });
 });
 
+describe("sign-in guards", () => {
+  it("submits once when the button and the keyboard's submit fire together", async () => {
+    const { fake } = await setup();
+    let release: () => void = () => undefined;
+    fake.signIn.mockImplementation(() => new Promise<void>((r) => (release = r)));
+    await fireEvent.changeText(screen.getByLabelText("Email"), "a@b.nl");
+    await fireEvent.changeText(screen.getByLabelText("Master password"), "pw");
+    await fireEvent.press(screen.getByRole("button", { name: "Sign in" }));
+    await fireEvent(screen.getByLabelText("Master password"), "submitEditing");
+    expect(fake.signIn).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+  });
+
+  it("starts over once", async () => {
+    const { fake } = await setup({ totpRequired: true });
+    let release: () => void = () => undefined;
+    fake.cancelSignIn.mockImplementation(() => new Promise<void>((r) => (release = r)));
+    const start = screen.getByRole("button", { name: "Start over" });
+    await fireEvent.press(start);
+    await fireEvent.press(start);
+    expect(fake.cancelSignIn).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+  });
+});
+
 describe("sign-in regions", () => {
   it("shows the list with the current region selected and switches with setServer(origin)", async () => {
     const { fake } = await setup();
@@ -101,6 +126,16 @@ describe("sign-in regions", () => {
     expect(screen.getByRole("radio", { name: "United States" })).not.toBeChecked();
     await fireEvent.press(screen.getByRole("radio", { name: "United States" }));
     await waitFor(() => expect(fake.setServer).toHaveBeenCalledWith("https://us.vault.gekophetweb.nl"));
+  });
+
+  it("shows the picked region's address in Advanced, and Save server keeps it", async () => {
+    const { fake } = await setup();
+    await fireEvent.press(await screen.findByRole("radio", { name: "United States" }));
+    await act(() => fake.set({ server: "https://us.vault.gekophetweb.nl" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.getByLabelText("Server address").props.value).toBe("https://us.vault.gekophetweb.nl");
+    await fireEvent.press(screen.getByRole("button", { name: "Save server" }));
+    await waitFor(() => expect(fake.setServer).toHaveBeenLastCalledWith("https://us.vault.gekophetweb.nl"));
   });
 
   it("does not switch when the current region is picked again", async () => {

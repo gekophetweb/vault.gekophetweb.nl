@@ -1,5 +1,5 @@
 import { preventScreenCaptureAsync } from "expo-screen-capture";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppState, Modal, StyleSheet, Text, View } from "react-native";
 import type { MobileSession } from "../session";
 import { Button, ErrorText } from "./components";
@@ -14,8 +14,11 @@ import { SIZES, useTheme } from "./theme";
  */
 export function AppShell({ session, children }: { session: MobileSession; children: ReactNode }) {
   useEffect(() => {
-    // FLAG_SECURE on the whole window, for as long as the app runs.
-    preventScreenCaptureAsync().catch(() => undefined);
+    // The native side already sets FLAG_SECURE in MainActivity.onCreate (plugins/with-flag-secure.js); this is
+    // the backup. A failure is not fatal, but a developer should hear of it (nothing secret is logged).
+    preventScreenCaptureAsync().catch((e: unknown) => {
+      if (__DEV__) console.warn("preventScreenCaptureAsync failed:", e instanceof Error ? e.message : "unknown error");
+    });
   }, []);
 
   useEffect(() => {
@@ -41,9 +44,18 @@ function BiometricOffer() {
   const t = useTheme();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const working = useRef(false);
   const visible = state.phase === "unlocked" && state.offerBiometrics;
 
+  // A reopened offer starts clean.
+  useEffect(() => {
+    if (visible) setError(null);
+  }, [visible]);
+
   const answer = async (turnOn: boolean) => {
+    // The back button, or a second tap in the same tick, while the first answer is still running.
+    if (working.current) return;
+    working.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -51,6 +63,7 @@ function BiometricOffer() {
     } catch (e) {
       setError(describeError(e));
     } finally {
+      working.current = false;
       setBusy(false);
     }
   };

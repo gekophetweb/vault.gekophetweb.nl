@@ -64,6 +64,58 @@ describe("unlock with the master password", () => {
   });
 });
 
+describe("unlock guards", () => {
+  it("unlocks once when the button and the keyboard's submit fire together", async () => {
+    const { fake } = await setup();
+    let release: () => void = () => undefined;
+    fake.unlock.mockImplementation(() => new Promise<void>((r) => (release = r)));
+    await fireEvent.changeText(screen.getByLabelText("Master password"), "pw");
+    await fireEvent.press(screen.getByRole("button", { name: "Unlock" }));
+    await fireEvent(screen.getByLabelText("Master password"), "submitEditing");
+    expect(fake.unlock).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+  });
+});
+
+describe("sign out from the lock screen", () => {
+  it("signs out at once when nothing is waiting to sync", async () => {
+    const { fake } = await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(fake.signOut).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/haven't synced/)).toBeNull();
+  });
+
+  it("asks first when changes are waiting, and signs out only on 'Sign out anyway'", async () => {
+    const { fake } = await setup();
+    fake.pendingCount.mockResolvedValue(3);
+    await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText("You have 3 changes that haven't synced. Sign out anyway? They will be lost.")).toBeTruthy();
+    expect(fake.signOut).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText(/haven't synced/)).toBeNull();
+    expect(fake.signOut).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
+    await fireEvent.press(await screen.findByRole("button", { name: "Sign out anyway" }));
+    await waitFor(() => expect(fake.signOut).toHaveBeenCalledTimes(1));
+  });
+
+  it("says '1 change' for one", async () => {
+    const { fake } = await setup();
+    fake.pendingCount.mockResolvedValue(1);
+    await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText("You have 1 change that hasn't synced. Sign out anyway? They will be lost.")).toBeTruthy();
+  });
+
+  it("shows why signing out failed", async () => {
+    const { fake } = await setup();
+    fake.signOut.mockRejectedValue(coded("network", "Can't reach the server"));
+    await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText("Could not sign out: Can't reach the server")).toBeTruthy();
+  });
+});
+
 describe("unlock with biometrics", () => {
   it("opens the prompt once on mount and shows the master password only on request", async () => {
     const { fake } = await setup({ biometric: "on" });

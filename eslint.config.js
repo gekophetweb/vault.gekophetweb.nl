@@ -36,7 +36,7 @@ export default tseslint.config(
   },
   // Expo, Metro, Babel and Jest load these configs as CommonJS under Node.
   {
-    files: ["apps/mobile/*.config.js"],
+    files: ["apps/mobile/*.config.js", "apps/mobile/plugins/*.js"],
     languageOptions: {
       sourceType: "commonjs",
       globals: { require: "readonly", module: "writable", __dirname: "readonly" },

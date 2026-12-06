@@ -27,6 +27,8 @@ export class FakeSession {
   readonly enableBiometrics = jest.fn(async () => {});
   readonly declineBiometricOffer = jest.fn(async () => {});
   readonly onAppState = jest.fn<void, [state: "active" | "background"]>(() => {});
+  readonly pendingCount = jest.fn<Promise<number>, []>(async () => 0);
+  readonly signOut = jest.fn(async () => {});
   readonly touch = jest.fn(() => {});
   readonly regions = jest.fn(async () => this.regionsResult);
 

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { preventScreenCaptureAsync } from "expo-screen-capture";
 import { AppState, Text, View } from "react-native";
 
@@ -72,9 +72,9 @@ describe("AppShell", () => {
     expect(fake.enableBiometrics).not.toHaveBeenCalled();
   });
 
-  it("shows why turning it on failed, and lets the offer be answered again", async () => {
+  it("shows why turning it on failed, and the offer can be answered again", async () => {
     const fake = new FakeSession({ phase: "unlocked", offerBiometrics: true });
-    fake.enableBiometrics.mockRejectedValue(new Error("No fingerprint is enrolled"));
+    fake.enableBiometrics.mockRejectedValueOnce(new Error("No fingerprint is enrolled"));
     await render(
       <AppShell session={fake.asSession()}>
         <View />
@@ -82,6 +82,41 @@ describe("AppShell", () => {
     );
     await fireEvent.press(screen.getByRole("button", { name: "Turn on" }));
     expect(await screen.findByText("No fingerprint is enrolled")).toBeTruthy();
+    await fireEvent.press(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() => expect(fake.enableBiometrics).toHaveBeenCalledTimes(2));
+  });
+
+  it("answers the offer once when it is pressed again while still busy", async () => {
+    const fake = await setup({ phase: "unlocked", offerBiometrics: true });
+    let release: () => void = () => undefined;
+    fake.enableBiometrics.mockImplementation(() => new Promise<void>((r) => (release = r)));
+    await fireEvent.press(screen.getByRole("button", { name: "Turn on" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Not now" }));
+    expect(fake.enableBiometrics).toHaveBeenCalledTimes(1);
+    expect(fake.declineBiometricOffer).not.toHaveBeenCalled();
+    await act(async () => release());
+  });
+
+  it("starts a reopened offer without the old error", async () => {
+    const fake = new FakeSession({ phase: "unlocked", offerBiometrics: true });
+    fake.enableBiometrics.mockRejectedValueOnce(new Error("No fingerprint is enrolled"));
+    await render(
+      <AppShell session={fake.asSession()}>
+        <View />
+      </AppShell>,
+    );
+    await fireEvent.press(screen.getByRole("button", { name: "Turn on" }));
+    await screen.findByText("No fingerprint is enrolled");
+    await act(() => fake.set({ offerBiometrics: false }));
+    await act(() => fake.set({ offerBiometrics: true }));
+    expect(screen.queryByText("No fingerprint is enrolled")).toBeNull();
+  });
+
+  it("warns in development when the runtime screen-capture block fails", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.mocked(preventScreenCaptureAsync).mockRejectedValueOnce(new Error("native module missing"));
+    await setup();
+    await waitFor(() => expect(warn).toHaveBeenCalledWith("preventScreenCaptureAsync failed:", "native module missing"));
   });
 
   it("closes the offer when the session no longer wants it", async () => {

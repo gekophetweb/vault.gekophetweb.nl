@@ -35,6 +35,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   plugins: [
     "expo-router",
+    // FLAG_SECURE from the first frame (spec §8.9); the runtime call in the app shell is only a backup.
+    "./plugins/with-flag-secure",
     [
       "expo-splash-screen",
       {
