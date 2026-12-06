@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KdfParamsError, newItemPayload } from "@vault/core";
 import { Vault, VaultAccount } from "@vault/vault-client";
-import { FileSettings } from "./platform/settings";
+import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, PASSWORD_EVERY_MS } from "./biometric-unlock";
+import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
 import { MobileSession, NetworkError, SESSION_ENDED_NOTICE, WrongPasswordError } from "./session";
 import { FileVaultStorage } from "./storage";
 import { FakeSecrets } from "./test/fake-secrets";
@@ -35,18 +36,19 @@ function freshEnv(): Env {
   };
 }
 
-function newSession(o: { fetch?: typeof globalThis.fetch; env?: Env; allowDevHttp?: boolean } = {}) {
+function newSession(o: { fetch?: typeof globalThis.fetch; env?: Env; allowDevHttp?: boolean; now?: () => number } = {}) {
   const e = o.env ?? env;
   return new MobileSession({
     ...e,
     deviceName: "Pixel 8",
     allowDevHttp: o.allowDevHttp ?? false,
     ...(o.fetch ? { fetch: o.fetch } : {}),
+    ...(o.now ? { now: o.now } : {}),
   });
 }
 
-async function signedIn(server: Server, fetch: typeof globalThis.fetch = server.fetch) {
-  const s = newSession({ fetch });
+async function signedIn(server: Server, fetch: typeof globalThis.fetch = server.fetch, now?: () => number) {
+  const s = newSession({ fetch, ...(now ? { now } : {}) });
   await s.ready;
   await s.signIn(EMAIL, server.password);
   // Let the first sync settle.
@@ -902,5 +904,224 @@ describe("MobileSession: auto-lock and the sync loop", () => {
     s.onAppState("active");
     await vi.waitFor(() => expect(s.state().phase).toBe("locked"));
     expect(s.account()).toBeNull();
+  });
+});
+
+describe("MobileSession: biometric unlock", () => {
+  let argon: { n: number };
+  beforeEach(() => {
+    argon = installFastArgon2();
+  });
+
+  const bioKey = `bio.${USER_ID}`;
+  const prefs = async () => (await env.settings.get()).biometric;
+
+  /** Signed in, biometrics turned on, then locked. */
+  async function enabledAndLocked(server: Server, now?: () => number) {
+    const s = await signedIn(server, server.fetch, now);
+    await s.enableBiometrics();
+    await s.lock();
+    return s;
+  }
+
+  it("offers biometrics once after the first password unlock", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(s.state()).toMatchObject({ biometric: "off", offerBiometrics: false });
+    await s.lock();
+    env.secrets.available = false;
+    await s.unlock(server.password);
+    // No strong biometric on the phone: nothing to offer yet, and the one offer is not used up.
+    expect(s.state().offerBiometrics).toBe(false);
+    await s.lock();
+    env.secrets.available = true;
+    await s.unlock(server.password);
+    expect(s.state().offerBiometrics).toBe(true);
+    await s.declineBiometricOffer();
+    expect(s.state().offerBiometrics).toBe(false);
+    await s.lock();
+    await s.unlock(server.password);
+    expect(s.state().offerBiometrics).toBe(false);
+    expect(await prefs()).toMatchObject({ enabled: false, offered: true });
+  });
+
+  it("biometric unlock opens the vault without Argon2", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Mail" }), null);
+    await s.account()!.personal.idle();
+    await s.enableBiometrics();
+    expect(s.state()).toMatchObject({ biometric: "on", offerBiometrics: false });
+    expect(env.secrets.values.has(bioKey)).toBe(true);
+    expect(await prefs()).toMatchObject({ enabled: true });
+    await s.lock();
+    // The session's copy of the account key went with the lock.
+    expect(env.secrets.lastSet!.every((b) => b === 0)).toBe(true);
+    expect(s.state().biometric).toBe("on");
+    argon.n = 0;
+    await s.unlockWithBiometrics();
+    expect(s.state().phase).toBe("unlocked");
+    expect(argon.n).toBe(0);
+    expect(env.secrets.prompts).toEqual([BIOMETRIC_PROMPT]);
+    // The key read from the Keystore is wiped once the account is open.
+    expect(env.secrets.lastRead!.every((b) => b === 0)).toBe(true);
+    expect(s.account()!.personal.items().map((i) => i.payload.name)).toEqual(["Mail"]);
+    await s.account()!.personal.idle();
+    await s.lock();
+    // After a restart too.
+    const s2 = newSession({ fetch: server.fetch });
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", biometric: "on" });
+    await s2.unlockWithBiometrics();
+    expect(s2.state().phase).toBe("unlocked");
+    expect(argon.n).toBe(0);
+    await s2.account()!.personal.idle();
+  });
+
+  it("turning biometrics on needs an unlocked vault", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    await expect(s.enableBiometrics()).rejects.toMatchObject({ code: "locked" });
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    await expect(s.unlockWithBiometrics()).rejects.toMatchObject({ code: "biometrics_off" });
+    expect(env.secrets.prompts).toEqual([]);
+  });
+
+  it("invalidated key turns biometrics off with a notice", async () => {
+    const server = await fakeServer();
+    const s = await enabledAndLocked(server);
+    env.secrets.failReads.push("invalidated");
+    await s.unlockWithBiometrics();
+    expect(s.state()).toMatchObject({ phase: "locked", biometric: "off", notice: BIOMETRICS_CHANGED_NOTICE });
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    expect(await prefs()).toMatchObject({ enabled: false });
+    // The master password still works, and clears the notice.
+    await s.unlock(server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", biometric: "off", notice: null });
+    await s.account()!.personal.idle();
+  });
+
+  it("cancelled and lockout keep biometrics on and fall back to the password", async () => {
+    const server = await fakeServer();
+    const s = await enabledAndLocked(server);
+    env.secrets.failReads.push("cancelled");
+    await s.unlockWithBiometrics();
+    expect(s.state()).toMatchObject({ phase: "locked", biometric: "on", notice: null });
+    env.secrets.failReads.push("lockout");
+    await s.unlockWithBiometrics();
+    expect(s.state()).toMatchObject({ phase: "locked", biometric: "on", notice: BIOMETRIC_LOCKOUT_NOTICE });
+    expect(env.secrets.values.has(bioKey)).toBe(true);
+    expect(await prefs()).toMatchObject({ enabled: true });
+    await s.unlock(server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", biometric: "on", notice: null });
+    await s.account()!.personal.idle();
+  });
+
+  it("master password required after 14 days", async () => {
+    const server = await fakeServer();
+    const t = Date.UTC(2026, 11, 1);
+    let clock = t;
+    const s = await enabledAndLocked(server, () => clock);
+    expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t });
+    clock = t + PASSWORD_EVERY_MS - 1;
+    await s.unlockWithBiometrics();
+    expect(s.state().phase).toBe("unlocked");
+    await s.account()!.personal.idle();
+    await s.lock();
+    // A biometric unlock does not restart the 14 days.
+    expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t });
+    clock = t + PASSWORD_EVERY_MS;
+    const s2 = newSession({ fetch: server.fetch, now: () => clock });
+    await s2.ready;
+    expect(s2.state().biometric).toBe("password_required");
+    // The first session, whose state was computed before the deadline, refuses as well.
+    const prompts = env.secrets.prompts.length;
+    await expect(s.unlockWithBiometrics()).rejects.toMatchObject({ code: "password_required" });
+    expect(s.state()).toMatchObject({ phase: "locked", biometric: "password_required" });
+    expect(env.secrets.prompts.length).toBe(prompts);
+    await s.unlock(server.password);
+    expect(s.state().biometric).toBe("on");
+    expect(await prefs()).toMatchObject({ enabled: true, lastPasswordUnlockAt: clock });
+    await s.account()!.personal.idle();
+    await s.lock();
+    await s.unlockWithBiometrics();
+    expect(s.state().phase).toBe("unlocked");
+    await s.account()!.personal.idle();
+  });
+
+  it("clock moved back requires the master password", async () => {
+    const server = await fakeServer();
+    const t = Date.UTC(2026, 11, 1);
+    let clock = t;
+    const s = await enabledAndLocked(server, () => clock);
+    clock = t - 1000;
+    await expect(s.unlockWithBiometrics()).rejects.toMatchObject({ code: "password_required" });
+    expect(s.state()).toMatchObject({ phase: "locked", biometric: "password_required" });
+    const s2 = newSession({ fetch: server.fetch, now: () => clock });
+    await s2.ready;
+    expect(s2.state().biometric).toBe("password_required");
+  });
+
+  it("sign out, disable and session ended delete the biometric key", async () => {
+    const server = await fakeServer();
+    // Disable.
+    const s = await signedIn(server);
+    await s.enableBiometrics();
+    await s.disableBiometrics();
+    expect(s.state().biometric).toBe("off");
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    expect(await prefs()).toMatchObject({ enabled: false });
+    // Sign out: the phone forgets the user, the one-time offer included.
+    await s.enableBiometrics();
+    await s.signOut();
+    expect(s.state()).toMatchObject({ phase: "anon", biometric: "off", offerBiometrics: false });
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    expect(await prefs()).toEqual(DEFAULT_SETTINGS.biometric);
+    // Session ended by the server.
+    let armed = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && (path === "/api/auth/refresh" || path === "/api/sync")) return unauthorized();
+      return server.fetch(input, init);
+    });
+    const s2 = await signedIn(server, fetch);
+    await s2.enableBiometrics();
+    expect(env.secrets.values.has(bioKey)).toBe(true);
+    armed = true;
+    s2.syncNow();
+    await vi.waitFor(() => expect(s2.state().phase).toBe("anon"));
+    await vi.waitFor(() => expect(env.secrets.values.has(bioKey)).toBe(false));
+    expect(s2.state()).toMatchObject({ biometric: "off", notice: SESSION_ENDED_NOTICE });
+    expect(await prefs()).toMatchObject({ enabled: false });
+  });
+
+  it("a sign-in as another user from the lock screen removes the previous user's biometric key", async () => {
+    const server = await fakeServer();
+    const OTHER = "0190a000-0000-7000-8000-0000000000ff";
+    let other = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await server.fetch(input, init);
+      if (!other || pathOf(input) !== "/api/auth/login" || !res.ok) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, userId: OTHER }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const s = await signedIn(server, fetch);
+    await s.enableBiometrics();
+    await s.lock();
+    other = true;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER, biometric: "off" });
+    expect(env.secrets.values.has(bioKey)).toBe(false);
+    expect(await prefs()).toMatchObject({ enabled: false, offered: false });
+    await s.account()!.personal.idle();
+  });
+
+  it("a sign-in restarts the 14 days but does not offer biometrics", async () => {
+    const server = await fakeServer();
+    const t = Date.UTC(2026, 11, 1);
+    const s = await signedIn(server, server.fetch, () => t);
+    expect(s.state().offerBiometrics).toBe(false);
+    expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t, offered: false });
   });
 });

@@ -3,6 +3,7 @@ import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, op
 import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
+import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
 import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
@@ -19,7 +20,9 @@ export type SessionState = {
   server: string;
   totpRequired: boolean;
   notice: string | null;
-  biometric: "off" | "on" | "password_required";
+  biometric: BiometricStatus;
+  /** Show the one-time "unlock with biometrics?" offer (after the first master-password unlock). */
+  offerBiometrics: boolean;
 };
 
 export type SessionDeps = {
@@ -38,6 +41,9 @@ export type SessionDeps = {
 type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
+
+/** The state fields of a signed-out session. */
+const SIGNED_OUT = { phase: "anon", userId: null, email: null, totpRequired: false, biometric: "off", offerBiometrics: false } as const;
 
 export class WrongPasswordError extends VaultError {
   constructor() {
@@ -82,6 +88,7 @@ export class MobileSession {
     totpRequired: false,
     notice: null,
     biometric: "off",
+    offerBiometrics: false,
   };
   private api!: ApiClient;
   private epoch = 0;
@@ -113,10 +120,14 @@ export class MobileSession {
   private refresh: { userId: string; token: string } | null = null;
   /** Bumped by every refresh-token write or delete: a Secrets read that raced one is not cached. */
   private refreshGen = 0;
+  private readonly bio: BiometricUnlock;
+  /** A copy of the account key while unlocked, only to turn biometrics on; wiped by every lock. */
+  private accountKey: Uint8Array | null = null;
 
   constructor(private readonly deps: SessionDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.autoLock = new AutoLock({ now: this.now, choice: DEFAULT_SETTINGS.autoLock });
+    this.bio = new BiometricUnlock(deps.secrets, deps.settings, this.now);
     this.ready = this.run(() => this.restore());
   }
 
@@ -293,7 +304,10 @@ export class MobileSession {
       // One signed-in user per phone: the previous user's refresh token goes. The user is stored
       // before its token, so a kill in between never leaves a token SecureStore can't list.
       const previous = (await this.deps.settings.get()).userId;
-      if (previous && previous !== res.userId) await this.tokenWrite(() => this.deleteRefresh(previous));
+      if (previous && previous !== res.userId) {
+        await this.tokenWrite(() => this.deleteRefresh(previous));
+        await this.bio.turnOff(previous, true);
+      }
       await this.deps.settings.update({ userId: res.userId });
       await this.tokenWrite(() => this.setRefresh(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
@@ -317,6 +331,7 @@ export class MobileSession {
       } finally {
         accountKey.fill(0);
       }
+      await this.passwordUsed(false);
     } catch (e) {
       if (epoch === this.epoch) await this.abortLogin();
       throw e;
@@ -338,9 +353,7 @@ export class MobileSession {
   private async doUnlock(password: string): Promise<void> {
     // A second submit queued behind the first finds the account already open.
     if (this.st.phase === "unlocked") return;
-    const userId = this.st.userId;
-    const rec = this.st.phase === "locked" && userId ? await this.deps.storage.getAccount(userId) : null;
-    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    const { userId, rec } = await this.lockedAccount();
     assertKdfParams(rec.kdf, KDF_MIN);
     const { wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
     let accountKey: Uint8Array;
@@ -352,6 +365,26 @@ export class MobileSession {
     } finally {
       wrapKey.fill(0);
     }
+    await this.openCached(userId, accountKey, rec);
+    await this.passwordUsed(true);
+  }
+
+  /** The master password opened the account: the 14 days start over; after an unlock, the one-time offer may show. */
+  private async passwordUsed(offer: boolean): Promise<void> {
+    const offerNow = await this.bio.passwordUsed(offer);
+    if (this.st.phase === "unlocked") this.set({ ...this.st, biometric: this.bio.status(), offerBiometrics: offerNow });
+  }
+
+  /** The locked user and its cached account record. */
+  private async lockedAccount(): Promise<{ userId: string; rec: AccountRecord }> {
+    const userId = this.st.userId;
+    const rec = this.st.phase === "locked" && userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    return { userId, rec };
+  }
+
+  /** Opens the cached account with `accountKey`, then wipes it. */
+  private async openCached(userId: string, accountKey: Uint8Array, rec: AccountRecord): Promise<void> {
     try {
       await this.openAccount(userId, accountKey, rec.keys ?? null);
     } catch (e) {
@@ -373,10 +406,66 @@ export class MobileSession {
   private doLock(): void {
     this.autoLock.reset();
     if (this.st.phase !== "unlocked") return;
-    this.set({ ...this.st, phase: "locked" });
+    this.set({ ...this.st, phase: "locked", biometric: this.bio.status(), offerBiometrics: false });
     this.acct?.lock();
+    this.dropKey();
     this.accessToken = null;
     this.stopTimers();
+  }
+
+  private dropKey(): void {
+    this.accountKey?.fill(0);
+    this.accountKey = null;
+  }
+
+  // ---- biometric unlock (spec §7.3; the rules are in BiometricUnlock) ----
+
+  /** Stores the account key behind strong biometrics (only while unlocked; shows the prompt). */
+  enableBiometrics(): Promise<void> {
+    return this.run(async () => {
+      const userId = this.st.userId;
+      if (this.st.phase !== "unlocked" || !userId || !this.accountKey) throw new VaultError("locked", "Unlock first");
+      await this.bio.enable(userId, this.accountKey, this.autoLock.hold());
+      if (this.st.phase !== "unlocked" || this.st.userId !== userId) {
+        // The server ended the session meanwhile: its key must not stay.
+        await this.bio.turnOff(userId);
+        throw new VaultError("session_ended", SESSION_ENDED_NOTICE);
+      }
+      this.set({ ...this.st, biometric: this.bio.status(), offerBiometrics: false });
+    });
+  }
+
+  disableBiometrics(): Promise<void> {
+    return this.run(async () => {
+      await this.bio.turnOff(this.st.userId);
+      this.set({ ...this.st, biometric: "off", offerBiometrics: false });
+    });
+  }
+
+  declineBiometricOffer(): Promise<void> {
+    return this.run(async () => {
+      if (this.st.offerBiometrics) this.set({ ...this.st, offerBiometrics: false });
+    });
+  }
+
+  /**
+   * The biometric prompt opens the stored key, which opens the cached account (no Argon2). Refuses
+   * when biometrics are off or the master password is due. A failed read resolves still locked:
+   * `notice` says why, and an invalidated key has turned biometrics off.
+   */
+  unlockWithBiometrics(): Promise<void> {
+    return this.run(async () => {
+      if (this.st.phase === "unlocked") return;
+      const { userId, rec } = await this.lockedAccount();
+      if (this.bio.status() !== this.st.biometric) this.set({ ...this.st, biometric: this.bio.status() });
+      this.bio.assertOn();
+      // The prompt is the app's own: it must not start the auto-lock clock.
+      const r = await this.bio.read(userId, this.autoLock.hold());
+      if (r.ok) return this.openCached(userId, r.key, rec);
+      this.set({ ...this.st, biometric: this.bio.status(), notice: r.notice });
+    }).catch((e: unknown) => {
+      throw networkAware(e);
+    });
   }
 
   // ---- sign out ----
@@ -417,9 +506,10 @@ export class MobileSession {
     const account = this.acct;
     this.newApi(this.st.server);
     this.acct = null;
+    this.dropKey();
     this.accessToken = null;
     this.stopTimers();
-    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
+    this.set({ ...this.st, ...SIGNED_OUT, notice: null });
     const attempt = async (fn: () => unknown) => {
       try {
         await fn();
@@ -519,6 +609,7 @@ export class MobileSession {
     const settings = await this.deps.settings.get();
     this.newApi(settings.server);
     this.autoLock.setChoice(settings.autoLock);
+    this.bio.load(settings.biometric);
     this.st = { ...this.st, server: settings.server };
     const userId = settings.userId;
     const refresh = userId ? await this.getRefresh(userId) : null;
@@ -532,7 +623,7 @@ export class MobileSession {
       this.set({ ...this.st, phase: "anon", userId: null, email: null });
       return;
     }
-    this.set({ ...this.st, phase: "locked", email: rec.email });
+    this.set({ ...this.st, phase: "locked", email: rec.email, biometric: this.bio.status() });
   }
 
   /** Opens (or unlocks the kept) account with `accountKey` (the caller wipes it), then announces "unlocked" and syncs. */
@@ -570,10 +661,13 @@ export class MobileSession {
       if (epoch !== this.epoch) throw new VaultError("session_ended", SESSION_ENDED_NOTICE);
     } catch (e) {
       this.acct?.lock();
+      this.dropKey();
       throw e;
     }
     this.autoLock.touch();
-    this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
+    this.dropKey();
+    this.accountKey = accountKey.slice();
+    this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false, notice: null });
     // Not while in the background (spec §8.10); coming back to the front syncs.
     if (this.active) this.syncNow();
     this.startLoops();
@@ -604,24 +698,27 @@ export class MobileSession {
     const userId = this.st.userId;
     const account = this.acct;
     this.acct = null;
+    this.dropKey();
     account?.lock();
     if (account) void closeAccount(account).catch(() => undefined);
     this.accessToken = null;
     this.signingIn = null;
     this.newApi(this.st.server);
     this.stopTimers();
-    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice });
+    this.set({ ...this.st, ...SIGNED_OUT, notice });
     await this.forgetUsers(userId).catch(() => undefined);
   }
 
   /**
-   * Signed out: the refresh tokens of `userId` and of the stored user (another user, when a sign-in
-   * from the lock screen failed) go, and no user is stored any more.
+   * Signed out: the refresh tokens and biometric keys of `userId` and of the stored user (another
+   * user, when a sign-in from the lock screen failed) go, the biometric preferences start over (the
+   * one-time offer included), and no user is stored any more.
    */
   private async forgetUsers(userId: string | null): Promise<void> {
     const stored = await this.deps.settings.get().then((s) => s.userId, () => null);
     for (const u of new Set([userId, stored])) {
       if (u) await this.tokenWrite(() => this.deleteRefresh(u)).catch(() => undefined);
+      await this.bio.turnOff(u, true);
     }
     await this.deps.settings.update({ userId: null });
   }
@@ -677,6 +774,7 @@ export class MobileSession {
     if (!userId) return;
     const account = this.acct;
     this.acct = null;
+    this.dropKey();
     account?.lock();
     if (account) void closeAccount(account).catch(() => undefined);
     this.accessToken = null;
@@ -684,7 +782,8 @@ export class MobileSession {
     this.dropAttempt();
     this.newApi(this.st.server);
     this.stopTimers();
-    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: SESSION_ENDED_NOTICE });
+    this.set({ ...this.st, ...SIGNED_OUT, notice: SESSION_ENDED_NOTICE });
+    await this.bio.turnOff(userId);
     try {
       await this.tokenWrite(async () => {
         if (presented !== undefined && (await this.getRefresh(userId)) === presented) {
