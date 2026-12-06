@@ -1,0 +1,625 @@
+import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
+import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
+import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
+import type { Secrets } from "./platform/secrets";
+import { DEFAULT_SERVER, type Settings } from "./platform/settings";
+import { normalizeServer } from "./server-url";
+import type { AccountRecord, FileVaultStorage } from "./storage";
+
+const SYNC_SOON_MS = 1000;
+
+export type Phase = "loading" | "anon" | "locked" | "unlocked";
+export type SessionState = {
+  phase: Phase;
+  userId: string | null;
+  email: string | null;
+  server: string;
+  totpRequired: boolean;
+  notice: string | null;
+  biometric: "off" | "on" | "password_required";
+};
+
+export type SessionDeps = {
+  storage: FileVaultStorage;
+  secrets: Secrets;
+  settings: Settings;
+  /** The phone's model for the server's sessions list (e.g. "Pixel 8"). */
+  deviceName: string;
+  /** Debug builds: http to the local machine, the emulator's host or a private network is allowed. */
+  allowDevHttp: boolean;
+  fetch?: typeof fetch;
+  now?: () => number;
+};
+
+/** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
+type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
+
+export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
+
+export class WrongPasswordError extends VaultError {
+  constructor() {
+    super("wrong_password", "Wrong master password");
+    this.name = "WrongPasswordError";
+  }
+}
+
+export class NetworkError extends VaultError {
+  constructor() {
+    super("network", "Can't reach the server");
+    this.name = "NetworkError";
+  }
+}
+
+/** A request that never reached the server (the ApiClient wraps fetch's TypeError) becomes a NetworkError. */
+function networkAware(e: unknown): unknown {
+  return e instanceof ApiError && e.code === "network" && e.status === 0 ? new NetworkError() : e;
+}
+
+/**
+ * The app's session: the one ApiClient and the one VaultAccount (spec §6–§8.1). Ported from the
+ * extension's ExtensionSession, without alarms (auto-lock and the sync loop are separate) and
+ * without `storage.session`:
+ *
+ * - Account key: only in memory, inside the open VaultAccount; every other copy is wiped once used.
+ *   A process restart (or a kill) is locked by definition.
+ * - Access token: only in memory, dropped on lock.
+ * - Refresh token: in `Secrets` (Keystore), written before anything else when a token pair arrives.
+ * - One ApiClient per signed-in stretch (`epoch`): a refresh still running when the user signs out
+ *   (or the server ends the session) belongs to an older client, and its callbacks do nothing.
+ */
+export class MobileSession {
+  /** Resolves once the stored session (if any) has been restored. */
+  readonly ready: Promise<void>;
+
+  private st: SessionState = {
+    phase: "loading",
+    userId: null,
+    email: null,
+    server: DEFAULT_SERVER,
+    totpRequired: false,
+    notice: null,
+    biometric: "off",
+  };
+  private api!: ApiClient;
+  private epoch = 0;
+  private acct: VaultAccount | null = null;
+  /** Whose account `acct` is (a sign-in from the lock screen may be another user). */
+  private acctUser: string | null = null;
+  private accessToken: string | null = null;
+  /** The user whose login is being finished (phase still "anon"): token writes are allowed for it. */
+  private signingIn: string | null = null;
+  /** Kept after `totp_required` so the code is sent with the same keys (Argon2 runs once). */
+  private attempt: LoginAttempt | null = null;
+  private readonly listeners = new Set<() => void>();
+  private readonly now: () => number;
+  /** Every state-changing operation runs here, one after the other (restore first). */
+  private queue: Promise<unknown> = Promise.resolve();
+  /** Refresh-token writes in order: a stale write checks again right before it lands. */
+  private tokenWrites: Promise<unknown> = Promise.resolve();
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly deps: SessionDeps) {
+    this.now = deps.now ?? (() => Date.now());
+    this.ready = this.run(() => this.restore());
+  }
+
+  /**
+   * Queues a state-changing operation: a lock or sign-out asked for during an unlock runs after it,
+   * so it locks or wipes what the unlock opened, and a second unlock finds the first one done.
+   */
+  private run<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(fn);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Queues a refresh-token write or delete. */
+  private tokenWrite(fn: () => Promise<void>): Promise<void> {
+    const result = this.tokenWrites.then(fn);
+    this.tokenWrites = result.catch(() => undefined);
+    return result;
+  }
+
+  state(): SessionState {
+    return this.st;
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  /** The open account, only while unlocked. */
+  account(): VaultAccount | null {
+    return this.st.phase === "unlocked" ? this.acct : null;
+  }
+
+  // ---- server ----
+
+  /**
+   * The current server's region list, kept per server. When the server cannot answer, the kept list
+   * of that same server; otherwise null. Not queued behind sign-in work.
+   */
+  async regions(): Promise<RegionsInfo | null> {
+    const server = this.st.server;
+    try {
+      const info = await this.api.regions();
+      await this.deps.settings.update({ regions: { server, info } });
+      return info;
+    } catch {
+      const kept = await this.deps.settings.get().then((s) => s.regions, () => null);
+      return kept?.server === server ? kept.info : null;
+    }
+  }
+
+  /** Another server (only while signed out). `input` as typed: normalized, https unless a dev build. */
+  setServer(input: string): Promise<void> {
+    return this.run(() => this.doSetServer(input));
+  }
+
+  private async doSetServer(input: string): Promise<void> {
+    const r = normalizeServer(input, this.deps.allowDevHttp);
+    if (!r.ok) throw new VaultError("bad_server", r.message);
+    if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
+    // A login waiting for its 2FA code belongs to the old server: its credential must never go to this one.
+    this.dropAttempt();
+    await this.deps.settings.update({ server: r.origin });
+    this.newApi(r.origin);
+    this.set({ ...this.st, server: r.origin, totpRequired: false });
+  }
+
+  // ---- sign in ----
+
+  /**
+   * prelogin, refuse weak KDF params, one Argon2 run, login. On `totp_required` the attempt is kept,
+   * `totpRequired` turns true and this resolves: `submitTotp` finishes it.
+   */
+  signIn(email: string, password: string): Promise<void> {
+    return this.run(() => this.doSignIn(email, password)).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  private async doSignIn(email: string, password: string): Promise<void> {
+    if (this.st.phase === "unlocked") throw new VaultError("signed_in", "Already signed in");
+    this.dropAttempt();
+    if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
+    const pre = await this.api.prelogin({ email });
+    assertKdfParams(pre.kdf, KDF_MIN);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
+    this.attempt = { email, authKey, wrapKey };
+    await this.sendAttempt();
+  }
+
+  /** Sends the kept attempt again with the 2FA code. */
+  submitTotp(code: string): Promise<void> {
+    return this.run(async () => {
+      if (!this.attempt) throw new VaultError("no_login", "Sign in again");
+      await this.sendAttempt(code);
+    }).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  private async sendAttempt(totpCode?: string): Promise<void> {
+    const a = this.attempt!;
+    try {
+      await this.completeLogin(a, totpCode);
+    } catch (e) {
+      if (e instanceof ApiError && (e.code === "totp_required" || e.code === "totp_invalid")) {
+        // The login request itself was refused: the attempt (and its wrapKey) stays for the code.
+        if (!this.st.totpRequired) this.set({ ...this.st, totpRequired: true });
+        if (e.code === "totp_required") return;
+        throw e;
+      }
+      this.dropAttempt();
+      if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
+      throw e;
+    }
+    this.attempt = null; // completeLogin wiped its wrapKey
+  }
+
+  /** Leaves the 2FA step: the kept attempt is wiped and the sign-in form is back. */
+  cancelSignIn(): Promise<void> {
+    return this.run(async () => {
+      if (!this.attempt && !this.st.totpRequired) return;
+      this.dropAttempt();
+      if (this.st.phase === "anon") this.set({ ...this.st, totpRequired: false });
+    });
+  }
+
+  private dropAttempt(): void {
+    this.attempt?.wrapKey.fill(0);
+    this.attempt = null;
+  }
+
+  /** Sends the attempt and opens the account. Errors before the login response leave the attempt intact. */
+  private async completeLogin(a: LoginAttempt, totpCode?: string): Promise<void> {
+    const res = await this.api.login({
+      email: a.email,
+      authKey: a.authKey,
+      deviceName: this.deps.deviceName,
+      deviceType: "android",
+      ...(totpCode ? { totpCode } : {}),
+    });
+    // From here the server holds a session for us: any failure below must end it again (unless
+    // the server already ended it: then `epoch` moved on and its notice stays).
+    const epoch = this.epoch;
+    try {
+      this.signingIn = res.userId;
+      this.accessToken = res.accessToken;
+      // Not announced yet: listeners hear "unlocked" once the account is open.
+      this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
+      await this.tokenWrite(() => this.deps.secrets.setRefreshToken(res.userId, res.refreshToken));
+      assertKdfParams(res.kdf, KDF_MIN);
+      let accountKey: Uint8Array;
+      try {
+        accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
+      } catch (e) {
+        if (e instanceof DecryptError) throw new WrongPasswordError();
+        throw e;
+      }
+      try {
+        await this.deps.storage.putAccount({
+          userId: res.userId,
+          email: a.email,
+          kdf: res.kdf,
+          salt: res.salt,
+          wrappedAccountKey: res.wrappedAccountKey,
+          keys: res.keys,
+        });
+        // One signed-in user per phone: the previous user's refresh token goes.
+        const previous = (await this.deps.settings.get()).userId;
+        if (previous && previous !== res.userId) await this.tokenWrite(() => this.deps.secrets.deleteRefreshToken(previous));
+        await this.deps.settings.update({ userId: res.userId });
+        await this.openAccount(res.userId, accountKey, res.keys);
+      } finally {
+        accountKey.fill(0);
+      }
+    } catch (e) {
+      if (epoch === this.epoch) await this.abortLogin();
+      throw e;
+    } finally {
+      this.signingIn = null;
+      a.wrapKey.fill(0);
+    }
+  }
+
+  // ---- unlock / lock ----
+
+  /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
+  unlock(password: string): Promise<void> {
+    return this.run(() => this.doUnlock(password)).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  private async doUnlock(password: string): Promise<void> {
+    // A second submit queued behind the first finds the account already open.
+    if (this.st.phase === "unlocked") return;
+    const userId = this.st.userId;
+    const rec = this.st.phase === "locked" && userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, KDF_MIN);
+    const { wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    let accountKey: Uint8Array;
+    try {
+      accountKey = await openAccountKey(wrapKey, rec.wrappedAccountKey);
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    } finally {
+      wrapKey.fill(0);
+    }
+    try {
+      await this.openAccount(userId, accountKey, rec.keys ?? null);
+    } catch (e) {
+      if (e instanceof VaultError && e.code === USER_KEYS_CHANGED) {
+        // These keys can't open the account any more: a fresh sign-in gets the current ones.
+        await this.abortLogin(e.message);
+      }
+      throw e;
+    } finally {
+      accountKey.fill(0);
+    }
+  }
+
+  /** Locks the account: the key and the decrypted vault are dropped, the access token too. */
+  lock(): Promise<void> {
+    return this.run(async () => this.doLock());
+  }
+
+  private doLock(): void {
+    if (this.st.phase !== "unlocked") return;
+    this.set({ ...this.st, phase: "locked" });
+    this.acct?.lock();
+    this.accessToken = null;
+    this.stopSyncTimer();
+  }
+
+  // ---- sign out ----
+
+  /** Writes that have not synced yet, in every space (needs no key while locked). Sign-out would discard them. */
+  async pendingCount(): Promise<number> {
+    const account = this.acct;
+    if (account && this.st.phase === "unlocked") {
+      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + v.status().pending, 0);
+    }
+    const userId = this.st.userId;
+    if (!userId) return 0;
+    let n = 0;
+    for (const space of await this.deps.storage.listSpaces(userId)) {
+      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+    }
+    return n;
+  }
+
+  /** Revokes the server session (best effort) and removes everything this phone holds for the user. */
+  signOut(): Promise<void> {
+    return this.run(() => this.doSignOut());
+  }
+
+  private async doSignOut(): Promise<void> {
+    this.dropAttempt();
+    const userId = this.st.userId;
+    // A new client first: a refresh still running on the old one can no longer store tokens.
+    this.newApi(this.st.server);
+    if (userId) {
+      try {
+        await this.api.logout();
+      } catch {
+        // Offline or already revoked: the local sign-out below still happens.
+      }
+    }
+    const account = this.acct;
+    this.newApi(this.st.server);
+    this.acct = null;
+    this.accessToken = null;
+    this.stopSyncTimer();
+    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
+    const attempt = async (fn: () => unknown) => {
+      try {
+        await fn();
+      } catch {
+        // Best effort: every step is tried.
+      }
+    };
+    if (account) await attempt(() => closeAccount(account));
+    await attempt(() => this.forgetUsers(userId));
+    if (userId) await attempt(() => this.deps.storage.wipeUser(userId));
+  }
+
+  // ---- sync ----
+
+  /** Syncs 1 000 ms after the last call (after a write). */
+  syncSoon(): void {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null;
+      this.syncNow();
+    }, SYNC_SOON_MS);
+  }
+
+  /** Syncs every space now. Failures are recorded in each vault's status; never rejects. */
+  syncNow(): void {
+    this.account()
+      ?.sync()
+      .catch(() => {
+        // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
+      });
+  }
+
+  // ---- internals ----
+
+  /** A storage failure while restoring must not leave `ready` rejected for good: fall back to locked (known user) or signed out. */
+  private async restore(): Promise<void> {
+    try {
+      await this.restoreFromStorage();
+    } catch {
+      this.acct = null;
+      this.accessToken = null;
+      // The throw may have come before the api client existed (reading the settings failed): sign-in
+      // and unlock need one, so build it for the server the state still names (the default before restore).
+      if (!this.api) this.newApi(this.st.server);
+      this.set({ ...this.st, phase: this.st.userId ? "locked" : "anon" });
+    }
+  }
+
+  /** Locked when a user, its refresh token and its account record are all here; otherwise signed out. */
+  private async restoreFromStorage(): Promise<void> {
+    const settings = await this.deps.settings.get();
+    this.newApi(settings.server);
+    this.st = { ...this.st, server: settings.server };
+    const userId = settings.userId;
+    const refresh = userId ? await this.deps.secrets.getRefreshToken(userId) : null;
+    if (!userId || !refresh) {
+      this.set({ ...this.st, phase: "anon", userId: null, email: null });
+      return;
+    }
+    this.st = { ...this.st, userId };
+    const rec = await this.deps.storage.getAccount(userId);
+    if (!rec) {
+      this.set({ ...this.st, phase: "anon", userId: null, email: null });
+      return;
+    }
+    this.set({ ...this.st, phase: "locked", email: rec.email });
+  }
+
+  /** Opens (or unlocks the kept) account with `accountKey` (the caller wipes it), then announces "unlocked" and syncs. */
+  private async openAccount(userId: string, accountKey: Uint8Array, keys: AccountRecord["keys"] | null): Promise<void> {
+    // The server may end the session while this awaits (a 401 on the keypair upload): then the
+    // account opened here is locked again.
+    const epoch = this.epoch;
+    let kept = this.acct && !this.acct.personal.isClosed() ? this.acct : null;
+    if (kept && this.acctUser !== userId) {
+      // Another user signed in from the lock screen: the old account ends here.
+      kept.lock();
+      void closeAccount(kept).catch(() => undefined);
+      this.acct = null;
+      kept = null;
+    }
+    let account: VaultAccount;
+    try {
+      if (kept) {
+        await kept.unlock(accountKey, keys ?? null);
+        account = kept;
+      } else {
+        account = await VaultAccount.open({
+          api: this.api,
+          storage: this.deps.storage,
+          userId,
+          accountKey,
+          userKeys: keys ?? null,
+          now: () => new Date(this.now()),
+        });
+        this.acct = account;
+        this.acctUser = userId;
+      }
+      if (epoch !== this.epoch) throw new VaultError("session_ended", SESSION_ENDED_NOTICE);
+      await this.cacheKeys(userId, account.userKeysDto());
+      if (epoch !== this.epoch) throw new VaultError("session_ended", SESSION_ENDED_NOTICE);
+    } catch (e) {
+      this.acct?.lock();
+      throw e;
+    }
+    this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
+    this.syncNow();
+  }
+
+  /** Keeps the keypair upload in the account record for offline unlocks (best effort). */
+  private async cacheKeys(userId: string, keys: UserKeysDto): Promise<void> {
+    try {
+      const rec = await this.deps.storage.getAccount(userId);
+      if (rec && JSON.stringify(rec.keys ?? null) !== JSON.stringify(keys)) {
+        await this.deps.storage.putAccount({ ...rec, keys });
+      }
+    } catch {
+      console.warn("Could not cache the account keys on this phone");
+    }
+  }
+
+  /**
+   * The server accepted the login (or a cached key turned stale) but finishing failed: revoke that
+   * server session (best effort), drop the tokens and the key, and go back to anon.
+   */
+  private async abortLogin(notice: string | null = null): Promise<void> {
+    try {
+      await this.api.logout();
+    } catch {
+      // Offline: the tokens are dropped below; the server session expires on its own.
+    }
+    const userId = this.st.userId;
+    const account = this.acct;
+    this.acct = null;
+    account?.lock();
+    if (account) void closeAccount(account).catch(() => undefined);
+    this.accessToken = null;
+    this.signingIn = null;
+    this.newApi(this.st.server);
+    this.stopSyncTimer();
+    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice });
+    await this.forgetUsers(userId).catch(() => undefined);
+  }
+
+  /**
+   * Signed out: the refresh tokens of `userId` and of the stored user (another user, when a sign-in
+   * from the lock screen failed) go, and no user is stored any more.
+   */
+  private async forgetUsers(userId: string | null): Promise<void> {
+    const stored = await this.deps.settings.get().then((s) => s.userId, () => null);
+    for (const u of new Set([userId, stored])) {
+      if (u) await this.tokenWrite(() => this.deps.secrets.deleteRefreshToken(u)).catch(() => undefined);
+    }
+    await this.deps.settings.update({ userId: null });
+  }
+
+  /** A fresh ApiClient; the previous one's token callbacks go quiet. */
+  private newApi(server: string): void {
+    const epoch = ++this.epoch;
+    const current = () => epoch === this.epoch;
+    this.api = createApiClient({
+      baseUrl: server,
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      getTokens: () => (current() ? this.tokens() : null),
+      setTokens: (t) => (current() ? this.storeTokens(t, current) : undefined),
+      onLoggedOut: (presented) => {
+        if (current()) void this.signedOutByServer(presented);
+      },
+    });
+  }
+
+  private async tokens(): Promise<Tokens | null> {
+    const userId = this.st.userId;
+    const refreshToken = userId ? await this.deps.secrets.getRefreshToken(userId) : null;
+    if (!refreshToken) return null;
+    // No access token yet (after lock or a restart): send none, the 401 refreshes.
+    return { accessToken: this.accessToken ?? "", refreshToken };
+  }
+
+  /**
+   * A new token pair from a refresh. Written only while the user is still signed in here: the
+   * refresh token (also while locked, or the rotated one would be lost), and the access token to
+   * memory only while unlocked.
+   */
+  private async storeTokens(t: Tokens, current: () => boolean): Promise<void> {
+    const userId = this.st.userId;
+    // Checked again after every await: a sign-out (new client) or lock may have happened meanwhile.
+    const signedIn = () =>
+      current() &&
+      this.st.userId === userId &&
+      (this.st.phase === "unlocked" || this.st.phase === "locked" || this.signingIn === userId);
+    if (!userId || !signedIn()) return;
+    if (this.st.phase !== "locked") this.accessToken = t.accessToken;
+    await this.tokenWrite(async () => {
+      if (signedIn()) await this.deps.secrets.setRefreshToken(userId, t.refreshToken);
+    });
+  }
+
+  /**
+   * The server ended the session (refresh refused). The cache with any queued changes stays for the
+   * next sign-in as the same user; the key and the refused refresh token go.
+   */
+  private async signedOutByServer(presented?: string): Promise<void> {
+    const userId = this.st.userId;
+    if (!userId) return;
+    const account = this.acct;
+    this.acct = null;
+    account?.lock();
+    if (account) void closeAccount(account).catch(() => undefined);
+    this.accessToken = null;
+    this.signingIn = null;
+    this.dropAttempt();
+    this.newApi(this.st.server);
+    this.stopSyncTimer();
+    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: SESSION_ENDED_NOTICE });
+    try {
+      await this.tokenWrite(async () => {
+        if (presented !== undefined && (await this.deps.secrets.getRefreshToken(userId)) === presented) {
+          await this.deps.secrets.deleteRefreshToken(userId);
+        }
+      });
+    } catch {
+      // Secure storage unavailable: nothing more to remove.
+    }
+  }
+
+  private stopSyncTimer(): void {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = null;
+  }
+
+  private set(st: SessionState): void {
+    this.st = st;
+    for (const fn of this.listeners) fn();
+  }
+}
+
+/** Lets in-flight saves land, then closes the account (it writes nothing more). */
+async function closeAccount(account: VaultAccount): Promise<void> {
+  const spaces: Vault[] = [account.personal, ...account.teams().map((t) => t.vault)];
+  await Promise.all(spaces.map((v) => v.idle()));
+  account.close();
+  await Promise.all(spaces.map((v) => v.idle()));
+}
