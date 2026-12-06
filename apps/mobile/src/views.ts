@@ -3,6 +3,9 @@ import type { ItemPayload } from "@vault/core";
 // No runtime import from @vault/*: the screens use this module and the Jest screen tests cannot load those packages.
 // The filter below is a copy of `filterItems`/`urlHost` of @vault/vault-client; views.test.ts checks they agree.
 
+/** The id of the personal vault (a team vault has its team's id). */
+export const PERSONAL = "personal";
+
 /** One live item of one vault, as the screens use it. */
 export type ItemRow = {
   id: string;

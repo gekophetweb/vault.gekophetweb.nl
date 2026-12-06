@@ -36,6 +36,11 @@ describe("app.config", () => {
     expect(buildProperties).toEqual(["expo-build-properties", { android: { usesCleartextTraffic: false } }]);
   });
 
+  it("sets the camera up for the QR scanner without the microphone", async () => {
+    const camera = ((await load()).plugins ?? []).find((p) => Array.isArray(p) && p[0] === "expo-camera");
+    expect(camera).toEqual(["expo-camera", { cameraPermission: "To scan the 2FA QR code a site shows you", recordAudioAndroid: false }]);
+  });
+
   it("registers the plugin that makes every window secure from the first frame", async () => {
     expect((await load()).plugins).toContain("./plugins/with-flag-secure");
   });

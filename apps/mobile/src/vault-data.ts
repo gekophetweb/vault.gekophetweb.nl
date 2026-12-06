@@ -1,8 +1,10 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
 import type { VaultChoice } from "./platform/settings";
-import type { FolderRow, ItemRow } from "./views";
+import { payloadFromValues, type ItemFormValues } from "./item-form";
+import { PERSONAL, type FolderRow, type ItemRow } from "./views";
 
-export const PERSONAL = "personal";
+export { PERSONAL };
+
 export const PERSONAL_NAME = "My vault";
 export const REJOINED_TEAM_NAME = "A team you were in before";
 
@@ -20,6 +22,12 @@ export type VaultLike = {
   folders(): readonly { id: string; name: string; parentId: string | null; deletedAt: string | null }[];
   status(): { pending: number; rejected: number; lastError: { message: string } | null };
   deleteItem(id: string): Promise<void>;
+  saveItem(
+    id: string | null,
+    payload: ItemRow["payload"],
+    folderId: string | null,
+    opts?: { builtOn?: { id: string; folderId: string | null; revision: number; updatedAt: string; deletedAt: null; version: string; payload: ItemRow["payload"] } },
+  ): Promise<string>;
   subscribe(fn: () => void): () => void;
 };
 
@@ -90,6 +98,28 @@ export class VaultData {
       for (const f of s.vault.folders()) if (f.deletedAt === null) out.push({ id: f.id, name: f.name, parentId: f.parentId, vault: id });
     }
     return out;
+  }
+
+  /** The vaults a new item can go into: personal and every verified team (members and admins may both write). */
+  writableVaults(): VaultOption[] {
+    return this.vaultOptions();
+  }
+
+  /**
+   * Creates an item (no `existing`) or saves an edit of one. An edit carries the revision and version the form
+   * started from, so a change that landed meanwhile (a sync, another device) turns this save into a conflict copy
+   * instead of overwriting it. What the form has no field for stays as the item has it. The caller syncs soon after.
+   */
+  async saveItem(values: ItemFormValues, existing?: { id: string; vault: string; revision: number; version: string }): Promise<string> {
+    if (!this.account()) throw new VaultError("locked", "The vault is locked");
+    const vault = existing ? existing.vault : values.vault;
+    const s = this.spaces().get(vault);
+    if (!s) throw new VaultError("unknown_vault", "That vault is not available");
+    if (!existing) return s.vault.saveItem(null, payloadFromValues(values), values.folderId);
+    const now = this.item(vault, existing.id);
+    if (!now) throw new VaultError("unknown_item", "That item no longer exists");
+    const builtOn = { id: existing.id, folderId: now.folderId, revision: existing.revision, updatedAt: now.updatedAt, deletedAt: null, version: existing.version, payload: now.payload };
+    return s.vault.saveItem(existing.id, payloadFromValues(values, now.payload), values.folderId, { builtOn });
   }
 
   /** Unverified teams, and teams that were dropped from this phone and are listed again (their name is not trusted). */

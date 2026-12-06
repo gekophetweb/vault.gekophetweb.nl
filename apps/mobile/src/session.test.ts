@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KdfParamsError, newItemPayload } from "@vault/core";
-import { Vault, VaultAccount } from "@vault/vault-client";
+import { CONFLICT_FIELD, Vault, VaultAccount } from "@vault/vault-client";
 import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, PASSWORD_EVERY_MS } from "./biometric-unlock";
+import { formFromRow, newItemDefaults } from "./item-form";
 import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
 import { MobileSession, NetworkError, SESSION_ENDED_NOTICE, WrongPasswordError } from "./session";
 import { FileVaultStorage } from "./storage";
@@ -1229,5 +1230,86 @@ describe("MobileSession: vault data for the screens", () => {
     await s.syncNow();
     expect(server.state.items.size).toBe(1);
     await s.account()!.personal.idle();
+  });
+});
+
+describe("MobileSession: saving items", () => {
+  const valuesOf = (name: string, over: Partial<ReturnType<typeof newItemDefaults>> = {}) => ({ ...newItemDefaults("all"), name, ...over });
+
+  it("lists the vaults a new item can go into", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(s.writableVaults()).toEqual([{ id: "personal", name: "My vault" }]);
+    await s.account()!.personal.idle();
+  });
+
+  it("saves a new item into the vault, and syncs it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const id = await s.saveItem(valuesOf("Mail", { username: "jan", password: "pw", totp: "JBSWY3DPEHPK3PXP", urls: [{ url: "https://mail.example", match: "host" }] }));
+    expect(s.rows("all")).toMatchObject([{ id, vault: "personal", payload: { name: "Mail", username: "jan", password: "pw", totp: { secret: "JBSWY3DPEHPK3PXP", digits: 6 }, urls: [{ url: "https://mail.example", match: "host" }] } }]);
+    await vi.advanceTimersByTimeAsync(1500);
+    vi.useRealTimers();
+    await s.account()!.personal.idle();
+    expect(server.state.items.size).toBe(1);
+  });
+
+  it("refuses a vault that is not there, and a locked vault", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await expect(s.saveItem(valuesOf("X", { vault: "nope" }))).rejects.toMatchObject({ code: "unknown_vault" });
+    await expect(s.saveItem(valuesOf("X"), { id: "gone", vault: "personal", revision: 1, version: "v" })).rejects.toMatchObject({ code: "unknown_item" });
+    await s.account()!.personal.idle();
+    await s.lock();
+    await expect(s.saveItem(valuesOf("X"))).rejects.toMatchObject({ code: "locked" });
+  });
+
+  it("an edit keeps the custom fields and the password history, and adds the old password to the history", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const id = await s.account()!.personal.saveItem(
+      null,
+      newItemPayload({ name: "Bank", password: "p1", fields: [{ name: "PIN", value: "1234", hidden: true }], passwordHistory: [{ password: "p0", changedAt: "2026-01-01T00:00:00.000Z" }] }),
+      null,
+    );
+    const row = s.item("personal", id)!;
+    await s.saveItem({ ...formFromRow(row), password: "p2" }, { id, vault: "personal", revision: row.revision, version: row.version });
+    const after = s.item("personal", id)!.payload;
+    expect(after.password).toBe("p2");
+    expect(after.fields).toEqual([{ name: "PIN", value: "1234", hidden: true }]);
+    expect(after.passwordHistory.map((h) => h.password)).toEqual(["p1", "p0"]);
+    await s.account()!.personal.idle();
+  });
+
+  it("an edit carries the version it started from: a remote change in between becomes a conflict copy", async () => {
+    const server = await fakeServer();
+    const a = await signedIn(server);
+    const dirB = join(dir, "b");
+    const fsB = new NodeFs();
+    const b = newSession({ fetch: server.fetch, env: { storage: new FileVaultStorage(fsB, join(dirB, "vault")), secrets: new FakeSecrets(), settings: new FileSettings(fsB, join(dirB, "settings.json")) } });
+    await b.ready;
+    await b.signIn(EMAIL, server.password);
+    const id = await a.saveItem(valuesOf("Bank", { password: "base" }));
+    await a.account()!.personal.sync();
+    await b.account()!.personal.sync();
+    // The form opens the item on A ...
+    const row = a.item("personal", id)!;
+    const form = { ...formFromRow(row), password: "draft-a" };
+    // ... a remote edit from B lands and A pulls it ...
+    const rowB = b.item("personal", id)!;
+    await b.saveItem({ ...formFromRow(rowB), password: "from-b" }, { id, vault: "personal", revision: rowB.revision, version: rowB.version });
+    await b.account()!.personal.sync();
+    await a.account()!.personal.sync();
+    // ... then the form saves.
+    await a.saveItem(form, { id, vault: "personal", revision: row.revision, version: row.version });
+    await a.account()!.personal.sync();
+    await a.account()!.personal.sync();
+    const rows = a.rows("all");
+    expect(rows.find((r) => r.id === id)!.payload.password).toBe("from-b");
+    const copies = rows.filter((r) => r.payload.fields.some((f) => f.name === CONFLICT_FIELD && f.value === id));
+    expect(copies.map((c) => c.payload.password)).toEqual(["draft-a"]);
+    await a.account()!.personal.idle();
+    await b.account()!.personal.idle();
   });
 });

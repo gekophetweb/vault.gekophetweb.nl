@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { newItemPayload } from "@vault/core";
+import { newItemDefaults } from "./item-form";
 import { VaultData, totpNow, type AccountLike, type VaultLike } from "./vault-data";
 
 type Item = { id: string; folderId: string | null; revision: number; updatedAt: string; deletedAt: string | null; version: string; payload: ReturnType<typeof newItemPayload> };
@@ -28,6 +29,7 @@ class FakeVault implements VaultLike {
     this.itemsList = this.itemsList.map((i) => (i.id === id ? { ...i, deletedAt: "now" } : i));
     this.emit();
   });
+  saveItem = vi.fn<VaultLike["saveItem"]>(async (id) => id ?? "new-id");
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
     return () => void this.listeners.delete(fn);
@@ -135,6 +137,36 @@ describe("VaultData", () => {
     await expect(d.deleteItem("nope", "t")).rejects.toMatchObject({ code: "unknown_vault" });
   });
 
+  it("writableVaults are the vaults a new item can go into", () => {
+    expect(data.writableVaults()).toEqual(data.vaultOptions());
+  });
+
+  it("saveItem creates a new item in the chosen vault only", async () => {
+    const p = new FakeVault([]);
+    const t = new FakeVault([]);
+    const d = setup(new FakeAccount(p, [{ id: "team1", name: "Crew", unverified: false, vault: t }]));
+    const id = await d.saveItem({ ...newItemDefaults("team1"), name: "Wifi", folderId: "tf" });
+    expect(id).toBe("new-id");
+    expect(t.saveItem).toHaveBeenCalledWith(null, expect.objectContaining({ name: "Wifi" }), "tf");
+    expect(p.saveItem).not.toHaveBeenCalled();
+    await expect(d.saveItem({ ...newItemDefaults("all"), name: "X", vault: "nope" })).rejects.toMatchObject({ code: "unknown_vault" });
+  });
+
+  it("saveItem of an edit passes the revision and version the form started from, and the item's other data", async () => {
+    const base = newItemPayload({ name: "Old", fields: [{ name: "PIN", value: "1", hidden: true }] });
+    const t = new FakeVault([item("t1", "Old", { revision: 5, version: "v-now", payload: base, folderId: "tf" })]);
+    const d = setup(new FakeAccount(new FakeVault([]), [{ id: "team1", name: "Crew", unverified: false, vault: t }]));
+    // The form was opened on revision 4, version "v-then"; the item has moved on to 5 since.
+    await d.saveItem({ ...newItemDefaults("team1"), name: "New", folderId: "tf" }, { id: "t1", vault: "team1", revision: 4, version: "v-then" });
+    expect(t.saveItem).toHaveBeenCalledWith(
+      "t1",
+      expect.objectContaining({ name: "New", fields: base.fields }),
+      "tf",
+      { builtOn: expect.objectContaining({ id: "t1", revision: 4, version: "v-then", deletedAt: null }) },
+    );
+    await expect(d.saveItem({ ...newItemDefaults("all"), name: "X" }, { id: "gone", vault: "team1", revision: 1, version: "v" })).rejects.toMatchObject({ code: "unknown_item" });
+  });
+
   it("syncStatus adds pending and rejected over the usable vaults and shows the first error", () => {
     const p = new FakeVault([], [], { pending: 2, rejected: 1, lastError: null });
     const t = new FakeVault([], [], { pending: 1, rejected: 0, lastError: { message: "Can't reach the server" } });
@@ -151,6 +183,8 @@ describe("VaultData", () => {
     expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0 });
     expect(d.item("personal", "a")).toBeNull();
     await expect(d.deleteItem("personal", "a")).rejects.toMatchObject({ code: "locked" });
+    await expect(d.saveItem({ ...newItemDefaults("all"), name: "X" })).rejects.toMatchObject({ code: "locked" });
+    expect(d.writableVaults()).toEqual([]);
     await expect(d.acknowledgeTeam("x")).rejects.toMatchObject({ code: "locked" });
   });
 

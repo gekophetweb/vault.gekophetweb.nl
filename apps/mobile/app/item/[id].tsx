@@ -94,6 +94,7 @@ export default function ItemScreen() {
       </Text>
       <View style={{ flexDirection: "row", gap: 8 }}>
         {openUrl && <Button title="Open" style={{ flex: 1 }} onPress={() => void Linking.openURL(openUrl).catch(() => setError("Could not open this address."))} />}
+        <Button title="Edit" style={{ flex: 1 }} onPress={() => router.push({ pathname: "/item/edit", params: { id: row.id, vault: row.vault } })} />
         <Button title="Delete" style={{ flex: 1 }} onPress={() => setConfirmDelete(true)} />
       </View>
       {confirmDelete && (

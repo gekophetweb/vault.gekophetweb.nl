@@ -88,6 +88,12 @@ describe("vault list", () => {
     expect(screen.getByRole("button", { name: "Folder: Work" })).toBeTruthy();
   });
 
+  it("has an Add item button that opens the form", async () => {
+    await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "Add item" }));
+    expect(mockPush).toHaveBeenCalledWith("/item/edit");
+  });
+
   it("opens the details of a row", async () => {
     await setup();
     await fireEvent.press(screen.getByLabelText("Open Mail"));

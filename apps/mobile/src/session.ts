@@ -7,6 +7,7 @@ import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
 import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings, type VaultChoice } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
+import type { ItemFormValues } from "./item-form";
 import { VaultData, totpNow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
 import type { FolderRow, ItemRow } from "./views";
 
@@ -581,6 +582,17 @@ export class MobileSession {
   async deleteItem(vault: string, id: string): Promise<void> {
     await this.data.deleteItem(vault, id);
     this.syncSoon();
+  }
+
+  writableVaults(): VaultOption[] {
+    return this.data.writableVaults();
+  }
+
+  /** Creates an item, or saves an edit of `existing` (the revision and version the form started from), and syncs soon. */
+  async saveItem(values: ItemFormValues, existing?: { id: string; vault: string; revision: number; version: string }): Promise<string> {
+    const id = await this.data.saveItem(values, existing);
+    this.syncSoon();
+    return id;
   }
 
   syncStatus(): SyncStatus {

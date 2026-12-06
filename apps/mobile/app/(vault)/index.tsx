@@ -2,7 +2,7 @@ import { useRouter } from "expo-router";
 import { useMemo, useState } from "react";
 import { FlatList, Modal, Pressable, RefreshControl, Text, View } from "react-native";
 import { buildList, folderOutline } from "../../src/views";
-import { Field, Hint } from "../../src/ui/components";
+import { Button, Field, Hint } from "../../src/ui/components";
 import { ItemRowView } from "../../src/ui/ItemRowView";
 import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
@@ -47,6 +47,7 @@ export default function VaultScreen() {
   const header = (
     <View style={{ gap: 12, padding: 16 }}>
       <VaultSwitcher />
+      <Button title="Add item" primary onPress={() => router.push("/item/edit")} />
       <Field label="Search" value={query} onChangeText={setQuery} placeholder="Search" returnKeyType="search" />
       {folders.length > 0 && (
         <Pressable

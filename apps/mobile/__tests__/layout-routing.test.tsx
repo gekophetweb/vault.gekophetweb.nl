@@ -27,6 +27,8 @@ it("leads from the vault to the unlock screen when the session locks, and back",
     unlock: page("unlock screen"),
     "(vault)/index": page("vault screen"),
     "item/[id]": page("item screen"),
+    "item/edit": page("edit screen"),
+    scan: page("scan screen"),
     "self-test": page("self-test screen"),
   });
   expect(screen.getByText("vault screen")).toBeTruthy();

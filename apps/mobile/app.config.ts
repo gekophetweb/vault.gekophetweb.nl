@@ -37,6 +37,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     "expo-router",
     // FLAG_SECURE from the first frame (spec §8.9); the runtime call in the app shell is only a backup.
     "./plugins/with-flag-secure",
+    // The camera is for the 2FA QR code only: no microphone. The picture picker is the system photo picker.
+    ["expo-camera", { cameraPermission: "To scan the 2FA QR code a site shows you", recordAudioAndroid: false }],
     [
       "expo-splash-screen",
       {

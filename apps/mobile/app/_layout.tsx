@@ -68,6 +68,9 @@ function Routes() {
       <Stack.Protected guard={state.phase === "unlocked"}>
         <Stack.Screen name="(vault)" />
         <Stack.Screen name="item/[id]" options={{ headerShown: true, title: "Item" }} />
+        {/* The form and the camera hold a decrypted draft: under this guard a lock unmounts them. */}
+        <Stack.Screen name="item/edit" options={{ headerShown: true, title: "Item" }} />
+        <Stack.Screen name="scan" options={{ headerShown: true, title: "Scan QR code" }} />
         {/* The crypto self-test is a developer tool: release builds have no route to it. */}
         <Stack.Protected guard={__DEV__}>
           <Stack.Screen name="self-test" options={{ headerShown: true, title: "Crypto self-test" }} />

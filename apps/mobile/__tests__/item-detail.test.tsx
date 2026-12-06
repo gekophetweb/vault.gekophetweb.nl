@@ -7,8 +7,9 @@ import { ClipboardProvider } from "../src/ui/clipboard-context";
 import { SessionProvider } from "../src/ui/session-context";
 
 const mockBack = jest.fn();
+const mockPush = jest.fn();
 const mockParams = { id: "m", vault: "personal" };
-jest.mock("expo-router", () => ({ useRouter: () => ({ back: mockBack, push: jest.fn() }), useLocalSearchParams: () => mockParams }));
+jest.mock("expo-router", () => ({ useRouter: () => ({ back: mockBack, push: mockPush }), useLocalSearchParams: () => mockParams }));
 
 const MAIL = fakeRow(
   "m",
@@ -45,6 +46,7 @@ async function setup(rows = [MAIL], prepare: (fake: FakeSession) => void = () =>
 
 beforeEach(() => {
   mockBack.mockClear();
+  mockPush.mockClear();
   jest.spyOn(Linking, "openURL").mockResolvedValue(undefined as never).mockClear();
 });
 afterEach(() => jest.restoreAllMocks());
@@ -70,6 +72,12 @@ describe("item details", () => {
   it("says when the two-factor secret is not valid", async () => {
     await setup([MAIL], (fake) => fake.totp.mockRejectedValue(new Error("bad secret")));
     expect(await screen.findByText("This two-factor secret is not valid.")).toBeTruthy();
+  });
+
+  it("has an Edit button that opens the form on this item", async () => {
+    await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "Edit" }));
+    expect(mockPush).toHaveBeenCalledWith({ pathname: "/item/edit", params: { id: "m", vault: "personal" } });
   });
 
   it("hides the password until Show", async () => {

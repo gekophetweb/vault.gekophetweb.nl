@@ -1,6 +1,7 @@
 import type { RegionsInfo } from "@vault/api-client";
 import type { MobileSession, SessionState } from "../session";
 import type { VaultChoice } from "../platform/settings";
+import type { ItemFormValues } from "../item-form";
 import type { FolderRow, ItemRow } from "../views";
 
 export const BASE_STATE: SessionState = {
@@ -50,6 +51,10 @@ export class FakeSession {
   readonly vaultOptions = jest.fn(() => this.options);
   readonly teamsToConfirm = jest.fn(() => this.teams);
   readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
+  readonly writableVaults = jest.fn(() => this.options);
+  readonly saveItem = jest.fn<Promise<string>, [values: ItemFormValues, existing?: { id: string; vault: string; revision: number; version: string }]>(async () => "new-id");
+  readonly release = jest.fn(() => {});
+  readonly holdForSystemUi = jest.fn(() => this.release);
   readonly deleteItem = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
   readonly syncStatus = jest.fn(() => this.status);
   readonly setVaultChoice = jest.fn<Promise<void>, [choice: VaultChoice]>(async (choice) => {
