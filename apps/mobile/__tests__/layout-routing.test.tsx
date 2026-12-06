@@ -13,6 +13,7 @@ jest.mock("../src/platform/settings", () => ({ FileSettings: jest.fn() }));
 jest.mock("../src/platform/expo-fs", () => ({ ExpoFs: jest.fn(() => ({ documentRoot: "file:///docs" })) }));
 jest.mock("../src/platform/expo-secrets", () => ({ ExpoSecrets: jest.fn() }));
 jest.mock("expo-screen-capture", () => ({ preventScreenCaptureAsync: jest.fn(async () => {}) }));
+jest.mock("../src/platform/expo-clipboard", () => ({ createClipboardGuard: jest.fn(() => ({ copy: jest.fn(), onForeground: jest.fn(async () => {}), clearNow: jest.fn(async () => {}) })) }));
 jest.mock("expo-device", () => ({ modelName: "Pixel 8" }));
 
 const page = (name: string) => () => <Text>{name}</Text>;
@@ -25,6 +26,7 @@ it("leads from the vault to the unlock screen when the session locks, and back",
     "sign-in": page("sign-in screen"),
     unlock: page("unlock screen"),
     "(vault)/index": page("vault screen"),
+    "item/[id]": page("item screen"),
     "self-test": page("self-test screen"),
   });
   expect(screen.getByText("vault screen")).toBeTruthy();

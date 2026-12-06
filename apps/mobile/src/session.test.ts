@@ -1157,3 +1157,77 @@ describe("MobileSession: biometric unlock", () => {
     expect(await prefs()).toMatchObject({ lastPasswordUnlockAt: t });
   });
 });
+
+describe("MobileSession: vault data for the screens", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("keeps the vault choice, in the state and in the settings, and restores it", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(s.state().vaultChoice).toBe("all");
+    const heard = vi.fn();
+    s.subscribe(heard);
+    await s.setVaultChoice("personal");
+    expect(s.state().vaultChoice).toBe("personal");
+    expect(heard).toHaveBeenCalled();
+    expect((await env.settings.get()).vaultChoice).toBe("personal");
+    await s.account()!.personal.idle();
+
+    const again = newSession({ fetch: server.fetch });
+    await again.ready;
+    expect(again.state().vaultChoice).toBe("personal");
+  });
+
+  it("rows, folders, item, delete and the sync status come from the open account", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const account = s.account()!;
+    const folderId = await account.personal.saveFolder(null, "Work", null);
+    const id = await account.personal.saveItem(null, newItemPayload({ name: "Mail", username: "jan" }), folderId);
+    expect(s.rows("all").map((r) => [r.id, r.vault, r.vaultName, r.folderId])).toEqual([[id, "personal", "My vault", folderId]]);
+    expect(s.folders("all")).toEqual([{ id: folderId, name: "Work", parentId: null, vault: "personal" }]);
+    expect(s.item("personal", id)?.payload.username).toBe("jan");
+    expect(s.syncStatus().pending).toBeGreaterThan(0);
+
+    const heard = vi.fn();
+    const off = s.subscribeData(heard);
+    await s.deleteItem("personal", id);
+    expect(heard).toHaveBeenCalled();
+    off();
+    expect(s.rows("all")).toEqual([]);
+    expect(s.item("personal", id)).toBeNull();
+    await account.personal.idle();
+    // The delete is synced soon after, not left queued for the loop.
+    await vi.waitFor(() => expect(s.syncStatus().pending).toBe(0), { timeout: 5000 });
+    await account.personal.idle();
+  });
+
+  it("has no data while locked", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Mail" }), null);
+    await s.lock();
+    expect(s.rows("all")).toEqual([]);
+    expect(s.teamsToConfirm()).toEqual([]);
+    await expect(s.deleteItem("personal", "x")).rejects.toMatchObject({ code: "locked" });
+  });
+
+  it("totp gives the code and the seconds left by the session's clock", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, server.fetch, () => 59_000);
+    const cfg = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", algorithm: "SHA1" as const, digits: 8 as const, period: 30 };
+    expect(await s.totp(cfg)).toEqual({ code: "94287082", remaining: 1 });
+    await s.account()!.personal.idle();
+  });
+
+  it("syncNow resolves when the sync is done", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Queued" }), null);
+    await s.syncNow();
+    expect(server.state.items.size).toBe(1);
+    await s.account()!.personal.idle();
+  });
+});

@@ -1,5 +1,7 @@
 import type { RegionsInfo } from "@vault/api-client";
 import type { MobileSession, SessionState } from "../session";
+import type { VaultChoice } from "../platform/settings";
+import type { FolderRow, ItemRow } from "../views";
 
 export const BASE_STATE: SessionState = {
   phase: "anon",
@@ -10,6 +12,7 @@ export const BASE_STATE: SessionState = {
   notice: null,
   biometric: "off",
   offerBiometrics: false,
+  vaultChoice: "all",
 };
 
 /** A MobileSession stand-in for screen tests (Jest): every method a screen calls is a jest.fn. */
@@ -17,6 +20,14 @@ export class FakeSession {
   private st: SessionState;
   private readonly listeners = new Set<() => void>();
   regionsResult: RegionsInfo | null = null;
+
+  // What the vault screens read (set by the test; `changed()` tells the screens it changed).
+  rowData: ItemRow[] = [];
+  folderData: FolderRow[] = [];
+  options: { id: string; name: string }[] = [{ id: "personal", name: "My vault" }];
+  teams: { id: string; name: string; rejoined: boolean }[] = [];
+  status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
+  private readonly dataListeners = new Set<() => void>();
 
   readonly signIn = jest.fn<Promise<void>, [email: string, password: string]>(async () => {});
   readonly submitTotp = jest.fn<Promise<void>, [code: string]>(async () => {});
@@ -31,6 +42,24 @@ export class FakeSession {
   readonly signOut = jest.fn(async () => {});
   readonly touch = jest.fn(() => {});
   readonly regions = jest.fn(async () => this.regionsResult);
+  readonly syncNow = jest.fn(async () => {});
+  readonly lock = jest.fn(async () => {});
+  readonly rows = jest.fn<ItemRow[], [choice: VaultChoice]>(() => this.rowData);
+  readonly folders = jest.fn<FolderRow[], [choice: VaultChoice]>(() => this.folderData);
+  readonly item = jest.fn((vault: string, id: string) => this.rowData.find((r) => r.vault === vault && r.id === id) ?? null);
+  readonly vaultOptions = jest.fn(() => this.options);
+  readonly teamsToConfirm = jest.fn(() => this.teams);
+  readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
+  readonly deleteItem = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
+  readonly syncStatus = jest.fn(() => this.status);
+  readonly setVaultChoice = jest.fn<Promise<void>, [choice: VaultChoice]>(async (choice) => {
+    this.set({ vaultChoice: choice });
+  });
+  readonly totp = jest.fn<Promise<{ code: string; remaining: number }>, [config: unknown]>(async () => ({ code: "123456", remaining: 12 }));
+  readonly subscribeData = (fn: () => void): (() => void) => {
+    this.dataListeners.add(fn);
+    return () => void this.dataListeners.delete(fn);
+  };
 
   constructor(patch: Partial<SessionState> = {}) {
     this.st = { ...BASE_STATE, ...patch };
@@ -49,6 +78,11 @@ export class FakeSession {
   set(patch: Partial<SessionState>): void {
     this.st = { ...this.st, ...patch };
     for (const fn of [...this.listeners]) fn();
+  }
+
+  /** The vault data changed (an item saved, a sync): the screens read it again. */
+  changed(): void {
+    for (const fn of [...this.dataListeners]) fn();
   }
 
   asSession(): MobileSession {
@@ -70,4 +104,51 @@ export const EU_REGIONS: RegionsInfo = {
  */
 export function coded(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
+}
+
+type PayloadInput = {
+  name: string;
+  username?: string;
+  password?: string;
+  urls?: string[];
+  totp?: boolean;
+  notes?: string;
+  fields?: { name: string; value: string; hidden: boolean }[];
+  favorite?: boolean;
+};
+
+/** An ItemRow for screen tests (built by hand: Jest cannot load @vault/core's newItemPayload). */
+export function fakeRow(id: string, p: PayloadInput, over: Partial<ItemRow> = {}): ItemRow {
+  return {
+    id,
+    vault: "personal",
+    vaultName: "My vault",
+    folderId: null,
+    revision: 1,
+    version: `v-${id}`,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...over,
+    payload: {
+      v: 1,
+      type: "login",
+      name: p.name,
+      ...(p.username !== undefined ? { username: p.username } : {}),
+      ...(p.password !== undefined ? { password: p.password } : {}),
+      urls: (p.urls ?? []).map((url) => ({ url, match: "domain" as const })),
+      ...(p.totp ? { totp: { secret: "GEZDGNBVGY3TQOJQ", algorithm: "SHA1" as const, digits: 6 as const, period: 30 } } : {}),
+      ...(p.notes !== undefined ? { notes: p.notes } : {}),
+      fields: p.fields ?? [],
+      passwordHistory: [],
+      favorite: p.favorite ?? false,
+    },
+  };
+}
+
+/** A ClipboardGuard stand-in: records what was copied. */
+export function fakeGuard() {
+  return {
+    copy: jest.fn<Promise<void>, [text: string, secret: boolean]>(async () => {}),
+    onForeground: jest.fn(async () => {}),
+    clearNow: jest.fn(async () => {}),
+  };
 }

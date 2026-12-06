@@ -13,6 +13,7 @@ jest.mock("../src/platform/settings", () => ({ FileSettings: jest.fn() }));
 jest.mock("../src/platform/expo-fs", () => ({ ExpoFs: jest.fn(() => ({ documentRoot: "file:///docs" })) }));
 jest.mock("../src/platform/expo-secrets", () => ({ ExpoSecrets: jest.fn() }));
 jest.mock("expo-screen-capture", () => ({ preventScreenCaptureAsync: jest.fn(async () => {}) }));
+jest.mock("../src/platform/expo-clipboard", () => ({ createClipboardGuard: jest.fn(() => ({ copy: jest.fn(), onForeground: jest.fn(async () => {}), clearNow: jest.fn(async () => {}) })) }));
 jest.mock("expo-device", () => ({ modelName: "Pixel 8" }));
 jest.mock("expo-constants", () => ({ expoConfig: { extra: { devHttp: true } } }));
 jest.mock("expo-status-bar", () => ({ StatusBar: () => null }));
@@ -50,7 +51,7 @@ it("shows only the unlock screen when locked", async () => {
 });
 
 it("shows the vault when unlocked, with the self-test route in development builds only", async () => {
-  expect(await screens({ phase: "unlocked" })).toBe("(vault),self-test");
+  expect(await screens({ phase: "unlocked" })).toBe("(vault),item/[id],self-test");
 });
 
 it("shows a splash and no screens while loading", async () => {

@@ -1,0 +1,151 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CLIPBOARD_CLEAR_MS, ClipboardGuard } from "./clipboard";
+
+class FakeClipboard {
+  text = "";
+  sensitive = false;
+  failRead = false;
+  sets: { text: string; sensitive: boolean }[] = [];
+  set = async (text: string, sensitive: boolean) => {
+    this.text = text;
+    this.sensitive = sensitive;
+    this.sets.push({ text, sensitive });
+  };
+  get = async () => {
+    if (this.failRead) throw new Error("not allowed in the background");
+    return this.text;
+  };
+}
+
+let clip: FakeClipboard;
+let g: ClipboardGuard;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  clip = new FakeClipboard();
+  g = new ClipboardGuard({ set: clip.set, get: clip.get, now: () => Date.now() });
+});
+afterEach(() => vi.useRealTimers());
+
+const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+describe("ClipboardGuard", () => {
+  it("is 30 seconds", () => {
+    expect(CLIPBOARD_CLEAR_MS).toBe(30_000);
+  });
+
+  it("clears a copied secret after 30 s if it is still ours", async () => {
+    await g.copy("hunter2", true);
+    expect(clip.text).toBe("hunter2");
+    expect(clip.sensitive).toBe(true);
+    await tick(29_999);
+    expect(clip.text).toBe("hunter2");
+    await tick(1);
+    expect(clip.text).toBe("");
+  });
+
+  it("leaves the clipboard alone when the user copied something else", async () => {
+    await g.copy("hunter2", true);
+    clip.text = "a shopping list";
+    await tick(30_000);
+    expect(clip.text).toBe("a shopping list");
+  });
+
+  it("a second copy restarts the clock", async () => {
+    await g.copy("one", true);
+    await tick(20_000);
+    await g.copy("two", true);
+    await tick(15_000);
+    expect(await clip.get()).toBe("two");
+    await tick(15_000);
+    expect(await clip.get()).toBe("");
+  });
+
+  it("onForeground clears a secret whose time ran out while away", async () => {
+    await g.copy("hunter2", true);
+    // The app was in the background: JS timers did not run, but the clock did.
+    vi.setSystemTime(Date.now() + 31_000);
+    clip.sets.length = 0;
+    await g.onForeground();
+    expect(clip.text).toBe("");
+  });
+
+  it("onForeground leaves a secret with time left, and the clock goes on", async () => {
+    await g.copy("hunter2", true);
+    await tick(10_000);
+    await g.onForeground();
+    expect(clip.text).toBe("hunter2");
+    await tick(20_000);
+    expect(clip.text).toBe("");
+  });
+
+  it("onForeground leaves the clipboard alone when it is no longer ours", async () => {
+    await g.copy("hunter2", true);
+    clip.text = "other";
+    vi.setSystemTime(Date.now() + 60_000);
+    await g.onForeground();
+    expect(clip.text).toBe("other");
+  });
+
+  it("non-secret copies (username) are not marked sensitive and not cleared", async () => {
+    await g.copy("jan@example.nl", false);
+    expect(clip.sensitive).toBe(false);
+    await tick(60_000);
+    expect(clip.text).toBe("jan@example.nl");
+  });
+
+  it("a username copied after a secret ends the secret's clear", async () => {
+    await g.copy("hunter2", true);
+    await g.copy("jan", false);
+    await tick(60_000);
+    expect(clip.text).toBe("jan");
+  });
+
+  it("clearNow clears a secret that is still ours, and nothing else", async () => {
+    await g.copy("hunter2", true);
+    await g.clearNow();
+    expect(clip.text).toBe("");
+    clip.text = "mine";
+    await g.clearNow();
+    expect(clip.text).toBe("mine");
+    await g.copy("pw", true);
+    clip.text = "other";
+    await g.clearNow();
+    expect(clip.text).toBe("other");
+  });
+
+  it("clearNow with nothing copied does not touch the clipboard", async () => {
+    clip.text = "mine";
+    await g.clearNow();
+    expect(clip.sets).toEqual([]);
+  });
+
+  it("a read that fails in the background keeps the secret for the next foreground", async () => {
+    await g.copy("hunter2", true);
+    clip.failRead = true;
+    await tick(30_000);
+    expect(clip.text).toBe("hunter2");
+    clip.failRead = false;
+    await g.onForeground();
+    expect(clip.text).toBe("");
+  });
+
+  it("an empty read at timer time (background) keeps the secret; the next foreground clears it", async () => {
+    let background = true;
+    g = new ClipboardGuard({ set: clip.set, get: async () => (background ? "" : clip.text), now: () => Date.now() });
+    await g.copy("hunter2", true);
+    await tick(30_000);
+    expect(clip.text).toBe("hunter2");
+    background = false;
+    await g.onForeground();
+    expect(clip.text).toBe("");
+  });
+
+  it("a failing copy is not remembered", async () => {
+    const failing = new ClipboardGuard({ set: async () => { throw new Error("no"); }, get: clip.get, now: () => Date.now() });
+    await expect(failing.copy("x", true)).rejects.toThrow("no");
+    clip.text = "other";
+    await tick(60_000);
+    expect(clip.text).toBe("other");
+  });
+});

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-
 import { preventScreenCaptureAsync } from "expo-screen-capture";
 import { AppState, Text, View } from "react-native";
 
-import { FakeSession } from "../src/test/fake-session";
+import { FakeSession, fakeGuard } from "../src/test/fake-session";
 import { AppShell } from "../src/ui/app-shell";
 
 jest.mock("expo-screen-capture", () => ({ preventScreenCaptureAsync: jest.fn(async () => {}) }));
@@ -24,7 +24,7 @@ describe("AppShell", () => {
   async function setup(patch = {}) {
     const fake = new FakeSession(patch);
     await render(
-      <AppShell session={fake.asSession()}>
+      <AppShell session={fake.asSession()} guard={fakeGuard() as never}>
         <View testID="child">
           <Text>content</Text>
         </View>
@@ -76,7 +76,7 @@ describe("AppShell", () => {
     const fake = new FakeSession({ phase: "unlocked", offerBiometrics: true });
     fake.enableBiometrics.mockRejectedValueOnce(new Error("No fingerprint is enrolled"));
     await render(
-      <AppShell session={fake.asSession()}>
+      <AppShell session={fake.asSession()} guard={fakeGuard() as never}>
         <View />
       </AppShell>,
     );
@@ -101,7 +101,7 @@ describe("AppShell", () => {
     const fake = new FakeSession({ phase: "unlocked", offerBiometrics: true });
     fake.enableBiometrics.mockRejectedValueOnce(new Error("No fingerprint is enrolled"));
     await render(
-      <AppShell session={fake.asSession()}>
+      <AppShell session={fake.asSession()} guard={fakeGuard() as never}>
         <View />
       </AppShell>,
     );

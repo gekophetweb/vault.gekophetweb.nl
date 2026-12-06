@@ -3,6 +3,7 @@ import * as Device from "expo-device";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { ActivityIndicator, View } from "react-native";
+import { createClipboardGuard } from "../src/platform/expo-clipboard";
 import { ExpoFs } from "../src/platform/expo-fs";
 import { ExpoSecrets } from "../src/platform/expo-secrets";
 import { FileSettings } from "../src/platform/settings";
@@ -29,9 +30,16 @@ function getSession(): MobileSession {
   return appSession;
 }
 
+// One guard too: it remembers the secret it put on the clipboard.
+let appGuard: ReturnType<typeof createClipboardGuard> | null = null;
+function getGuard() {
+  appGuard ??= createClipboardGuard();
+  return appGuard;
+}
+
 export default function RootLayout() {
   return (
-    <AppShell session={getSession()}>
+    <AppShell session={getSession()} guard={getGuard()}>
       <Routes />
       <StatusBar style="auto" />
     </AppShell>
@@ -59,6 +67,7 @@ function Routes() {
       </Stack.Protected>
       <Stack.Protected guard={state.phase === "unlocked"}>
         <Stack.Screen name="(vault)" />
+        <Stack.Screen name="item/[id]" options={{ headerShown: true, title: "Item" }} />
         {/* The crypto self-test is a developer tool: release builds have no route to it. */}
         <Stack.Protected guard={__DEV__}>
           <Stack.Screen name="self-test" options={{ headerShown: true, title: "Crypto self-test" }} />

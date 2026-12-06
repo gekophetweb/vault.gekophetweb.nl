@@ -1,0 +1,188 @@
+import { describe, expect, it, vi } from "vitest";
+import { newItemPayload } from "@vault/core";
+import { VaultData, totpNow, type AccountLike, type VaultLike } from "./vault-data";
+
+type Item = { id: string; folderId: string | null; revision: number; updatedAt: string; deletedAt: string | null; version: string; payload: ReturnType<typeof newItemPayload> };
+const item = (id: string, name: string, over: Partial<Item> = {}): Item => ({
+  id,
+  folderId: null,
+  revision: 1,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  deletedAt: null,
+  version: `v-${id}`,
+  payload: newItemPayload({ name }),
+  ...over,
+});
+
+class FakeVault implements VaultLike {
+  listeners = new Set<() => void>();
+  constructor(
+    public itemsList: Item[],
+    public folderList: { id: string; name: string; parentId: string | null; deletedAt: string | null }[] = [],
+    public st = { pending: 0, rejected: 0, lastError: null as { message: string } | null },
+  ) {}
+  items = () => this.itemsList;
+  folders = () => this.folderList;
+  status = () => this.st;
+  deleteItem = vi.fn(async (id: string) => {
+    this.itemsList = this.itemsList.map((i) => (i.id === id ? { ...i, deletedAt: "now" } : i));
+    this.emit();
+  });
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  };
+  emit = () => this.listeners.forEach((f) => f());
+}
+
+class FakeAccount implements AccountLike {
+  listeners = new Set<() => void>();
+  constructor(
+    public personal: FakeVault,
+    public teamList: { id: string; name: string; unverified: boolean; vault: FakeVault }[] = [],
+    public rejoined: string[] = [],
+  ) {}
+  teams = () => this.teamList;
+  rejoinedTeams = () => this.rejoined;
+  acknowledgeTeam = vi.fn(async (id: string) => {
+    this.teamList = this.teamList.map((t) => (t.id === id ? { ...t, unverified: false } : t));
+    this.rejoined = this.rejoined.filter((r) => r !== id);
+    this.listeners.forEach((f) => f());
+  });
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  };
+}
+
+function setup(account: FakeAccount | null) {
+  return new VaultData(() => account);
+}
+
+describe("VaultData", () => {
+  const personal = new FakeVault([item("a", "Alpha"), item("gone", "Gone", { deletedAt: "x" })], [
+    { id: "f1", name: "Work", parentId: null, deletedAt: null },
+    { id: "f2", name: "Old", parentId: null, deletedAt: "x" },
+  ]);
+  const team = new FakeVault([item("t1", "Team item", { folderId: "tf" })], [{ id: "tf", name: "Ops", parentId: null, deletedAt: null }]);
+  const hidden = new FakeVault([item("h1", "Hidden")]);
+  const account = new FakeAccount(personal, [
+    { id: "team1", name: "Crew", unverified: false, vault: team },
+    { id: "team2", name: "Unknown", unverified: true, vault: hidden },
+  ], ["team3"]);
+  const data = setup(account);
+
+  it("lists the vaults the user can use: personal and teams that are not unverified", () => {
+    expect(data.vaultOptions()).toEqual([
+      { id: "personal", name: "My vault" },
+      { id: "team1", name: "Crew" },
+    ]);
+  });
+
+  it("rows of all vaults: live items with their vault and its name", () => {
+    const rows = data.rows("all");
+    expect(rows.map((r) => [r.id, r.vault, r.vaultName])).toEqual([
+      ["a", "personal", "My vault"],
+      ["t1", "team1", "Crew"],
+    ]);
+    expect(rows[0]).toMatchObject({ folderId: null, revision: 1, version: "v-a", updatedAt: "2026-01-01T00:00:00.000Z" });
+    expect(rows[0]!.payload.name).toBe("Alpha");
+  });
+
+  it("rows of one vault; a choice that is gone falls back to everything", () => {
+    expect(data.rows("team1").map((r) => r.id)).toEqual(["t1"]);
+    expect(data.rows("personal").map((r) => r.id)).toEqual(["a"]);
+    expect(data.rows("team-left").map((r) => r.id)).toEqual(["a", "t1"]);
+    // An unverified team is not used until acknowledged.
+    expect(data.rows("team2").map((r) => r.id)).toEqual(["a", "t1"]);
+  });
+
+  it("folders of the choice, without deleted ones, each with its vault", () => {
+    expect(data.folders("personal")).toEqual([{ id: "f1", name: "Work", parentId: null, vault: "personal" }]);
+    expect(data.folders("all").map((f) => f.id)).toEqual(["f1", "tf"]);
+  });
+
+  it("item looks one up by vault and id", () => {
+    expect(data.item("team1", "t1")?.payload.name).toBe("Team item");
+    expect(data.item("personal", "gone")).toBeNull();
+    expect(data.item("nope", "a")).toBeNull();
+  });
+
+  it("teams to confirm: unverified teams by name, rejoined ones without", () => {
+    expect(data.teamsToConfirm()).toEqual([
+      { id: "team2", name: "Unknown", rejoined: false },
+      { id: "team3", name: "A team you were in before", rejoined: true },
+    ]);
+  });
+
+  it("acknowledgeTeam only for a team that is waiting", async () => {
+    const acc = new FakeAccount(personal, [{ id: "u", name: "U", unverified: true, vault: hidden }, { id: "ok", name: "Ok", unverified: false, vault: team }], ["rj"]);
+    const d = setup(acc);
+    await expect(d.acknowledgeTeam("ok")).rejects.toMatchObject({ code: "unknown_team" });
+    await d.acknowledgeTeam("u");
+    await d.acknowledgeTeam("rj");
+    expect(acc.acknowledgeTeam.mock.calls.map((c) => c[0])).toEqual(["u", "rj"]);
+    expect(d.teamsToConfirm()).toEqual([]);
+  });
+
+  it("deleteItem goes to that vault only", async () => {
+    const p = new FakeVault([item("a", "A")]);
+    const t = new FakeVault([item("t", "T")]);
+    const d = setup(new FakeAccount(p, [{ id: "team1", name: "Crew", unverified: false, vault: t }]));
+    await d.deleteItem("team1", "t");
+    expect(t.deleteItem).toHaveBeenCalledWith("t");
+    expect(p.deleteItem).not.toHaveBeenCalled();
+    await expect(d.deleteItem("nope", "t")).rejects.toMatchObject({ code: "unknown_vault" });
+  });
+
+  it("syncStatus adds pending and rejected over the usable vaults and shows the first error", () => {
+    const p = new FakeVault([], [], { pending: 2, rejected: 1, lastError: null });
+    const t = new FakeVault([], [], { pending: 1, rejected: 0, lastError: { message: "Can't reach the server" } });
+    const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
+    expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1 });
+  });
+
+  it("everything is empty while locked", async () => {
+    const d = setup(null);
+    expect(d.rows("all")).toEqual([]);
+    expect(d.folders("all")).toEqual([]);
+    expect(d.teamsToConfirm()).toEqual([]);
+    expect(d.vaultOptions()).toEqual([]);
+    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0 });
+    expect(d.item("personal", "a")).toBeNull();
+    await expect(d.deleteItem("personal", "a")).rejects.toMatchObject({ code: "locked" });
+    await expect(d.acknowledgeTeam("x")).rejects.toMatchObject({ code: "locked" });
+  });
+
+  it("subscribe hears changes in any vault and in the team list, and follows new teams", () => {
+    const p = new FakeVault([]);
+    const t = new FakeVault([]);
+    const acc = new FakeAccount(p);
+    const d = setup(acc);
+    const fn = vi.fn();
+    const off = d.subscribe(fn);
+    p.emit();
+    expect(fn).toHaveBeenCalledTimes(1);
+    acc.teamList = [{ id: "t", name: "T", unverified: false, vault: t }];
+    acc.listeners.forEach((f) => f());
+    expect(fn).toHaveBeenCalledTimes(2);
+    t.emit();
+    expect(fn).toHaveBeenCalledTimes(3);
+    off();
+    p.emit();
+    t.emit();
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(p.listeners.size).toBe(0);
+    expect(t.listeners.size).toBe(0);
+    expect(acc.listeners.size).toBe(0);
+  });
+});
+
+describe("totpNow", () => {
+  it("gives the code and the seconds left (RFC 6238 vector, SHA1, 8 digits)", async () => {
+    const cfg = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", algorithm: "SHA1" as const, digits: 8 as const, period: 30 };
+    const r = await totpNow(cfg, 59_000);
+    expect(r.code).toBe("94287082");
+    expect(r.remaining).toBe(1);
+  });
+});

@@ -4,9 +4,11 @@ import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
-import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings } from "./platform/settings";
+import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings, type VaultChoice } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
+import { VaultData, totpNow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
+import type { FolderRow, ItemRow } from "./views";
 
 const SYNC_SOON_MS = 1000;
 const SYNC_LOOP_MS = 60_000;
@@ -23,6 +25,8 @@ export type SessionState = {
   biometric: BiometricStatus;
   /** Show the one-time "unlock with biometrics?" offer (after the first master-password unlock). */
   offerBiometrics: boolean;
+  /** The vault the list shows: "all", "personal" or a team id. Survives lock and restart. */
+  vaultChoice: VaultChoice;
 };
 
 export type SessionDeps = {
@@ -89,6 +93,7 @@ export class MobileSession {
     notice: null,
     biometric: "off",
     offerBiometrics: false,
+    vaultChoice: DEFAULT_SETTINGS.vaultChoice,
   };
   private api!: ApiClient;
   private epoch = 0;
@@ -121,6 +126,8 @@ export class MobileSession {
   /** Bumped by every refresh-token write or delete: a Secrets read that raced one is not cached. */
   private refreshGen = 0;
   private readonly bio: BiometricUnlock;
+  /** What the vault screens read of the open account (rows, folders, teams, status). */
+  private readonly data = new VaultData(() => this.account());
   /** A copy of the account key while unlocked, only to turn biometrics on; wiped by every lock. */
   private accountKey: Uint8Array | null = null;
 
@@ -535,13 +542,64 @@ export class MobileSession {
     }, SYNC_SOON_MS);
   }
 
-  /** Syncs every space now. Failures are recorded in each vault's status; never rejects. */
-  syncNow(): void {
-    this.account()
-      ?.sync()
-      .catch(() => {
-        // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
-      });
+  /** Syncs every space now; resolves when done. Failures are recorded in each vault's status; never rejects. */
+  async syncNow(): Promise<void> {
+    try {
+      await this.account()?.sync();
+    } catch {
+      // `unauthorized` is rethrown by sync(); onLoggedOut already handled it.
+    }
+  }
+
+  // ---- vault data for the screens (the logic is in VaultData) ----
+
+  rows(choice: VaultChoice): ItemRow[] {
+    return this.data.rows(choice);
+  }
+
+  folders(choice: VaultChoice): FolderRow[] {
+    return this.data.folders(choice);
+  }
+
+  item(vault: string, id: string): ItemRow | null {
+    return this.data.item(vault, id);
+  }
+
+  vaultOptions(): VaultOption[] {
+    return this.data.vaultOptions();
+  }
+
+  teamsToConfirm(): TeamToConfirm[] {
+    return this.data.teamsToConfirm();
+  }
+
+  acknowledgeTeam(teamId: string): Promise<void> {
+    return this.data.acknowledgeTeam(teamId);
+  }
+
+  /** Moves an item to the trash and syncs soon. */
+  async deleteItem(vault: string, id: string): Promise<void> {
+    await this.data.deleteItem(vault, id);
+    this.syncSoon();
+  }
+
+  syncStatus(): SyncStatus {
+    return this.data.syncStatus();
+  }
+
+  /** Calls `fn` when items or teams change (of the account open now: subscribe again after an unlock). */
+  subscribeData(fn: () => void): () => void {
+    return this.data.subscribe(fn);
+  }
+
+  async setVaultChoice(choice: VaultChoice): Promise<void> {
+    await this.deps.settings.update({ vaultChoice: choice });
+    this.set({ ...this.st, vaultChoice: choice });
+  }
+
+  /** The current one-time code of a TOTP item and the seconds it has left. */
+  totp(config: Parameters<typeof totpNow>[0]): ReturnType<typeof totpNow> {
+    return totpNow(config, this.now());
   }
 
   // ---- auto-lock and app lifecycle ----
@@ -612,7 +670,7 @@ export class MobileSession {
     this.newApi(settings.server);
     this.autoLock.setChoice(settings.autoLock);
     this.bio.load(settings.biometric);
-    this.st = { ...this.st, server: settings.server };
+    this.st = { ...this.st, server: settings.server, vaultChoice: settings.vaultChoice };
     const userId = settings.userId;
     const refresh = userId ? await this.getRefresh(userId) : null;
     if (!userId || !refresh) {
