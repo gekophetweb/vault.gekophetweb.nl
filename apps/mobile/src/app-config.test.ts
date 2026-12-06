@@ -20,6 +20,22 @@ describe("app.config", () => {
     expect(config.android?.permissions).toEqual(["CAMERA", "USE_BIOMETRIC"]);
   });
 
+  it("blocks permissions that libraries would otherwise merge in", async () => {
+    expect((await load()).android?.blockedPermissions).toEqual([
+      "android.permission.RECORD_AUDIO",
+      "android.permission.READ_EXTERNAL_STORAGE",
+      "android.permission.WRITE_EXTERNAL_STORAGE",
+      "android.permission.SYSTEM_ALERT_WINDOW",
+      "android.permission.VIBRATE",
+    ]);
+  });
+
+  it("turns cleartext traffic off in the main (release) manifest", async () => {
+    const plugins = (await load()).plugins ?? [];
+    const buildProperties = plugins.find((p) => Array.isArray(p) && p[0] === "expo-build-properties");
+    expect(buildProperties).toEqual(["expo-build-properties", { android: { usesCleartextTraffic: false } }]);
+  });
+
   it("allows plain http only in development builds", async () => {
     vi.stubEnv("APP_VARIANT", "");
     expect((await load()).extra?.devHttp).toBe(false);
