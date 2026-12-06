@@ -651,3 +651,157 @@ describe("MobileSession: changing server mid sign-in", () => {
     expect(server.fetch.mock.calls.slice(before).map((c) => String(c[0]))).not.toContain("https://usa.vault.example.test/api/auth/login");
   });
 });
+
+describe("MobileSession: auto-lock and the sync loop", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const syncsOf = (server: Server) => server.paths().filter((p) => p === "/api/sync").length;
+
+  it("locks on return from the background after the chosen time", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(5);
+    vi.useFakeTimers();
+    s.onAppState("background");
+    await vi.advanceTimersByTimeAsync(5 * 60_000 - 1000);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.state().phase).toBe("unlocked");
+    s.onAppState("background");
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.state().phase).toBe("locked");
+    expect(s.account()).toBeNull();
+  });
+
+  it("locks before any sync when returning past the deadline, and stops the loop", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock("immediately");
+    vi.useFakeTimers();
+    s.onAppState("background");
+    const before = syncsOf(server);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(s.state().phase).toBe("locked");
+    expect(syncsOf(server)).toBe(before);
+  });
+
+  it("syncs when the app comes to the front and every 60 s while active, not in the background", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock("never");
+    vi.useFakeTimers();
+    const base = syncsOf(server);
+    s.onAppState("background");
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(syncsOf(server)).toBe(base);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    await s.account()!.personal.idle();
+    expect(syncsOf(server)).toBe(base + 1);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(syncsOf(server)).toBe(base + 1);
+    await vi.advanceTimersByTimeAsync(1000);
+    await s.account()!.personal.idle();
+    expect(syncsOf(server)).toBe(base + 2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await s.account()!.personal.idle();
+    expect(syncsOf(server)).toBe(base + 3);
+    s.onAppState("background");
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(syncsOf(server)).toBe(base + 3);
+  });
+
+  it("a lock stops the sync interval and the inactivity timer", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(15);
+    vi.useFakeTimers();
+    await s.lock();
+    const base = syncsOf(server);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(syncsOf(server)).toBe(base);
+    expect(s.state().phase).toBe("locked");
+  });
+
+  it("locks in the foreground after the time without a touch", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(1);
+    vi.useFakeTimers();
+    s.touch();
+    await vi.advanceTimersByTimeAsync(50_000);
+    s.touch();
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(s.state().phase).toBe("unlocked");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(s.state().phase).toBe("locked");
+  });
+
+  it("a system dialog hold keeps 'immediately' from locking; the release makes the next background count", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock("immediately");
+    vi.useFakeTimers();
+    const release = s.holdForSystemUi();
+    s.onAppState("background");
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(s.state().phase).toBe("unlocked");
+    release();
+    release();
+    s.onAppState("background");
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(s.state().phase).toBe("locked");
+  });
+
+  it("the setting is stored and read after a restart", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock(15);
+    expect((await env.settings.get()).autoLock).toBe(15);
+    const s2 = newSession({ fetch: server.fetch });
+    await s2.ready;
+    await s2.unlock(server.password);
+    vi.useFakeTimers();
+    s2.onAppState("background");
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    s2.onAppState("active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s2.state().phase).toBe("unlocked");
+  });
+
+  it("backgrounded during unlock ends locked", async () => {
+    const server = await fakeServer();
+    await (await signedIn(server)).lock();
+    const s = newSession({ fetch: server.fetch });
+    await s.ready;
+    await s.setAutoLock("immediately");
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const { setArgon2id } = await import("@vault/core");
+    setArgon2id(async ({ password, salt }) => {
+      await gate;
+      const buf = new Uint8Array(password.length + salt.length);
+      buf.set(password);
+      buf.set(salt, password.length);
+      return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+    });
+    const unlocking = s.unlock(server.password);
+    s.onAppState("background");
+    open();
+    await unlocking;
+    s.onAppState("active");
+    await vi.waitFor(() => expect(s.state().phase).toBe("locked"));
+    expect(s.account()).toBeNull();
+  });
+});

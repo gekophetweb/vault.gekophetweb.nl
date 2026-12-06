@@ -2,11 +2,13 @@ import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Token
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
 import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
-import { DEFAULT_SERVER, type Settings } from "./platform/settings";
+import { AutoLock } from "./auto-lock";
+import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 
 const SYNC_SOON_MS = 1000;
+const SYNC_LOOP_MS = 60_000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = {
@@ -97,6 +99,13 @@ export class MobileSession {
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The 60 s sync loop: runs only while unlocked and in front. */
+  private syncLoop: ReturnType<typeof setInterval> | null = null;
+  /** The foreground inactivity lock: fires when the auto-lock time passed without a touch. */
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly autoLock: AutoLock;
+  /** Whether the app is in front (the app starts in front). */
+  private active = true;
   /** The refresh token in memory (the source while running); Secrets is read only when it isn't here. */
   private refresh: { userId: string; token: string } | null = null;
   /** Bumped by every refresh-token write or delete: a Secrets read that raced one is not cached. */
@@ -104,6 +113,7 @@ export class MobileSession {
 
   constructor(private readonly deps: SessionDeps) {
     this.now = deps.now ?? (() => Date.now());
+    this.autoLock = new AutoLock({ now: this.now, choice: DEFAULT_SETTINGS.autoLock });
     this.ready = this.run(() => this.restore());
   }
 
@@ -358,11 +368,12 @@ export class MobileSession {
   }
 
   private doLock(): void {
+    this.autoLock.reset();
     if (this.st.phase !== "unlocked") return;
     this.set({ ...this.st, phase: "locked" });
     this.acct?.lock();
     this.accessToken = null;
-    this.stopSyncTimer();
+    this.stopTimers();
   }
 
   // ---- sign out ----
@@ -403,7 +414,7 @@ export class MobileSession {
     this.newApi(this.st.server);
     this.acct = null;
     this.accessToken = null;
-    this.stopSyncTimer();
+    this.stopTimers();
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
     const attempt = async (fn: () => unknown) => {
       try {
@@ -437,6 +448,52 @@ export class MobileSession {
       });
   }
 
+  // ---- auto-lock and app lifecycle ----
+
+  /**
+   * The app went to the background or came to the front. Coming back: past the deadline it locks
+   * (through the queue, so after an unlock still running) before anything syncs; otherwise it syncs
+   * and the 60 s loop starts again. In the background the loop and the inactivity timer stop.
+   */
+  onAppState(state: "active" | "background"): void {
+    if (state === "background") {
+      this.active = false;
+      this.autoLock.background();
+      this.stopLoops();
+      return;
+    }
+    this.active = true;
+    this.autoLock.foreground();
+    if (this.autoLock.due()) {
+      void this.lock();
+      return;
+    }
+    if (this.st.phase === "unlocked") {
+      this.syncNow();
+      this.startLoops();
+    }
+  }
+
+  /** User activity in the foreground: the inactivity clock starts over. */
+  touch(): void {
+    this.autoLock.touch();
+    if (this.st.phase === "unlocked") this.armIdleTimer();
+  }
+
+  /**
+   * The app itself opened a system picker or permission dialog: until the returned release is
+   * called, leaving the app does not start the auto-lock clock. Releasing twice is harmless.
+   */
+  holdForSystemUi(): () => void {
+    return this.autoLock.hold();
+  }
+
+  async setAutoLock(choice: AutoLockChoice): Promise<void> {
+    await this.deps.settings.update({ autoLock: choice });
+    this.autoLock.setChoice(choice);
+    this.armIdleTimer();
+  }
+
   // ---- internals ----
 
   /** A storage failure while restoring must not leave `ready` rejected for good: fall back to locked (known user) or signed out. */
@@ -457,6 +514,7 @@ export class MobileSession {
   private async restoreFromStorage(): Promise<void> {
     const settings = await this.deps.settings.get();
     this.newApi(settings.server);
+    this.autoLock.setChoice(settings.autoLock);
     this.st = { ...this.st, server: settings.server };
     const userId = settings.userId;
     const refresh = userId ? await this.getRefresh(userId) : null;
@@ -510,8 +568,10 @@ export class MobileSession {
       this.acct?.lock();
       throw e;
     }
+    this.autoLock.touch();
     this.set({ ...this.st, phase: "unlocked", userId, totpRequired: false });
     this.syncNow();
+    this.startLoops();
   }
 
   /** Keeps the keypair upload in the account record for offline unlocks (best effort). */
@@ -544,7 +604,7 @@ export class MobileSession {
     this.accessToken = null;
     this.signingIn = null;
     this.newApi(this.st.server);
-    this.stopSyncTimer();
+    this.stopTimers();
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice });
     await this.forgetUsers(userId).catch(() => undefined);
   }
@@ -618,7 +678,7 @@ export class MobileSession {
     this.signingIn = null;
     this.dropAttempt();
     this.newApi(this.st.server);
-    this.stopSyncTimer();
+    this.stopTimers();
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: SESSION_ENDED_NOTICE });
     try {
       await this.tokenWrite(async () => {
@@ -631,9 +691,38 @@ export class MobileSession {
     }
   }
 
-  private stopSyncTimer(): void {
+  private stopTimers(): void {
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = null;
+    this.stopLoops();
+  }
+
+  private stopLoops(): void {
+    if (this.syncLoop) clearInterval(this.syncLoop);
+    this.syncLoop = null;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  /** The sync interval and the inactivity timer run only while unlocked and in front. */
+  private startLoops(): void {
+    this.stopLoops();
+    if (this.st.phase !== "unlocked" || !this.active) return;
+    this.syncLoop = setInterval(() => this.syncNow(), SYNC_LOOP_MS);
+    this.armIdleTimer();
+  }
+
+  private armIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (this.st.phase !== "unlocked" || !this.active) return;
+    const ms = this.autoLock.msUntilDue();
+    if (ms === null) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.autoLock.due()) void this.lock();
+      else this.armIdleTimer();
+    }, ms);
   }
 
   private set(st: SessionState): void {
