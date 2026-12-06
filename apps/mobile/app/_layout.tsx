@@ -1,17 +1,17 @@
+import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { StyleSheet, Text, View } from "react-native";
 
-// Placeholder until the session and screens land: one "Vault" screen.
 export default function RootLayout() {
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Vault</Text>
+    <>
+      <Stack>
+        <Stack.Screen name="index" options={{ headerShown: false }} />
+        {/* The crypto self-test is a developer tool: release builds have no route to it. */}
+        <Stack.Protected guard={__DEV__}>
+          <Stack.Screen name="self-test" options={{ title: "Crypto self-test" }} />
+        </Stack.Protected>
+      </Stack>
       <StatusBar style="auto" />
-    </View>
+    </>
   );
 }
-
-const styles = StyleSheet.create({
-  container: { flex: 1, alignItems: "center", justifyContent: "center" },
-  title: { fontSize: 28, fontWeight: "600" },
-});

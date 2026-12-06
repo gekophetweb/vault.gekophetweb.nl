@@ -17,9 +17,19 @@ config.resolver.nodeModulesPaths = [path.join(projectRoot, "node_modules"), path
 
 const isOwnPackage = (name) => ownPackages.some((p) => name === p || name.startsWith(`${p}/`));
 
+// The workspace packages are TypeScript ESM: their relative imports say "./x.js" for the file x.ts.
+const isRelativeJs = (name) => name.startsWith(".") && name.endsWith(".js");
+
 config.resolver.resolveRequest = (context, moduleName, platform) => {
   if (isOwnPackage(moduleName)) {
     return context.resolveRequest({ ...context, originModulePath: appOrigin }, moduleName, platform);
+  }
+  if (isRelativeJs(moduleName)) {
+    try {
+      return context.resolveRequest(context, moduleName, platform);
+    } catch {
+      return context.resolveRequest(context, moduleName.slice(0, -3), platform);
+    }
   }
   return context.resolveRequest(context, moduleName, platform);
 };
