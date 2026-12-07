@@ -1,7 +1,8 @@
 # Signs in to the dev stack, adds an item with a TOTP link, checks the 6-digit code, copies it,
 # locks, unlocks with the master password and checks the item is still there.
 #
-# Needs: a debug build on an emulator, and the dev stack up (docker compose -f docker/compose.dev.yml up)
+# Needs: a debug build on an emulator, built with APP_VARIANT=development (without it the app refuses
+# the http:// dev address), and the dev stack up (docker compose -f docker/compose.dev.yml up)
 # with a verified account. The dev account android-test@example.test lives in the dev database;
 # register and verify it through the web app first if yours does not have it.
 #
@@ -59,7 +60,7 @@ env:
 - tapOn: "Maestro TOTP"
 - assertVisible:
     id: totp-code
-    text: "\d{3}\s?\d{3}"
+    text: '\d{3}\s?\d{3}'
 - tapOn: "Copy code"
 
 # Lock, unlock, and the item is still there.

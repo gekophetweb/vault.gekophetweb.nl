@@ -1,5 +1,6 @@
 # Runs the on-device crypto self-test screen and asserts nothing failed.
 # Needs a debug (dev client) build installed on the emulator or phone; no server needed.
+# The build must be a development one (APP_VARIANT=development), as the dev client is.
 #   maestro test apps/mobile/maestro/self-test.yaml
 appId: nl.gekophetweb.vault
 ---
@@ -14,4 +15,4 @@ appId: nl.gekophetweb.vault
     timeout: 120000
 - assertVisible:
     id: selftest-summary
-    text: ".*\b0 failed.*"
+    text: '.*[^0-9]0 failed.*'

@@ -32,8 +32,18 @@ that the app and the root tree resolve one copy of React.
 ## Run in development
 
 ```sh
-pnpm --dir apps/mobile android
+# bash
+APP_VARIANT=development pnpm --dir apps/mobile android
 ```
+
+```powershell
+# PowerShell
+$env:APP_VARIANT='development'; pnpm --dir apps/mobile android
+```
+
+`APP_VARIANT=development` is required to use the dev stack: it turns on `extra.devHttp` in `app.config.ts`,
+without which the app rejects `http://10.0.2.2:3000` ("Use an https:// address") on the sign-in screen.
+Set it for every prebuild and run that should talk to the dev stack. EAS `development` builds set it themselves.
 
 This runs `expo run:android`: it generates `apps/mobile/android` with `expo prebuild` (the folder is
 generated, not committed), builds a debug development client, installs it on the running emulator or
@@ -48,7 +58,7 @@ On the sign-in screen open **Advanced**, set **Server address** and press **Save
 - Phone on the same network: `http://<LAN IP of the PC>:3000`. The dev server only listens on
   `127.0.0.1`, so the phone needs a port forward or a tunnel to reach it.
 
-Plain `http://` is allowed in debug builds for `10.0.2.2` and private-network addresses only. Release
+Plain `http://` is allowed in `APP_VARIANT=development` builds for `10.0.2.2` and private-network addresses only. Release
 builds accept HTTPS only.
 
 ### The self-test screen
@@ -75,7 +85,7 @@ Two [Maestro](https://maestro.mobile.dev) flows are in `apps/mobile/maestro`:
   `otpauth://totp/Test:e2e?secret=JBSWY3DPEHPK3PXP&issuer=Test`, checks the 6-digit code, copies it,
   locks, unlocks with the master password and checks the item is still there.
 
-They run against a debug build on the emulator (`pnpm --dir apps/mobile android` first), with the
+They run against a debug build on the emulator (`APP_VARIANT=development pnpm --dir apps/mobile android` first; the flows need that build, see above), with the
 dev stack up. The sign-in flow reads two variables, so no password is stored in the file:
 
 - `EMAIL`: the account, `android-test@example.test` in the dev database.
@@ -116,7 +126,7 @@ build of the React Native modules passes Windows' 260 character path limit and f
 init script `apps/mobile/scripts/windows-short-cxx.gradle` moves every module's CMake tree to a short
 root (default `C:/vcx`, change it with the `VAULT_CXX_DIR` environment variable) and tells CMake to
 hash object paths that would pass 240 characters. Use it for a debug build from the command line, after
-`pnpm --dir apps/mobile prebuild`:
+`APP_VARIANT=development pnpm --dir apps/mobile prebuild` (PowerShell: set `$env:APP_VARIANT='development'` first, and keep it set for the gradlew call):
 
 ```sh
 apps/mobile/android/gradlew -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
