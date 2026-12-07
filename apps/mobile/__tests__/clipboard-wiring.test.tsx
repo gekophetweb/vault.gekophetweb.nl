@@ -4,7 +4,6 @@ import { AppState, View } from "react-native";
 import { FakeSession, fakeGuard } from "../src/test/fake-session";
 import { AppShell } from "../src/ui/app-shell";
 
-
 describe("AppShell and the clipboard guard", () => {
   let handler: ((s: string) => void) | undefined;
   beforeEach(() => {
@@ -32,6 +31,14 @@ describe("AppShell and the clipboard guard", () => {
     expect(guard.onForeground).not.toHaveBeenCalled();
     await act(() => handler?.("active"));
     expect(guard.onForeground).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the guard when the app goes to the background (it stops retrying a clear)", async () => {
+    const { guard } = await setup();
+    await act(() => handler?.("active"));
+    expect(guard.onBackground).not.toHaveBeenCalled();
+    await act(() => handler?.("background"));
+    expect(guard.onBackground).toHaveBeenCalledTimes(1);
   });
 
   it("clears the clipboard when the vault locks and when the user signs out", async () => {

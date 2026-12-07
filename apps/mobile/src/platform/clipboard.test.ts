@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLIPBOARD_CLEAR_MS, ClipboardGuard } from "./clipboard";
+import { CLIPBOARD_CLEAR_MS, CLIPBOARD_RETRIES, CLIPBOARD_RETRY_MS, ClipboardGuard } from "./clipboard";
 
 class FakeClipboard {
   text = "";
@@ -171,5 +171,101 @@ describe("ClipboardGuard", () => {
     clip.text = "other";
     await tick(60_000);
     expect(clip.text).toBe("other");
+  });
+
+  describe("retries an empty read while the app is in front (Android 10+ reads nothing before the window has focus)", () => {
+    function unreadableAtFirst() {
+      const r = { readable: false, reads: 0 };
+      g = new ClipboardGuard({
+        set: clip.set,
+        get: async () => {
+          r.reads++;
+          return r.readable ? clip.text : "";
+        },
+        now: () => Date.now(),
+      });
+      return r;
+    }
+
+    it("onForeground: an empty read, then a readable one a moment later, clears the secret", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      vi.setSystemTime(Date.now() + 31_000);
+      await g.onForeground();
+      expect(clip.text).toBe("hunter2");
+      r.readable = true;
+      await tick(CLIPBOARD_RETRY_MS);
+      expect(clip.text).toBe("");
+    });
+
+    it("clearNow: an empty read, then a readable one a moment later, clears the secret", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      await g.clearNow();
+      expect(clip.text).toBe("hunter2");
+      r.readable = true;
+      await tick(CLIPBOARD_RETRY_MS);
+      expect(clip.text).toBe("");
+    });
+
+    it("a failed read is retried the same way", async () => {
+      await g.copy("hunter2", true);
+      clip.failRead = true;
+      await g.clearNow();
+      clip.failRead = false;
+      await tick(CLIPBOARD_RETRY_MS);
+      expect(clip.text).toBe("");
+    });
+
+    it("a new copy cancels the retry", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      vi.setSystemTime(Date.now() + 31_000);
+      await g.onForeground();
+      await g.copy("new secret", true);
+      r.readable = true;
+      const reads = r.reads;
+      await tick(CLIPBOARD_RETRY_MS * (CLIPBOARD_RETRIES + 1));
+      expect(r.reads).toBe(reads);
+      expect(clip.text).toBe("new secret");
+    });
+
+    it("going to the background cancels the retry; the next foreground tries again", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      vi.setSystemTime(Date.now() + 31_000);
+      await g.onForeground();
+      g.onBackground();
+      r.readable = true;
+      const reads = r.reads;
+      await tick(CLIPBOARD_RETRY_MS * (CLIPBOARD_RETRIES + 1));
+      expect(r.reads).toBe(reads);
+      expect(clip.text).toBe("hunter2");
+      await g.onForeground();
+      expect(clip.text).toBe("");
+    });
+
+    it("does not retry while the app is in the background", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      g.onBackground();
+      await tick(30_000);
+      const reads = r.reads;
+      await tick(CLIPBOARD_RETRY_MS * (CLIPBOARD_RETRIES + 1));
+      expect(r.reads).toBe(reads);
+    });
+
+    it("gives up after a few tries and keeps the secret for the next foreground or lock", async () => {
+      const r = unreadableAtFirst();
+      await g.copy("hunter2", true);
+      await g.clearNow();
+      await tick(CLIPBOARD_RETRY_MS * (CLIPBOARD_RETRIES + 1)); // less than the 30 s timer
+      expect(r.reads).toBe(1 + CLIPBOARD_RETRIES);
+      expect(clip.text).toBe("hunter2");
+      expect(clip.sets.filter((s) => s.text === "")).toEqual([]);
+      r.readable = true;
+      await g.clearNow();
+      expect(clip.text).toBe("");
+    });
   });
 });

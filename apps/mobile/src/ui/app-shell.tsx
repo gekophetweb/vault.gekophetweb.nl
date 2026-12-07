@@ -22,6 +22,8 @@ export function AppShell({ session, guard, children }: { session: MobileSession;
       if (s === "active" || s === "background") session.onAppState(s);
       // A copied secret whose 30 s ran out while the app was away goes now (spec §8.10).
       if (s === "active") guard.onForeground().catch(() => undefined);
+      // In the background the clipboard cannot be read: a clear that is being retried stops until the app is back.
+      if (s === "background") guard.onBackground();
     });
     return () => sub.remove();
   }, [session, guard]);

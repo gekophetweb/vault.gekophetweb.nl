@@ -176,6 +176,7 @@ export function fakeGuard() {
   return {
     copy: jest.fn<Promise<void>, [text: string, secret: boolean]>(async () => {}),
     onForeground: jest.fn(async () => {}),
+    onBackground: jest.fn(() => {}),
     clearNow: jest.fn(async () => {}),
   };
 }
