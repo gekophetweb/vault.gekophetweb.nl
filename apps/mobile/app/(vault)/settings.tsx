@@ -1,22 +1,218 @@
+import Constants from "expo-constants";
 import { Link } from "expo-router";
-import { Text, View } from "react-native";
-import { Button, Hint } from "../../src/ui/components";
+import { useEffect, useState, type ReactNode } from "react";
+import { Linking, Pressable, ScrollView, Switch, Text, View } from "react-native";
+import type { AutoLockChoice } from "../../src/platform/settings";
+import { Button, ErrorText, Hint, LinkText } from "../../src/ui/components";
+import { describeError } from "../../src/ui/errors";
 import { useSession } from "../../src/ui/session-context";
-import { useTheme } from "../../src/ui/theme";
+import { SignOutButton } from "../../src/ui/SignOutButton";
+import { SIZES, useTheme } from "../../src/ui/theme";
+import { currentRegion, useRegions } from "../../src/ui/use-regions";
+import { webAppUrl, type WebPage } from "../../src/ui/web-links";
 
-// Placeholder until the settings screen lands (Task 10): the account and a way to lock.
+// The choices of AutoLockChoice with their labels (settings.ts is not imported for its list: it pulls in @vault/core).
+const AUTO_LOCK_OPTIONS: { value: AutoLockChoice; label: string }[] = [
+  { value: "immediately", label: "Immediately" },
+  { value: 1, label: "1 minute" },
+  { value: 5, label: "5 minutes" },
+  { value: 15, label: "15 minutes" },
+  { value: 60, label: "1 hour" },
+  { value: "never", label: "Never" },
+];
+
+const WEB_LINKS: { title: string; page: WebPage }[] = [
+  { title: "Change password", page: "settings" },
+  { title: "Import items", page: "import" },
+  { title: "Export items", page: "export" },
+  { title: "Send feedback", page: "feedback" },
+];
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  const t = useTheme();
+  return (
+    <View style={{ gap: 10 }}>
+      <Text accessibilityRole="header" style={{ color: t.ink, fontSize: SIZES.h2, fontWeight: "600" }}>
+        {title}
+      </Text>
+      {children}
+    </View>
+  );
+}
+
+function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+  const t = useTheme();
+  return (
+    <View style={{ gap: 2 }}>
+      <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{label}</Text>
+      <Text selectable style={{ color: t.ink, fontSize: SIZES.text, ...(mono ? { fontFamily: "monospace" } : {}) }}>
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+/** Auto-lock choices as radio buttons; the stored one is selected (5 minutes until one is set). */
+function AutoLockPicker() {
+  const { session } = useSession();
+  const t = useTheme();
+  const [choice, setChoice] = useState<AutoLockChoice | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    session.autoLockChoice().then(
+      (c) => live && setChoice(c),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [session]);
+
+  const pick = async (next: AutoLockChoice) => {
+    setError(null);
+    try {
+      await session.setAutoLock(next);
+      setChoice(next);
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+
+  return (
+    <View style={{ gap: 8 }}>
+      <View accessibilityRole="radiogroup" accessibilityLabel="Auto-lock" style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {AUTO_LOCK_OPTIONS.map(({ value, label }) => {
+          const on = value === choice;
+          return (
+            <Pressable
+              key={String(value)}
+              accessibilityRole="radio"
+              accessibilityLabel={label}
+              accessibilityState={{ checked: on }}
+              onPress={() => void pick(value)}
+              style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 14, borderRadius: SIZES.r, borderWidth: 1.5, borderColor: on ? t.accent : t.line, backgroundColor: on ? t.accentSoft : t.surface }}
+            >
+              <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: on ? "700" : "400" }}>{label}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {error && <ErrorText>{error}</ErrorText>}
+    </View>
+  );
+}
+
+/** Opt-in biometric unlock (class 3 only). Hidden when the phone has none, unless it is on (so it can be turned off). */
+function BiometricSwitch() {
+  const { session, state } = useSession();
+  const t = useTheme();
+  const [available, setAvailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    session.biometricsAvailable().then(
+      (a) => live && setAvailable(a),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [session]);
+
+  const on = state.biometric !== "off";
+  if (!available && !on) return null;
+
+  const change = async (next: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await (next ? session.enableBiometrics() : session.disableBiometrics());
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48 }}>
+        <Text style={{ color: t.ink, fontSize: SIZES.text, flex: 1 }}>Unlock with biometrics</Text>
+        <Switch accessibilityLabel="Unlock with biometrics" value={on} disabled={busy} onValueChange={(v) => void change(v)} />
+      </View>
+      {state.biometric === "password_required" && <Hint>Enter your master password to use it again (required every 14 days).</Hint>}
+      {error && <ErrorText>{error}</ErrorText>}
+    </View>
+  );
+}
+
+/** The user's own key fingerprint, read-only (what a team admin compares before confirming them). */
+function Fingerprint() {
+  const { session } = useSession();
+  const [fp, setFp] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    session.account()?.myFingerprint().then(
+      (f) => live && setFp(f),
+      () => live && setFailed(true),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session]);
+  if (failed) return <ErrorText>Couldn't show your key fingerprint.</ErrorText>;
+  return <Row label="Your key fingerprint" value={fp ?? "…"} mono />;
+}
+
 export default function SettingsScreen() {
   const { state, session } = useSession();
   const t = useTheme();
+  const region = currentRegion(useRegions(session, state.server), state.server);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  const open = (page: WebPage) => {
+    setLinkError(null);
+    Linking.openURL(webAppUrl(state.server, page)).catch(() => setLinkError("Could not open this page."));
+  };
+
   return (
-    <View style={{ flex: 1, padding: 24, gap: 16, backgroundColor: t.bg }}>
-      <Hint>{state.email ?? ""}</Hint>
-      <Button title="Lock" primary onPress={() => void session.lock()} />
-      {__DEV__ && (
-        <Link href="/self-test">
-          <Text style={{ color: t.accent }}>Crypto self-test</Text>
-        </Link>
-      )}
-    </View>
+    <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 24 }}>
+      <Section title="Account">
+        <Row label="Signed in as" value={state.email ?? ""} />
+        <Row label="Server" value={state.server} />
+        {region && <Hint>{`Region: ${region.name}`}</Hint>}
+        <Fingerprint />
+      </Section>
+
+      <Section title="Security">
+        <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: "600" }}>Lock after</Text>
+        <AutoLockPicker />
+        <BiometricSwitch />
+        <Button title="Lock" primary onPress={() => void session.lock()} />
+      </Section>
+
+      <Section title="On the web">
+        {WEB_LINKS.map((l) => (
+          <LinkText key={l.page} title={l.title} onPress={() => open(l.page)} />
+        ))}
+        {linkError && <ErrorText>{linkError}</ErrorText>}
+      </Section>
+
+      <Section title="About">
+        <Hint>{`Version ${Constants.expoConfig?.version ?? "unknown"}`}</Hint>
+        <SignOutButton />
+        {__DEV__ && (
+          <Link href="/self-test">
+            <Text style={{ color: t.accent }}>Crypto self-test</Text>
+          </Link>
+        )}
+      </Section>
+    </ScrollView>
   );
 }

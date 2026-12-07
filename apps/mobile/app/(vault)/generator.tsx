@@ -1,13 +1,13 @@
-import { View } from "react-native";
-import { Hint } from "../../src/ui/components";
+import { ScrollView } from "react-native";
+import { Generator } from "../../src/ui/Generator";
 import { useTheme } from "../../src/ui/theme";
 
-// Placeholder until the generator screen lands (Task 10).
+/** The generator tab (spec §8.7). Leaving the tab keeps the screen mounted; the value stays only in its state. */
 export default function GeneratorScreen() {
   const t = useTheme();
   return (
-    <View style={{ flex: 1, padding: 24, backgroundColor: t.bg }}>
-      <Hint>The password generator is coming.</Hint>
-    </View>
+    <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16 }}>
+      <Generator />
+    </ScrollView>
   );
 }

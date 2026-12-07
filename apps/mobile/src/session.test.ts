@@ -1316,3 +1316,39 @@ describe("MobileSession: saving items", () => {
     await b.account()!.personal.idle();
   });
 });
+
+describe("MobileSession: settings the screens read", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("gives the auto-lock choice (5 minutes by default) and the one set", async () => {
+    const s = newSession();
+    await s.ready;
+    expect(await s.autoLockChoice()).toBe(5);
+    await s.setAutoLock("never");
+    expect(await s.autoLockChoice()).toBe("never");
+  });
+
+  it("remembers the generator options", async () => {
+    const s = newSession();
+    await s.ready;
+    expect(await s.generatorSettings()).toEqual(DEFAULT_SETTINGS.generator);
+    const next = { ...DEFAULT_SETTINGS.generator, mode: "passphrase" as const, passphrase: { words: 7, separator: ".", capitalize: true, includeNumber: true } };
+    await s.saveGeneratorSettings(next);
+    expect(await s.generatorSettings()).toEqual(next);
+    expect((await env.settings.get()).generator).toEqual(next);
+  });
+
+  it("tells whether a strong biometric is available, false when asking fails", async () => {
+    const s = newSession();
+    await s.ready;
+    expect(await s.biometricsAvailable()).toBe(true);
+    env.secrets.available = false;
+    expect(await s.biometricsAvailable()).toBe(false);
+    env.secrets.biometricsAvailable = async () => {
+      throw new Error("no keystore");
+    };
+    expect(await s.biometricsAvailable()).toBe(false);
+  });
+});

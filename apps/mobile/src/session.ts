@@ -4,7 +4,7 @@ import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
-import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type Settings, type VaultChoice } from "./platform/settings";
+import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSettings, type Settings, type VaultChoice } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
@@ -658,6 +658,25 @@ export class MobileSession {
     await this.deps.settings.update({ autoLock: choice });
     this.autoLock.setChoice(choice);
     this.armIdleTimer();
+  }
+
+  /** The auto-lock choice as stored (5 minutes until one is set). */
+  async autoLockChoice(): Promise<AutoLockChoice> {
+    return (await this.deps.settings.get()).autoLock;
+  }
+
+  /** The password generator's last options. */
+  async generatorSettings(): Promise<GeneratorSettings> {
+    return (await this.deps.settings.get()).generator;
+  }
+
+  async saveGeneratorSettings(generator: GeneratorSettings): Promise<void> {
+    await this.deps.settings.update({ generator });
+  }
+
+  /** Whether the phone has a strong (class 3) biometric set up; false when that cannot be told. */
+  biometricsAvailable(): Promise<boolean> {
+    return this.deps.secrets.biometricsAvailable().catch(() => false);
   }
 
   // ---- internals ----

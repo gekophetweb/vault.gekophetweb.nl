@@ -1,6 +1,6 @@
 import type { RegionsInfo } from "@vault/api-client";
 import type { MobileSession, SessionState } from "../session";
-import type { VaultChoice } from "../platform/settings";
+import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
 import type { EditStart, FolderRow, ItemRow } from "../views";
 
@@ -22,6 +22,17 @@ export class FakeSession {
   private readonly listeners = new Set<() => void>();
   regionsResult: RegionsInfo | null = null;
 
+  // What the settings and generator screens read.
+  autoLock: AutoLockChoice = 5;
+  generator: GeneratorSettings = {
+    mode: "password",
+    // As DEFAULT_PASSWORD_OPTIONS and the web app's passphrase defaults (Jest cannot load @vault/core).
+    password: { length: 20, upper: true, lower: true, digits: true, symbols: true, avoidAmbiguous: false, minPerSet: 1 },
+    passphrase: { words: 5, separator: "-", capitalize: false, includeNumber: false },
+  };
+  bioAvailable = true;
+  fingerprint = "AAAA BBBB CCCC DDDD";
+
   // What the vault screens read (set by the test; `changed()` tells the screens it changed).
   rowData: ItemRow[] = [];
   folderData: FolderRow[] = [];
@@ -37,6 +48,17 @@ export class FakeSession {
   readonly unlock = jest.fn<Promise<void>, [password: string]>(async () => {});
   readonly unlockWithBiometrics = jest.fn(async () => {});
   readonly enableBiometrics = jest.fn(async () => {});
+  readonly disableBiometrics = jest.fn(async () => {});
+  readonly biometricsAvailable = jest.fn(async () => this.bioAvailable);
+  readonly autoLockChoice = jest.fn(async () => this.autoLock);
+  readonly setAutoLock = jest.fn<Promise<void>, [choice: AutoLockChoice]>(async (choice) => {
+    this.autoLock = choice;
+  });
+  readonly generatorSettings = jest.fn(async () => this.generator);
+  readonly saveGeneratorSettings = jest.fn<Promise<void>, [settings: GeneratorSettings]>(async (settings) => {
+    this.generator = settings;
+  });
+  readonly account = jest.fn(() => ({ myFingerprint: async () => this.fingerprint }));
   readonly declineBiometricOffer = jest.fn(async () => {});
   readonly onAppState = jest.fn<void, [state: "active" | "background"]>(() => {});
   readonly pendingCount = jest.fn<Promise<number>, []>(async () => 0);

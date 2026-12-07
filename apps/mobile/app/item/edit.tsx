@@ -1,12 +1,13 @@
 import * as Clipboard from "expo-clipboard";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Switch, Text, View } from "react-native";
+import { Modal, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { MATCH_RULES, applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
 import { listenForScan } from "../../src/scan-channel";
 import { folderOutline, PERSONAL } from "../../src/views";
 import { Button, ErrorText, Field, Heading, Notice } from "../../src/ui/components";
 import { describeError } from "../../src/ui/errors";
+import { Generator } from "../../src/ui/Generator";
 import { pickQrFromPicture } from "../../src/ui/qr-picture";
 import { useVaultData } from "../../src/ui/use-vault-data";
 import { useSession } from "../../src/ui/session-context";
@@ -67,6 +68,7 @@ export default function ItemEditScreen() {
   const [totpMessage, setTotpMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [generating, setGenerating] = useState(false);
 
   const set = (patch: Partial<ItemFormValues>) => setValues((v) => ({ ...v, ...patch }));
   const folders = session.folders(values.vault);
@@ -163,7 +165,10 @@ export default function ItemEditScreen() {
       <Field label="Name" value={values.name} onChangeText={(name) => set({ name })} autoCapitalize="sentences" />
       <Field label="Username" value={values.username} onChangeText={(username) => set({ username })} />
       <Field label="Password" value={values.password} onChangeText={(password) => set({ password })} secureTextEntry={!showPassword} mono />
-      <Button title={showPassword ? "Hide password" : "Show password"} onPress={() => setShowPassword((s) => !s)} />
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        <Button title={showPassword ? "Hide password" : "Show password"} style={{ flex: 1 }} onPress={() => setShowPassword((s) => !s)} />
+        <Button title="Generate a password" style={{ flex: 1 }} onPress={() => setGenerating(true)} />
+      </View>
 
       <View style={{ gap: 8 }}>
         <Field
@@ -210,6 +215,21 @@ export default function ItemEditScreen() {
       {error && <ErrorText>{error}</ErrorText>}
       <Button title="Save" primary busy={saving} disabled={unavailable} onPress={() => void save()} />
       <Button title="Cancel" disabled={saving} onPress={() => router.back()} />
+      {/* Mounted only while open: closing drops the generated value with the sheet's state. */}
+      {generating && (
+        <Modal animationType="slide" onRequestClose={() => setGenerating(false)}>
+          <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 14 }}>
+            <Heading>Generate a password</Heading>
+            <Generator
+              onUse={(password) => {
+                set({ password });
+                setGenerating(false);
+              }}
+            />
+            <Button title="Close generator" onPress={() => setGenerating(false)} />
+          </ScrollView>
+        </Modal>
+      )}
     </ScrollView>
   );
 }
