@@ -36,10 +36,16 @@ env:
 - tapOn:
     text: "Sign in"
     index: 1
-# The password is stretched on the phone: this takes a few seconds.
+# The password is stretched on the phone: this takes a few seconds. On a phone with biometrics enrolled the
+# one-time "Unlock with your fingerprint?" offer opens over the list, so wait for either.
 - extendedWaitUntil:
-    visible: "Add item"
+    visible: 'Add item|Not now'
     timeout: 90000
+# Answer the offer when it shows; without enrolled biometrics there is none and this step is skipped.
+- tapOn:
+    text: 'Not now'
+    optional: true
+- assertVisible: "Add item"
 
 # Add an item with a TOTP link.
 - tapOn: "Add item"
