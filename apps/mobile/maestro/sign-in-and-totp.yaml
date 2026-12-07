@@ -1,0 +1,84 @@
+# Signs in to the dev stack, adds an item with a TOTP link, checks the 6-digit code, copies it,
+# locks, unlocks with the master password and checks the item is still there.
+#
+# Needs: a debug build on an emulator, built with APP_VARIANT=development (without it the app refuses
+# the http:// dev address), and the dev stack up (docker compose -f docker/compose.dev.yml up)
+# with a verified account. The dev account android-test@example.test lives in the dev database;
+# register and verify it through the web app first if yours does not have it.
+#
+# Environment variables (no password is stored in this file):
+#   EMAIL            account email, e.g. android-test@example.test
+#   MASTER_PASSWORD  that account's master password (the MASTER constant in e2e/tests/helpers.ts)
+#   SERVER           optional, defaults to http://10.0.2.2:3000 (the host, as the emulator sees it)
+#
+#   maestro test -e EMAIL=android-test@example.test -e MASTER_PASSWORD='<master password>' \
+#     apps/mobile/maestro/sign-in-and-totp.yaml
+appId: nl.gekophetweb.vault
+env:
+  SERVER: http://10.0.2.2:3000
+---
+- launchApp:
+    clearState: true
+- assertVisible: "Sign in"
+
+# Point the app at the dev stack.
+- tapOn: "Advanced"
+- tapOn: "Server address"
+- eraseText: 100
+- inputText: ${SERVER}
+- tapOn: "Save server"
+
+- tapOn: "Email"
+- inputText: ${EMAIL}
+- tapOn: "Master password"
+- inputText: ${MASTER_PASSWORD}
+- hideKeyboard
+- tapOn:
+    text: "Sign in"
+    index: 1
+# The password is stretched on the phone: this takes a few seconds. On a phone with biometrics enrolled the
+# one-time "Unlock with your fingerprint?" offer opens over the list, so wait for either.
+- extendedWaitUntil:
+    visible: 'Add item|Not now'
+    timeout: 90000
+# Answer the offer when it shows; without enrolled biometrics there is none and this step is skipped.
+- tapOn:
+    text: 'Not now'
+    optional: true
+- assertVisible: "Add item"
+
+# Add an item with a TOTP link.
+- tapOn: "Add item"
+- tapOn: "Two-factor secret or link"
+- inputText: "otpauth://totp/Test:e2e?secret=JBSWY3DPEHPK3PXP&issuer=Test"
+# Moving to the next field applies the link.
+- tapOn: "Name"
+- inputText: "Maestro TOTP"
+- hideKeyboard
+- scrollUntilVisible:
+    element: "Save"
+- tapOn: "Save"
+
+# Open it: a 6-digit code shows.
+- extendedWaitUntil:
+    visible: "Maestro TOTP"
+    timeout: 30000
+- tapOn: "Maestro TOTP"
+- assertVisible:
+    id: totp-code
+    text: '\d{3}\s?\d{3}'
+- tapOn: "Copy code"
+
+# Lock, unlock, and the item is still there.
+- back
+- tapOn: "Lock"
+- extendedWaitUntil:
+    visible: "Unlock"
+    timeout: 15000
+- tapOn: "Master password"
+- inputText: ${MASTER_PASSWORD}
+- hideKeyboard
+- tapOn: "Unlock"
+- extendedWaitUntil:
+    visible: "Maestro TOTP"
+    timeout: 90000

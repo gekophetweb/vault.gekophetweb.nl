@@ -8,6 +8,8 @@ services:
     volumes:
       - ..:/repo
       - node_modules:/repo/node_modules
+      # apps/mobile has its own install (Expo SDK versions); the host keeps its own copy for Metro and Gradle.
+      - mobile_node_modules:/repo/apps/mobile/node_modules
     entrypoint: ["sh", "-c", "corepack enable && exec \"$$@\"", "--"]
     networks: [default]
 
@@ -75,4 +77,5 @@ services:
 
 volumes:
   node_modules:
+  mobile_node_modules:
   pgdata-dev:

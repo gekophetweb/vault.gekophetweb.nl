@@ -1,0 +1,122 @@
+import type { ItemPayload } from "@vault/core";
+
+// No runtime import from @vault/*: the screens use this module and the Jest screen tests cannot load those packages.
+// The filter below is a copy of `filterItems`/`urlHost` of @vault/vault-client; views.test.ts checks they agree.
+
+/** The id of the personal vault (a team vault has its team's id). */
+export const PERSONAL = "personal";
+
+/** One live item of one vault, as the screens use it. */
+export type ItemRow = {
+  id: string;
+  vault: string;
+  vaultName: string;
+  folderId: string | null;
+  revision: number;
+  version: string;
+  updatedAt: string;
+  payload: ItemPayload;
+};
+
+/** The item as a form was opened on it: an edit saves against this snapshot, not against whatever a sync brought later. */
+export type EditStart = Pick<ItemRow, "id" | "vault" | "revision" | "version" | "updatedAt" | "folderId" | "payload">;
+
+export type FolderRow = { id: string; name: string; parentId: string | null; vault: string };
+
+const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });
+const byFavouriteThenName = (a: ItemRow, b: ItemRow) => Number(b.payload.favorite) - Number(a.payload.favorite) || byName(a, b);
+
+/** The lower-cased host of a URL-ish string, parsed by hand (as @vault/vault-client's `urlHost`). */
+function urlHost(url: string): string {
+  let s = url.trim().toLowerCase();
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
+  s = s.split(/[/?#]/)[0] ?? "";
+  const at = s.lastIndexOf("@");
+  if (at >= 0) s = s.slice(at + 1);
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return s.slice(1, end >= 0 ? end : undefined);
+  }
+  return s.replace(/:\d*$/, "");
+}
+
+function matches(r: ItemRow, q: string): boolean {
+  if (q === "") return true;
+  const p = r.payload;
+  return p.name.toLowerCase().includes(q) || (p.username?.toLowerCase().includes(q) ?? false) || p.urls.some((u) => urlHost(u.url).includes(q));
+}
+
+/** `folder` and every folder below it. A parent chain that loops back ends where it repeats. */
+function folderAndDescendants(folder: string, folders: readonly { id: string; parentId: string | null }[]): Set<string> {
+  const parentOf = new Map(folders.map((f) => [f.id, f.parentId]));
+  const inside = new Set<string>();
+  for (const f of folders) {
+    const seen = new Set<string>();
+    for (let id: string | null | undefined = f.id; id && !seen.has(id); id = parentOf.get(id)) {
+      if (id === folder) {
+        inside.add(f.id);
+        break;
+      }
+      seen.add(id);
+    }
+  }
+  return inside;
+}
+
+/**
+ * The rows to show: matching the query (name, username or URL host, case-insensitive), inside `folder` and its
+ * subfolders (null: every folder), favourites first and then by name. The extension's folder tree counts a
+ * folder's subfolders in the same way.
+ */
+export function buildList(
+  rows: readonly ItemRow[],
+  query: string,
+  folder: string | null,
+  folders: readonly { id: string; parentId: string | null }[],
+): ItemRow[] {
+  const q = query.trim().toLowerCase();
+  const inside = folder === null ? null : folderAndDescendants(folder, folders);
+  return rows
+    .filter((r) => (inside === null || (r.folderId !== null && inside.has(r.folderId))) && matches(r, q))
+    .sort(byFavouriteThenName);
+}
+
+export type FolderOption = { id: string; name: string; depth: number; vault: string };
+
+const byFolderName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+
+/**
+ * The folders as an outline for a picker: each vault's tree in name order, subfolders right after their parent
+ * with a deeper `depth`. A folder whose parent is unknown, or whose parent chain loops, counts as a top folder.
+ */
+export function folderOutline(folders: readonly FolderRow[]): FolderOption[] {
+  const out: FolderOption[] = [];
+  const vaults = [...new Set(folders.map((f) => f.vault))];
+  for (const vault of vaults) {
+    const mine = folders.filter((f) => f.vault === vault);
+    const known = new Set(mine.map((f) => f.id));
+    const children = new Map<string | null, FolderRow[]>();
+    for (const f of mine) {
+      const parent = f.parentId !== null && known.has(f.parentId) && f.parentId !== f.id ? f.parentId : null;
+      children.set(parent, [...(children.get(parent) ?? []), f]);
+    }
+    const seen = new Set<string>();
+    const walk = (parent: string | null, depth: number) => {
+      for (const f of (children.get(parent) ?? []).sort(byFolderName)) {
+        if (seen.has(f.id)) continue;
+        seen.add(f.id);
+        out.push({ id: f.id, name: f.name, depth, vault });
+        walk(f.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    // Folders in a loop have no top folder to start from: they are listed on top level.
+    for (const f of mine.sort(byFolderName)) {
+      if (!seen.has(f.id)) {
+        seen.add(f.id);
+        out.push({ id: f.id, name: f.name, depth: 0, vault });
+      }
+    }
+  }
+  return out;
+}

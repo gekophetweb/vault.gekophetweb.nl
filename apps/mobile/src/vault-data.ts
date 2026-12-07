@@ -1,0 +1,192 @@
+import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
+import type { VaultChoice } from "./platform/settings";
+import { payloadFromValues, type ItemFormValues } from "./item-form";
+import { PERSONAL, type EditStart, type FolderRow, type ItemRow } from "./views";
+
+export { PERSONAL };
+
+export const PERSONAL_NAME = "My vault";
+export const REJOINED_TEAM_NAME = "A team you were in before";
+
+/** What VaultData reads of a Vault (@vault/vault-client): the real class fits, a fake does in tests. */
+export type VaultLike = {
+  items(): readonly {
+    id: string;
+    folderId: string | null;
+    revision: number;
+    updatedAt: string;
+    deletedAt: string | null;
+    version: string;
+    payload: ItemRow["payload"];
+  }[];
+  folders(): readonly { id: string; name: string; parentId: string | null; deletedAt: string | null }[];
+  status(): { pending: number; rejected: number; lastError: { message: string } | null };
+  deleteItem(id: string): Promise<void>;
+  saveItem(
+    id: string | null,
+    payload: ItemRow["payload"],
+    folderId: string | null,
+    opts?: { builtOn?: { id: string; folderId: string | null; revision: number; updatedAt: string; deletedAt: null; version: string; payload: ItemRow["payload"] } },
+  ): Promise<string>;
+  subscribe(fn: () => void): () => void;
+};
+
+/** What VaultData reads of a VaultAccount. */
+export type AccountLike = {
+  personal: VaultLike;
+  teams(): readonly { id: string; name: string; unverified: boolean; vault: VaultLike }[];
+  rejoinedTeams(): string[];
+  acknowledgeTeam(teamId: string): Promise<void>;
+  subscribe(fn: () => void): () => void;
+};
+
+export type VaultOption = { id: string; name: string };
+export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
+export type SyncStatus = { pending: number; error: string | null; rejected: number };
+
+/**
+ * The vault screens' view of the open account (ported from the extension's handlers.ts): the rows and folders
+ * of the chosen vaults, the teams waiting for "I know this team", deleting, and the sync status. The account is
+ * looked up on every call (it is gone while locked), so nothing here outlives a lock.
+ */
+export class VaultData {
+  constructor(private readonly account: () => AccountLike | null) {}
+
+  /** Personal and the teams that are not unverified (an unverified team is not used until acknowledged). */
+  private spaces(): Map<string, { name: string; vault: VaultLike }> {
+    const out = new Map<string, { name: string; vault: VaultLike }>();
+    const account = this.account();
+    if (!account) return out;
+    out.set(PERSONAL, { name: PERSONAL_NAME, vault: account.personal });
+    for (const t of account.teams()) if (!t.unverified) out.set(t.id, { name: t.name, vault: t.vault });
+    return out;
+  }
+
+  vaultOptions(): VaultOption[] {
+    return [...this.spaces()].map(([id, s]) => ({ id, name: s.name }));
+  }
+
+  /** The vaults a choice stands for. A choice that is gone (team left, not acknowledged) falls back to everything. */
+  private chosen(choice: VaultChoice): [string, { name: string; vault: VaultLike }][] {
+    const spaces = this.spaces();
+    const one = choice !== "all" ? spaces.get(choice) : undefined;
+    return one ? [[choice, one]] : [...spaces];
+  }
+
+  rows(choice: VaultChoice): ItemRow[] {
+    const rows: ItemRow[] = [];
+    for (const [id, s] of this.chosen(choice)) {
+      for (const i of s.vault.items()) {
+        if (i.deletedAt !== null) continue;
+        rows.push({ id: i.id, vault: id, vaultName: s.name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload });
+      }
+    }
+    return rows;
+  }
+
+  /** One live item, or null (deleted meanwhile, or the vault is gone). */
+  item(vault: string, id: string): ItemRow | null {
+    const s = this.spaces().get(vault);
+    const i = s?.vault.items().find((x) => x.id === id && x.deletedAt === null);
+    if (!s || !i) return null;
+    return { id: i.id, vault, vaultName: s.name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload };
+  }
+
+  folders(choice: VaultChoice): FolderRow[] {
+    const out: FolderRow[] = [];
+    for (const [id, s] of this.chosen(choice)) {
+      for (const f of s.vault.folders()) if (f.deletedAt === null) out.push({ id: f.id, name: f.name, parentId: f.parentId, vault: id });
+    }
+    return out;
+  }
+
+  /** The vaults a new item can go into: personal and every verified team (members and admins may both write). */
+  writableVaults(): VaultOption[] {
+    return this.vaultOptions();
+  }
+
+  /**
+   * Creates an item (no `start`) or saves an edit of one. An edit is built on the snapshot the form opened on
+   * (`start`, as in the extension): the fields the form has no field for come from it, and its revision and version
+   * go along, so a change that landed meanwhile (a sync, another device) turns this save into a conflict copy
+   * instead of an overwrite. The caller syncs soon after.
+   */
+  async saveItem(values: ItemFormValues, start?: EditStart): Promise<string> {
+    if (!this.account()) throw new VaultError("locked", "The vault is locked");
+    const s = this.spaces().get(start ? start.vault : values.vault);
+    if (!s) throw new VaultError("unknown_vault", "That vault is not available");
+    if (!start) return s.vault.saveItem(null, payloadFromValues(values), values.folderId);
+    // Existence only: an item removed or trashed meanwhile is not saved again (the vault would recreate it).
+    if (!this.item(start.vault, start.id)) throw new VaultError("unknown_item", "That item no longer exists");
+    const builtOn = { id: start.id, folderId: start.folderId, revision: start.revision, updatedAt: start.updatedAt, deletedAt: null, version: start.version, payload: start.payload };
+    return s.vault.saveItem(start.id, payloadFromValues(values, start.payload), values.folderId, { builtOn });
+  }
+
+  /** Unverified teams, and teams that were dropped from this phone and are listed again (their name is not trusted). */
+  teamsToConfirm(): TeamToConfirm[] {
+    const account = this.account();
+    if (!account) return [];
+    return [
+      ...account.teams().filter((t) => t.unverified).map((t) => ({ id: t.id, name: t.name, rejoined: false })),
+      ...account.rejoinedTeams().map((id) => ({ id, name: REJOINED_TEAM_NAME, rejoined: true })),
+    ];
+  }
+
+  async acknowledgeTeam(teamId: string): Promise<void> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    const offered = new Set([...account.teams().filter((t) => t.unverified).map((t) => t.id), ...account.rejoinedTeams()]);
+    if (!offered.has(teamId)) throw new VaultError("unknown_team", "That team is not waiting for confirmation");
+    await account.acknowledgeTeam(teamId);
+  }
+
+  /** Moves the item to the trash. The caller syncs soon afterwards. */
+  async deleteItem(vault: string, id: string): Promise<void> {
+    if (!this.account()) throw new VaultError("locked", "The vault is locked");
+    const s = this.spaces().get(vault);
+    if (!s) throw new VaultError("unknown_vault", "That vault is not available");
+    await s.vault.deleteItem(id);
+  }
+
+  syncStatus(): SyncStatus {
+    let pending = 0;
+    let rejected = 0;
+    let error: string | null = null;
+    for (const s of this.spaces().values()) {
+      const st = s.vault.status();
+      pending += st.pending;
+      rejected += st.rejected;
+      error ??= st.lastError?.message ?? null;
+    }
+    return { pending, error, rejected };
+  }
+
+  /**
+   * Calls `fn` when any vault's items change or the team list does. Follows the teams that come and go. Bound to
+   * the account open now: a screen subscribes again after a lock and unlock.
+   */
+  subscribe(fn: () => void): () => void {
+    const account = this.account();
+    if (!account) return () => undefined;
+    let offVaults: (() => void)[] = [];
+    const attach = () => {
+      for (const off of offVaults) off();
+      offVaults = [account.personal, ...account.teams().map((t) => t.vault)].map((v) => v.subscribe(fn));
+    };
+    attach();
+    const offAccount = account.subscribe(() => {
+      attach();
+      fn();
+    });
+    return () => {
+      offAccount();
+      for (const off of offVaults) off();
+      offVaults = [];
+    };
+  }
+}
+
+/** The current one-time code and the seconds it has left. */
+export async function totpNow(config: TotpConfig, nowMs: number): Promise<{ code: string; remaining: number }> {
+  return { code: await generateTotp(config, nowMs), remaining: secondsRemaining(config, nowMs) };
+}

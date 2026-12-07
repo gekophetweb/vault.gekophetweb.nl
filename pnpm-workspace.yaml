@@ -2,3 +2,6 @@ packages:
   - "apps/*"
   - "packages/*"
   - "e2e"
+  # apps/mobile is its own pnpm install (apps/mobile/pnpm-workspace.yaml): it runs the React its Expo SDK
+  # fixes, the web app and the extension run the latest. One hoisted node_modules can't hold both cleanly.
+  - "!apps/mobile"

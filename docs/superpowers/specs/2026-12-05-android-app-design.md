@@ -194,6 +194,13 @@ packages/core, vault-client, api-client   used as they are
 - **Sign in:** email and master password; on `totp_required` a 2FA code field. `deviceType: "android"`,
   device name the phone's model from `expo-device` (e.g. "Pixel 8"), falling back to "Android phone"
   *(my call)*. Errors as in the web app.
+- **Regions** (added 2026-12-06, after [2026-12-05-vault-regions-design.md](2026-12-05-vault-regions-design.md)
+  landed): the sign-in screen has a region dropdown filled from `GET /api/regions` of the current server,
+  exactly as the extension's ("Browser extension" there): the list is cached with the server it came from,
+  hidden when there is no list or the current server isn't in its own list, and picking a region runs
+  `setServer` with its origin (dropping a login waiting for its 2FA code). The unlock screen and settings
+  show the region name. "Advanced → Server address" stays *(Claude's ruling during implementation: the
+  regions spec left the app for later; doing it now keeps the three apps alike)*.
 - **Links to the web app** ("Create an account", "Forgot password", "Change master password", "Import",
   "Export", "Feedback") open the web app on the configured server in the browser.
 - **Unlock screen:** biometrics first when on (the prompt opens by itself when the app comes to the front),
@@ -213,7 +220,9 @@ packages/core, vault-client, api-client   used as they are
 - **Leaving the app on purpose:** while the app itself has opened the system photo picker or a permission
   dialog and waits for its result, the background timer doesn't run, so "immediately" doesn't lock the user
   out halfway through adding a QR code. Anything else that leaves the app ("Open" in the browser, web app
-  links, switching apps) counts as background as usual *(my call)*.
+  links, switching apps) counts as background as usual *(my call)*. A result that arrives a moment before
+  the app is back in front (Android's order) is still covered, and a dialog covers at most 10 minutes:
+  background time beyond that counts *(Claude's ruling during implementation, from the final review)*.
 - **Unsaved forms on lock:** a lock drops an open add/edit form; nothing is kept as a draft (a draft in
   memory would outlive the lock, one on disk would be plaintext). When an auto-lock is due while a form has
   changes, the lock still happens *(my call: security over convenience; the short exemption above covers
@@ -289,6 +298,8 @@ packages/core, vault-client, api-client   used as they are
 
 `INTERNET`, `CAMERA` (asked when scanning), `USE_BIOMETRIC`. No storage, location, contacts or
 notifications permissions. Step 2 adds the autofill service declaration (`BIND_AUTOFILL_SERVICE`).
+`androidx.biometric` also merges in `USE_FINGERPRINT`, which it needs on API 24-27 (before API 28 it uses
+`FingerprintManager`); it stays *(Claude's ruling during implementation: minSdk is 24)*.
 
 ## 10. Build and release
 
