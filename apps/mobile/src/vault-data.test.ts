@@ -169,6 +169,17 @@ describe("VaultData", () => {
     expect(opts).toEqual({ builtOn: { id: "t1", folderId: "tf", revision: 4, updatedAt: "2026-01-01T00:00:00.000Z", deletedAt: null, version: "v-then", payload: opened } });
   });
 
+  it("saveItem of an edit refuses an item that was removed or trashed since the form opened", async () => {
+    const t = new FakeVault([item("t1", "Old")]);
+    const d = setup(new FakeAccount(new FakeVault([]), [{ id: "team1", name: "Crew", unverified: false, vault: t }]));
+    const start = d.item("team1", "t1")!;
+    t.itemsList = [item("t1", "Old", { deletedAt: "now" })];
+    await expect(d.saveItem({ ...newItemDefaults("team1"), name: "New" }, start)).rejects.toMatchObject({ code: "unknown_item" });
+    t.itemsList = [];
+    await expect(d.saveItem({ ...newItemDefaults("team1"), name: "New" }, start)).rejects.toMatchObject({ code: "unknown_item" });
+    expect(t.saveItem).not.toHaveBeenCalled();
+  });
+
   it("syncStatus adds pending and rejected over the usable vaults and shows the first error", () => {
     const p = new FakeVault([], [], { pending: 2, rejected: 1, lastError: null });
     const t = new FakeVault([], [], { pending: 1, rejected: 0, lastError: { message: "Can't reach the server" } });

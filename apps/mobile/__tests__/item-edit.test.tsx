@@ -207,7 +207,7 @@ describe("editing an item", () => {
     expect(screen.getByLabelText("Two-factor secret or link").props.value).toBe("otpauth://totp/?secret=GEZDGNBVGY3TQOJQ");
     // A sync lands a newer version while the form is open: the save still names the one it started from.
     fake.rowData = [{ ...row, revision: 8, version: "v-8" }];
-    fake.changed();
+    await act(async () => fake.changed());
     await fireEvent.changeText(screen.getByLabelText("Password"), "new");
     await fireEvent.press(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(fake.saveItem).toHaveBeenCalledTimes(1));
@@ -215,6 +215,20 @@ describe("editing an item", () => {
       expect.objectContaining({ name: "Mail", password: "new", folderId: "f1", vault: "personal" }),
       row,
     );
+  });
+
+  it("says so and disables Save when the item disappears while the form is open", async () => {
+    Object.assign(mockParams, { id: "m", vault: "personal" });
+    const { fake } = await setup((f) => {
+      f.rowData = [row];
+    });
+    expect(screen.queryByText("This item was removed or is unavailable.")).toBeNull();
+    fake.rowData = [];
+    await act(async () => fake.changed());
+    expect(screen.getByText("This item was removed or is unavailable.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save" }).props.accessibilityState.disabled).toBe(true);
+    await fireEvent.press(screen.getByRole("button", { name: "Save" }));
+    expect(fake.saveItem).not.toHaveBeenCalled();
   });
 
   it("says when the item is gone", async () => {

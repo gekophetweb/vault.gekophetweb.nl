@@ -116,6 +116,8 @@ export class VaultData {
     const s = this.spaces().get(start ? start.vault : values.vault);
     if (!s) throw new VaultError("unknown_vault", "That vault is not available");
     if (!start) return s.vault.saveItem(null, payloadFromValues(values), values.folderId);
+    // Existence only: an item removed or trashed meanwhile is not saved again (the vault would recreate it).
+    if (!this.item(start.vault, start.id)) throw new VaultError("unknown_item", "That item no longer exists");
     const builtOn = { id: start.id, folderId: start.folderId, revision: start.revision, updatedAt: start.updatedAt, deletedAt: null, version: start.version, payload: start.payload };
     return s.vault.saveItem(start.id, payloadFromValues(values, start.payload), values.folderId, { builtOn });
   }

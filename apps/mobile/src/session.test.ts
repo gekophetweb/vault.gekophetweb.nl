@@ -1259,6 +1259,10 @@ describe("MobileSession: saving items", () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     await expect(s.saveItem(valuesOf("X", { vault: "nope" }))).rejects.toMatchObject({ code: "unknown_vault" });
+    const id = await s.saveItem(valuesOf("Y"));
+    const row = s.item("personal", id)!;
+    await s.account()!.personal.deleteItem(id);
+    await expect(s.saveItem(valuesOf("Y"), row)).rejects.toMatchObject({ code: "unknown_item" });
     await s.account()!.personal.idle();
     await s.lock();
     await expect(s.saveItem(valuesOf("X"))).rejects.toMatchObject({ code: "locked" });

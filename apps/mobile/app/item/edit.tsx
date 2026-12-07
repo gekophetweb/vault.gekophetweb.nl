@@ -5,9 +5,10 @@ import { Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { MATCH_RULES, applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
 import { listenForScan } from "../../src/scan-channel";
 import { folderOutline, PERSONAL } from "../../src/views";
-import { Button, ErrorText, Field, Heading } from "../../src/ui/components";
+import { Button, ErrorText, Field, Heading, Notice } from "../../src/ui/components";
 import { describeError } from "../../src/ui/errors";
 import { pickQrFromPicture } from "../../src/ui/qr-picture";
+import { useVaultData } from "../../src/ui/use-vault-data";
 import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
 
@@ -45,6 +46,7 @@ export default function ItemEditScreen() {
   const router = useRouter();
   const t = useTheme();
 
+  useVaultData();
   const writable = useMemo(() => session.writableVaults(), [session]);
   // The item as the form opens on it (taken once): saving builds on this snapshot, as in the extension.
   const [started] = useState(() => {
@@ -56,6 +58,9 @@ export default function ItemEditScreen() {
     const d = newItemDefaults(state.vaultChoice);
     return writable.some((v) => v.id === d.vault) ? d : { ...d, vault: PERSONAL };
   });
+  // The live row is read only to notice that the item is gone (removed by a sync, or in the trash): nothing of it
+  // goes into the form or the save, which build on the snapshot above.
+  const unavailable = started !== null && session.item(started.row.vault, started.row.id) === null;
   const [totpDraft, setTotpDraft] = useState(values.totp);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,7 +125,7 @@ export default function ItemEditScreen() {
   };
 
   const save = async () => {
-    if (saving) return;
+    if (saving || unavailable) return;
     // The 2FA field is applied when it loses focus; a Save pressed straight from it still uses what is typed.
     const current = totpDraft === values.totp ? values : { ...values, totp: totpDraft };
     const problem = validateItemForm(current);
@@ -151,6 +156,7 @@ export default function ItemEditScreen() {
   return (
     <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 14 }} keyboardShouldPersistTaps="handled">
       <Heading>{started ? "Edit item" : "New item"}</Heading>
+      {unavailable && <Notice>This item was removed or is unavailable.</Notice>}
       {!started && writable.length > 1 && (
         <Choice label="Vault" value={values.vault} options={writable.map((v) => ({ id: v.id, name: v.name }))} onChange={(vaultId) => set({ vault: vaultId, folderId: null })} />
       )}
@@ -202,7 +208,7 @@ export default function ItemEditScreen() {
       </View>
 
       {error && <ErrorText>{error}</ErrorText>}
-      <Button title="Save" primary busy={saving} onPress={() => void save()} />
+      <Button title="Save" primary busy={saving} disabled={unavailable} onPress={() => void save()} />
       <Button title="Cancel" disabled={saving} onPress={() => router.back()} />
     </ScrollView>
   );
