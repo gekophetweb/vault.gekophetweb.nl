@@ -863,6 +863,21 @@ describe("MobileSession: auto-lock and the sync loop", () => {
     expect(s.state().phase).toBe("locked");
   });
 
+  it("'immediately' stays unlocked when the picker result (the release) arrives before 'active'", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.setAutoLock("immediately");
+    vi.useFakeTimers();
+    const release = s.holdForSystemUi();
+    s.onAppState("background");
+    await vi.advanceTimersByTimeAsync(15_000);
+    release();
+    await vi.advanceTimersByTimeAsync(50);
+    s.onAppState("active");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(s.state().phase).toBe("unlocked");
+  });
+
   it("the setting is stored and read after a restart", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

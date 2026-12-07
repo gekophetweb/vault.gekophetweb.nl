@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AutoLock } from "./auto-lock";
+import { AutoLock, HOLD_CAP_MS, HOLD_RELEASE_GRACE_MS } from "./auto-lock";
 
 const MIN = 60_000;
 
@@ -150,5 +150,128 @@ describe("AutoLock", () => {
     lock.foreground();
     lock.reset();
     expect(lock.due()).toBe(false);
+  });
+
+  describe("holds for the app's own system UI (picker, permission dialog)", () => {
+    it("immediately: active, then release, is covered by the hold", () => {
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      clock.t += 20_000;
+      lock.foreground();
+      release();
+      expect(lock.due()).toBe(false);
+    });
+
+    it("immediately: release in the background, then active within the grace, is covered by the hold", () => {
+      // Android delivers the picker or permission result (onActivityResult) before onResume.
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      clock.t += 20_000;
+      release();
+      clock.t += HOLD_RELEASE_GRACE_MS;
+      lock.foreground();
+      expect(lock.due()).toBe(false);
+    });
+
+    it("immediately: release in the background, then active after the grace, locks", () => {
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      release();
+      clock.t += HOLD_RELEASE_GRACE_MS + 1;
+      lock.foreground();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("the grace covers only the return that follows: the next trip to the background counts", () => {
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      release();
+      lock.foreground();
+      expect(lock.due()).toBe(false);
+      lock.background();
+      clock.t += 1;
+      lock.foreground();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("a release in the background and then a clock moved back still locks", () => {
+      const { clock, lock } = make(5);
+      const release = lock.hold();
+      lock.background();
+      release();
+      clock.t -= 60 * MIN;
+      lock.foreground();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("immediately: a hold still held past the cap locks on return (active, then release)", () => {
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      clock.t += HOLD_CAP_MS - 1;
+      lock.foreground();
+      expect(lock.due()).toBe(false);
+      lock.reset();
+
+      lock.background();
+      clock.t += 2;
+      lock.foreground();
+      release();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("immediately: a hold released past the cap locks, even within the grace", () => {
+      const { clock, lock } = make("immediately");
+      const release = lock.hold();
+      lock.background();
+      clock.t += HOLD_CAP_MS + 1;
+      release();
+      lock.foreground();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("minutes: the time beyond the cap counts as background time", () => {
+      const { clock, lock } = make(5);
+      const release = lock.hold();
+      lock.background();
+      clock.t += HOLD_CAP_MS + 5 * MIN - 1;
+      lock.foreground();
+      expect(lock.due()).toBe(false);
+      release();
+
+      const again = lock.hold();
+      lock.background();
+      clock.t += HOLD_CAP_MS + 5 * MIN;
+      lock.foreground();
+      again();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("minutes: a hold released past the cap counts from the cap, not from the release", () => {
+      const { clock, lock } = make(5);
+      const release = lock.hold();
+      lock.background();
+      clock.t += HOLD_CAP_MS + 4 * MIN;
+      release();
+      clock.t += MIN;
+      lock.foreground();
+      expect(lock.due()).toBe(true);
+    });
+
+    it("the cap counts from when the hold began, but never before the app left", () => {
+      const { clock, lock } = make(5);
+      const release = lock.hold();
+      clock.t += HOLD_CAP_MS + 60 * MIN; // in front all along (a dialog that does not pause the app)
+      lock.touch();
+      lock.background();
+      clock.t += 5 * MIN - 1;
+      lock.foreground();
+      release();
+      expect(lock.due()).toBe(false);
+    });
   });
 });

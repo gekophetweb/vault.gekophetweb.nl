@@ -220,7 +220,9 @@ packages/core, vault-client, api-client   used as they are
 - **Leaving the app on purpose:** while the app itself has opened the system photo picker or a permission
   dialog and waits for its result, the background timer doesn't run, so "immediately" doesn't lock the user
   out halfway through adding a QR code. Anything else that leaves the app ("Open" in the browser, web app
-  links, switching apps) counts as background as usual *(my call)*.
+  links, switching apps) counts as background as usual *(my call)*. A result that arrives a moment before
+  the app is back in front (Android's order) is still covered, and a dialog covers at most 10 minutes:
+  background time beyond that counts *(Claude's ruling during implementation, from the final review)*.
 - **Unsaved forms on lock:** a lock drops an open add/edit form; nothing is kept as a draft (a draft in
   memory would outlive the lock, one on disk would be plaintext). When an auto-lock is due while a form has
   changes, the lock still happens *(my call: security over convenience; the short exemption above covers

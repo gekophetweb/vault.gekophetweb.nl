@@ -1,6 +1,10 @@
 import type { AutoLockChoice } from "./platform/settings";
 
 const MINUTE_MS = 60_000;
+/** A hold released in the background still covers it if "active" follows this soon (Android delivers the result first). */
+export const HOLD_RELEASE_GRACE_MS = 3_000;
+/** A hold covers at most this long: time beyond it counts as background time, so a forgotten picker still locks. */
+export const HOLD_CAP_MS = 10 * MINUTE_MS;
 
 /**
  * The auto-lock clock (spec §8.1). It only measures time: the session decides about locking.
@@ -10,7 +14,9 @@ const MINUTE_MS = 60_000;
  * - Foreground: due after the same number of minutes without a touch ("immediately" and "never" have
  *   no foreground limit).
  * - Holds: while the app itself has a system picker or permission dialog open, going to the background
- *   does not start the clock. Holds nest.
+ *   does not start the clock. Holds nest. Android may deliver the result (and so the release) before
+ *   "active": a release in the background followed by "active" within `HOLD_RELEASE_GRACE_MS` counts as
+ *   covered. A hold covers at most `HOLD_CAP_MS` from when it began; background time beyond that counts.
  * - A `now()` earlier than a stored mark (the clock moved back) counts as due.
  */
 export class AutoLock {
@@ -18,12 +24,18 @@ export class AutoLock {
   private choice: AutoLockChoice;
   /** Whether the app is in the background (a hold may keep the clock from running meanwhile). */
   private inBackground = false;
+  /** When the app went to the background; null in the foreground. */
+  private backgroundSince: number | null = null;
   /** When the background clock started; null in the foreground or while a hold keeps it stopped. */
   private backgroundAt: number | null = null;
   /** The background period that just ended was long enough: still due after `foreground()`. */
   private expired = false;
   private lastTouch: number;
   private holds = 0;
+  /** When the outermost hold began; null without holds. */
+  private holdSince: number | null = null;
+  /** When the last hold was released in the background, within its cap (the grace runs from here). */
+  private releasedAt: number | null = null;
 
   constructor(opts: { now: () => number; choice: AutoLockChoice }) {
     this.now = opts.now;
@@ -42,28 +54,48 @@ export class AutoLock {
 
   background(): void {
     this.inBackground = true;
+    this.backgroundSince = this.now();
     this.backgroundAt = this.holds > 0 ? null : this.now();
+    this.releasedAt = null;
   }
 
   foreground(): void {
     // A second "active" while already in front changes nothing (it must not extend the idle clock).
     if (!this.inBackground) return;
-    if (this.backgroundAt !== null && this.elapsedDue(this.backgroundAt)) this.expired = true;
+    const now = this.now();
+    const graced = this.releasedAt !== null && now >= this.releasedAt && now - this.releasedAt <= HOLD_RELEASE_GRACE_MS;
+    const mark = this.clockMark();
+    if (!graced && mark !== null && this.elapsedDue(mark)) this.expired = true;
     this.inBackground = false;
+    this.backgroundSince = null;
     this.backgroundAt = null;
-    this.lastTouch = this.now();
+    this.releasedAt = null;
+    this.lastTouch = now;
   }
 
   /** A system picker or permission dialog is open. Returns the release; releasing twice does nothing. */
   hold(): () => void {
+    if (this.holds === 0) this.holdSince = this.now();
     this.holds++;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.holds--;
-      // Released while still in the background: the clock starts now.
-      if (this.holds === 0 && this.inBackground && this.backgroundAt === null) this.backgroundAt = this.now();
+      if (this.holds > 0) return;
+      const capEnd = (this.holdSince ?? this.now()) + HOLD_CAP_MS;
+      this.holdSince = null;
+      if (!this.inBackground || this.backgroundAt !== null) return;
+      const now = this.now();
+      if (now <= capEnd) {
+        // Released while still in the background: the clock starts now (for "immediately", "active" within the
+        // grace is still covered).
+        this.backgroundAt = now;
+        this.releasedAt = now;
+      } else {
+        // The hold ran past its cap: the time beyond it counts.
+        this.backgroundAt = Math.max(this.backgroundSince ?? capEnd, capEnd);
+      }
     };
   }
 
@@ -71,13 +103,16 @@ export class AutoLock {
   reset(): void {
     this.expired = false;
     this.backgroundAt = this.inBackground && this.holds === 0 ? this.now() : null;
+    if (this.inBackground) this.backgroundSince = this.now();
+    this.releasedAt = null;
     this.lastTouch = this.now();
   }
 
   /** Should lock now. */
   due(): boolean {
     if (this.expired) return true;
-    if (this.backgroundAt !== null) return this.elapsedDue(this.backgroundAt);
+    const mark = this.clockMark();
+    if (mark !== null) return this.elapsedDue(mark);
     return this.choice !== "immediately" && this.elapsedDue(this.lastTouch);
   }
 
@@ -89,6 +124,17 @@ export class AutoLock {
     const elapsed = this.now() - mark;
     if (elapsed < 0) return 0;
     return Math.max(0, limit - elapsed);
+  }
+
+  /**
+   * Where the background clock runs from, or null when it does not run: the background mark, or, while a hold
+   * is past its cap, the cap's end (but not before the app left).
+   */
+  private clockMark(): number | null {
+    if (this.backgroundAt !== null) return this.backgroundAt;
+    if (!this.inBackground || this.holds === 0 || this.holdSince === null || this.backgroundSince === null) return null;
+    const capEnd = this.holdSince + HOLD_CAP_MS;
+    return this.now() > capEnd ? Math.max(this.backgroundSince, capEnd) : null;
   }
 
   /** Minutes in ms; 0 for "immediately" (background only); null for "never". */
