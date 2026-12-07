@@ -217,13 +217,12 @@ The library each entry came from is in
 
 These need accounts that are yours, so they are not done in the repository. Everything else is ready.
 
-1. **Expo account and EAS project.** Create an account at expo.dev, then from `apps/mobile` run
-   `pnpm dlx eas-cli login` and `pnpm dlx eas-cli init`. It creates the project and writes the project id into
-   `apps/mobile/app.config.ts`. The id is not a secret: commit it.
-2. **Play Console app.** Create the app in Google Play Console with **Play App Signing** turned on
-   (the default for new apps), application id `nl.gekophetweb.vault`. Store listing and artwork are
-   yours to supply. Upload the first AAB by hand; later ones can be submitted with `eas submit` once you
-   add a Google service account.
+1. **Expo account and EAS project, and the upload key.**
+2. **Play Console app**, with Play App Signing, the "Set up your app" declarations and the store listing.
+
+   Both are explained step by step in
+   [android-install-and-registration.md](android-install-and-registration.md), which also covers putting
+   the app on a phone (APK by hand or Play internal testing).
 3. **Maestro.** Install Maestro (see maestro.mobile.dev), start the emulator and the dev stack, install
    the debug build, then run both flows with the commands in [Maestro flows](#maestro-flows-end-to-end).
    Fix any selector that needs it and commit the result.
