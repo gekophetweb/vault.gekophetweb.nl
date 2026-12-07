@@ -145,7 +145,7 @@ hash object paths that would pass 240 characters. Use it for a debug build from 
 $env:APP_VARIANT='development'
 $env:VAULT_CXX_DIR='C:/vcx'   # optional, this is the default
 pnpm --dir apps/mobile prebuild
-.ppsmobilendroidgradlew.bat -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
+.\apps\mobile\android\gradlew.bat -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
 ```
 
 ```sh
