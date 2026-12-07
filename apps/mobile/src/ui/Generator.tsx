@@ -139,7 +139,8 @@ export function Generator({ onUse }: { onUse?: (value: string) => void }) {
       />
 
       <View style={{ backgroundColor: t.surface, borderColor: t.line, borderWidth: 1, borderRadius: SIZES.r, padding: 14 }}>
-        <Text testID="generated" selectable style={{ color: t.ink, fontFamily: "monospace", fontSize: SIZES.h2 }}>
+        {/* Not selectable: a long-press copy would bypass the clipboard guard (marked sensitive, cleared after 30 s). */}
+        <Text testID="generated" selectable={false} style={{ color: t.ink, fontFamily: "monospace", fontSize: SIZES.h2 }}>
           {out.value}
         </Text>
       </View>

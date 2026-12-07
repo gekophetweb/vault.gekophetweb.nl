@@ -111,6 +111,11 @@ describe("Generator: random characters", () => {
     await fireEvent.press(screen.getByRole("button", { name: "Copy password" }));
     await waitFor(() => expect(guard.copy).toHaveBeenCalledWith("pw1-20", true));
   });
+
+  it("cannot be selected: the guarded Copy button is the only way to copy it", async () => {
+    await setup();
+    expect(screen.getByTestId("generated").props.selectable).toBeFalsy();
+  });
 });
 
 describe("Generator: passphrase", () => {
