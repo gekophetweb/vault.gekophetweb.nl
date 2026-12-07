@@ -1,4 +1,3 @@
-import { preventScreenCaptureAsync } from "expo-screen-capture";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppState, Modal, StyleSheet, Text, View } from "react-native";
 import type { ClipboardGuard } from "../platform/clipboard";
@@ -11,18 +10,12 @@ import { SIZES, useTheme } from "./theme";
 
 /**
  * Everything around the screens: the session for them, the app's lifecycle and touches for the
- * session's auto-lock (spec §8.1), no screenshots or recents preview (FLAG_SECURE, spec §8.9), and the
+ * session's auto-lock (spec §8.1), and the
  * one-time biometric offer (spec §7.3).
  */
 export function AppShell({ session, guard, children }: { session: MobileSession; guard: ClipboardGuard; children: ReactNode }) {
-  useEffect(() => {
-    // The native side already sets FLAG_SECURE in MainActivity.onCreate (plugins/with-flag-secure.js); this is
-    // the backup. A failure is not fatal, but a developer should hear of it (nothing secret is logged).
-    preventScreenCaptureAsync().catch((e: unknown) => {
-      if (__DEV__) console.warn("preventScreenCaptureAsync failed:", e instanceof Error ? e.message : "unknown error");
-    });
-  }, []);
-
+  // FLAG_SECURE is set natively in MainActivity.onCreate (plugins/with-flag-secure.js), and RN's Modal copies it to
+  // its own windows. There is no runtime call: expo-screen-capture is not shipped (see app.config.ts).
   useEffect(() => {
     const sub = AppState.addEventListener("change", (s) => {
       // "inactive" is iOS-only and a transition (and Android has none): no change for the session.

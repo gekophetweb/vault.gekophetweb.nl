@@ -174,6 +174,45 @@ pnpm dlx eas-cli build -p android --profile production   # AAB, for Google Play
   testing, Create new release*, add testers, roll it out. `eas.json` has `autoIncrement` for the version
   code.
 
+### Check the permissions of every release build
+
+Libraries merge their own permissions into the manifest, so `app.config.ts` alone does not show what a
+release asks for (spec §9). Check the built file before every upload. The list must be exactly:
+
+- `android.permission.CAMERA`, `android.permission.INTERNET`, `android.permission.USE_BIOMETRIC`;
+- `android.permission.USE_FINGERPRINT` (from `androidx.biometric`, needed on API 24-27);
+- `nl.gekophetweb.vault.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (from `androidx.core`: a signature
+  permission of the app itself, which no user sees).
+
+Anything else (for example `READ_MEDIA_IMAGES`, `DETECT_SCREEN_CAPTURE` or a storage permission) blocks
+the release: add it to `blockedPermissions` in `app.config.ts`, after checking that the library still
+works without it.
+
+On the EAS artifacts, with the Android SDK's `cmdline-tools` and `bundletool`:
+
+```sh
+apkanalyzer manifest permissions vault.apk                                            # preview APK
+bundletool dump manifest --bundle vault.aab --xpath /manifest/uses-permission/@android:name   # production AAB
+```
+
+Or locally, without a full build (the manifest merge only, no native compile):
+
+```sh
+pnpm --dir apps/mobile prebuild
+apps/mobile/android/gradlew -p apps/mobile/android app:processReleaseManifest
+grep -o 'uses-permission[^>]*android:name="[^"]*"' apps/mobile/android/app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml
+```
+
+```powershell
+# PowerShell
+pnpm --dir apps/mobile prebuild
+.\apps\mobile\android\gradlew.bat -p apps/mobile/android app:processReleaseManifest
+Select-String -Path apps/mobile/android/app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml -Pattern 'uses-permission' -Context 0,1
+```
+
+The library each entry came from is in
+`apps/mobile/android/app/build/outputs/logs/manifest-merger-release-report.txt`.
+
 ## Before the first release
 
 These need accounts that are yours, so they are not done in the repository. Everything else is ready.

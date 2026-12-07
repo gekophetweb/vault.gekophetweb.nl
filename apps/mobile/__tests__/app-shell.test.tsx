@@ -1,11 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
-import { preventScreenCaptureAsync } from "expo-screen-capture";
 import { AppState, Text, View } from "react-native";
 
 import { FakeSession, fakeGuard } from "../src/test/fake-session";
 import { AppShell } from "../src/ui/app-shell";
 
-jest.mock("expo-screen-capture", () => ({ preventScreenCaptureAsync: jest.fn(async () => {}) }));
 
 describe("AppShell", () => {
   let handler: ((s: string) => void) | undefined;
@@ -13,7 +11,6 @@ describe("AppShell", () => {
 
   beforeEach(() => {
     handler = undefined;
-    jest.mocked(preventScreenCaptureAsync).mockClear();
     jest.spyOn(AppState, "addEventListener").mockImplementation(((_t: string, h: (s: string) => void) => {
       handler = h;
       return { remove };
@@ -32,11 +29,6 @@ describe("AppShell", () => {
     );
     return fake;
   }
-
-  it("blocks screenshots and recents previews once", async () => {
-    await setup();
-    expect(preventScreenCaptureAsync).toHaveBeenCalledTimes(1);
-  });
 
   it("forwards active and background, and ignores inactive", async () => {
     const fake = await setup();
@@ -110,13 +102,6 @@ describe("AppShell", () => {
     await act(() => fake.set({ offerBiometrics: false }));
     await act(() => fake.set({ offerBiometrics: true }));
     expect(screen.queryByText("No fingerprint is enrolled")).toBeNull();
-  });
-
-  it("warns in development when the runtime screen-capture block fails", async () => {
-    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
-    jest.mocked(preventScreenCaptureAsync).mockRejectedValueOnce(new Error("native module missing"));
-    await setup();
-    await waitFor(() => expect(warn).toHaveBeenCalledWith("preventScreenCaptureAsync failed:", "native module missing"));
   });
 
   it("closes the offer when the session no longer wants it", async () => {

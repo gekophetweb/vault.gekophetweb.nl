@@ -24,6 +24,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       "android.permission.WRITE_EXTERNAL_STORAGE",
       "android.permission.SYSTEM_ALERT_WINDOW",
       "android.permission.VIBRATE",
+      // Photo access and the screenshot listener (expo-screen-capture asks for both; the app no longer ships
+      // it). READ_MEDIA_IMAGES falls under Play's photo-permission policy. USE_FINGERPRINT stays: on API 24-27
+      // androidx.biometric needs it (spec §9).
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.DETECT_SCREEN_CAPTURE",
     ],
     adaptiveIcon: {
       backgroundColor: "#E6F4FE",

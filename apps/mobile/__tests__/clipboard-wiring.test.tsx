@@ -4,7 +4,6 @@ import { AppState, View } from "react-native";
 import { FakeSession, fakeGuard } from "../src/test/fake-session";
 import { AppShell } from "../src/ui/app-shell";
 
-jest.mock("expo-screen-capture", () => ({ preventScreenCaptureAsync: jest.fn(async () => {}) }));
 
 describe("AppShell and the clipboard guard", () => {
   let handler: ((s: string) => void) | undefined;

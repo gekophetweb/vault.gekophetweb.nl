@@ -27,7 +27,18 @@ describe("app.config", () => {
       "android.permission.WRITE_EXTERNAL_STORAGE",
       "android.permission.SYSTEM_ALERT_WINDOW",
       "android.permission.VIBRATE",
+      // Photo access (Play's restricted-permission policy) and the screenshot listener: the app uses neither.
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.DETECT_SCREEN_CAPTURE",
     ]);
+  });
+
+  it("does not ship expo-screen-capture (the native plugin sets FLAG_SECURE)", async () => {
+    // Its manifest asks for READ_MEDIA_IMAGES and DETECT_SCREEN_CAPTURE, and on Android 14+ its module
+    // registers a screen-capture callback at start-up, which throws a SecurityException once
+    // DETECT_SCREEN_CAPTURE is blocked. FLAG_SECURE comes from plugins/with-flag-secure instead.
+    const pkg = (await import("../package.json")).default as { dependencies: Record<string, string> };
+    expect(Object.keys(pkg.dependencies)).not.toContain("expo-screen-capture");
   });
 
   it("turns cleartext traffic off in the main (release) manifest", async () => {

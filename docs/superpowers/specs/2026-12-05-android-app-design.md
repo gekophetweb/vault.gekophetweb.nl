@@ -296,6 +296,8 @@ packages/core, vault-client, api-client   used as they are
 
 `INTERNET`, `CAMERA` (asked when scanning), `USE_BIOMETRIC`. No storage, location, contacts or
 notifications permissions. Step 2 adds the autofill service declaration (`BIND_AUTOFILL_SERVICE`).
+`androidx.biometric` also merges in `USE_FINGERPRINT`, which it needs on API 24-27 (before API 28 it uses
+`FingerprintManager`); it stays *(Claude's ruling during implementation: minSdk is 24)*.
 
 ## 10. Build and release
 
