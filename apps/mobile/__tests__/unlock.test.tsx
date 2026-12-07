@@ -82,18 +82,18 @@ describe("sign out from the lock screen", () => {
     const { fake } = await setup();
     await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(fake.signOut).toHaveBeenCalledTimes(1));
-    expect(screen.queryByText(/haven't synced/)).toBeNull();
+    expect(screen.queryByText(/not synced yet/)).toBeNull();
   });
 
   it("asks first when changes are waiting, and signs out only on 'Sign out anyway'", async () => {
     const { fake } = await setup();
     fake.pendingCount.mockResolvedValue(3);
     await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByText("You have 3 changes that haven't synced. Sign out anyway? They will be lost.")).toBeTruthy();
+    expect(await screen.findByText("3 changes have not synced yet and will be lost if you sign out. Sign out anyway?")).toBeTruthy();
     expect(fake.signOut).not.toHaveBeenCalled();
 
     await fireEvent.press(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByText(/haven't synced/)).toBeNull();
+    expect(screen.queryByText(/not synced yet/)).toBeNull();
     expect(fake.signOut).not.toHaveBeenCalled();
 
     await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
@@ -105,7 +105,7 @@ describe("sign out from the lock screen", () => {
     const { fake } = await setup();
     fake.pendingCount.mockResolvedValue(1);
     await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByText("You have 1 change that hasn't synced. Sign out anyway? They will be lost.")).toBeTruthy();
+    expect(await screen.findByText("1 change has not synced yet and will be lost if you sign out. Sign out anyway?")).toBeTruthy();
   });
 
   it("shows why signing out failed", async () => {

@@ -45,10 +45,10 @@ export function SignOutButton() {
   };
 
   if (phase.kind === "ask") {
-    const what = phase.pending === 1 ? "1 change that hasn't" : `${phase.pending} changes that haven't`;
+    const what = phase.pending === 1 ? "1 change has" : `${phase.pending} changes have`;
     return (
       <View accessibilityRole="alert" style={{ gap: 12 }}>
-        <ErrorText>{`You have ${what} synced. Sign out anyway? They will be lost.`}</ErrorText>
+        <ErrorText>{`${what} not synced yet and will be lost if you sign out. Sign out anyway?`}</ErrorText>
         <Button title="Sign out anyway" onPress={() => void signOut()} />
         <Button title="Cancel" onPress={() => setPhase({ kind: "idle" })} />
       </View>

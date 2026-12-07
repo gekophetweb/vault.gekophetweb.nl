@@ -148,7 +148,7 @@ describe("lock and sign out", () => {
     const { fake } = await setup();
     fake.pendingCount.mockResolvedValue(2);
     await fireEvent.press(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByText("You have 2 changes that haven't synced. Sign out anyway? They will be lost.")).toBeTruthy();
+    expect(await screen.findByText("2 changes have not synced yet and will be lost if you sign out. Sign out anyway?")).toBeTruthy();
     expect(fake.signOut).not.toHaveBeenCalled();
     await fireEvent.press(screen.getByRole("button", { name: "Cancel" }));
     expect(fake.signOut).not.toHaveBeenCalled();
