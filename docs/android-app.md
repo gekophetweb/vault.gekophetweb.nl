@@ -85,8 +85,20 @@ Two [Maestro](https://maestro.mobile.dev) flows are in `apps/mobile/maestro`:
   `otpauth://totp/Test:e2e?secret=JBSWY3DPEHPK3PXP&issuer=Test`, checks the 6-digit code, copies it,
   locks, unlocks with the master password and checks the item is still there.
 
-They run against a debug build on the emulator (`APP_VARIANT=development pnpm --dir apps/mobile android` first; the flows need that build, see above), with the
-dev stack up. The sign-in flow reads two variables, so no password is stored in the file:
+They run against a development build on the emulator, with the dev stack up. Build and install it first with
+`APP_VARIANT=development` set (without it the app refuses the `http://` dev address):
+
+```powershell
+# PowerShell
+$env:APP_VARIANT='development'; pnpm --dir apps/mobile android
+```
+
+```sh
+# bash
+APP_VARIANT=development pnpm --dir apps/mobile android
+```
+
+The flows need that build. The sign-in flow reads two variables, so no password is stored in the file:
 
 - `EMAIL`: the account, `android-test@example.test` in the dev database.
 - `MASTER_PASSWORD`: its master password, the `MASTER` constant in `e2e/tests/helpers.ts`.
@@ -126,9 +138,19 @@ build of the React Native modules passes Windows' 260 character path limit and f
 init script `apps/mobile/scripts/windows-short-cxx.gradle` moves every module's CMake tree to a short
 root (default `C:/vcx`, change it with the `VAULT_CXX_DIR` environment variable) and tells CMake to
 hash object paths that would pass 240 characters. Use it for a debug build from the command line, after
-`APP_VARIANT=development pnpm --dir apps/mobile prebuild` (PowerShell: set `$env:APP_VARIANT='development'` first, and keep it set for the gradlew call):
+`pnpm --dir apps/mobile prebuild` with `APP_VARIANT=development` set (needed to use the dev stack), then Gradle with the script:
+
+```powershell
+# PowerShell
+$env:APP_VARIANT='development'
+$env:VAULT_CXX_DIR='C:/vcx'   # optional, this is the default
+pnpm --dir apps/mobile prebuild
+.appsmobileandroidgradlew.bat -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
+```
 
 ```sh
+# bash
+APP_VARIANT=development pnpm --dir apps/mobile prebuild
 apps/mobile/android/gradlew -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
 ```
 
