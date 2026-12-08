@@ -1,8 +1,8 @@
 # Installing the browser extension by hand
 
 The extension is not in the Chrome Web Store or on addons.mozilla.org yet. Until it is, build it
-from this repository and load it into the browser yourself. It works in Chrome 116+, Edge 116+
-and Firefox 115+.
+from this repository and load it into the browser yourself. It works in Chrome 116+, Edge 116+,
+Brave, Opera, Opera GX (any release built on Chromium 116 or newer) and Firefox 115+.
 
 ## 1. Build it
 
@@ -20,7 +20,7 @@ This writes two folders:
 
 | Browser | Folder |
 |---|---|
-| Chrome, Edge | `apps/extension/.output/chrome-mv3` |
+| Chrome, Edge, Brave, Opera, Opera GX | `apps/extension/.output/chrome-mv3` |
 | Firefox | `apps/extension/.output/firefox-mv3` |
 
 Leave the folder where it is after installing: the browser loads the extension from it. To update,
@@ -38,7 +38,31 @@ developer mode; that is expected for an extension loaded this way.
 
 **Update:** build again, then click the reload arrow on the Vault card in `chrome://extensions`.
 
-## 2b. Firefox
+## 2b. Brave
+
+1. Open `brave://extensions`.
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and pick the `apps/extension/.output/chrome-mv3` folder.
+4. Click the puzzle-piece icon in the toolbar and pin **Vault**.
+
+Brave Shields act on web pages, not on the extension's popup, so they need no change.
+
+**Update:** build again, then click the reload arrow on the Vault card in `brave://extensions`.
+
+## 2c. Opera and Opera GX
+
+1. Open `opera://extensions`.
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and pick the `apps/extension/.output/chrome-mv3` folder.
+4. Click the cube icon (Extensions) in the toolbar and pin **Vault**.
+
+Opera keeps extensions off search result pages unless you allow it. To fill a login on such a
+page, open **Details** on the Vault card and turn on **Allow access to search page results**.
+Other sites need nothing extra.
+
+**Update:** build again, then click **Reload** on the Vault card in `opera://extensions`.
+
+## 2d. Firefox
 
 Release Firefox only keeps extensions that Mozilla has signed. Pick one of these.
 
@@ -81,6 +105,8 @@ Every other server needs `https`.
 ## Removing it
 
 - Chrome and Edge: **Remove** on the Vault card in `chrome://extensions`.
+- Brave: **Remove** on the Vault card in `brave://extensions`.
+- Opera and Opera GX: **Remove** on the Vault card in `opera://extensions`.
 - Firefox: `about:addons` > the **…** menu next to Vault > **Remove**.
 
 Removing it deletes the extension's local copy of your vault. Changes that have not synced yet are
