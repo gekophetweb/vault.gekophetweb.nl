@@ -130,7 +130,8 @@ export class SpaceListSync {
   set(id: string, entry: Omit<SpaceListEntry, "at">): void {
     const e: SpaceListEntry = { ...entry, at: this.clock().toISOString() };
     if (e.highestVersion !== undefined && e.highestVersion < 1) delete e.highestVersion;
-    const { [id]: _replaced, ...opaque } = this.list.opaque ?? {};
+    const opaque = { ...this.list.opaque };
+    delete opaque[id];
     this.list = {
       version: Math.max(this.list.version, this.accepted) + 1,
       entries: { ...this.list.entries, [id]: e },

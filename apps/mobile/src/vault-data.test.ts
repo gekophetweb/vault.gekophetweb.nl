@@ -52,7 +52,7 @@ class FakeAccount implements AccountLike {
   rename = vi.fn(async (id: string, name: string) => {
     this.teamList = this.teamList.map((t) => (t.id === id ? { ...t, name } : t));
   });
-  deleteTeam = vi.fn(async (id: string, _authKey: string, _totp?: string) => {
+  deleteTeam = vi.fn(async (id: string) => {
     this.teamList = this.teamList.filter((t) => t.id !== id);
   });
   private add(name: string, kind: "team" | "personal") {

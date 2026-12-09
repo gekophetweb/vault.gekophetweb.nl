@@ -128,7 +128,8 @@ function mergeEntry(a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry {
   const tie = a.at === b.at && a.state === b.state;
   const kind = bothKnown || tie ? personalIf(a, b) : winner.kind;
   const highest = Math.max(a.highestVersion ?? 0, b.highestVersion ?? 0);
-  const { highestVersion: _drop, ...rest } = winner;
+  const rest: SpaceListEntry = { ...winner };
+  delete rest.highestVersion;
   return highest > 0 ? { ...rest, kind, highestVersion: highest } : { ...rest, kind };
 }
 
