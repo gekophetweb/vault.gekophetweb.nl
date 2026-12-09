@@ -83,7 +83,13 @@ export function buildList(
 
 export type FolderOption = { id: string; name: string; depth: number; vault: string };
 
-const byFolderName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+/** Same order as `compareFolderNames` in @vault/core (kept here: see the note above): `~` names last. */
+const byFolderName = (a: { name: string }, b: { name: string }) => {
+  const lastA = a.name.startsWith("~");
+  const lastB = b.name.startsWith("~");
+  if (lastA !== lastB) return lastA ? 1 : -1;
+  return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+};
 
 /**
  * The folders as an outline for a picker: each vault's tree in name order, subfolders right after their parent

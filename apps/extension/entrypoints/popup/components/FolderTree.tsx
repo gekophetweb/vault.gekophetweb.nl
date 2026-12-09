@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import type { FolderRow, ItemRow as Row, VaultOption } from "../../../src/messages";
+import { compareFolderNames } from "@vault/core";
 
 type Node = { key: string; name: string; children: Node[]; items: Row[]; count: number };
 
-const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+const byName = (a: { name: string }, b: { name: string }) => compareFolderNames(a.name, b.name);
 
 /**
  * One vault's folders as a tree, with its rows hung on them. Rows whose folder is unknown (deleted,
