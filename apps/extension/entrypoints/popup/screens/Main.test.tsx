@@ -164,7 +164,7 @@ describe("Main", () => {
     expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
   });
 
-  it("groups the vault choices: My vault, Personal vaults, Teams", async () => {
+  it("groups the vault choices: My vault, Vaults, Teams", async () => {
     answer({ suggested: [], items: [] });
     render(
       <Main
@@ -179,7 +179,7 @@ describe("Main", () => {
       />,
     );
     const select = screen.getByRole("combobox", { name: "Vault" });
-    expect(within(select).getByRole("group", { name: "Personal vaults" }).textContent).toBe("Archive");
+    expect(within(select).getByRole("group", { name: "Vaults" }).textContent).toBe("Archive");
     expect(within(select).getByRole("group", { name: "Teams" }).textContent).toBe("Team Blue");
     expect(within(select).getByRole("option", { name: "My vault" }).parentElement).toBe(select);
   });

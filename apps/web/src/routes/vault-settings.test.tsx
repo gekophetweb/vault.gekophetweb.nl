@@ -44,6 +44,18 @@ describe("vault settings", () => {
     w.session.dispose();
   });
 
+  it("a personal vault typed into the team settings URL goes to its vault settings", async () => {
+    const w = await teamWorld();
+    const id = await w.session.account!.createVault("Hobby");
+    renderAt(w.session, `/teams/${id}/settings`);
+    expect(await screen.findByRole("heading", { level: 1, name: "Hobby" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Vault name" })).toBeTruthy();
+    for (const name of ["Members", "Invites", "Activity"]) {
+      expect(screen.queryByRole("region", { name })).toBeNull();
+    }
+    w.session.dispose();
+  });
+
   it("is not found for a real team", async () => {
     const w = await teamWorld();
     const id = await w.session.account!.createTeam("Ops");

@@ -2,8 +2,10 @@
 // for a wrong password and an unreachable server.
 //
 // Errors are told apart by their `code`, not by `instanceof`: ApiError (@vault/api-client) and VaultError
-// (@vault/core) both carry one, and the codes do not overlap in meaning. That keeps this module (and the
-// screens that use it) free of those packages, which the Jest screen tests could not load.
+// (@vault/core) both carry one, and the codes do not overlap in meaning. Only plain constants are taken from
+// @vault/api-client (MAX_TEAMS_PER_USER), so the limit message follows the server's limit.
+
+import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 
 /** "2 minutes", "45 seconds", "1 hour". */
 export function formatWait(seconds: number): string {
@@ -49,7 +51,7 @@ export function describeError(e: unknown): string {
     case "rate_limited":
       return wait !== null ? `Too many requests. Try again in ${formatWait(wait)}.` : "Too many requests. Wait a moment and try again.";
     case "limit":
-      return "You've reached the limit of 20 teams and vaults.";
+      return `You've reached the limit of ${MAX_TEAMS_PER_USER} teams and vaults.`;
     case "internal":
       return "The server had a problem. Try again in a moment.";
     default:

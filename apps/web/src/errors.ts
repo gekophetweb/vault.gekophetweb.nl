@@ -1,4 +1,4 @@
-import { ApiError } from "@vault/api-client";
+import { ApiError, MAX_TEAMS_PER_USER } from "@vault/api-client";
 import { KdfParamsError, VaultError } from "@vault/core";
 
 /** "2 minutes", "45 seconds", "1 hour". */
@@ -65,6 +65,6 @@ export function describeError(e: unknown): string {
 
 /** `describeError` for creating a team or vault: both count against the same per-user limit. */
 export function describeSpaceError(e: unknown): string {
-  if (e instanceof ApiError && e.code === "limit") return "You've reached the limit of 20 teams and vaults.";
+  if (e instanceof ApiError && e.code === "limit") return `You've reached the limit of ${MAX_TEAMS_PER_USER} teams and vaults.`;
   return describeError(e);
 }

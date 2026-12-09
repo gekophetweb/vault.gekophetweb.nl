@@ -46,7 +46,7 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
         >
           <option value="all">All vaults</option>
           {state.vaults.filter((v) => v.kind === "main").map(option)}
-          {personal.length > 0 && <optgroup label="Personal vaults">{personal.map(option)}</optgroup>}
+          {personal.length > 0 && <optgroup label="Vaults">{personal.map(option)}</optgroup>}
           {teams.length > 0 && <optgroup label="Teams">{teams.map(option)}</optgroup>}
         </select>
       </div>

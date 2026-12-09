@@ -115,14 +115,16 @@ export function useSpaces(): readonly SpaceView[] | null {
     let view: SpaceView[] | null = null;
     if (account && phase === "unlocked") {
       try {
-        const confirmed = (list: readonly TeamView[]) => list.filter((t) => !t.unverified);
+        // Each group by name, as the extension and the phone list them.
+        const byName = (list: readonly TeamView[]) =>
+          list
+            .filter((t) => !t.unverified)
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((t) => spaceView(t.id, t.name, t, t.vault));
         view = [
           spaceView(PERSONAL, "My vault", null, account.personal),
-          ...confirmed(account.personalVaults())
-            .slice()
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .map((t) => spaceView(t.id, t.name, t, t.vault)),
-          ...confirmed(account.realTeams()).map((t) => spaceView(t.id, t.name, t, t.vault)),
+          ...byName(account.personalVaults()),
+          ...byName(account.realTeams()),
         ];
       } catch {
         view = null; // locked between the notification and this read

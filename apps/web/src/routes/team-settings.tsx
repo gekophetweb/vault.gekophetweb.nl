@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import type { TeamView, VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
@@ -49,6 +49,8 @@ export function TeamSettingsPage() {
       </section>
     );
   }
+  // A personal vault has no members or invites: its own settings page.
+  if (team.kind === "personal") return <Navigate to={`/vaults/${encodeURIComponent(team.id)}/settings`} replace />;
   return <TeamSettings key={team.id} team={team} />;
 }
 

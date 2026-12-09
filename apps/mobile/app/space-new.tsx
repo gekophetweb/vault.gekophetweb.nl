@@ -39,7 +39,7 @@ export default function SpaceNewScreen() {
 
   return (
     <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 16 }} keyboardShouldPersistTaps="handled">
-      <Field label="Name" value={name} onChangeText={setName} maxLength={100} autoCapitalize="sentences" />
+      <Field label="Name" value={name} onChangeText={setName} maxLength={200} autoCapitalize="sentences" />
       <Hint>{team ? "Invite members on the web, under Manage teams." : "A vault of your own, next to My vault."}</Hint>
       {error && <ErrorText>{error}</ErrorText>}
       <Button title={`Create ${noun}`} primary busy={busy} disabled={!ready} onPress={() => void create()} />

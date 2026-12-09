@@ -69,7 +69,7 @@ export default function SpaceSettingsScreen() {
 
   return (
     <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 16 }} keyboardShouldPersistTaps="handled">
-      <Field label="Name" value={shown} onChangeText={setName} maxLength={100} autoCapitalize="sentences" />
+      <Field label="Name" value={shown} onChangeText={setName} maxLength={200} autoCapitalize="sentences" />
       <Button title="Save name" primary busy={busy === "rename"} disabled={shown.trim() === "" || shown.trim() === space.name || busy !== null} onPress={() => void rename()} />
       <Notice>{`This deletes ${space.name} and every item in it. It can't be undone.`}</Notice>
       <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
