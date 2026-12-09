@@ -24,7 +24,18 @@ export default defineConfig({
     content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
     icons: { 16: "icon/16.png", 32: "icon/32.png", 48: "icon/48.png", 128: "icon/128.png" },
     ...(browser === "firefox"
-      ? { browser_specific_settings: { gecko: { id: "vault@gekophetweb.nl", strict_min_version: "115.0" } } }
+      ? {
+          browser_specific_settings: {
+            gecko: {
+              id: "vault@gekophetweb.nl",
+              strict_min_version: "115.0",
+              // Required by addons.mozilla.org for new extensions since 2025-11-03. The extension sends the
+              // account email and the vault (passwords, 2FA secrets) to the vault server, end-to-end
+              // encrypted. Mozilla does not say whether encrypted data counts, so both are declared.
+              data_collection_permissions: { required: ["authenticationInfo", "personallyIdentifyingInfo"] },
+            },
+          },
+        }
       : { minimum_chrome_version: "116" }),
   }),
 });
