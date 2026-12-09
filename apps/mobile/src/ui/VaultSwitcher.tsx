@@ -1,79 +1,71 @@
-import { useRef, useState } from "react";
+import { useRouter } from "expo-router";
 import { Pressable, Text, View } from "react-native";
+import type { VaultOption } from "../vault-data";
 import { Button, ErrorText } from "./components";
 import { describeError } from "./errors";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
+import { useState } from "react";
 
 /**
- * "All vaults", every vault the user can use, and the teams that still need "I know this team" (spec §8.3).
- * The session keeps the pick.
+ * "All vaults", My vault, personal vaults and teams (grouped, as on the web), and the entries for a new vault or
+ * team (spec §5.3). The session keeps the pick. Teams waiting for "I know this team" are the banner's business.
  */
 export function VaultSwitcher() {
   const { session, state } = useSession();
+  const router = useRouter();
   const t = useTheme();
   useVaultData();
   const [error, setError] = useState<string | null>(null);
-  const [acknowledging, setAcknowledging] = useState<string | null>(null);
-  const working = useRef(false);
-  const options = [{ id: "all", name: "All vaults" }, ...session.vaultOptions()];
+  const spaces = session.vaultOptions();
+  const options = [{ id: "all", name: "All vaults", kind: "mine" as const }, ...spaces];
   // A choice that is gone (team left, not acknowledged) shows as everything, as the list does.
   const picked = options.some((o) => o.id === state.vaultChoice) ? state.vaultChoice : "all";
-  const teams = session.teamsToConfirm();
+  const pickedSpace = spaces.find((o) => o.id === picked);
 
   const pick = (id: string) => {
     setError(null);
     session.setVaultChoice(id).catch((e: unknown) => setError(describeError(e)));
   };
-  const acknowledge = async (id: string) => {
-    if (working.current) return;
-    working.current = true;
-    setAcknowledging(id);
-    setError(null);
-    try {
-      await session.acknowledgeTeam(id);
-    } catch (e) {
-      setError(describeError(e));
-    } finally {
-      working.current = false;
-      setAcknowledging(null);
-    }
-  };
+
+  const chips = (list: readonly VaultOption[]) =>
+    list.map((o) => {
+      const on = o.id === picked;
+      return (
+        <Pressable
+          key={o.id}
+          accessibilityRole="radio"
+          accessibilityLabel={o.name}
+          accessibilityState={{ checked: on }}
+          onPress={() => pick(o.id)}
+          style={{ minHeight: 40, justifyContent: "center", paddingHorizontal: 14, borderRadius: 20, borderWidth: 1, borderColor: on ? t.accent : t.line, backgroundColor: on ? t.accentSoft : t.surface }}
+        >
+          <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: on ? "700" : "500" }}>{o.name}</Text>
+        </Pressable>
+      );
+    });
+  const group = (title: string | null, list: readonly VaultOption[]) =>
+    list.length === 0 ? null : (
+      <View style={{ gap: 6 }}>
+        {title && <Text style={{ color: t.ink2, fontSize: SIZES.small, fontWeight: "600" }}>{title}</Text>}
+        <View accessibilityRole="radiogroup" accessibilityLabel={title ?? "Vault"} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {chips(list)}
+        </View>
+      </View>
+    );
 
   return (
     <View style={{ gap: 12 }}>
-      <View accessibilityRole="radiogroup" accessibilityLabel="Vault" style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {options.map((o) => {
-          const on = o.id === picked;
-          return (
-            <Pressable
-              key={o.id}
-              accessibilityRole="radio"
-              accessibilityLabel={o.name}
-              accessibilityState={{ checked: on }}
-              onPress={() => pick(o.id)}
-              style={{ minHeight: 40, justifyContent: "center", paddingHorizontal: 14, borderRadius: 20, borderWidth: 1, borderColor: on ? t.accent : t.line, backgroundColor: on ? t.accentSoft : t.surface }}
-            >
-              <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: on ? "700" : "500" }}>{o.name}</Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      {group(null, options.filter((o) => o.kind === "mine"))}
+      {group("Vaults", options.filter((o) => o.kind === "vault"))}
+      {group("Teams", options.filter((o) => o.kind === "team"))}
       {error && <ErrorText>{error}</ErrorText>}
-      {teams.length > 0 && (
-        <View style={{ gap: 8 }}>
-          <Text accessibilityRole="header" style={{ color: t.ink, fontSize: SIZES.h2, fontWeight: "600" }}>
-            Teams to confirm
-          </Text>
-          {teams.map((team) => (
-            <View key={team.id} style={{ gap: 8, padding: 12, borderRadius: SIZES.r, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line }}>
-              <Text style={{ color: t.ink, fontSize: SIZES.text }}>{team.name}</Text>
-              <Button title="I know this team" busy={acknowledging === team.id} disabled={acknowledging !== null} onPress={() => void acknowledge(team.id)} />
-            </View>
-          ))}
-        </View>
-      )}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <Button title="New vault" onPress={() => router.push({ pathname: "/space-new", params: { kind: "vault" } })} />
+        <Button title="New team" onPress={() => router.push({ pathname: "/space-new", params: { kind: "team" } })} />
+        {pickedSpace?.kind === "vault" && <Button title="Vault settings" onPress={() => router.push({ pathname: "/space-settings", params: { id: pickedSpace.id } })} />}
+      </View>
     </View>
   );
 }

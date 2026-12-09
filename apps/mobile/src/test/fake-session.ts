@@ -2,6 +2,7 @@ import type { RegionsInfo } from "@vault/api-client";
 import type { FeedbackInput, MobileSession, SessionState } from "../session";
 import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
+import type { VaultOption } from "../vault-data";
 import type { EditStart, FolderRow, ItemRow } from "../views";
 
 export const BASE_STATE: SessionState = {
@@ -36,7 +37,7 @@ export class FakeSession {
   // What the vault screens read (set by the test; `changed()` tells the screens it changed).
   rowData: ItemRow[] = [];
   folderData: FolderRow[] = [];
-  options: { id: string; name: string }[] = [{ id: "personal", name: "My vault" }];
+  options: VaultOption[] = [{ id: "personal", name: "My vault", kind: "mine" }];
   teams: { id: string; name: string; rejoined: boolean }[] = [];
   status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
   private readonly dataListeners = new Set<() => void>();
@@ -73,6 +74,10 @@ export class FakeSession {
   readonly vaultOptions = jest.fn(() => this.options);
   readonly teamsToConfirm = jest.fn(() => this.teams);
   readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
+  readonly createVault = jest.fn<Promise<string>, [name: string]>(async () => "new-vault");
+  readonly createTeam = jest.fn<Promise<string>, [name: string]>(async () => "new-team");
+  readonly renameSpace = jest.fn<Promise<void>, [id: string, name: string]>(async () => {});
+  readonly deleteSpace = jest.fn<Promise<void>, [id: string, password: string, totpCode?: string]>(async () => {});
   readonly writableVaults = jest.fn(() => this.options);
   readonly saveItem = jest.fn<Promise<string>, [values: ItemFormValues, start?: EditStart]>(async () => "new-id");
   readonly release = jest.fn(() => {});

@@ -23,6 +23,7 @@ describe("describeError", () => {
     expect(describeError(api("totp_invalid"))).toMatch(/code didn't work/);
     expect(describeError(api("totp_required"))).toMatch(/6-digit code/);
     expect(describeError(api("internal", "x", 500))).toMatch(/server had a problem/);
+    expect(describeError(api("limit", "x", 409))).toBe("You've reached the limit of 20 teams and vaults.");
   });
 
   it("tells how long to wait when locked or rate limited", () => {

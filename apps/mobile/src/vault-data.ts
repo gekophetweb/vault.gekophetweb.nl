@@ -32,15 +32,24 @@ export type VaultLike = {
 };
 
 /** What VaultData reads of a VaultAccount. */
+type SpaceView = { id: string; name: string; unverified: boolean; kind: "team" | "personal"; vault: VaultLike };
 export type AccountLike = {
   personal: VaultLike;
-  teams(): readonly { id: string; name: string; unverified: boolean; vault: VaultLike }[];
+  /** Every team space (personal vaults included); only the UI splits them by `kind`. */
+  teams(): readonly SpaceView[];
+  personalVaults(): readonly SpaceView[];
+  realTeams(): readonly SpaceView[];
+  createVault(name: string): Promise<string>;
+  createTeam(name: string): Promise<string>;
+  rename(teamId: string, name: string): Promise<void>;
+  deleteTeam(teamId: string, authKey: string, totpCode?: string): Promise<void>;
   rejoinedTeams(): string[];
   acknowledgeTeam(teamId: string): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
 
-export type VaultOption = { id: string; name: string };
+/** "mine" is My vault, "vault" a personal vault, "team" a team. */
+export type VaultOption = { id: string; name: string; kind: "mine" | "vault" | "team" };
 export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
 export type SyncStatus = { pending: number; error: string | null; rejected: number };
 
@@ -52,18 +61,48 @@ export type SyncStatus = { pending: number; error: string | null; rejected: numb
 export class VaultData {
   constructor(private readonly account: () => AccountLike | null) {}
 
-  /** Personal and the teams that are not unverified (an unverified team is not used until acknowledged). */
-  private spaces(): Map<string, { name: string; vault: VaultLike }> {
-    const out = new Map<string, { name: string; vault: VaultLike }>();
+  /**
+   * My vault, then personal vaults by name, then teams by name (as on the web); the ones that are unverified are
+   * left out (an unverified space is not used until acknowledged).
+   */
+  private spaces(): Map<string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }> {
+    const out = new Map<string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }>();
     const account = this.account();
     if (!account) return out;
-    out.set(PERSONAL, { name: PERSONAL_NAME, vault: account.personal });
-    for (const t of account.teams()) if (!t.unverified) out.set(t.id, { name: t.name, vault: t.vault });
+    out.set(PERSONAL, { name: PERSONAL_NAME, kind: "mine", vault: account.personal });
+    const byName = (a: SpaceView, b: SpaceView) => a.name.localeCompare(b.name);
+    for (const [list, kind] of [[account.personalVaults(), "vault"], [account.realTeams(), "team"]] as const) {
+      for (const t of [...list].sort(byName)) if (!t.unverified) out.set(t.id, { name: t.name, kind, vault: t.vault });
+    }
     return out;
   }
 
   vaultOptions(): VaultOption[] {
-    return [...this.spaces()].map(([id, s]) => ({ id, name: s.name }));
+    return [...this.spaces()].map(([id, s]) => ({ id, name: s.name, kind: s.kind }));
+  }
+
+  private open(): AccountLike {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    return account;
+  }
+
+  /** A new personal vault; resolves to its id. Throws the server's `limit` error at 20 teams and vaults. */
+  async createVault(name: string): Promise<string> {
+    return this.open().createVault(name);
+  }
+
+  async createTeam(name: string): Promise<string> {
+    return this.open().createTeam(name);
+  }
+
+  async renameSpace(id: string, name: string): Promise<void> {
+    return this.open().rename(id, name);
+  }
+
+  /** `authKey` proves the master password to the server; `totpCode` is for accounts with 2FA. */
+  async deleteSpace(id: string, authKey: string, totpCode?: string): Promise<void> {
+    return this.open().deleteTeam(id, authKey, totpCode);
   }
 
   /** The vaults a choice stands for. A choice that is gone (team left, not acknowledged) falls back to everything. */
@@ -126,10 +165,10 @@ export class VaultData {
   teamsToConfirm(): TeamToConfirm[] {
     const account = this.account();
     if (!account) return [];
-    return [
-      ...account.teams().filter((t) => t.unverified).map((t) => ({ id: t.id, name: t.name, rejoined: false })),
-      ...account.rejoinedTeams().map((id) => ({ id, name: REJOINED_TEAM_NAME, rejoined: true })),
-    ];
+    const out: TeamToConfirm[] = account.teams().filter((t) => t.unverified).map((t) => ({ id: t.id, name: t.name, rejoined: false }));
+    const seen = new Set(out.map((t) => t.id));
+    for (const id of account.rejoinedTeams()) if (!seen.has(id)) out.push({ id, name: REJOINED_TEAM_NAME, rejoined: true });
+    return out;
   }
 
   async acknowledgeTeam(teamId: string): Promise<void> {

@@ -590,6 +590,61 @@ export class MobileSession {
     return this.data.acknowledgeTeam(teamId);
   }
 
+  /** A new personal vault; resolves to its id. */
+  createVault(name: string): Promise<string> {
+    return this.data.createVault(name).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  createTeam(name: string): Promise<string> {
+    return this.data.createTeam(name).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  renameSpace(id: string, name: string): Promise<void> {
+    return this.data.renameSpace(id, name).catch((e: unknown) => {
+      throw networkAware(e);
+    });
+  }
+
+  /**
+   * Deletes a personal vault (or team) after the master password (checked on this phone first; only the derived
+   * auth key goes to the server) and the 2FA code when the account has one (`totp_required` says so).
+   */
+  async deleteSpace(id: string, password: string, totpCode?: string): Promise<void> {
+    const { authKey, accountKey } = await this.confirmPassword(password);
+    accountKey.fill(0);
+    try {
+      await this.data.deleteSpace(id, authKey, totpCode);
+    } catch (e) {
+      throw networkAware(e);
+    }
+    if (this.st.vaultChoice === id) await this.setVaultChoice("all");
+  }
+
+  /**
+   * Re-authentication for a sensitive action: checks the master password against this phone's cached account
+   * record (no network). Returns the `authKey` to send where the server needs proof, and the account key (the
+   * caller wipes it). Throws WrongPasswordError for a wrong password.
+   */
+  async confirmPassword(password: string): Promise<{ authKey: string; accountKey: Uint8Array }> {
+    const userId = this.st.userId;
+    const rec = this.st.phase === "unlocked" && userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, KDF_MIN);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    try {
+      return { authKey, accountKey: await openAccountKey(wrapKey, rec.wrappedAccountKey) };
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    } finally {
+      wrapKey.fill(0);
+    }
+  }
+
   /** Moves an item to the trash and syncs soon. */
   async deleteItem(vault: string, id: string): Promise<void> {
     await this.data.deleteItem(vault, id);

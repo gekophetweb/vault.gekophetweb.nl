@@ -10,6 +10,7 @@ describe("webAppUrl", () => {
     expect(webAppUrl(s, "import")).toBe("https://vault.example.nl/vault/import");
     expect(webAppUrl(s, "export")).toBe("https://vault.example.nl/vault/export");
     expect(webAppUrl(s, "feedback")).toBe("https://vault.example.nl/feedback");
+    expect(webAppUrl(s, "teams")).toBe("https://vault.example.nl/teams");
   });
 
   it("does not double the slash", () => {

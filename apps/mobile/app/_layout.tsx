@@ -71,6 +71,9 @@ function Routes() {
         {/* The form and the camera hold a decrypted draft: under this guard a lock unmounts them. */}
         <Stack.Screen name="item/edit" options={{ headerShown: true, title: "Item" }} />
         <Stack.Screen name="scan" options={{ headerShown: true, title: "Scan QR code" }} />
+        {/* A name and a master password are typed here: under this guard a lock unmounts them. */}
+        <Stack.Screen name="space-new" options={{ headerShown: true, title: "New" }} />
+        <Stack.Screen name="space-settings" options={{ headerShown: true, title: "Vault settings" }} />
         <Stack.Screen name="feedback" options={{ headerShown: true, title: "Send feedback" }} />
         {/* The crypto self-test is a developer tool: release builds have no route to it. */}
         <Stack.Protected guard={__DEV__}>

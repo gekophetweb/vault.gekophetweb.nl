@@ -51,7 +51,7 @@ beforeEach(() => {
 describe("adding an item", () => {
   it("saves what was typed into the chosen vault and goes back", async () => {
     const { fake } = await setup((f) => {
-      f.options = [{ id: "personal", name: "My vault" }, { id: "t1", name: "Crew" }];
+      f.options = [{ id: "personal", name: "My vault", kind: "mine" }, { id: "t1", name: "Crew", kind: "team" }];
     });
     await fireEvent.changeText(screen.getByLabelText("Name"), "Mail");
     await fireEvent.changeText(screen.getByLabelText("Username"), "jan");

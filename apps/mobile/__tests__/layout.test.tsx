@@ -50,7 +50,7 @@ it("shows only the unlock screen when locked", async () => {
 });
 
 it("shows the vault when unlocked, with the self-test route in development builds only", async () => {
-  expect(await screens({ phase: "unlocked" })).toBe("(vault),item/[id],item/edit,scan,feedback,self-test");
+  expect(await screens({ phase: "unlocked" })).toBe("(vault),item/[id],item/edit,scan,space-new,space-settings,feedback,self-test");
 });
 
 it("shows a splash and no screens while loading", async () => {

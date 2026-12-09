@@ -1254,7 +1254,7 @@ describe("MobileSession: saving items", () => {
   it("lists the vaults a new item can go into", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
-    expect(s.writableVaults()).toEqual([{ id: "personal", name: "My vault" }]);
+    expect(s.writableVaults()).toEqual([{ id: "personal", name: "My vault", kind: "mine" }]);
     await s.account()!.personal.idle();
   });
 

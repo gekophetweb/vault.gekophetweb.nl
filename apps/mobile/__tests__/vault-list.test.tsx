@@ -15,7 +15,7 @@ const ZED = fakeRow("z", { name: "Zed", favorite: true }, { vault: "team1", vaul
 async function setup(opts: { rows?: typeof MAIL[]; patch?: Parameters<typeof FakeSession.prototype.set>[0] } = {}) {
   const fake = new FakeSession({ phase: "unlocked", ...opts.patch });
   fake.rowData = opts.rows ?? [BANK, ZED, MAIL];
-  fake.options = [{ id: "personal", name: "My vault" }, { id: "team1", name: "Crew" }];
+  fake.options = [{ id: "personal", name: "My vault", kind: "mine" }, { id: "team1", name: "Crew", kind: "team" }];
   const guard = fakeGuard();
   const view = await render(
     <SessionProvider session={fake.asSession()}>
@@ -101,19 +101,27 @@ describe("vault list", () => {
   });
 });
 
-describe("teams to confirm", () => {
-  it("shows them and \"I know this team\" acknowledges", async () => {
+describe("teams to confirm banner", () => {
+  it("shows the count and opens the confirm flow, where \"I know this team\" acknowledges", async () => {
     const { fake } = await setup();
     fake.teams = [
       { id: "t2", name: "Unknown crew", rejoined: false },
       { id: "t3", name: "A team you were in before", rejoined: true },
     ];
     await act(() => fake.changed());
-    expect(screen.getByText("Teams to confirm")).toBeTruthy();
+    expect(screen.queryByText("Unknown crew")).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "2 teams need your OK on this device" }));
     expect(screen.getByText("Unknown crew")).toBeTruthy();
     expect(screen.getByText("A team you were in before")).toBeTruthy();
     await fireEvent.press(screen.getAllByRole("button", { name: "I know this team" })[0]!);
     await waitFor(() => expect(fake.acknowledgeTeam).toHaveBeenCalledWith("t2"));
+  });
+
+  it("says \"1 team needs\" for one", async () => {
+    const { fake } = await setup();
+    fake.teams = [{ id: "t2", name: "Unknown crew", rejoined: false }];
+    await act(() => fake.changed());
+    expect(screen.getByRole("button", { name: "1 team needs your OK on this device" })).toBeTruthy();
   });
 
   it("shows a failed acknowledge", async () => {
@@ -121,13 +129,51 @@ describe("teams to confirm", () => {
     fake.teams = [{ id: "t2", name: "Unknown crew", rejoined: false }];
     fake.acknowledgeTeam.mockRejectedValue(new Error("That team is not waiting for confirmation"));
     await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     await fireEvent.press(screen.getByRole("button", { name: "I know this team" }));
     expect(await screen.findByText("That team is not waiting for confirmation")).toBeTruthy();
   });
 
-  it("shows no section without teams to confirm", async () => {
+  it("shows no banner without teams to confirm", async () => {
     await setup();
-    expect(screen.queryByText("Teams to confirm")).toBeNull();
+    expect(screen.queryByText(/need.* your OK/)).toBeNull();
+  });
+});
+
+describe("space switcher", () => {
+  it("groups personal vaults and teams under headings", async () => {
+    const { fake } = await setup();
+    fake.options = [
+      { id: "personal", name: "My vault", kind: "mine" },
+      { id: "v1", name: "Hobby", kind: "vault" },
+      { id: "team1", name: "Crew", kind: "team" },
+    ];
+    await act(() => fake.changed());
+    expect(screen.getByText("Vaults")).toBeTruthy();
+    expect(screen.getByText("Teams")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Hobby" })).toBeTruthy();
+  });
+
+  it("New vault and New team open the create form", async () => {
+    await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "New vault" }));
+    expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-new", params: { kind: "vault" } });
+    await fireEvent.press(screen.getByRole("button", { name: "New team" }));
+    expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-new", params: { kind: "team" } });
+  });
+
+  it("a personal vault picked offers its settings; My vault and teams do not", async () => {
+    const { fake } = await setup({ patch: { vaultChoice: "v1" } });
+    fake.options = [
+      { id: "personal", name: "My vault", kind: "mine" },
+      { id: "v1", name: "Hobby", kind: "vault" },
+      { id: "team1", name: "Crew", kind: "team" },
+    ];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "Vault settings" }));
+    expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-settings", params: { id: "v1" } });
+    await act(() => fake.set({ vaultChoice: "team1" }));
+    expect(screen.queryByRole("button", { name: "Vault settings" })).toBeNull();
   });
 });
 

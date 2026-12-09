@@ -41,10 +41,25 @@ class FakeAccount implements AccountLike {
   listeners = new Set<() => void>();
   constructor(
     public personal: FakeVault,
-    public teamList: { id: string; name: string; unverified: boolean; vault: FakeVault }[] = [],
+    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault }[] = [],
     public rejoined: string[] = [],
   ) {}
-  teams = () => this.teamList;
+  teams = () => this.teamList.map((t) => ({ ...t, kind: t.kind ?? ("team" as const) }));
+  personalVaults = () => this.teams().filter((t) => t.kind === "personal");
+  realTeams = () => this.teams().filter((t) => t.kind === "team");
+  createVault = vi.fn(async (name: string) => this.add(name, "personal"));
+  createTeam = vi.fn(async (name: string) => this.add(name, "team"));
+  rename = vi.fn(async (id: string, name: string) => {
+    this.teamList = this.teamList.map((t) => (t.id === id ? { ...t, name } : t));
+  });
+  deleteTeam = vi.fn(async (id: string, _authKey: string, _totp?: string) => {
+    this.teamList = this.teamList.filter((t) => t.id !== id);
+  });
+  private add(name: string, kind: "team" | "personal") {
+    const id = `new-${name}`;
+    this.teamList = [...this.teamList, { id, name, unverified: false, kind, vault: new FakeVault([]) }];
+    return id;
+  }
   rejoinedTeams = () => this.rejoined;
   acknowledgeTeam = vi.fn(async (id: string) => {
     this.teamList = this.teamList.map((t) => (t.id === id ? { ...t, unverified: false } : t));
@@ -76,9 +91,54 @@ describe("VaultData", () => {
 
   it("lists the vaults the user can use: personal and teams that are not unverified", () => {
     expect(data.vaultOptions()).toEqual([
-      { id: "personal", name: "My vault" },
-      { id: "team1", name: "Crew" },
+      { id: "personal", name: "My vault", kind: "mine" },
+      { id: "team1", name: "Crew", kind: "team" },
     ]);
+  });
+
+  it("orders My vault, personal vaults by name, then teams by name", () => {
+    const v = () => new FakeVault([]);
+    const d = setup(
+      new FakeAccount(v(), [
+        { id: "t-b", name: "Zebra", unverified: false, vault: v() },
+        { id: "t-a", name: "Crew", unverified: false, vault: v() },
+        { id: "p-b", name: "Work", unverified: false, kind: "personal", vault: v() },
+        { id: "p-a", name: "Hobby", unverified: false, kind: "personal", vault: v() },
+        { id: "p-u", name: "Unverified", unverified: true, kind: "personal", vault: v() },
+      ]),
+    );
+    expect(d.vaultOptions()).toEqual([
+      { id: "personal", name: "My vault", kind: "mine" },
+      { id: "p-a", name: "Hobby", kind: "vault" },
+      { id: "p-b", name: "Work", kind: "vault" },
+      { id: "t-a", name: "Crew", kind: "team" },
+      { id: "t-b", name: "Zebra", kind: "team" },
+    ]);
+  });
+
+  it("teams to confirm counts unverified spaces of any kind once, rejoined ones included", () => {
+    const v = () => new FakeVault([]);
+    const d = setup(new FakeAccount(v(), [{ id: "p-u", name: "Hobby", unverified: true, kind: "personal", vault: v() }, { id: "t-u", name: "Crew", unverified: true, vault: v() }], ["t-u", "gone"]));
+    expect(d.teamsToConfirm().map((t) => t.id)).toEqual(["p-u", "t-u", "gone"]);
+  });
+
+  it("creates a vault or a team and returns the new id", async () => {
+    const acc = new FakeAccount(new FakeVault([]));
+    const d = setup(acc);
+    expect(await d.createVault("Hobby")).toBe("new-Hobby");
+    expect(await d.createTeam("Crew")).toBe("new-Crew");
+    expect(d.vaultOptions().map((o) => [o.id, o.kind])).toEqual([["personal", "mine"], ["new-Hobby", "vault"], ["new-Crew", "team"]]);
+    await expect(setup(null).createVault("x")).rejects.toMatchObject({ code: "locked" });
+  });
+
+  it("renames and deletes a space", async () => {
+    const acc = new FakeAccount(new FakeVault([]), [{ id: "p", name: "Hobby", unverified: false, kind: "personal", vault: new FakeVault([]) }]);
+    const d = setup(acc);
+    await d.renameSpace("p", "Garden");
+    expect(acc.rename).toHaveBeenCalledWith("p", "Garden");
+    await d.deleteSpace("p", "auth", "123456");
+    expect(acc.deleteTeam).toHaveBeenCalledWith("p", "auth", "123456");
+    expect(d.vaultOptions().map((o) => o.id)).toEqual(["personal"]);
   });
 
   it("rows of all vaults: live items with their vault and its name", () => {

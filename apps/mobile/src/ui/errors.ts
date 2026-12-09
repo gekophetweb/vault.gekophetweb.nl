@@ -48,6 +48,8 @@ export function describeError(e: unknown): string {
       return `Too many failed attempts. Try again in ${formatWait(wait ?? 60)}.`;
     case "rate_limited":
       return wait !== null ? `Too many requests. Try again in ${formatWait(wait)}.` : "Too many requests. Wait a moment and try again.";
+    case "limit":
+      return "You've reached the limit of 20 teams and vaults.";
     case "internal":
       return "The server had a problem. Try again in a moment.";
     default:

@@ -25,6 +25,7 @@ const WEB_LINKS: { title: string; page: WebPage }[] = [
   { title: "Change password", page: "settings" },
   { title: "Import items", page: "import" },
   { title: "Export items", page: "export" },
+  { title: "Manage teams", page: "teams" },
   { title: "Feedback and replies", page: "feedback" },
 ];
 

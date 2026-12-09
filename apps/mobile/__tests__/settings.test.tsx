@@ -166,19 +166,20 @@ describe("web app links", () => {
   });
   afterEach(() => open.mockRestore());
 
-  it("opens change password, import, export and feedback on the server", async () => {
+  it("opens change password, import, export, manage teams and feedback on the server", async () => {
     await setup();
     const cases: [string, string][] = [
       ["Change password", "https://vault.gekophetweb.nl/vault/settings"],
       ["Import items", "https://vault.gekophetweb.nl/vault/import"],
       ["Export items", "https://vault.gekophetweb.nl/vault/export"],
+      ["Manage teams", "https://vault.gekophetweb.nl/teams"],
       ["Feedback and replies", "https://vault.gekophetweb.nl/feedback"],
     ];
     for (const [name, url] of cases) {
       await fireEvent.press(screen.getByRole("link", { name }));
       expect(open).toHaveBeenLastCalledWith(url);
     }
-    expect(open).toHaveBeenCalledTimes(4);
+    expect(open).toHaveBeenCalledTimes(5);
   });
 
   it("follows the configured server", async () => {
