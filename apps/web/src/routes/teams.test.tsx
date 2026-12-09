@@ -13,6 +13,8 @@ beforeEach(() => {
 
 const MOVE_WARNING =
   "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+const MOVE_WARNING_VAULT =
+  "This item will belong to the vault. You can copy it back to My vault later, but you can't move it back.";
 
 describe("teams page", () => {
   it("shows an invite with the inviter's email; accepting it waits for an admin to confirm", async () => {
@@ -171,6 +173,46 @@ describe("item actions", () => {
     // The editor now shows the item in the team, which offers no way out.
     expect(await screen.findByRole("button", { name: "Copy to my vault" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    w.session.dispose();
+  });
+
+  it("with only personal vaults, a personal item offers Move to vault… with vault wording", async () => {
+    const w = await teamWorld();
+    const hobby = await w.session.account!.createVault("Hobby");
+    const id = await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Wifi", password: "pw" }), null);
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, `/vault/item/${id}`);
+    await screen.findByDisplayValue("Wifi");
+    expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Move to vault…" }));
+    expect(screen.getByRole("heading", { name: "Move to a vault" })).toBeTruthy();
+    expect(screen.getByText(MOVE_WARNING_VAULT)).toBeTruthy();
+    expect(screen.queryByText(MOVE_WARNING)).toBeNull();
+    expect(screen.getByLabelText("Folder")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Move to vault" }));
+    await waitFor(() => expect(w.session.account!.team(hobby)!.vault.items().map((i) => i.id)).toEqual([id]));
+    w.session.dispose();
+  });
+
+  it("with vaults and teams, the move warning follows the chosen target", async () => {
+    const w = await teamWorld();
+    await sharedTeam(w, "Ops");
+    await w.session.account!.createVault("Hobby");
+    const id = await w.session.account!.personal.saveItem(null, newItemPayload({ name: "Wifi", password: "pw" }), null);
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, `/vault/item/${id}`);
+    await screen.findByDisplayValue("Wifi");
+    await user.click(screen.getByRole("button", { name: "Move to vault or team…" }));
+    const target = screen.getByLabelText("Vault or team");
+    await user.selectOptions(target, "Hobby");
+    expect(screen.getByText(MOVE_WARNING_VAULT)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Move to vault" })).toBeTruthy();
+    await user.selectOptions(target, "Ops");
+    expect(screen.getByText(MOVE_WARNING)).toBeTruthy();
+    expect(screen.getByLabelText("Team folder")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Move to team" })).toBeTruthy();
     w.session.dispose();
   });
 

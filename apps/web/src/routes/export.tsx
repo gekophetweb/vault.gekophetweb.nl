@@ -127,9 +127,14 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
             </label>
             <label className="check">
               <input type="radio" name={`${id}-what`} checked={what === "team"} onChange={() => changeWhat("team")} />
-              Export this team
+              {adminTeam.team?.kind === "personal" ? "Export this vault" : "Export this team"}
             </label>
-            {what === "team" && <p className="hint">Every item and folder of {adminTeam.name}. The export is recorded on the team&apos;s activity log.</p>}
+            {what === "team" &&
+              (adminTeam.team?.kind === "personal" ? (
+                <p className="hint">Every item and folder of {adminTeam.name}.</p>
+              ) : (
+                <p className="hint">Every item and folder of {adminTeam.name}. The export is recorded on the team&apos;s activity log.</p>
+              ))}
           </fieldset>
         )}
         <fieldset className="field">

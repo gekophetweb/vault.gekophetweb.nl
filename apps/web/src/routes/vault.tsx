@@ -515,7 +515,9 @@ export function VaultLayout() {
                   : folder === "all"
                     ? space.id === PERSONAL || all
                       ? "Your vault is empty. Add your first login with New item."
-                      : "This team has no items yet."
+                      : space.team?.kind === "personal"
+                        ? "This vault is empty. Add your first login with New item."
+                        : "This team has no items yet."
                     : "No items in this view."
               }
             />
