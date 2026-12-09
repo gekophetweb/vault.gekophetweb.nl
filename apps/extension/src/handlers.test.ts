@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { newItemPayload } from "@vault/core";
-import { CONFLICT_FIELD } from "@vault/vault-client";
+import { CONFLICT_FIELD, type Vault } from "@vault/vault-client";
 import { handle } from "./handlers";
 import type { BuiltOn, ItemsView, PopupState, Request } from "./messages";
 import { ExtensionSession } from "./session";
@@ -29,13 +29,20 @@ const ask = async <T>(s: ExtensionSession, req: Request): Promise<T> => {
 };
 
 /** A fake team over the real account: only what the handlers read. */
-function addTeam(s: ExtensionSession, opts: { id: string; name: string; unverified: boolean; rejoined?: string[] }) {
-  const acct = s.account()!;
-  const vault = acct.personal; // stand-in; replaced below by a distinct object
+function addTeam(s: ExtensionSession, opts: { id: string; name: string; unverified: boolean; rejoined?: string[]; kind?: "team" | "personal" }) {
+  const vault = s.account()!.personal; // stand-in; replaced below by a distinct object
   const teamVault = Object.create(vault) as typeof vault;
-  const view = { id: opts.id, name: opts.name, unverified: opts.unverified, vault: teamVault };
-  let teams = [view];
-  let rejoined = [...(opts.rejoined ?? [])];
+  const view = { id: opts.id, name: opts.name, unverified: opts.unverified, kind: opts.kind ?? "team", vault: teamVault };
+  return addSpaces(s, [view], teamVault, opts.rejoined);
+}
+
+function addSpaces(s: ExtensionSession, initial: { id: string; name: string; unverified: boolean; kind: "team" | "personal"; vault: unknown }[], teamVault: Vault, rejoinedIds?: string[]) {
+  const acct = s.account()!;
+  let teams = initial;
+  let rejoined = [...(rejoinedIds ?? [])];
+  const spaces = () => teams;
+  vi.spyOn(acct, "personalVaults").mockImplementation(() => spaces().filter((t) => t.kind === "personal") as never);
+  vi.spyOn(acct, "realTeams").mockImplementation(() => spaces().filter((t) => t.kind === "team") as never);
   vi.spyOn(acct, "teams").mockImplementation(() => teams as never);
   vi.spyOn(acct, "team").mockImplementation((id) => teams.find((t) => t.id === id) as never);
   vi.spyOn(acct, "rejoinedTeams").mockImplementation(() => rejoined);
@@ -75,7 +82,7 @@ describe("handle", () => {
     await ask(s, { type: "signIn", email: EMAIL, password: server.password });
     const st = await ask<PopupState>(s, { type: "state" });
     expect(st.phase).toBe("unlocked");
-    expect(st.vaults).toEqual([{ id: "personal", name: "My vault" }]);
+    expect(st.vaults).toEqual([{ id: "personal", name: "My vault", kind: "main" }]);
     const id = await ask<string>(s, {
       type: "saveItem", id: null, vault: "personal", folderId: null,
       payload: newItemPayload({ name: "Example", urls: [{ url: "https://example.com/" }] }),
@@ -113,10 +120,43 @@ describe("handle", () => {
 
     await ask(s, { type: "acknowledgeTeam", teamId: "t1" });
     st = await ask<PopupState>(s, { type: "state" });
-    expect(st.vaults).toEqual([{ id: "personal", name: "My vault" }, { id: "t1", name: "Team One" }]);
+    expect(st.vaults).toEqual([{ id: "personal", name: "My vault", kind: "main" }, { id: "t1", name: "Team One", kind: "team" }]);
     expect(st.teamsToConfirm).toEqual([]);
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
     expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team One" }]);
+  });
+
+  it("spaces carry kind and are ordered: My vault, personal vaults by name, teams", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const v = s.account()!.personal;
+    addSpaces(
+      s,
+      [
+        { id: "t1", name: "Alpha team", unverified: false, kind: "team", vault: Object.create(v) },
+        { id: "p2", name: "Zed", unverified: false, kind: "personal", vault: Object.create(v) },
+        { id: "p1", name: "Archive", unverified: false, kind: "personal", vault: Object.create(v) },
+        { id: "t0", name: "Beta team", unverified: true, kind: "team", vault: Object.create(v) },
+      ],
+      v,
+    );
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.vaults).toEqual([
+      { id: "personal", name: "My vault", kind: "main" },
+      { id: "p1", name: "Archive", kind: "personal" },
+      { id: "p2", name: "Zed", kind: "personal" },
+      { id: "t1", name: "Alpha team", kind: "team" },
+    ]);
+    expect(st.teamsToConfirm).toEqual([{ id: "t0", name: "Beta team" }]);
+  });
+
+  it("counts an unverified personal vault to confirm once, even if also rejoined", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const v = s.account()!.personal;
+    addSpaces(s, [{ id: "p1", name: "Archive", unverified: true, kind: "personal", vault: Object.create(v) }], v, ["p1", "t9"]);
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.teamsToConfirm).toEqual([{ id: "p1", name: "Archive" }, { id: "t9", name: null }]);
   });
 
   it("lists a rejoined team to confirm without a name", async () => {

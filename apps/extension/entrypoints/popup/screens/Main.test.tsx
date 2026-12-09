@@ -12,8 +12,8 @@ const unlocked = (over = {}) =>
   popupState({
     phase: "unlocked",
     vaults: [
-      { id: "personal", name: "My vault" },
-      { id: "t1", name: "Team Blue" },
+      { id: "personal", name: "My vault", kind: "main" as const },
+      { id: "t1", name: "Team Blue", kind: "team" as const },
     ],
     ...over,
   });
@@ -136,7 +136,7 @@ describe("Main", () => {
     expect(document.querySelector(".row-vault")).toBeNull();
   });
 
-  it("lists unverified teams and acknowledges one", async () => {
+  it("shows a banner when teams need approval and opens the existing confirm flow", async () => {
     answer({ suggested: [], items: [] });
     const user = userEvent.setup();
     render(
@@ -145,11 +145,43 @@ describe("Main", () => {
         onSettings={() => undefined}
       />,
     );
+    expect(screen.getByText("2 teams need your OK on this device")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Teams to confirm" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Review" }));
     const group = screen.getByRole("region", { name: "Teams to confirm" });
     expect(within(group).getByText("Team Red")).toBeTruthy();
     expect(within(group).getByText("A team you were in before")).toBeTruthy();
     await user.click(within(group).getAllByRole("button", { name: "I know this team" })[0]!);
     expect(sendMock).toHaveBeenCalledWith({ type: "acknowledgeTeam", teamId: "t9" });
+  });
+
+  it("says '1 team needs your OK' in the singular and shows no banner when nothing waits", async () => {
+    answer({ suggested: [], items: [] });
+    const { unmount } = render(<Main state={unlocked({ teamsToConfirm: [{ id: "t9", name: "Team Red" }] })} onSettings={() => undefined} />);
+    expect(screen.getByText("1 team needs your OK on this device")).toBeTruthy();
+    unmount();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
+  });
+
+  it("groups the vault choices: My vault, Personal vaults, Teams", async () => {
+    answer({ suggested: [], items: [] });
+    render(
+      <Main
+        state={unlocked({
+          vaults: [
+            { id: "personal", name: "My vault", kind: "main" },
+            { id: "p1", name: "Archive", kind: "personal" },
+            { id: "t1", name: "Team Blue", kind: "team" },
+          ],
+        })}
+        onSettings={() => undefined}
+      />,
+    );
+    const select = screen.getByRole("combobox", { name: "Vault" });
+    expect(within(select).getByRole("group", { name: "Personal vaults" }).textContent).toBe("Archive");
+    expect(within(select).getByRole("group", { name: "Teams" }).textContent).toBe("Team Blue");
+    expect(within(select).getByRole("option", { name: "My vault" }).parentElement).toBe(select);
   });
 
   it("has no Fill button on a page that is not a web page", async () => {

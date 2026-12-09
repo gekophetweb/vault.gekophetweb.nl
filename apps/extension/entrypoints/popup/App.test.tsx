@@ -49,8 +49,8 @@ describe("App", () => {
     stubTab("https://example.com");
     let choice = "all";
     const vaults = [
-      { id: "personal", name: "My vault" },
-      { id: "t1", name: "Team Blue" },
+      { id: "personal", name: "My vault", kind: "main" as const },
+      { id: "t1", name: "Team Blue", kind: "team" as const },
     ];
     const mine = itemRow("m", { payload: { name: "Mine" } });
     const team = itemRow("t", { vault: "t1", vaultName: "Team Blue", payload: { name: "Team thing" } });

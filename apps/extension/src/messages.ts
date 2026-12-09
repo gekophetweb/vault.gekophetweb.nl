@@ -39,14 +39,17 @@ export type Response<T> = { ok: true; value: T } | { ok: false; code: string; me
 /** Background -> popup broadcast: something changed, ask again. */
 export type Broadcast = { type: "changed" };
 
-/** `id` is "personal" or a team id; `name` is "My vault" or the team name. */
-export type VaultOption = { id: string; name: string };
+/**
+ * `id` is "personal" or a space id; `name` is "My vault" or the space name.
+ * `kind`: "main" is My vault, "personal" an extra personal vault, "team" a real team.
+ */
+export type VaultOption = { id: string; name: string; kind: "main" | "personal" | "team" };
 
 export type PopupState = SessionState & {
   autoLockMinutes: number;
   vaultChoice: VaultChoice;
   vaults: VaultOption[];
-  /** Unverified teams (with their name) and teams that were dropped and listed again (no name). */
+  /** Unverified spaces of any kind (with their name) and teams that were dropped and listed again (no name). */
   teamsToConfirm: { id: string; name: string | null }[];
   status: { pending: number; lastError: string | null };
 };
