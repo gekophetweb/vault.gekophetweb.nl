@@ -35,6 +35,17 @@ export function spaceListCrypto(accountKey: Uint8Array, userId: string): SpaceLi
 /** This device's own trust state, merged into the list on the first run (migration). */
 type LocalTrust = { known: Iterable<string>; dropped: Iterable<[string, number]>; personal: ReadonlySet<string> };
 
+/** True when both lists hold the same entries (versions aside). */
+function sameEntries(a: SpaceList, b: SpaceList): boolean {
+  const ids = Object.keys(a.entries);
+  if (ids.length !== Object.keys(b.entries).length) return false;
+  return ids.every((id) => {
+    const x = a.entries[id]!;
+    const y = b.entries[id];
+    return !!y && x.state === y.state && x.kind === y.kind && x.at === y.at && x.highestVersion === y.highestVersion;
+  });
+}
+
 /** What an upload attempt came to: done (or nothing to do), retry after a 409, or stopped on an error. */
 type UploadOutcome = "done" | "retry" | "stop";
 
@@ -121,8 +132,11 @@ export class SpaceListSync {
   /**
    * The list a personal sync carried (null: the user has none yet). A list that does not decrypt or
    * is older than one accepted before is ignored and reported, and this device's own goes back up.
-   * Otherwise it is taken (merged with local changes still pending). On the first list this device
-   * ever sees, its local trust (`local`) missing from the list is added (at now) and uploaded.
+   * Otherwise it is always merged into this device's list, never taken outright: two devices can
+   * write different lists of one version, so a list as new as ours may still hold an entry older
+   * than ours (a stale "known" must not undo a later leave here). When the merge differs from the
+   * server's list, the merged one goes back up. On the first list this device ever sees, its local
+   * trust (`local`) missing from the list is added (at now) and uploaded.
    * Nothing happens while locked.
    */
   async receive(dto: SpaceListDto | null, local: LocalTrust): Promise<void> {
@@ -150,7 +164,11 @@ export class SpaceListSync {
       }
     }
     const prev = this.list;
-    let next = remote === null ? prev : this.pending ? mergeSpaceLists(prev, remote) : remote;
+    let next = prev;
+    if (remote) {
+      const merged = mergeSpaceLists(prev, remote);
+      next = sameEntries(merged, remote) ? remote : merged;
+    }
     if (remote) this.accepted = Math.max(this.accepted, remote.version);
     if (firstRun) next = this.withLocal(next, local);
     // Local changes, or the server has none while this device does: ours goes up.

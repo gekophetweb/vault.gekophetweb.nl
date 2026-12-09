@@ -16,7 +16,7 @@ const A = "0190a0a0-0000-7000-8000-0000000000a1";
 const C = "0190a0a0-0000-7000-8000-0000000000c3";
 const EMAIL: Record<string, string> = { [A]: "a@example.com", [C]: "c@example.com" };
 
-type World = { server: FakeServer; keys: Record<string, Uint8Array> };
+type World = { server: FakeServer; keys: Record<string, Uint8Array>; now: () => Date };
 
 function world(): World {
   const server = new FakeServer();
@@ -25,7 +25,7 @@ function world(): World {
     server.addUser(u, EMAIL[u]!);
     keys[u] = generateKey();
   }
-  return { server, keys };
+  return { server, keys, now: clock() };
 }
 
 function open(w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> {
@@ -35,8 +35,8 @@ function open(w: World, userId: string, storage = new MemoryStorage()): Promise<
     userId,
     accountKey: w.keys[userId]!,
     userKeys: w.server.user(userId).keys,
-    // Strictly increasing, so a later write always has a later `at`.
-    now: clock(),
+    // One clock for every device, strictly increasing: a later write always has a later `at`.
+    now: w.now,
   });
 }
 
@@ -133,6 +133,35 @@ describe("VaultAccount space list", () => {
     await a.sync();
     expect(a.rejoinedTeams()).toEqual([]);
     expect(a.team(teamId)?.unverified).toBe(false);
+  });
+
+  it("an equal-version stale list after a leave does not undo it", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const created = (await serverList(w, A))!.entries[teamId]!;
+    const member = { ...w.server.team(teamId).members.get(A)! };
+    await a.leave(teamId);
+    const afterLeave = (await serverList(w, A))!;
+    // Another device that never saw the leave wrote the same version, still listing the team
+    // known (its 409'd upload); the server serves that one and lists the user in the team again.
+    const stale = await encryptSpaceList(w.keys[A]!, A, {
+      version: afterLeave.version,
+      entries: { [teamId]: created, "0190a0a0-0000-7000-8000-00000000ffff": { state: "known", kind: "personal", at: created.at } },
+    });
+    const u = w.server.user(A);
+    u.spaceList = { enc: stale, revision: u.spaceList!.revision + 1 };
+    w.server.team(teamId).members.set(A, member);
+    await a.sync();
+    expect(a.team(teamId)).toBeUndefined();
+    expect(a.rejoinedTeams()).toEqual([teamId]);
+    expect(storage.teamsSnapshot(A)!.dropped!.map((d) => d.teamId)).toContain(teamId);
+    // The merged list (the drop kept, the other device's entry added) goes back up.
+    const list = (await serverList(w, A))!;
+    expect(list.entries[teamId]).toMatchObject({ state: "dropped" });
+    expect(list.entries["0190a0a0-0000-7000-8000-00000000ffff"]).toMatchObject({ state: "known" });
   });
 
   it("createVault creates a team, kind personal, listed in personalVaults not realTeams", async () => {

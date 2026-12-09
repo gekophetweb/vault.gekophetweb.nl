@@ -376,13 +376,15 @@ export class VaultAccount {
    * A space list taken from the server (or merged with it): `known` entries are trusted, `dropped`
    * ones are dropped from this device (tombstoned). A team this device dropped stays dropped until
    * the user acknowledges it: here, or on another device, which shows as its entry going from
-   * dropped to known. Runs inside `exclusive`; does not tell listeners.
+   * dropped to known with a later `at`. Runs inside `exclusive`; does not tell listeners.
    */
   private async applySpaceList(prev: SpaceList, next: SpaceList): Promise<void> {
     for (const [id, e] of Object.entries(next.entries)) {
       if (e.state === "known") {
         if (this.tombstones.has(id)) {
-          if (prev.entries[id]?.state !== "dropped") continue;
+          // Only a later acknowledgement (after the drop) brings it back, never a stale entry.
+          const was = prev.entries[id];
+          if (was?.state !== "dropped" || !(e.at > was.at)) continue;
           this.tombstones.delete(id);
           const s = this.spaces.get(id);
           if (s?.rejoin) {
