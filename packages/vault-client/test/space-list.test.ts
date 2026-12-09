@@ -388,6 +388,26 @@ describe("VaultAccount space list", () => {
     expect(a.realTeams().map((t) => t.id)).toEqual([vaultId]);
   });
 
+  it("two devices: a vault and an acknowledgement on A are trusted on B without asking", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const vaultId = await a.createVault("Private");
+    const teamId = await serverMadeTeam(w, A);
+    await a.sync();
+    expect(a.team(teamId)?.unverified).toBe(true);
+    await a.acknowledgeTeam(teamId);
+    expect(a.team(teamId)?.unverified).toBe(false);
+
+    const b = await open(w, A);
+    await b.sync();
+    expect(b.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
+    expect(b.team(teamId)?.unverified).toBe(false);
+    expect(b.personalVaults().map((t) => t.id)).toEqual([vaultId]);
+    expect(b.realTeams().map((t) => t.id)).toEqual([teamId]);
+    expect(b.rejoinedTeams()).toEqual([]);
+  });
+
   it("kind survives reopen from cache before any sync", async () => {
     const w = world();
     const storage = new MemoryStorage();

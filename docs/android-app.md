@@ -68,6 +68,18 @@ TOTP) on Hermes with the real native modules. Open it with the deep link
 `adb shell am start -a android.intent.action.VIEW -d vault://self-test`, press **Run**, and expect
 `0 failed` in the summary.
 
+## Vaults and teams
+
+The vault switcher has **New vault** and **New team**. A vault is an extra personal space just for you (a team with
+one member, marked personal in your encrypted, synced space list); a team is shared with others you invite from the
+web app. Pick a vault in the switcher and choose **Vault settings** to rename it or delete it. Deleting asks for your
+master password, which is checked on the phone, and cannot be undone.
+
+When the server shows the phone a team that your other devices have not vouched for, or one you left earlier, the
+list shows "N teams need your OK on this device". Open it and press **I know this team** for each team you
+recognise. Vaults and teams you already approved on another device, the web app or the extension are trusted
+without asking.
+
 ## Tests
 
 ```sh
