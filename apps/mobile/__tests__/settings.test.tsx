@@ -7,7 +7,8 @@ import { EU_REGIONS, FakeSession, coded } from "../src/test/fake-session";
 import { SessionProvider } from "../src/ui/session-context";
 
 jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { version: "1.2.3" } } }));
-jest.mock("expo-router", () => ({ Link: ({ children }: { children: unknown }) => children }));
+const mockPush = jest.fn();
+jest.mock("expo-router", () => ({ Link: ({ children }: { children: unknown }) => children, useRouter: () => ({ push: mockPush }) }));
 
 const UNLOCKED: Partial<SessionState> = { phase: "unlocked", userId: "u1", email: "a@b.nl" };
 
@@ -171,7 +172,7 @@ describe("web app links", () => {
       ["Change password", "https://vault.gekophetweb.nl/vault/settings"],
       ["Import items", "https://vault.gekophetweb.nl/vault/import"],
       ["Export items", "https://vault.gekophetweb.nl/vault/export"],
-      ["Send feedback", "https://vault.gekophetweb.nl/feedback"],
+      ["Feedback and replies", "https://vault.gekophetweb.nl/feedback"],
     ];
     for (const [name, url] of cases) {
       await fireEvent.press(screen.getByRole("link", { name }));
@@ -191,6 +192,15 @@ describe("web app links", () => {
     open.mockRejectedValue(new Error("no browser"));
     await fireEvent.press(screen.getByRole("link", { name: "Export items" }));
     expect(await screen.findByText("Could not open this page.")).toBeTruthy();
+  });
+});
+
+describe("feedback", () => {
+  it("opens the feedback form in the app", async () => {
+    mockPush.mockClear();
+    await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "Send feedback" }));
+    expect(mockPush).toHaveBeenCalledWith("/feedback");
   });
 });
 

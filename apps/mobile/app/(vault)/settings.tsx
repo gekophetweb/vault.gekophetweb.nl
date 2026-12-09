@@ -1,5 +1,5 @@
 import Constants from "expo-constants";
-import { Link } from "expo-router";
+import { Link, useRouter } from "expo-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Linking, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import type { AutoLockChoice } from "../../src/platform/settings";
@@ -25,7 +25,7 @@ const WEB_LINKS: { title: string; page: WebPage }[] = [
   { title: "Change password", page: "settings" },
   { title: "Import items", page: "import" },
   { title: "Export items", page: "export" },
-  { title: "Send feedback", page: "feedback" },
+  { title: "Feedback and replies", page: "feedback" },
 ];
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -173,6 +173,7 @@ function Fingerprint() {
 export default function SettingsScreen() {
   const { state, session } = useSession();
   const t = useTheme();
+  const router = useRouter();
   const region = currentRegion(useRegions(session, state.server), state.server);
   const [linkError, setLinkError] = useState<string | null>(null);
 
@@ -205,6 +206,7 @@ export default function SettingsScreen() {
       </Section>
 
       <Section title="About">
+        <Button title="Send feedback" onPress={() => router.push("/feedback")} />
         <Hint>{`Version ${Constants.expoConfig?.version ?? "unknown"}`}</Hint>
         <SignOutButton />
         {__DEV__ && (

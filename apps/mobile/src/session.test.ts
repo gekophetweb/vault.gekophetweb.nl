@@ -1367,3 +1367,39 @@ describe("MobileSession: settings the screens read", () => {
     expect(await s.biometricsAvailable()).toBe(false);
   });
 });
+
+describe("MobileSession: feedback", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("sends a feedback thread with the mobile context and returns its id", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const id = await s.sendFeedback({
+      type: "bug",
+      title: "Crash",
+      body: "It closes.",
+      context: { client: "mobile", appVersion: "0.1.0", userAgent: "Android 36" },
+    });
+    const thread = server.state.feedback.threads[0]!;
+    expect(id).toBe(thread.id);
+    expect(thread).toMatchObject({ type: "bug", title: "Crash", context: { client: "mobile", appVersion: "0.1.0" } });
+  });
+
+  it("refuses while locked", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    await expect(s.sendFeedback({ type: "feature", title: "t", body: "b" })).rejects.toMatchObject({ code: "locked" });
+    expect(server.state.feedback.threads).toHaveLength(0);
+  });
+
+  it("reports a network failure as one", async () => {
+    const server = await fakeServer();
+    let offline = false;
+    const s = await signedIn(server, (input, init) => (offline ? Promise.reject(new TypeError("Network request failed")) : server.fetch(input, init)));
+    offline = true;
+    await expect(s.sendFeedback({ type: "feature", title: "t", body: "b" })).rejects.toBeInstanceOf(NetworkError);
+  });
+});

@@ -1,4 +1,13 @@
-import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
+import {
+  ApiError,
+  createApiClient,
+  type ApiClient,
+  type FeedbackContext,
+  type FeedbackType,
+  type RegionsInfo,
+  type Tokens,
+  type UserKeysDto,
+} from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
 import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
@@ -43,6 +52,9 @@ export type SessionDeps = {
 };
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
+/** A new feedback thread, as the web app's feedback form sends it. */
+export type FeedbackInput = { type: FeedbackType; title: string; body: string; context?: FeedbackContext };
+
 type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
@@ -597,6 +609,20 @@ export class MobileSession {
 
   syncStatus(): SyncStatus {
     return this.data.syncStatus();
+  }
+
+  /**
+   * Sends feedback to the server, as the web app's feedback form does: plaintext the server's operators
+   * read, so the form warns against pasting secrets. Returns the new thread's id.
+   */
+  async sendFeedback(input: FeedbackInput): Promise<string> {
+    if (this.st.phase !== "unlocked") throw new VaultError("locked", "Unlock the vault first.");
+    try {
+      const thread = await this.api.createFeedback(input);
+      return thread.id;
+    } catch (e) {
+      throw networkAware(e);
+    }
   }
 
   /** Calls `fn` when items or teams change (of the account open now: subscribe again after an unlock). */

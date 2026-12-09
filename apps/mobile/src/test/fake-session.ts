@@ -1,5 +1,5 @@
 import type { RegionsInfo } from "@vault/api-client";
-import type { MobileSession, SessionState } from "../session";
+import type { FeedbackInput, MobileSession, SessionState } from "../session";
 import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
 import type { EditStart, FolderRow, ItemRow } from "../views";
@@ -79,6 +79,7 @@ export class FakeSession {
   readonly holdForSystemUi = jest.fn(() => this.release);
   readonly deleteItem = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
   readonly syncStatus = jest.fn(() => this.status);
+  readonly sendFeedback = jest.fn<Promise<string>, [input: FeedbackInput]>(async () => "fb-1");
   readonly setVaultChoice = jest.fn<Promise<void>, [choice: VaultChoice]>(async (choice) => {
     this.set({ vaultChoice: choice });
   });
