@@ -377,6 +377,30 @@ describe("personal vaults in the vault shell", () => {
     w.session.dispose();
   });
 
+  it("an unverified personal vault counts in the banner, and Review leads to where it is acknowledged", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const id = await account.createVault("Hobby");
+    // This device never saw the vault being made (as when another device of the user added it).
+    const internals = account as unknown as { known: Set<string>; view: unknown };
+    internals.known.delete(id);
+    internals.view = null;
+    expect(account.team(id)!.unverified).toBe(true);
+    expect(account.team(id)!.kind).toBe("personal");
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault");
+    expect(await screen.findByText("1 team needs your OK on this device")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const odd = within(await screen.findByRole("region", { name: "Added without an invite you accepted" }));
+    expect(odd.getByText("Hobby")).toBeTruthy();
+    await user.click(odd.getByRole("button", { name: "I know this team" }));
+    await waitFor(() => expect(screen.queryByText(/needs? your OK on this device/)).toBeNull());
+    expect(account.team(id)!.unverified).toBe(false);
+    expect(within(screen.getByLabelText("Space")).getByText("Hobby")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Your teams" })).queryByText("Hobby")).toBeNull();
+    w.session.dispose();
+  });
+
   it("no banner when every team is confirmed here", async () => {
     const w = await teamWorld();
     await sharedTeam(w, "Ops");
