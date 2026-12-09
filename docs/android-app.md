@@ -145,14 +145,20 @@ hash object paths that would pass 240 characters. Use it for a debug build from 
 $env:APP_VARIANT='development'
 $env:VAULT_CXX_DIR='C:/vcx'   # optional, this is the default
 pnpm --dir apps/mobile prebuild
-.\apps\mobile\android\gradlew.bat -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
+.\apps\mobile\android\gradlew.bat -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I "$PWD\apps\mobile\scripts\windows-short-cxx.gradle"
 ```
 
 ```sh
 # bash
 APP_VARIANT=development pnpm --dir apps/mobile prebuild
-apps/mobile/android/gradlew -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
+apps/mobile/android/gradlew -p apps/mobile/android app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I "$PWD/apps/mobile/scripts/windows-short-cxx.gradle"
 ```
+
+Give `-I` a full path, as above: with `-p`, Gradle resolves a relative script path against
+`apps/mobile/android`, not the repository root, and reports that the script does not exist.
+
+Without `pnpm` installed, put `npx pnpm@9.15.0` in place of `pnpm` (the version in the root
+`package.json`), or install it once with `npm install -g pnpm@9.15.0`.
 
 Delete the build root folder after changing it. A short repo path (for example `C:\src\vault`) makes
 the script unnecessary.
