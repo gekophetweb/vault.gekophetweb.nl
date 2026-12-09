@@ -170,6 +170,32 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
+  /** Replaces the encrypted space list when `baseRevision` is the stored revision; otherwise 409 with the current one. */
+  app.put("/space-list", auth, async (c) => {
+    const b = await parseBody(c, S.PutSpaceListRequest);
+    const userId = c.get("userId");
+    const [row] = await db.orm
+      .update(users)
+      .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
+      .where(and(eq(users.id, userId), isNull(users.deletedAt), eq(users.spaceListRevision, b.baseRevision)))
+      .returning({ revision: users.spaceListRevision });
+    if (row) return c.json({ revision: row.revision });
+    const [u] = await db.orm
+      .select({ enc: users.spaceListEnc, revision: users.spaceListRevision })
+      .from(users)
+      .where(and(eq(users.id, userId), isNull(users.deletedAt)))
+      .limit(1);
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return c.json(
+      {
+        code: "conflict",
+        message: "The server has a different version",
+        current: u.enc === null ? null : { enc: u.enc, revision: u.revision },
+      },
+      409,
+    );
+  });
+
   app.get("/sessions", auth, async (c) => {
     const now = deps.clock();
     const rows = await db.orm

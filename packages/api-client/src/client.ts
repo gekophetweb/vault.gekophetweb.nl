@@ -257,7 +257,10 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", "/api/account", b, S.DeleteAccountResponse, true),
     putUserKeys: (b: In<typeof S.PutUserKeysRequest>): Promise<Out<typeof S.PutUserKeysResponse>> =>
       call("PUT", "/api/account/keys", b, S.PutUserKeysResponse, true),
-    listSessions: (): Promise<Out<typeof S.ListSessionsResponse>> =>
+    /** 409 (ApiError) on a stale baseRevision; its body carries `current`. */
+    putSpaceList: (b: In<typeof S.PutSpaceListRequest>): Promise<Out<typeof S.PutSpaceListResponse>> =>
+      call("PUT", "/api/account/space-list", b, S.PutSpaceListResponse, true),
+    listSessions: ():Promise<Out<typeof S.ListSessionsResponse>> =>
       call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
