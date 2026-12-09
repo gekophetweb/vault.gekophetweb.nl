@@ -139,6 +139,9 @@ checkout() {
 }
 
 deploy() {
+  # The web app shows this release tag; .git is not in the Docker build context.
+  APP_VERSION="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true)"
+  export APP_VERSION
   docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
 }
 

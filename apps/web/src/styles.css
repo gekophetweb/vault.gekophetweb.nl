@@ -470,6 +470,11 @@ fieldset {
 .topbar-brand {
   text-decoration: none;
 }
+.topbar-version {
+  color: var(--ink-2);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
 .search {
   flex: 1;
   max-width: 34rem;
@@ -1220,7 +1225,7 @@ button.pill {
     gap: 0.5rem;
     padding: 0.5rem max(0.75rem, env(safe-area-inset-right)) 0.5rem max(0.75rem, env(safe-area-inset-left));
   }
-  .topbar-brand {
+  .topbar-version {
     margin-right: auto;
   }
   .search {

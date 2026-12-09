@@ -14,6 +14,7 @@ import { describeError, describeSpaceError } from "../errors";
 import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes } from "../session";
 import { ALL_SPACES, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
 import { confirmLogout } from "./shared";
+import { APP_VERSION } from "../version";
 
 function useOnline(): boolean {
   const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
@@ -358,6 +359,9 @@ export function VaultLayout() {
         <Link to="/vault" className="topbar-brand" aria-label="Vault home">
           <Brand />
         </Link>
+        <span className="topbar-version" title="Version">
+          {APP_VERSION}
+        </span>
         <div className="search">
           <label htmlFor="search" className="sr-only">
             Search the vault
