@@ -63,6 +63,35 @@ describe("adding an item", () => {
     expect(mockBack).toHaveBeenCalled();
   });
 
+  it("picks the folder from a dropdown, subfolders included", async () => {
+    const { fake } = await setup((f) => {
+      f.folderData = [
+        { id: "top", name: "Work", parentId: null, vault: "personal" },
+        { id: "sub", name: "Projects", parentId: "top", vault: "personal" },
+      ];
+    });
+    // One button for the folder, not one per folder.
+    expect(screen.queryByRole("button", { name: "Projects" })).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "Folder: No folder" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Projects" }));
+    expect(screen.getByRole("button", { name: "Folder: Projects" })).toBeTruthy();
+    await fireEvent.changeText(screen.getByLabelText("Name"), "Mail");
+    await fireEvent.press(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fake.saveItem).toHaveBeenCalledTimes(1));
+    expect(fake.saveItem.mock.calls[0]![0].folderId).toBe("sub");
+  });
+
+  it("takes several lines of notes", async () => {
+    const { fake } = await setup();
+    const notes = screen.getByLabelText("Notes");
+    expect(notes.props.multiline).toBe(true);
+    await fireEvent.changeText(screen.getByLabelText("Name"), "X");
+    await fireEvent.changeText(notes, "line one\nline two");
+    await fireEvent.press(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fake.saveItem).toHaveBeenCalled());
+    expect(fake.saveItem.mock.calls[0]![0].notes).toBe("line one\nline two");
+  });
+
   it("starts in the vault chosen in the list, or personal when that one cannot be written to", async () => {
     const { fake } = await setup((f) => {
       f.set({ vaultChoice: "gone-team" });

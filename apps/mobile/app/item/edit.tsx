@@ -5,7 +5,7 @@ import { Modal, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { MATCH_RULES, applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
 import { listenForScan } from "../../src/scan-channel";
 import { folderOutline, PERSONAL } from "../../src/views";
-import { Button, ErrorText, Field, Heading, Notice } from "../../src/ui/components";
+import { Button, ErrorText, Field, Heading, Notice, Select } from "../../src/ui/components";
 import { describeError } from "../../src/ui/errors";
 import { Generator } from "../../src/ui/Generator";
 import { pickQrFromPicture } from "../../src/ui/qr-picture";
@@ -13,7 +13,7 @@ import { useVaultData } from "../../src/ui/use-vault-data";
 import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
 
-/** One of a few choices, as chips (the vault, the folder). */
+/** One of a few choices, as chips (the vault, the match rule). */
 function Choice<T extends string | null>({ label, value, options, onChange }: { label: string; value: T; options: { id: T; name: string }[]; onChange: (v: T) => void }) {
   const t = useTheme();
   return (
@@ -73,7 +73,7 @@ export default function ItemEditScreen() {
   const set = (patch: Partial<ItemFormValues>) => setValues((v) => ({ ...v, ...patch }));
   const folders = session.folders(values.vault);
   const folderOptions = useMemo(
-    () => [{ id: null as string | null, name: "No folder" }, ...folderOutline(folders).map((f) => ({ id: f.id as string | null, name: `${"  ".repeat(f.depth)}${f.name}` }))],
+    () => [{ id: null as string | null, name: "No folder", depth: 0 }, ...folderOutline(folders).map((f) => ({ id: f.id as string | null, name: f.name, depth: f.depth }))],
     [folders],
   );
 
@@ -205,7 +205,7 @@ export default function ItemEditScreen() {
 
       <Field label="Notes" value={values.notes} onChangeText={(notes) => set({ notes })} multiline autoCapitalize="sentences" />
 
-      {folders.length > 0 && <Choice label="Folder" value={values.folderId} options={folderOptions} onChange={(folderId) => set({ folderId })} />}
+      {folders.length > 0 && <Select label="Folder" value={values.folderId} options={folderOptions} onChange={(folderId) => set({ folderId })} />}
 
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <Text style={{ color: t.ink, fontSize: SIZES.text }}>Favourite</Text>

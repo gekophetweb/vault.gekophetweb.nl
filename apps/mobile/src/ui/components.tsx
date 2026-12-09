@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
+  FlatList,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -85,8 +87,76 @@ export function Field({ label, mono, ...input }: FieldProps) {
           styles.input,
           { color: t.ink, backgroundColor: t.surface, borderColor: focused ? t.focus : t.line },
           mono && { fontFamily: "monospace" },
+          // A text area: room for a few lines, text from the top (Android centres it otherwise).
+          input.multiline && styles.textArea,
         ]}
       />
+    </View>
+  );
+}
+
+export type SelectOption<T> = { id: T; name: string; depth?: number };
+
+/**
+ * A dropdown: shows the chosen option and opens the list in a dialog. `depth` indents an option
+ * (nested folders). The button reads "<label>: <chosen>".
+ */
+export function Select<T extends string | null>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (v: T) => void;
+}) {
+  const t = useTheme();
+  const [open, setOpen] = useState(false);
+  const chosen = options.find((o) => o.id === value)?.name ?? "";
+  return (
+    <View style={{ gap: 4 }}>
+      <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: "600" }}>{label}</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${label}: ${chosen}`}
+        onPress={() => setOpen(true)}
+        style={[styles.input, styles.select, { backgroundColor: t.surface, borderColor: t.line }]}
+      >
+        <Text style={{ color: t.ink, fontSize: SIZES.text, flex: 1 }} numberOfLines={1}>
+          {chosen}
+        </Text>
+        <Text style={{ color: t.ink2, fontSize: SIZES.text }}>▾</Text>
+      </Pressable>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={styles.dialogBack}>
+          <Pressable accessibilityLabel={`Close ${label.toLowerCase()} list`} onPress={() => setOpen(false)} style={StyleSheet.absoluteFill} />
+          <View accessibilityViewIsModal style={[styles.dialog, { backgroundColor: t.surface }]}>
+            <Text accessibilityRole="header" style={{ color: t.ink, fontSize: SIZES.h2, fontWeight: "600" }}>
+              {label}
+            </Text>
+            <FlatList
+              data={options}
+              keyExtractor={(o) => o.id ?? "none"}
+              renderItem={({ item: o }) => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={o.name}
+                  accessibilityState={{ selected: o.id === value }}
+                  onPress={() => {
+                    onChange(o.id);
+                    setOpen(false);
+                  }}
+                  style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12 + (o.depth ?? 0) * 16, paddingRight: 12 }}
+                >
+                  <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: o.id === value ? "700" : "400" }}>{o.name}</Text>
+                </Pressable>
+              )}
+            />
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -142,6 +212,10 @@ const styles = StyleSheet.create({
   screen: { flexGrow: 1, justifyContent: "center", padding: 24, gap: 16 },
   box: { borderRadius: SIZES.rSmall, padding: 12 },
   input: { borderWidth: 1.5, borderRadius: SIZES.rSmall, paddingHorizontal: 12, paddingVertical: 10, fontSize: SIZES.text },
+  textArea: { minHeight: 132, textAlignVertical: "top" },
+  select: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 },
+  dialogBack: { flex: 1, justifyContent: "center", padding: 24, backgroundColor: "rgba(0,0,0,0.5)" },
+  dialog: { maxHeight: "80%", borderRadius: SIZES.rLarge, padding: 16, gap: 8 },
   button: {
     minHeight: 48,
     flexDirection: "row",
