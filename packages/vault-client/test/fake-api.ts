@@ -411,6 +411,8 @@ type FakeUser = {
   personal: FakeApi;
   /** Items that moved out of the personal space into a team, at the personal revision of the move. */
   moves: { id: string; revision: number }[];
+  /** The encrypted space list (null: none yet). */
+  spaceList: { enc: string; revision: number } | null;
 };
 
 /**
@@ -423,6 +425,8 @@ type FakeUser = {
  * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
  * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
+ * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
+ * on the revision (409 with `current`), as in apps/server/src/account/routes.ts.
  * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
  */
 export class FakeServer {
@@ -441,11 +445,15 @@ export class FakeServer {
   readonly hideFromMembers = new Set<string>();
   /** A hostile server: the wrappedTeamKey a rotate answer hands back, instead of the stored one. */
   rotateResponseKey: string | null = null;
+  /** False: an older server, without the space list (not in the sync answer, its PUT is a 404). */
+  spaceLists = true;
+  /** When > 0, that many putSpaceList calls fail with a network error. */
+  failSpaceListPuts = 0;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
     const personal = new FakeApi();
-    this.users.set(userId, { email, keys, personal, moves: [] });
+    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null });
     return personal;
   }
 
@@ -539,7 +547,21 @@ export class FakeServer {
         log("sync");
         const r = await u().personal.sync(since, epoch);
         const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
-        return { ...r, teams: this.myTeams(userId), moved };
+        return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}) };
+      },
+      putSpaceList: async (b) => {
+        log("putSpaceList");
+        if (!this.spaceLists) this.notFound();
+        if (this.failSpaceListPuts > 0) {
+          this.failSpaceListPuts--;
+          throw new ApiError("network", "offline");
+        }
+        const current = u().spaceList;
+        if (b.baseRevision !== (current?.revision ?? 0)) {
+          throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
+        }
+        u().spaceList = { enc: b.enc, revision: (current?.revision ?? 0) + 1 };
+        return { revision: u().spaceList!.revision };
       },
       teamSync: async (teamId, since, epoch) => {
         log("teamSync " + teamId);

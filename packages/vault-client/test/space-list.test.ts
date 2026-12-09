@@ -1,0 +1,373 @@
+import { describe, expect, it } from "vitest";
+import {
+  createTeamKey,
+  decryptSpaceList,
+  encryptSpaceList,
+  encryptTeamName,
+  fromB64url,
+  generateKey,
+  sealTeamKey,
+  type SpaceList,
+} from "@vault/core";
+import { MemoryStorage, SPACE_LIST_ROLLBACK, VaultAccount } from "../src/index.js";
+import { FakeApi, FakeServer } from "./fake-api.js";
+
+const A = "0190a0a0-0000-7000-8000-0000000000a1";
+const C = "0190a0a0-0000-7000-8000-0000000000c3";
+const EMAIL: Record<string, string> = { [A]: "a@example.com", [C]: "c@example.com" };
+
+type World = { server: FakeServer; keys: Record<string, Uint8Array> };
+
+function world(): World {
+  const server = new FakeServer();
+  const keys: Record<string, Uint8Array> = {};
+  for (const u of [A, C]) {
+    server.addUser(u, EMAIL[u]!);
+    keys[u] = generateKey();
+  }
+  return { server, keys };
+}
+
+function open(w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> {
+  return VaultAccount.open({
+    api: w.server.client(userId),
+    storage,
+    userId,
+    accountKey: w.keys[userId]!,
+    userKeys: w.server.user(userId).keys,
+    // Strictly increasing, so a later write always has a later `at`.
+    now: clock(),
+  });
+}
+
+function clock(): () => Date {
+  let t = Date.UTC(2026, 11, 9);
+  return () => new Date((t += 1000));
+}
+
+/** The space list the server holds for `userId`, decrypted with their account key. */
+async function serverList(w: World, userId: string): Promise<SpaceList | null> {
+  const stored = w.server.user(userId).spaceList;
+  return stored ? decryptSpaceList(w.keys[userId]!, userId, stored.enc) : null;
+}
+
+const puts = (w: World, userId: string) => w.server.calls.filter((c) => c === `${userId} putSpaceList`).length;
+
+/** `member` accepts an invite to `teamId` and `admin` confirms them; both then sync. */
+async function join(admin: VaultAccount, member: VaultAccount, memberId: string, teamId: string): Promise<void> {
+  await admin.invite(teamId, EMAIL[memberId]!);
+  const invite = (await member.invites()).find((i) => i.teamId === teamId)!;
+  await member.acceptInvite(invite.id);
+  await (await admin.confirm(teamId, memberId)).commit();
+  await admin.sync();
+  await member.sync();
+}
+
+/** What a hostile server can do: a team with a key of its own, `userId` listed as a confirmed member. */
+async function serverMadeTeam(w: World, userId: string): Promise<string> {
+  const teamId = "0190a0a0-0000-7000-8000-00000000eeee";
+  const ref = { teamId, keyVersion: 1 };
+  const key = createTeamKey();
+  const space = new FakeApi();
+  space.teamId = teamId;
+  w.server.teams.set(teamId, {
+    id: teamId,
+    nameEnc: await encryptTeamName(key, ref, "Totally legit"),
+    rotationPending: false,
+    notesEnc: null,
+    rosterEnc: null,
+    keyLinks: new Map(),
+    pendingRemovals: [],
+    members: new Map([
+      [userId, { role: "member", status: "confirmed", wrappedTeamKey: await sealTeamKey(key, fromB64url(w.server.user(userId).keys!.publicKey), ref, userId) }],
+    ]),
+    space,
+  });
+  return teamId;
+}
+
+describe("VaultAccount space list", () => {
+  it("new device trusts teams listed known", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const a2 = await open(w, A);
+    await a2.sync();
+    expect(a2.team(teamId)?.unverified).toBe(false);
+  });
+
+  it("team not in list stays unverified", async () => {
+    const w = world();
+    const c = await open(w, C);
+    await c.sync();
+    await c.createTeam("Mine");
+    const teamId = await serverMadeTeam(w, C);
+    const c2 = await open(w, C);
+    await c2.sync();
+    expect(c2.team(teamId)?.unverified).toBe(true);
+    await c.sync();
+    expect(c.team(teamId)?.unverified).toBe(true);
+    expect((await serverList(w, C))!.entries[teamId]).toBeUndefined();
+  });
+
+  it("dropped in list blocks until acknowledged", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const member = { ...w.server.team(teamId).members.get(A)! };
+    await a.leave(teamId);
+    expect((await serverList(w, A))!.entries[teamId]).toMatchObject({ state: "dropped", highestVersion: 1 });
+    // The server lists the user again, with the real key.
+    w.server.team(teamId).members.set(A, member);
+    const a2 = await open(w, A);
+    await a2.sync();
+    expect(a2.team(teamId)).toBeUndefined();
+    expect(a2.rejoinedTeams()).toEqual([teamId]);
+
+    await a2.acknowledgeTeam(teamId);
+    expect(a2.team(teamId)?.unverified).toBe(false);
+    expect((await serverList(w, A))!.entries[teamId]).toMatchObject({ state: "known", kind: "team" });
+    // The first device dropped it itself: the acknowledgement synced to it stops it asking too.
+    await a.sync();
+    expect(a.rejoinedTeams()).toEqual([]);
+    expect(a.team(teamId)?.unverified).toBe(false);
+  });
+
+  it("createVault creates a team, kind personal, listed in personalVaults not realTeams", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const vaultId = await a.createVault("Private");
+    const teamId = await a.createTeam("Ops");
+    expect(w.server.team(vaultId).members.size).toBe(1);
+    expect(a.team(vaultId)).toMatchObject({ kind: "personal", name: "Private", unverified: false, role: "admin" });
+    expect(a.team(teamId)?.kind).toBe("team");
+    expect(a.teams().map((t) => t.id)).toEqual([vaultId, teamId]);
+    expect(a.personalVaults().map((t) => t.id)).toEqual([vaultId]);
+    expect(a.realTeams().map((t) => t.id)).toEqual([teamId]);
+    expect((await serverList(w, A))!.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    // Another device sees it as a personal vault, trusted.
+    const a2 = await open(w, A);
+    await a2.sync();
+    expect(a2.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
+    expect(a2.realTeams().map((t) => t.id)).toEqual([teamId]);
+  });
+
+  it("createTeam/accept/acknowledge/leave/delete write the list", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const c = await open(w, C);
+    await a.sync();
+    await c.sync();
+    const ops = await a.createTeam("Ops");
+    expect((await serverList(w, A))!.entries[ops]).toMatchObject({ state: "known", kind: "team" });
+
+    await join(a, c, C, ops);
+    expect((await serverList(w, C))!.entries[ops]).toMatchObject({ state: "known", kind: "team" });
+
+    const legit = await serverMadeTeam(w, C);
+    await c.sync();
+    expect((await serverList(w, C))!.entries[legit]).toBeUndefined();
+    await c.acknowledgeTeam(legit);
+    expect((await serverList(w, C))!.entries[legit]).toMatchObject({ state: "known", kind: "team" });
+
+    await c.leave(ops);
+    expect((await serverList(w, C))!.entries[ops]).toMatchObject({ state: "dropped", highestVersion: 1 });
+
+    const gone = await a.createVault("Old");
+    await a.deleteTeam(gone, "auth-key");
+    expect((await serverList(w, A))!.entries[gone]).toMatchObject({ state: "dropped", kind: "personal", highestVersion: 1 });
+    // Every write is a new version.
+    const list = (await serverList(w, A))!;
+    expect(list.version).toBeGreaterThanOrEqual(3);
+  });
+
+  it("invite merely seen does not write the list", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const c = await open(w, C);
+    await c.sync();
+    const teamId = await a.createTeam("Ops");
+    await a.invite(teamId, EMAIL[C]!);
+    expect(await c.invites()).toHaveLength(1);
+    await c.sync();
+    await c.sync();
+    expect(puts(w, C)).toBe(0);
+    expect(w.server.user(C).spaceList).toBeNull();
+  });
+
+  it("team missing from one sync does not write dropped", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const c = await open(w, C);
+    await a.sync();
+    await c.sync();
+    const teamId = await a.createTeam("Ops");
+    await join(a, c, C, teamId);
+    const before = w.server.user(C).spaceList;
+    const putsBefore = puts(w, C);
+    // The server leaves the team out of one answer.
+    const t = w.server.team(teamId);
+    const member = t.members.get(C)!;
+    t.members.delete(C);
+    await c.sync();
+    expect(c.team(teamId)).toBeUndefined();
+    t.members.set(C, member);
+    await c.sync();
+    expect(puts(w, C)).toBe(putsBefore);
+    expect(w.server.user(C).spaceList).toEqual(before);
+    expect((await serverList(w, C))!.entries[teamId]).toMatchObject({ state: "known" });
+    // This device still holds its own drop: the team comes back only once acknowledged.
+    expect(c.rejoinedTeams()).toEqual([teamId]);
+  });
+
+  it("older server: no list, no upload", async () => {
+    const w = world();
+    w.server.spaceLists = false;
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await a.sync();
+    expect(puts(w, A)).toBe(0);
+    expect(a.spaceListError()).toBeNull();
+    const a2 = await open(w, A);
+    await a2.sync();
+    expect(a2.team(teamId)?.unverified).toBe(true);
+  });
+
+  it("undecryptable list ignored and reported", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    // The server swaps in a list under another key that drops the team.
+    const at = new Date(Date.UTC(2030, 0, 1)).toISOString();
+    const forged = await encryptSpaceList(generateKey(), A, {
+      version: 99,
+      entries: { [teamId]: { state: "dropped", kind: "team", at } },
+    });
+    const u = w.server.user(A);
+    u.spaceList = { enc: forged, revision: u.spaceList!.revision + 1 };
+    await a.sync();
+    expect(a.spaceListError()).toMatchObject({ code: "decrypt" });
+    expect(a.team(teamId)?.unverified).toBe(false);
+    // Its own list went back up.
+    expect((await serverList(w, A))!.entries[teamId]).toMatchObject({ state: "known" });
+    await a.sync();
+    expect(a.spaceListError()).toBeNull();
+  });
+
+  it("lower version ignored, own list re-uploaded", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const first = await a.createTeam("One");
+    const old = w.server.user(A).spaceList!.enc;
+    const second = await a.createTeam("Two");
+    const u = w.server.user(A);
+    // A replay of the older list, under a fresh revision.
+    u.spaceList = { enc: old, revision: u.spaceList!.revision + 1 };
+    const a2 = await open(w, A, new MemoryStorage());
+    await a.sync();
+    expect(a.spaceListError()).toMatchObject({ code: SPACE_LIST_ROLLBACK });
+    expect(a.team(second)?.unverified).toBe(false);
+    const list = (await serverList(w, A))!;
+    expect(Object.keys(list.entries).sort()).toEqual([first, second].sort());
+    await a2.sync();
+    expect(a2.team(second)?.unverified).toBe(false);
+  });
+
+  it("409 merges and retries (both devices' entries present after)", async () => {
+    const w = world();
+    const a1 = await open(w, A);
+    const a2 = await open(w, A);
+    await a1.sync();
+    await a2.sync();
+    const teamId = await a1.createTeam("Ops");
+    const vaultId = await a2.createVault("Private");
+    const list = (await serverList(w, A))!;
+    expect(list.entries[teamId]).toMatchObject({ state: "known", kind: "team" });
+    expect(list.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    expect(puts(w, A)).toBe(3);
+    expect(a2.spaceListError()).toBeNull();
+    // The device that merged trusts the other's team at once.
+    expect(a2.team(teamId)).toBeUndefined(); // not synced yet: no space
+    await a2.sync();
+    expect(a2.team(teamId)?.unverified).toBe(false);
+  });
+
+  it("upload failure keeps pending and retries on next sync", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    w.server.failSpaceListPuts = 1;
+    const teamId = await a.createTeam("Ops");
+    expect(a.spaceListError()).toMatchObject({ code: "network" });
+    expect(storage.teamsSnapshot(A)!.pendingSpaceList).toBe(true);
+    expect(w.server.user(A).spaceList).toBeNull();
+    await a.sync();
+    expect((await serverList(w, A))!.entries[teamId]).toMatchObject({ state: "known" });
+    expect(storage.teamsSnapshot(A)!.pendingSpaceList).toBe(false);
+    expect(a.spaceListError()).toBeNull();
+  });
+
+  it("migration uploads local known", async () => {
+    const w = world();
+    w.server.spaceLists = false;
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    const kept = await a.createTeam("Kept");
+    const left = await a.createTeam("Left");
+    await a.leave(left);
+    a.lock();
+    // A cache written before the space list existed.
+    const legacy = storage.teamsSnapshot(A)!;
+    delete legacy.spaceList;
+    delete legacy.spaceListVersion;
+    delete legacy.spaceListRevision;
+    delete legacy.pendingSpaceList;
+    delete legacy.personal;
+    await storage.saveTeams(A, legacy);
+    expect(legacy.known).toEqual([kept]);
+
+    w.server.spaceLists = true;
+    const again = await open(w, A, storage);
+    await again.sync();
+    const list = (await serverList(w, A))!;
+    expect(list.entries[kept]).toMatchObject({ state: "known", kind: "team" });
+    expect(list.entries[left]).toMatchObject({ state: "dropped", highestVersion: 1 });
+    const a2 = await open(w, A);
+    await a2.sync();
+    expect(a2.team(kept)?.unverified).toBe(false);
+  });
+
+  it("multi-member personal falls back to team", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const c = await open(w, C);
+    await a.sync();
+    const vaultId = await a.createVault("Private");
+    // Only an older client or a hostile server can put a second member in.
+    await join(a, c, C, vaultId);
+    expect(a.team(vaultId)?.memberCount).toBe(2);
+    expect(a.team(vaultId)?.kind).toBe("team");
+    expect(a.personalVaults()).toEqual([]);
+    expect(a.realTeams().map((t) => t.id)).toEqual([vaultId]);
+  });
+
+  it("kind survives reopen from cache before any sync", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    const vaultId = await a.createVault("Private");
+    a.lock();
+    const again = await open(w, A, storage);
+    expect(again.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
+    expect(again.personalVaults().map((t) => t.id)).toEqual([vaultId]);
+  });
+});

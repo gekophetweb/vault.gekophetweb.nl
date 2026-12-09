@@ -1,4 +1,5 @@
 import type { FolderDto, ItemDto, TeamDto } from "@vault/api-client";
+import type { SpaceList } from "@vault/core";
 
 export type PendingOp =
   | "putItem"
@@ -82,6 +83,20 @@ export type CachedTeams = {
    * taken on trust until the user acknowledges it. Absent in caches written before it.
    */
   dropped?: { teamId: string; highestVersion: number }[];
+  /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */
+  personal?: string[];
+  /**
+   * This device's copy of the synced space list (plaintext: team ids, states, kinds and times, as
+   * `known` and `dropped` are). Kept apart from `known`/`dropped`, which also hold this device's
+   * automatic changes, so those never reach the synced list. Absent in caches written before it.
+   */
+  spaceList?: SpaceList;
+  /** The highest space list version accepted from the server (rollback guard). */
+  spaceListVersion?: number;
+  /** The server's space list revision last seen (absent until a server with the list answered). */
+  spaceListRevision?: number;
+  /** True while local space list changes wait for an upload. */
+  pendingSpaceList?: boolean;
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */

@@ -24,12 +24,14 @@ import {
   toB64url,
   type TeamNotes,
   type TeamRoster,
+  type SpaceList,
   type TeamRef,
   type UserKeys,
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
+import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
 import { TeamSpace, type ActivateContext } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
@@ -63,13 +65,17 @@ export type AccountApi = Pick<
   | "setMemberRole"
   | "removeMember"
   | "teamKeyLinks"
+  | "putSpaceList"
 >;
 
 export type AccountOptions = {
   api: AccountApi;
   storage: VaultStorage;
   userId: string;
-  /** The personal vault keeps its own copy: the caller may wipe this one at once. */
+  /**
+   * The personal vault and the space list keep their own copies: the caller may wipe this one at
+   * once.
+   */
   accountKey: Uint8Array;
   /** The keypair upload from the login response; null when the account has none yet (it is created). */
   userKeys: UserKeysDto | null;
@@ -104,6 +110,12 @@ export type TeamView = {
    * Not a move target until the user says they know it (`acknowledgeTeam`).
    */
   unverified: boolean;
+  /**
+   * "personal": a personal vault (created with `createVault`, marked so in the synced space list)
+   * that has at most one member; any other team, a "personal" one with more members included, is
+   * "team".
+   */
+  kind: "team" | "personal";
 };
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
@@ -111,6 +123,8 @@ type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
 
 /** Rotation attempts per `rotate()` call: the first one and two retries after a 409. */
 const MAX_ROTATE_ATTEMPTS = 3;
+/** Space list uploads per call: the first one and two retries after a 409. */
+const MAX_LIST_ATTEMPTS = 3;
 
 /**
  * The user's account of spaces: the personal vault plus one Vault per confirmed team, the user's
@@ -126,10 +140,15 @@ const MAX_ROTATE_ATTEMPTS = 3;
  * - a team that shows up confirmed without this device having seen an invite for it (or created
  *   it) is `unverified` until the user acknowledges it, and is no move target until then;
  * - an unlocked admin rotates a team marked rotation pending (see `rotate`), sealing only to the
- *   keys in the team's roster.
+ *   keys in the team's roster;
+ * - the user's explicit trust decisions (create a team or vault, accept an invite, acknowledge,
+ *   leave, delete) go into the space list, encrypted under the account key and synced, so the
+ *   user's other devices trust (or drop) the same teams. Automatic changes (an invite seen, an
+ *   accepted status, a team missing from one sync) stay on this device.
  *
- * The server only ever receives ciphertext and sealed keys. The account key is not kept here: the
- * personal Vault holds its own copy. The private key is held in memory until `lock()`.
+ * The server only ever receives ciphertext and sealed keys. The account key is held only by the
+ * personal Vault and the space list crypto (each its own copy), the private key in memory, both
+ * until `lock()`.
  */
 export class VaultAccount {
   readonly personal: Vault;
@@ -161,6 +180,12 @@ export class VaultAccount {
    * the user acknowledges it.
    */
   private readonly tombstones = new Map<string, number>();
+  /** Teams the space list marks as personal vaults (persisted in CachedTeams.personal). */
+  private readonly personalIds = new Set<string>();
+  /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
+  private readonly lists: SpaceListSync;
+  /** The team of each invite `invites()` returned, for `acceptInvite`. */
+  private readonly inviteTeams = new Map<string, string>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
@@ -170,6 +195,11 @@ export class VaultAccount {
     this.keysDto = keysDto;
     this.userKeys = userKeys;
     this.personal = personal;
+    this.lists = new SpaceListSync(
+      spaceListCrypto(o.accountKey, o.userId),
+      (prev, next) => this.applySpaceList(prev, next),
+      this.clock,
+    );
   }
 
   /**
@@ -242,6 +272,7 @@ export class VaultAccount {
             vault: s.vault,
             lastError: s.lastError ? { ...s.lastError } : null,
             unverified: !this.known.has(s.id),
+            kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
           }),
         );
       }
@@ -252,6 +283,25 @@ export class VaultAccount {
 
   team(teamId: string): TeamView | undefined {
     return this.teams().find((t) => t.id === teamId);
+  }
+
+  /** The personal vaults among `teams()`. */
+  personalVaults(): readonly TeamView[] {
+    return this.teams().filter((t) => t.kind === "personal");
+  }
+
+  /** The real teams among `teams()` (not personal vaults). */
+  realTeams(): readonly TeamView[] {
+    return this.teams().filter((t) => t.kind === "team");
+  }
+
+  /**
+   * Why the space list last failed to sync: a list from the server that was refused (it did not
+   * decrypt, or is older than one this device accepted; cleared by the next accepted one), or an
+   * upload that failed (cleared when one lands). Null when neither.
+   */
+  spaceListError(): SyncError | null {
+    return this.lists.lastError();
   }
 
   /**
@@ -299,16 +349,84 @@ export class VaultAccount {
   async sync(): Promise<void> {
     await this.personal.sync();
     await Promise.all([...this.spaces.values()].map((s) => s.vault?.sync()));
+    // A space list that could not go up before (or was refused from the server) goes up now.
+    await this.uploadSpaceList();
     if (!this.userKeys) return;
     for (const s of [...this.spaces.values()]) {
       if (isRotator(s)) await this.rotate(s.id);
     }
   }
 
+  /**
+   * The space list first (so the team list is judged by the trust it carries), then the team list.
+   * An older server sends neither (absent fields): nothing changes.
+   */
   private onPersonalSync(res: PersonalSyncResponse): Promise<void> {
-    if (!res.teams) return Promise.resolve(); // an older server: the list is unknown, change nothing
-    const teams = res.teams;
-    return this.exclusive(() => this.applyTeams(teams));
+    const { teams, spaceList } = res;
+    return this.exclusive(async () => {
+      if (spaceList !== undefined) {
+        await this.lists.receive(spaceList, { known: this.known, dropped: this.tombstones, personal: this.personalIds });
+      }
+      if (teams) await this.applyTeams(teams);
+      else if (spaceList !== undefined) this.emit();
+    });
+  }
+
+  /**
+   * A space list taken from the server (or merged with it): `known` entries are trusted, `dropped`
+   * ones are dropped from this device (tombstoned). A team this device dropped stays dropped until
+   * the user acknowledges it: here, or on another device, which shows as its entry going from
+   * dropped to known. Runs inside `exclusive`; does not tell listeners.
+   */
+  private async applySpaceList(prev: SpaceList, next: SpaceList): Promise<void> {
+    for (const [id, e] of Object.entries(next.entries)) {
+      if (e.state === "known") {
+        if (this.tombstones.has(id)) {
+          if (prev.entries[id]?.state !== "dropped") continue;
+          this.tombstones.delete(id);
+          const s = this.spaces.get(id);
+          if (s?.rejoin) {
+            s.rejoin = false;
+            s.offer(s.dto, this.clock().toISOString());
+            await this.activate(s);
+          }
+        }
+        this.known.add(id);
+        if (e.kind === "personal") this.personalIds.add(id);
+        else this.personalIds.delete(id);
+      } else {
+        this.known.delete(id);
+        this.personalIds.delete(id);
+        const s = this.spaces.get(id);
+        if (s && !s.rejoin) await this.dropTeam(id);
+        this.tombstones.set(id, Math.max(this.tombstones.get(id) ?? 0, e.highestVersion ?? 0));
+      }
+    }
+    await this.saveCache();
+    // Listeners hear of it from the caller, once the team list is applied too (removals first).
+    this.view = null;
+  }
+
+  /**
+   * Uploads the space list when it has changes the server lacks: a 409 merges the server's list in
+   * and retries, 3 attempts in all; failures are recorded (`spaceListError`) and the list stays
+   * pending for the next `sync()`. `unauthorized` is rethrown.
+   */
+  private async uploadSpaceList(): Promise<void> {
+    if (!this.lists.canUpload()) return;
+    for (let attempt = 1; ; attempt++) {
+      const outcome = await this.exclusive(async () => {
+        const o = await this.lists.uploadOnce((b) => this.api.putSpaceList(b));
+        await this.saveCache();
+        return o;
+      });
+      if (outcome !== "retry") break;
+      if (attempt >= MAX_LIST_ATTEMPTS) {
+        this.lists.giveUp();
+        break;
+      }
+    }
+    this.emit();
   }
 
   /** Runs team list changes one at a time. */
@@ -472,7 +590,16 @@ export class VaultAccount {
   // ---- teams and members ----
 
   /** Creates a team with this user as its admin; returns its id. */
-  async createTeam(name: string): Promise<string> {
+  createTeam(name: string): Promise<string> {
+    return this.createSpace(name, "team");
+  }
+
+  /** Creates a personal vault: a team with this user as its only member, marked personal; returns its id. */
+  createVault(name: string): Promise<string> {
+    return this.createSpace(name, "personal");
+  }
+
+  private async createSpace(name: string, kind: "team" | "personal"): Promise<string> {
     const me = this.requireUnlocked();
     const id = uuidv7();
     const ref: TeamRef = { teamId: id, keyVersion: 1 };
@@ -494,10 +621,13 @@ export class VaultAccount {
       else teamKey.fill(0);
       this.spaces.set(id, s);
       this.known.add(id);
+      if (kind === "personal") this.personalIds.add(id);
+      this.lists.set(id, { state: "known", kind });
       await this.saveCache();
       await this.activate(s);
       this.emit();
     });
+    await this.uploadSpaceList();
     return id;
   }
 
@@ -568,7 +698,7 @@ export class VaultAccount {
     if (this.userKeys && isRotator(this.spaces.get(teamId))) await this.rotate(teamId);
   }
 
-  /** Leaves a team; it is wiped from this device at once. */
+  /** Leaves a team; it is wiped from this device at once, and dropped on the user's other devices. */
   async leave(teamId: string): Promise<void> {
     await this.api.removeMember(teamId, this.userId);
     await this.forget(teamId);
@@ -590,7 +720,10 @@ export class VaultAccount {
     });
   }
 
-  /** Deletes a team (admin; needs the account password's auth key, and a TOTP code when 2FA is on). */
+  /**
+   * Deletes a team (admin; needs the account password's auth key, and a TOTP code when 2FA is on).
+   * It is dropped on the user's other devices too.
+   */
   async deleteTeam(teamId: string, authKey: string, totpCode?: string): Promise<void> {
     await this.api.deleteTeam(teamId, { authKey, ...(totpCode !== undefined ? { totpCode } : {}) });
     await this.forget(teamId);
@@ -599,6 +732,7 @@ export class VaultAccount {
   /** My open invites (also refreshes the team list). Their teams count as known on this device. */
   async invites(): Promise<InviteForMeDto[]> {
     const res = await this.refreshTeams();
+    for (const i of res.invites) this.inviteTeams.set(i.id, i.teamId);
     const fresh = res.invites.filter((i) => !this.known.has(i.teamId) && !this.tombstones.has(i.teamId));
     if (fresh.length > 0) {
       await this.exclusive(async () => {
@@ -625,17 +759,32 @@ export class VaultAccount {
         s.offer(s.dto, this.clock().toISOString());
         await this.activate(s);
       }
+      this.lists.set(teamId, { state: "known", kind: this.personalIds.has(teamId) ? "personal" : "team" });
       await this.saveCache();
       this.emit();
     });
+    await this.uploadSpaceList();
     // A rejoined team's space opens empty: fetch it now.
     await this.spaces.get(teamId)?.vault?.sync();
   }
 
-  /** Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet). */
+  /**
+   * Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet).
+   * The user's other devices trust it too, unless this device dropped it before (then it waits for
+   * an acknowledgement, see `rejoinedTeams`).
+   */
   async acceptInvite(inviteId: string): Promise<void> {
+    const teamId =
+      this.inviteTeams.get(inviteId) ?? (await this.api.listTeams()).invites.find((i) => i.id === inviteId)?.teamId;
     await this.api.acceptInvite(inviteId);
     await this.refreshTeams();
+    if (teamId === undefined) return;
+    await this.exclusive(async () => {
+      if (this.tombstones.has(teamId)) return;
+      this.lists.set(teamId, { state: "known", kind: "team" });
+      await this.saveCache();
+    });
+    await this.uploadSpaceList();
   }
 
   async declineInvite(inviteId: string): Promise<void> {
@@ -662,11 +811,17 @@ export class VaultAccount {
     });
   }
 
+  /** The user's own leave or delete: wiped here, and dropped in the space list. */
   private async forget(teamId: string): Promise<void> {
     await this.exclusive(async () => {
       await this.dropTeam(teamId);
+      const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
+      this.personalIds.delete(teamId);
+      this.lists.set(teamId, { state: "dropped", kind, highestVersion: this.tombstones.get(teamId) ?? 0 });
+      await this.saveCache();
       this.emit();
     });
+    await this.uploadSpaceList();
   }
 
   /** Fetches the team list and applies it (as a personal sync does). */
@@ -727,6 +882,7 @@ export class VaultAccount {
   lock(): void {
     this.lockGen++;
     this.personal.lock();
+    this.lists.lock();
     for (const s of this.spaces.values()) s.lock();
     this.userKeys?.privateKey.fill(0);
     this.userKeys = null;
@@ -752,6 +908,7 @@ export class VaultAccount {
       this.personal.lock();
       throw new VaultLockedError();
     }
+    this.lists.unlock(spaceListCrypto(accountKey, this.userId));
     await this.exclusive(async () => {
       for (const s of this.spaces.values()) await this.activate(s);
       await this.saveCache();
@@ -797,6 +954,8 @@ export class VaultAccount {
     const cached = await this.storage.loadTeams(this.userId);
     if (cached && cached.userId === this.userId) {
       for (const id of cached.known ?? []) this.known.add(id);
+      for (const id of cached.personal ?? []) this.personalIds.add(id);
+      this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
@@ -820,6 +979,8 @@ export class VaultAccount {
       sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
       known: [...this.known],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
+      personal: [...this.personalIds],
+      ...this.lists.cacheFields(),
     };
     return this.storage.saveTeams(this.userId, v);
   }

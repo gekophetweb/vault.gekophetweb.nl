@@ -1,0 +1,232 @@
+import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-client";
+import {
+  VaultError,
+  decryptSpaceList,
+  encryptSpaceList,
+  mergeSpaceLists,
+  type SpaceList,
+  type SpaceListEntry,
+} from "@vault/core";
+import type { CachedTeams } from "./storage.js";
+import type { SyncError } from "./vault.js";
+
+/** `SyncError` code: the server sent a space list older than one this device already accepted. */
+export const SPACE_LIST_ROLLBACK = "space_list_rollback";
+
+/**
+ * Encrypts and decrypts this user's space list, and nothing else. Keeps its own copy of the account
+ * key: the caller may wipe theirs at once. `wipe()` zeroes it; the crypto is useless afterwards.
+ */
+type SpaceListCrypto = {
+  encrypt(list: SpaceList): Promise<string>;
+  decrypt(enc: string): Promise<SpaceList>;
+  wipe(): void;
+};
+
+export function spaceListCrypto(accountKey: Uint8Array, userId: string): SpaceListCrypto {
+  const key = accountKey.slice();
+  return {
+    encrypt: (list) => encryptSpaceList(key, userId, list),
+    decrypt: (enc) => decryptSpaceList(key, userId, enc),
+    wipe: () => key.fill(0),
+  };
+}
+
+/** This device's own trust state, merged into the list on the first run (migration). */
+type LocalTrust = { known: Iterable<string>; dropped: Iterable<[string, number]>; personal: ReadonlySet<string> };
+
+/** What an upload attempt came to: done (or nothing to do), retry after a 409, or stopped on an error. */
+type UploadOutcome = "done" | "retry" | "stop";
+
+/**
+ * This device's copy of the synced space list (see the design, §5.1) and its sync state. It does not
+ * touch the account's trust state: `receive` and a 409 during `uploadOnce` hand the list to apply to
+ * `apply`, which gets the list as it was before too.
+ *
+ * - `accepted` is the highest list version taken from the server (or uploaded): a lower one is
+ *   ignored (rollback guard) and this device's own list goes back up.
+ * - `revision` is the server's counter, for compare-and-swap only; undefined until a server that
+ *   has the list answered (an older server: nothing is ever uploaded).
+ * - `pending` local changes wait for an upload; kept in the cache across reloads.
+ */
+export class SpaceListSync {
+  private list: SpaceList = { version: 0, entries: {} };
+  private accepted = 0;
+  private revision: number | undefined;
+  private pending = false;
+  private crypto: SpaceListCrypto | null;
+  /** A list from the server that was refused (undecryptable, rolled back); cleared by an accepted one. */
+  private receiveError: SyncError | null = null;
+  /** An upload that failed; cleared by the next one that lands. */
+  private uploadError: SyncError | null = null;
+
+  constructor(
+    crypto: SpaceListCrypto,
+    private readonly apply: (prev: SpaceList, next: SpaceList) => Promise<void>,
+    private readonly clock: () => Date,
+  ) {
+    this.crypto = crypto;
+  }
+
+  /** Takes the state cached on this device (see `cacheFields`). */
+  load(cached: CachedTeams): void {
+    this.accepted = cached.spaceListVersion ?? 0;
+    this.list = cached.spaceList ?? { version: this.accepted, entries: {} };
+    this.revision = cached.spaceListRevision;
+    this.pending = cached.pendingSpaceList ?? false;
+  }
+
+  /** The cache fields of the list (see CachedTeams). */
+  cacheFields(): Pick<CachedTeams, "spaceList" | "spaceListVersion" | "spaceListRevision" | "pendingSpaceList"> {
+    return {
+      spaceList: this.list,
+      spaceListVersion: this.accepted,
+      ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
+      pendingSpaceList: this.pending,
+    };
+  }
+
+  entry(id: string): SpaceListEntry | undefined {
+    return this.list.entries[id];
+  }
+
+  lastError(): SyncError | null {
+    const e = this.uploadError ?? this.receiveError;
+    return e ? { ...e } : null;
+  }
+
+  /** True while the list waits for an upload that can be made (a server that has the list, unlocked). */
+  canUpload(): boolean {
+    return this.pending && this.revision !== undefined && this.crypto !== null;
+  }
+
+  lock(): void {
+    this.crypto?.wipe();
+    this.crypto = null;
+  }
+
+  unlock(crypto: SpaceListCrypto): void {
+    this.crypto?.wipe();
+    this.crypto = crypto;
+  }
+
+  /** An explicit user action: sets the entry of `id` (at now) and marks the list for upload. */
+  set(id: string, entry: Omit<SpaceListEntry, "at">): void {
+    const e: SpaceListEntry = { ...entry, at: this.clock().toISOString() };
+    if (e.highestVersion !== undefined && e.highestVersion < 1) delete e.highestVersion;
+    this.list = { version: Math.max(this.list.version, this.accepted) + 1, entries: { ...this.list.entries, [id]: e } };
+    this.pending = true;
+  }
+
+  /**
+   * The list a personal sync carried (null: the user has none yet). A list that does not decrypt or
+   * is older than one accepted before is ignored and reported, and this device's own goes back up.
+   * Otherwise it is taken (merged with local changes still pending). On the first list this device
+   * ever sees, its local trust (`local`) missing from the list is added (at now) and uploaded.
+   * Nothing happens while locked.
+   */
+  async receive(dto: SpaceListDto | null, local: LocalTrust): Promise<void> {
+    const crypto = this.crypto;
+    if (!crypto) return;
+    const firstRun = this.revision === undefined;
+    this.revision = dto?.revision ?? 0;
+    let remote: SpaceList | null = null;
+    if (dto) {
+      let refused: SyncError | null = null;
+      try {
+        remote = await crypto.decrypt(dto.enc);
+        if (remote.version < this.accepted) {
+          refused = { code: SPACE_LIST_ROLLBACK, message: "The server sent an older space list; it was ignored", at: this.now() };
+        }
+      } catch (err) {
+        refused = this.errorOf(err);
+      }
+      if (refused) {
+        // Ignored: this device's own list goes back up (with its local trust on a first run).
+        this.receiveError = refused;
+        if (firstRun) this.list = this.withLocal(this.list, local);
+        this.pending = true;
+        return;
+      }
+    }
+    const prev = this.list;
+    let next = remote === null ? prev : this.pending ? mergeSpaceLists(prev, remote) : remote;
+    if (remote) this.accepted = Math.max(this.accepted, remote.version);
+    if (firstRun) next = this.withLocal(next, local);
+    // Local changes, or the server has none while this device does: ours goes up.
+    if (next !== remote && Object.keys(next.entries).length > 0) this.pending = true;
+    this.list = next;
+    this.receiveError = null;
+    await this.apply(prev, next);
+  }
+
+  /** The first run on this device: its local trust missing from `list` added (at now). */
+  private withLocal(list: SpaceList, local: LocalTrust): SpaceList {
+    const at = this.now();
+    const missing: Record<string, SpaceListEntry> = {};
+    const kind = (id: string) => (local.personal.has(id) ? "personal" : "team");
+    for (const id of local.known) if (!list.entries[id]) missing[id] = { state: "known", kind: kind(id), at };
+    for (const [id, v] of local.dropped) {
+      if (!list.entries[id]) missing[id] = { state: "dropped", kind: kind(id), ...(v > 0 ? { highestVersion: v } : {}), at };
+    }
+    if (Object.keys(missing).length === 0) return list;
+    return { version: Math.max(list.version, this.accepted) + 1, entries: { ...list.entries, ...missing } };
+  }
+
+  /**
+   * One upload of the list built on the last server revision. A 409 takes the server's current
+   * list (merged in when it decrypts and is not older than one accepted) and asks for a retry.
+   * Other failures are recorded and stop (the list stays pending); `unauthorized` is rethrown.
+   */
+  async uploadOnce(putSpaceList: (b: { enc: string; baseRevision: number }) => Promise<{ revision: number }>): Promise<UploadOutcome> {
+    const crypto = this.crypto;
+    if (!this.canUpload() || !crypto) return "done";
+    const list = this.list;
+    try {
+      const enc = await crypto.encrypt(list);
+      const res = await putSpaceList({ enc, baseRevision: this.revision! });
+      this.revision = res.revision;
+      this.accepted = Math.max(this.accepted, list.version);
+      this.pending = false;
+      this.uploadError = null;
+      return "done";
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === "conflict")) {
+        if (err instanceof ApiError && err.code === "unauthorized") throw err;
+        this.uploadError = this.errorOf(err);
+        return "stop";
+      }
+      const parsed = SpaceListConflictBody.safeParse(err.body);
+      const current = parsed.success ? parsed.data.current : null;
+      this.revision = current?.revision ?? 0;
+      if (current) {
+        const remote = await crypto.decrypt(current.enc).catch(() => null);
+        if (remote && remote.version >= this.accepted) {
+          const prev = this.list;
+          this.list = mergeSpaceLists(prev, remote);
+          this.accepted = remote.version;
+          await this.apply(prev, this.list);
+        }
+      }
+      return "retry";
+    }
+  }
+
+  /** Gives up on uploading for this call: the list stays pending for the next sync. */
+  giveUp(): void {
+    this.uploadError = {
+      code: "conflict",
+      message: "The space list kept changing during the upload; it is retried on the next sync",
+      at: this.now(),
+    };
+  }
+
+  private now(): string {
+    return this.clock().toISOString();
+  }
+
+  private errorOf(e: unknown): SyncError {
+    if (e instanceof ApiError || e instanceof VaultError) return { code: e.code, message: e.message, at: this.now() };
+    return { code: "client_error", message: e instanceof Error ? e.message : String(e), at: this.now() };
+  }
+}
