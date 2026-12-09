@@ -62,3 +62,9 @@ export function describeError(e: unknown): string {
   }
   return e instanceof Error ? e.message : "Something went wrong.";
 }
+
+/** `describeError` for creating a team or vault: both count against the same per-user limit. */
+export function describeSpaceError(e: unknown): string {
+  if (e instanceof ApiError && e.code === "limit") return "You've reached the limit of 20 teams and vaults.";
+  return describeError(e);
+}

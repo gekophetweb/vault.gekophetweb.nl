@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ApiError } from "@vault/api-client";
 import { newItemPayload } from "@vault/core";
 import { USER_ID, installFastArgon2 } from "../test/fake-server";
 import { renderAt } from "../test/render";
@@ -56,6 +57,30 @@ describe("teams page", () => {
     const created = w.session.account!.teams().find((t) => t.name === "Finance")!;
     expect(created.role).toBe("admin");
     expect(w.world.team(created.id).nameEnc).not.toContain("Finance");
+    w.session.dispose();
+  });
+});
+
+describe("personal vaults and the limit", () => {
+  it("the Teams page hides personal vaults", async () => {
+    const w = await teamWorld();
+    await w.session.account!.createVault("Hobby");
+    await w.session.account!.createTeam("Ops");
+    renderAt(w.session, "/teams");
+    const mine = within(await screen.findByRole("region", { name: "Your teams" }));
+    expect(mine.getByText("Ops")).toBeTruthy();
+    expect(within(screen.getByRole("main")).queryByText("Hobby")).toBeNull();
+    w.session.dispose();
+  });
+
+  it("the limit error shows the limit message", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "createTeam").mockRejectedValue(new ApiError("limit", "Team limit reached", 400));
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    await user.type(await screen.findByLabelText("Team name"), "Finance");
+    await user.click(screen.getByRole("button", { name: "Create team" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("You've reached the limit of 20 teams and vaults.");
     w.session.dispose();
   });
 });

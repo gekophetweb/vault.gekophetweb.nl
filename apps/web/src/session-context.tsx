@@ -41,13 +41,13 @@ export type VaultView = {
   status: VaultStatus;
 };
 
-/** One space (the personal vault or a confirmed team) with its data. */
+/** One space (My vault, a personal vault or a confirmed team) with its data. */
 export type SpaceView = VaultView & {
   /** PERSONAL or the team id. */
   id: string;
   /** "My vault" or the team's name. */
   name: string;
-  /** The team, or null for the personal vault. */
+  /** The team space (kind "team" or "personal"), or null for My vault. */
   team: TeamView | null;
 };
 
@@ -115,12 +115,14 @@ export function useSpaces(): readonly SpaceView[] | null {
     let view: SpaceView[] | null = null;
     if (account && phase === "unlocked") {
       try {
+        const confirmed = (list: readonly TeamView[]) => list.filter((t) => !t.unverified);
         view = [
           spaceView(PERSONAL, "My vault", null, account.personal),
-          ...account
-            .teams()
-            .filter((t) => !t.unverified)
+          ...confirmed(account.personalVaults())
+            .slice()
+            .sort((a, b) => a.name.localeCompare(b.name))
             .map((t) => spaceView(t.id, t.name, t, t.vault)),
+          ...confirmed(account.realTeams()).map((t) => spaceView(t.id, t.name, t, t.vault)),
         ];
       } catch {
         view = null; // locked between the notification and this read
