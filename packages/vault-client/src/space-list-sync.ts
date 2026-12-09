@@ -35,10 +35,12 @@ export function spaceListCrypto(accountKey: Uint8Array, userId: string): SpaceLi
 /** This device's own trust state, merged into the list on the first run (migration). */
 type LocalTrust = { known: Iterable<string>; dropped: Iterable<[string, number]>; personal: ReadonlySet<string> };
 
-/** True when both lists hold the same entries (versions aside). */
+/** True when both lists hold the same entries, opaque ones included (versions aside). */
 function sameEntries(a: SpaceList, b: SpaceList): boolean {
   const ids = Object.keys(a.entries);
   if (ids.length !== Object.keys(b.entries).length) return false;
+  const opaque = (l: SpaceList) => JSON.stringify(Object.entries(l.opaque ?? {}).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+  if (opaque(a) !== opaque(b)) return false;
   return ids.every((id) => {
     const x = a.entries[id]!;
     const y = b.entries[id];
@@ -121,11 +123,19 @@ export class SpaceListSync {
     this.crypto = crypto;
   }
 
-  /** An explicit user action: sets the entry of `id` (at now) and marks the list for upload. */
+  /**
+   * An explicit user action: sets the entry of `id` (at now; it replaces an opaque one) and marks the
+   * list for upload.
+   */
   set(id: string, entry: Omit<SpaceListEntry, "at">): void {
     const e: SpaceListEntry = { ...entry, at: this.clock().toISOString() };
     if (e.highestVersion !== undefined && e.highestVersion < 1) delete e.highestVersion;
-    this.list = { version: Math.max(this.list.version, this.accepted) + 1, entries: { ...this.list.entries, [id]: e } };
+    const { [id]: _replaced, ...opaque } = this.list.opaque ?? {};
+    this.list = {
+      version: Math.max(this.list.version, this.accepted) + 1,
+      entries: { ...this.list.entries, [id]: e },
+      ...(Object.keys(opaque).length > 0 ? { opaque } : {}),
+    };
     this.pending = true;
   }
 
@@ -183,12 +193,14 @@ export class SpaceListSync {
     const at = this.now();
     const missing: Record<string, SpaceListEntry> = {};
     const kind = (id: string) => (local.personal.has(id) ? "personal" : "team");
-    for (const id of local.known) if (!list.entries[id]) missing[id] = { state: "known", kind: kind(id), at };
+    // An id a newer client wrote an entry for (opaque here) is left to that entry.
+    const listed = (id: string) => !!list.entries[id] || (list.opaque !== undefined && id in list.opaque);
+    for (const id of local.known) if (!listed(id)) missing[id] = { state: "known", kind: kind(id), at };
     for (const [id, v] of local.dropped) {
-      if (!list.entries[id]) missing[id] = { state: "dropped", kind: kind(id), ...(v > 0 ? { highestVersion: v } : {}), at };
+      if (!listed(id)) missing[id] = { state: "dropped", kind: kind(id), ...(v > 0 ? { highestVersion: v } : {}), at };
     }
     if (Object.keys(missing).length === 0) return list;
-    return { version: Math.max(list.version, this.accepted) + 1, entries: { ...list.entries, ...missing } };
+    return { ...list, version: Math.max(list.version, this.accepted) + 1, entries: { ...list.entries, ...missing } };
   }
 
   /**

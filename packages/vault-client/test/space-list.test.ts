@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   createTeamKey,
   decryptSpaceList,
+  encrypt,
   encryptSpaceList,
   encryptTeamName,
   fromB64url,
   generateKey,
   sealTeamKey,
+  utf8,
   type SpaceList,
 } from "@vault/core";
 import { MemoryStorage, SPACE_LIST_ROLLBACK, VaultAccount } from "../src/index.js";
@@ -418,5 +420,78 @@ describe("VaultAccount space list", () => {
     const again = await open(w, A, storage);
     expect(again.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
     expect(again.personalVaults().map((t) => t.id)).toEqual([vaultId]);
+  });
+
+  it("a vault acknowledged on B before A's list upload lands ends personal on both", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const b = await open(w, A);
+    await a.sync();
+    await b.sync();
+    w.server.failSpaceListPuts = 1;
+    const vaultId = await a.createVault("Private");
+    expect(w.server.user(A).spaceList).toBeNull();
+    await b.sync();
+    expect(b.team(vaultId)).toMatchObject({ kind: "team", unverified: true });
+    // "I know this team" on B, before A's entry reached the server.
+    await b.acknowledgeTeam(vaultId);
+    expect((await serverList(w, A))!.entries[vaultId]).toMatchObject({ state: "known", kind: "team" });
+    // A's pending upload lands (a 409, merged): personal wins over B's later "team".
+    await a.sync();
+    expect((await serverList(w, A))!.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    await b.sync();
+    expect(a.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
+    expect(b.team(vaultId)).toMatchObject({ kind: "personal", unverified: false });
+    expect(b.personalVaults().map((t) => t.id)).toEqual([vaultId]);
+    expect(b.realTeams()).toEqual([]);
+  });
+
+  it("acknowledging keeps the kind the list already has", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const vaultId = await a.createVault("Private");
+    const b = await open(w, A);
+    await b.sync();
+    await b.acknowledgeTeam(vaultId);
+    expect((await serverList(w, A))!.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    expect(b.team(vaultId)?.kind).toBe("personal");
+  });
+
+  it("an entry a newer client wrote is kept opaque: known entries apply, it survives an upload", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const hostile = await serverMadeTeam(w, A);
+    const at = new Date(Date.UTC(2030, 0, 1)).toISOString();
+    const future = { state: "k", kind: "shared", at, note: "from a newer client" };
+    // A newer client's list: one entry of a kind this version does not know (for the server-made team).
+    const enc = await encrypt(
+      w.keys[A]!,
+      utf8(JSON.stringify({ version: 50, entries: { [teamId]: { state: "k", kind: "t", at }, [hostile]: future } })),
+      utf8(`space-list:${A}`),
+    );
+    const u = w.server.user(A);
+    u.spaceList = { enc, revision: u.spaceList!.revision + 1 };
+
+    const b = await open(w, A);
+    await b.sync();
+    expect(b.spaceListError()).toBeNull();
+    expect(b.team(teamId)?.unverified).toBe(false);
+    // The unknown entry never makes a team trusted.
+    expect(b.team(hostile)?.unverified).toBe(true);
+    // A change on this device goes up with the unknown entry unchanged.
+    const vaultId = await b.createVault("Private");
+    const list = (await serverList(w, A))!;
+    expect(list.opaque).toEqual({ [hostile]: future });
+    expect(list.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    expect(list.entries[teamId]).toMatchObject({ state: "known", kind: "team" });
+    // And the device that wrote the old list does not fight over it (no re-upload of its own).
+    const before = puts(w, A);
+    await a.sync();
+    await a.sync();
+    expect(puts(w, A)).toBe(before);
+    expect((await serverList(w, A))!.opaque).toEqual({ [hostile]: future });
   });
 });

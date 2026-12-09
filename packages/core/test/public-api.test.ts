@@ -18,7 +18,6 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "KDF_MIN",
   "KdfParamsError",
   "MATCH_RANK",
-  "SpaceListSchema",
   "TotpConfigSchema",
   "TotpSecretError",
   "UnsupportedPayloadError",

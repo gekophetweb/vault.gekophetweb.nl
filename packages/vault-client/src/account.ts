@@ -761,7 +761,9 @@ export class VaultAccount {
         s.offer(s.dto, this.clock().toISOString());
         await this.activate(s);
       }
-      this.lists.set(teamId, { state: "known", kind: this.personalIds.has(teamId) ? "personal" : "team" });
+      // Keeps the kind the list already has: a vault created on another device stays personal.
+      const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
+      this.lists.set(teamId, { state: "known", kind });
       await this.saveCache();
       this.emit();
     });

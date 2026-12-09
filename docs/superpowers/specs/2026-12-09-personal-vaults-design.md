@@ -97,7 +97,15 @@ SpaceList {
 ```
 
 - Encrypted with the **account key** (core AEAD), AAD `space-list:<userId>`. New core helpers
-  `encryptSpaceList` / `decryptSpaceList` with a zod schema, plus test vectors like other formats.
+  `encryptSpaceList` / `decryptSpaceList` with a zod schema, plus test vectors like other formats
+  (`packages/core/test-vectors/space-list.json`, frozen).
+- **Wire encoding** (inside the ciphertext): states and kinds are one-letter codes (`state`: `k`
+  known / `d` dropped; `kind`: `t` team / `p` personal), so every value encodes to the same length,
+  and the JSON is padded with ASCII spaces to a multiple of 512 bytes (JSON.parse ignores them). The
+  ciphertext length therefore never tells the server whether a new space is a team or a vault.
+- **Forward compatibility:** an entry that is not exactly a known v1 entry (an unknown state, kind or
+  field, or not an object) is kept **opaque**: carried through merges and uploads unchanged and never
+  used for trust. Only a malformed envelope (bad `version`, `entries` not an object) fails to decrypt.
 - Server: nullable `space_list_enc` and `space_list_revision` (server counter, for optimistic
   concurrency only) on `users`, or a small `user_space_lists` table — builder's call. Returned in
   `PersonalSyncResponse` when the revision changed since the client's cursor (or always; it is small).
@@ -111,7 +119,9 @@ SpaceList {
   A decrypted list with a lower `version` is ignored (and not merged), and the device re-uploads its
   own. A list that fails to decrypt is ignored the same way (logged as a sync error, not fatal).
 - **Merge** (on 409, and when a newer list arrives while local changes are pending): per entry, the
-  later `at` wins; ties prefer `dropped`. `highestVersion` takes the max. Result gets
+  later `at` wins; ties prefer `dropped`. `highestVersion` takes the max. When both entries are
+  `known`, `personal` wins the kind (only `createVault` writes it; a device that acknowledges a vault
+  before its entry arrived writes `team`). Opaque entries take part by their `at`. Result gets
   `version = max(local, remote) + 1` and is uploaded.
 - `VaultAccount` treats the list as an extra source of `known` and `tombstones`: an entry `known`
   adds to `known`; `dropped` adds to `tombstones`. **Only explicit user actions write the list**
