@@ -15,6 +15,12 @@ const folder = (id: string, name: string, parentId: string | null, deletedAt: st
 });
 
 describe("buildTree", () => {
+  it("puts folders starting with ~ last, at every level", () => {
+    const tree = buildTree([folder("z", "~Archive", null), folder("a", "Work", null), folder("b", "~Old", "a"), folder("c", "Clients", "a")]);
+    expect(tree.map((n) => n.name)).toEqual(["Work", "~Archive"]);
+    expect(tree[0]!.children.map((n) => n.name)).toEqual(["Clients", "~Old"]);
+  });
+
   it("nests folders under their parents and sorts by name", () => {
     const tree = buildTree([folder("a", "Work", null), folder("b", "Clients", "a"), folder("c", "Admin", "a"), folder("d", "Home", null)]);
     expect(tree.map((n) => n.name)).toEqual(["Home", "Work"]);

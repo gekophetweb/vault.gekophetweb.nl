@@ -12,6 +12,7 @@ import { AUTO_LOCK_KEY, Session } from "../session";
 import { SessionProvider } from "../session-context";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
 import { decodeQrImage } from "../qr";
+import { APP_VERSION } from "../version";
 import { sharedTeam, teamWorld } from "../test/teams";
 
 // jsdom has no canvas: the image decode is stubbed here and covered with real pixels in qr.test.ts.
@@ -113,6 +114,16 @@ describe("app flows", () => {
     await user.click(screen.getByRole("button", { name: "Save item" }));
     await waitFor(() => expect(session.vault!.items()).toHaveLength(1));
     expect(session.vault!.items()[0]!.payload.totp).toMatchObject({ secret: "JBSWY3DPEHPK3PXP", issuer: "Mail", label: "bob" });
+    session.dispose();
+  });
+
+  it("the header shows the release version", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    renderAt(session, "/vault");
+    const banner = await screen.findByRole("banner");
+    expect(APP_VERSION).toMatch(/\S/);
+    expect(within(banner).getByText(APP_VERSION).getAttribute("title")).toBe("Version");
     session.dispose();
   });
 

@@ -20,6 +20,8 @@ COPY packages/vault-client/package.json packages/vault-client/
 RUN pnpm install --frozen-lockfile
 
 COPY . .
+# The release tag shown in the web app (docker/update.sh passes it; .git is not in the context).
+ARG APP_VERSION=
 RUN pnpm --filter @vault/web build && pnpm --filter @vault/server build
 
 # ---- smoke: the build stage plus tsx, used only by docker/smoke-test.sh (never deployed) ----

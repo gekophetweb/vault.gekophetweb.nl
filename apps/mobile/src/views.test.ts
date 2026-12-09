@@ -112,6 +112,11 @@ describe("folderOutline", () => {
     expect(out.map((o) => [o.name, o.depth])).toEqual([["Alpha", 0], ["sub a", 1], ["deep", 2], ["Sub b", 1], ["beta", 0]]);
   });
 
+  it("lists folders starting with ~ last, at every level", () => {
+    const out = folderOutline([f("z", "~Archive", null), f("a", "Work", null), f("s1", "~Old", "a"), f("s2", "Clients", "a")]);
+    expect(out.map((o) => o.name)).toEqual(["Work", "Clients", "~Old", "~Archive"]);
+  });
+
   it("groups by vault, in the order the vaults come", () => {
     const out = folderOutline([f("t", "Ops", null, "team1"), f("p", "Work", null), f("t2", "Admin", null, "team1")]);
     expect(out.map((o) => `${o.vault}:${o.name}`)).toEqual(["team1:Admin", "team1:Ops", "personal:Work"]);

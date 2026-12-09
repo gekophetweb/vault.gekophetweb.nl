@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
 import type { DecryptedFolder } from "@vault/vault-client";
+import { compareFolderNames } from "@vault/core";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { canDrop, canMoveFolders, currentDrag, endDrag, startDrag, topFolders, type Drag } from "./dnd";
 
@@ -14,8 +15,7 @@ export function buildTree(folders: readonly DecryptedFolder[]): FolderNode[] {
     const p = f.parentId !== null && ids.has(f.parentId) ? f.parentId : null;
     byParent.set(p, [...(byParent.get(p) ?? []), f]);
   }
-  const byName = (a: DecryptedFolder, b: DecryptedFolder) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  const byName = (a: DecryptedFolder, b: DecryptedFolder) => compareFolderNames(a.name, b.name);
   const seen = new Set<string>();
   const node = (f: DecryptedFolder, depth: number): FolderNode => {
     seen.add(f.id);
