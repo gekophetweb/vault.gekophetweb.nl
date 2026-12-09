@@ -69,7 +69,7 @@ describe("fillTab", () => {
   });
 
   it("reports not_web for non-web tabs", async () => {
-    for (const u of ["about:blank", "chrome://extensions", undefined]) {
+    for (const u of ["about:blank", "chrome://extensions", "opera://extensions", "brave://settings", undefined]) {
       tab(u);
       expect(await fillTab(payload, req(true))).toEqual({ filled: false, reason: "not_web" });
     }

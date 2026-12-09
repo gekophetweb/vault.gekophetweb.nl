@@ -294,6 +294,23 @@ describe("import-flow helpers", () => {
 });
 
 describe("import page: target space", () => {
+  it("warns that everyone in a team sees the import, and not for a personal vault", async () => {
+    const w = await teamWorld();
+    await sharedTeam(w, "Ops");
+    await w.session.account!.createVault("Hobby");
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault/import");
+    const target = (await screen.findByLabelText("Import into")) as HTMLSelectElement;
+    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Hobby", "Ops"]);
+    expect(screen.queryByText(/will see what you import/)).toBeNull();
+    await user.selectOptions(target, "Hobby");
+    expect(screen.queryByText(/will see what you import/)).toBeNull();
+    await user.selectOptions(target, "Ops");
+    expect(screen.getByText("Everyone in Ops will see what you import here.")).toBeTruthy();
+    w.session.dispose();
+  });
+
   it("offers a target space and imports into the chosen team", async () => {
     const w = await teamWorld();
     const teamId = await sharedTeam(w, "Ops");

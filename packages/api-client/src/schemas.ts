@@ -138,6 +138,11 @@ export type SessionDto = z.infer<typeof SessionDto>;
 
 // ---- auth ----
 
+/** One deployment of the vault (data residency); accounts are separate per region. */
+export const RegionDto = z.object({ id: z.string(), name: z.string(), origin: z.string() });
+export const RegionsResponse = z.object({ current: z.string(), regions: z.array(RegionDto) });
+export type RegionsInfo = z.infer<typeof RegionsResponse>;
+
 export const PreloginRequest = z.object({ email: z.string().email() });
 export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 
@@ -147,6 +152,23 @@ export const UserKeysDto = z.object({ publicKey: B64url32, privateKeyEnc: EncStr
 export type UserKeysDto = z.infer<typeof UserKeysDto>;
 export const PutUserKeysRequest = UserKeysDto;
 export const PutUserKeysResponse = Empty;
+
+/** The encrypted space list (which spaces the user has joined): v1 EncString, at most 256 KiB. */
+const SpaceListEnc = z
+  .string()
+  .max(256 * 1024)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+export const SpaceListDto = z.object({ enc: SpaceListEnc, revision: z.number().int().nonnegative() });
+export type SpaceListDto = z.infer<typeof SpaceListDto>;
+/** `PUT /api/account/space-list`: replaces the list if `baseRevision` is the stored revision, else 409 with `current`. */
+export const PutSpaceListRequest = z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() });
+export const PutSpaceListResponse = z.object({ revision: z.number() });
+/** Body of a `409 conflict` on the space-list PUT: the server's current list (null if it has none). */
+export const SpaceListConflictBody = z.object({
+  code: z.literal("conflict"),
+  message: z.string(),
+  current: SpaceListDto.nullable(),
+});
 
 export const RegisterRequest = z.object({
   email: z.string().email(),
@@ -400,6 +422,8 @@ export const ListTeamsResponse = z.object({ teams: z.array(TeamDto), invites: z.
 export const PersonalSyncResponse = SyncResponse.extend({
   teams: z.array(TeamDto).optional(),
   moved: z.array(Uuid).optional(),
+  /** The encrypted space list; null = none yet, absent = older server. */
+  spaceList: SpaceListDto.nullable().optional(),
 });
 export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
 

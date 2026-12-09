@@ -9,8 +9,8 @@ vi.mock("../../../src/messages", async (orig) => ({ ...(await orig<object>()), s
 const sendMock = vi.mocked(send);
 
 const VAULTS = [
-  { id: "personal", name: "My vault" },
-  { id: "t1", name: "Team Blue" },
+  { id: "personal", name: "My vault", kind: "main" as const },
+  { id: "t1", name: "Team Blue", kind: "team" as const },
 ];
 const FOLDERS: Record<string, { id: string; name: string; parentId: string | null }[]> = {
   personal: [{ id: "fp", name: "Personal stuff", parentId: null }],

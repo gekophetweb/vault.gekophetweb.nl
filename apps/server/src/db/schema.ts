@@ -52,6 +52,9 @@ export const users = pgTable(
      * meaningless against the restored data.
      */
     syncEpoch: text("sync_epoch").notNull().default(sql`gen_random_uuid()::text`),
+    /** The user's encrypted space list (opaque to the server) and its optimistic-concurrency revision. */
+    spaceListEnc: text("space_list_enc"),
+    spaceListRevision: bigint("space_list_revision", { mode: "number" }).notNull().default(0),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
     /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */

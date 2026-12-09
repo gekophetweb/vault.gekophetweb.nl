@@ -107,3 +107,10 @@ export {
   type RotateTeamBody,
 } from "./team.js";
 export { MATCH_RANK, isWebUrl, matchItem, matchUrl, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
+export {
+  encryptSpaceList,
+  decryptSpaceList,
+  mergeSpaceLists,
+  type SpaceList,
+  type SpaceListEntry,
+} from "./space-list.js";

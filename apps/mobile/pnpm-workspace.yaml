@@ -1,0 +1,4 @@
+# A separate pnpm install, not part of the repo's workspace (see the root pnpm-workspace.yaml): its own lockfile
+# and node_modules, so this app's React and React Native never meet the web app's React.
+packages:
+  - "."

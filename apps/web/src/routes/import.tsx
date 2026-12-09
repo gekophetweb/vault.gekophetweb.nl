@@ -166,7 +166,7 @@ export function ImportPage() {
                 </option>
               ))}
             </select>
-            {view.team && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
+            {view.team?.kind === "team" && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
           </div>
           <div className="field">
             <label htmlFor="import-format">Format</label>

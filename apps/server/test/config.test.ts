@@ -66,3 +66,61 @@ describe("loadConfig", () => {
     expect(c.webDistDir).toBeUndefined();
   });
 });
+
+describe("regions", () => {
+  const remote = { ...valid, APP_ORIGIN: "https://vault.example.test" };
+  const two = "eu=EU=https://vault.example.test,usa=USA=https://usa.vault.example.test";
+  const message = (env: Record<string, string>) => {
+    try {
+      loadConfig(env);
+    } catch (e) {
+      return (e as Error).message;
+    }
+    return "";
+  };
+
+  it("defaults to one region from APP_ORIGIN", () => {
+    const c = loadConfig(valid);
+    expect(c.regions).toEqual([{ id: "default", name: "localhost", origin: "http://localhost:5173" }]);
+    expect(c.region).toBe("default");
+  });
+
+  it("parses REGIONS and REGION, trimming entries and ignoring a trailing comma", () => {
+    const c = loadConfig({ ...remote, REGIONS: " eu=EU=https://vault.example.test , usa=USA=https://usa.vault.example.test,", REGION: "eu" });
+    expect(c.regions).toEqual([
+      { id: "eu", name: "EU", origin: "https://vault.example.test" },
+      { id: "usa", name: "USA", origin: "https://usa.vault.example.test" },
+    ]);
+    expect(c.region).toBe("eu");
+  });
+
+  it("accepts APP_ORIGIN with a trailing slash", () => {
+    expect(loadConfig({ ...remote, APP_ORIGIN: "https://vault.example.test/", REGIONS: two, REGION: "eu" }).region).toBe("eu");
+  });
+
+  it("names REGIONS for a bad entry", () => {
+    for (const bad of [
+      "eu=EU",
+      "EU=EU=https://vault.example.test",
+      "eu=EU=http://vault.example.test",
+      "eu=EU=https://vault.example.test/x",
+      "eu= =https://vault.example.test",
+      "eu=EU=https://vault.example.test,eu=X=https://b.test",
+      "eu=EU=https://vault.example.test,us=EU=https://b.test",
+      "eu=EU=https://vault.example.test,us=US=https://vault.example.test",
+    ]) {
+      expect(message({ ...remote, REGIONS: bad, REGION: "eu" }), bad).toMatch(/REGIONS:/);
+    }
+  });
+
+  it("names REGION when missing, unknown, not this origin, or set without REGIONS", () => {
+    expect(message({ ...remote, REGIONS: two })).toMatch(/REGION:/);
+    expect(message({ ...remote, REGIONS: two, REGION: "xx" })).toMatch(/REGION:/);
+    expect(message({ ...remote, REGIONS: two, REGION: "usa" })).toMatch(/REGION:/);
+    expect(message({ ...remote, REGION: "eu" })).toMatch(/REGION:/);
+  });
+
+  it("allows http for localhost", () => {
+    expect(loadConfig({ ...valid, REGIONS: "dev=Dev=http://localhost:5173", REGION: "dev" }).regions).toHaveLength(1);
+  });
+});

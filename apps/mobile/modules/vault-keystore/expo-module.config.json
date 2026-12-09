@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["nl.gekophetweb.vault.keystore.VaultKeystoreModule"]
+  }
+}

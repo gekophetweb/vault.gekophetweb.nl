@@ -1,26 +1,47 @@
+import { useEffect, useState } from "react";
 import { generateTotp } from "@vault/core";
 import type { ItemRow as Row } from "../../../src/messages";
-import { CopyButton } from "./CopyButton";
+import { copyText } from "./CopyButton";
 import { FillControl } from "./FillControl";
+import { RowMenu, type MenuAction } from "./RowMenu";
 
-/** One list entry: name (opens the details), username, optional vault name, and quick actions. */
+/**
+ * One list entry: name (opens the details), username, optional vault name, Fill (whenever the tab is
+ * a web page) and a "⋯" menu that says exactly what each copy copies.
+ */
 export function ItemRow({
   row,
   showVault,
   tabId,
-  suggested,
   onOpen,
+  onEdit,
   now = Date.now,
 }: {
   row: Row;
   showVault: boolean;
   /** Set when the current tab is a web page: only then can anything be filled. */
   tabId: number | undefined;
-  suggested: boolean;
   onOpen: () => void;
+  onEdit: () => void;
   now?: () => number;
 }) {
   const { name, username, password, totp } = row.payload;
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (note === null) return;
+    const t = setTimeout(() => setNote(null), 1500);
+    return () => clearTimeout(t);
+  }, [note]);
+
+  const copy = (what: string, value: () => string | Promise<string>) => () =>
+    void copyText(value).then((ok) => setNote(ok ? `${what} copied` : `Can't copy the ${what.toLowerCase()}`));
+  const actions: MenuAction[] = [
+    ...(username ? [{ label: "Copy username", run: copy("Username", () => username) }] : []),
+    ...(password ? [{ label: "Copy password", run: copy("Password", () => password) }] : []),
+    ...(totp ? [{ label: "Copy 2FA code", run: copy("2FA code", () => generateTotp(totp, now())) }] : []),
+    { label: "Edit", run: onEdit },
+  ];
+
   return (
     <li className="row">
       <div className="row-text">
@@ -31,9 +52,13 @@ export function ItemRow({
         {showVault && <span className="row-vault">{row.vaultName}</span>}
       </div>
       <div className="row-actions">
-        {suggested && tabId !== undefined && <FillControl row={row} tabId={tabId} />}
-        {password && <CopyButton label={`Copy password for ${name}`} text="Password" value={() => password} />}
-        {totp && <CopyButton label={`Copy code for ${name}`} text="2FA" value={() => generateTotp(totp, now())} />}
+        {note && (
+          <span className="row-note" role="status">
+            {note}
+          </span>
+        )}
+        {tabId !== undefined && <FillControl row={row} tabId={tabId} />}
+        <RowMenu label={`More for ${name}`} actions={actions} />
       </div>
     </li>
   );

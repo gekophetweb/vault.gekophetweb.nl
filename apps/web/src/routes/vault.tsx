@@ -10,9 +10,9 @@ import { ItemList, type ItemActions } from "../components/ItemList";
 import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
-import { describeError } from "../errors";
+import { describeError, describeSpaceError } from "../errors";
 import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes } from "../session";
-import { ALL_SPACES, PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces } from "../session-context";
+import { ALL_SPACES, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
 import { confirmLogout } from "./shared";
 
 function useOnline(): boolean {
@@ -120,6 +120,7 @@ function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonl
  */
 export function VaultLayout() {
   const session = useSession();
+  const account = useAccount();
   const spaces = useSpaces();
   const navigate = useNavigate();
   const location = useLocation();
@@ -177,6 +178,7 @@ export function VaultLayout() {
   });
   const unreadCount = unread.data?.count ?? 0;
   const teamSettingsMatch = useMatch("/teams/:id/settings");
+  const vaultSettingsMatch = useMatch("/vaults/:id/settings");
 
   // Auto-lock after the idle timeout (setting in localStorage; 0 = never).
   const [lockMinutes, setLockMinutes] = useState(() => getAutoLockMinutes(localStorage));
@@ -219,7 +221,7 @@ export function VaultLayout() {
           : i.folderId !== null && inFolder.has(i.folderId),
   );
   const detailOpen = !!itemMatch || !!newMatch;
-  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || feedbackOpen;
+  const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || !!vaultSettingsMatch || feedbackOpen;
   const folderName = space.folders.find((f) => f.id === folder)?.name;
   const allHeading = all || space.id === PERSONAL ? "All items" : space.name;
   const heading =
@@ -316,6 +318,23 @@ export function VaultLayout() {
     },
   });
 
+  /** Teams this device must approve: added without an invite accepted here, or listing us again after we left. */
+  const needOk = new Set([
+    ...(account?.teams().filter((t) => t.unverified).map((t) => t.id) ?? []),
+    ...(account?.rejoinedTeams() ?? []),
+  ]).size;
+
+  const createVault = async (name: string) => {
+    try {
+      const id = await account!.createVault(name);
+      session.noteWrite();
+      navigate({ pathname: "/vault", search: spaceSearch(id) });
+    } catch (e) {
+      setToast(describeSpaceError(e));
+      throw e;
+    }
+  };
+
   const selectSpace = (id: string) => {
     // Folders belong to one space: the filter starts over.
     navigate({ pathname: "/vault", search: id === PERSONAL ? "" : `?space=${encodeURIComponent(id)}` });
@@ -371,7 +390,15 @@ export function VaultLayout() {
 
       {navOpen && <div className="nav-backdrop" aria-hidden="true" onClick={() => setNavOpen(false)} />}
       <aside id="sidebar" className={`sidebar ${navOpen ? "open" : ""}`}>
-        <SpaceSwitcher spaces={spaces} current={all ? ALL_SPACES : space.id} onSelect={selectSpace} />
+        <SpaceSwitcher spaces={spaces} current={all ? ALL_SPACES : space.id} onSelect={selectSpace} onCreate={createVault} />
+        {needOk > 0 && (
+          <div className="notice notice-warn" role="status">
+            {needOk === 1 ? "1 team needs" : `${needOk} teams need`} your OK on this device{" "}
+            <button type="button" className="btn btn-small" onClick={() => navigate("/teams")}>
+              Review
+            </button>
+          </div>
+        )}
         <nav aria-label="Views">
           <ul className="views">
             <li>
@@ -431,6 +458,11 @@ export function VaultLayout() {
           <li>
             <NavLink to={{ pathname: "/vault/export", search: pageSearch }}>Export</NavLink>
           </li>
+          {space.team?.kind === "personal" && (
+            <li>
+              <NavLink to={`/vaults/${space.id}/settings`}>Vault settings</NavLink>
+            </li>
+          )}
           <li>
             <NavLink to="/teams">Teams</NavLink>
           </li>
@@ -483,7 +515,9 @@ export function VaultLayout() {
                   : folder === "all"
                     ? space.id === PERSONAL || all
                       ? "Your vault is empty. Add your first login with New item."
-                      : "This team has no items yet."
+                      : space.team?.kind === "personal"
+                        ? "This vault is empty. Add your first login with New item."
+                        : "This team has no items yet."
                     : "No items in this view."
               }
             />

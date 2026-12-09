@@ -751,8 +751,10 @@ describe("VaultAccount", () => {
       expect(c2.team(teamId)?.unverified).toBe(false);
     });
 
-    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not", async () => {
+    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not (without the synced space list)", async () => {
       const w = world();
+      // An older server: no space list to carry the trust to the other device (see space-list.test.ts).
+      w.server.spaceLists = false;
       const a = await open(w, A);
       const c = await open(w, C);
       const teamId = await a.createTeam("Ops");

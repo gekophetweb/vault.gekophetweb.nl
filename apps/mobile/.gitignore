@@ -1,0 +1,23 @@
+# Expo
+.expo/
+dist/
+expo-env.d.ts
+
+# Generated native folders (Continuous Native Generation: expo prebuild)
+/android
+/ios
+.kotlin/
+# Gradle output of the local Expo modules
+/modules/*/android/build/
+
+# Metro
+.metro-health-check*
+
+# Signing material never lives in the repo
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision

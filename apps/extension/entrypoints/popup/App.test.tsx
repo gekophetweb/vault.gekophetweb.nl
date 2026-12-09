@@ -1,10 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { send } from "../../src/messages";
 import { App } from "./App";
-import { popupState, stubPermissions } from "./screens/test-helpers";
+import { itemRow, popupState, stubPermissions, stubTab } from "./screens/test-helpers";
 
 vi.mock("../../src/messages", async (orig) => ({ ...(await orig<object>()), send: vi.fn() }));
 const sendMock = vi.mocked(send);
@@ -42,6 +42,32 @@ describe("App", () => {
     await fakeBrowser.runtime.onMessage.trigger({ type: "changed" }, {}, () => undefined);
     expect(await screen.findByLabelText("Master password")).toBeTruthy();
     expect(sendMock).toHaveBeenCalledWith({ type: "cancelSignIn" });
+  });
+
+  it("switches vault and shows that vault's items without any broadcast from the background", async () => {
+    const user = userEvent.setup();
+    stubTab("https://example.com");
+    let choice = "all";
+    const vaults = [
+      { id: "personal", name: "My vault", kind: "main" as const },
+      { id: "t1", name: "Team Blue", kind: "team" as const },
+    ];
+    const mine = itemRow("m", { payload: { name: "Mine" } });
+    const team = itemRow("t", { vault: "t1", vaultName: "Team Blue", payload: { name: "Team thing" } });
+    sendMock.mockImplementation((async (req: { type: string; choice?: string }) => {
+      if (req.type === "state") return popupState({ phase: "unlocked", vaults, vaultChoice: choice });
+      if (req.type === "setVaultChoice") choice = req.choice!;
+      if (req.type === "items") return { suggested: [], items: choice === "t1" ? [team] : [mine, team] };
+      if (req.type === "folders") return [];
+      return undefined;
+    }) as never);
+    render(<App />);
+    expect(await screen.findByText("Mine")).toBeTruthy();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Vault" }), "t1");
+    // No onMessage.trigger here: the popup must refresh on its own.
+    await waitFor(() => expect(screen.queryByText("Mine")).toBeNull());
+    expect(screen.getByText("Team thing")).toBeTruthy();
+    expect((screen.getByRole("combobox", { name: "Vault" }) as HTMLSelectElement).value).toBe("t1");
   });
 
   it("returns to the main view after a lock and unlock", async () => {

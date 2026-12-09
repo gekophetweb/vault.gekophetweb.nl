@@ -38,6 +38,20 @@ describe("space switcher", () => {
     w.session.dispose();
   });
 
+  it("orders My vault, then vaults by name, then teams by name (as the extension and phone do)", async () => {
+    const w = await teamWorld();
+    await w.session.account!.createTeam("Zulu");
+    await w.session.account!.createVault("Yard");
+    await w.session.account!.createTeam("Alpha");
+    await w.session.account!.createVault("Boat");
+    renderAt(w.session, "/vault");
+    const switcher = (await screen.findByLabelText("Space")) as HTMLSelectElement;
+    await waitFor(() =>
+      expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Boat", "Yard", "Alpha", "Zulu", "All items"]),
+    );
+    w.session.dispose();
+  });
+
   it("All items search shows results from every space, each labelled with its space", async () => {
     const w = await teamWorld();
     const ops = await sharedTeam(w, "Ops");

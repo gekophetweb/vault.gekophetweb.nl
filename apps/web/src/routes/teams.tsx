@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
-import { describeError } from "../errors";
+import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useTeams } from "../session-context";
 import { Block } from "./settings-security";
 
@@ -44,7 +44,10 @@ export function TeamsPage() {
 
   if (!account) return null;
   // A team that showed up already confirmed, without an invite seen here, is set apart (TeamView.unverified).
-  const verified = teams.filter((t) => !t.unverified);
+  // Personal vaults are no teams: they live in the space switcher and /vaults/:id/settings.
+  const verified = teams.filter((t) => t.kind === "team" && !t.unverified);
+  // The approval list is everything the banner counts: unverified spaces of any kind (a personal vault
+  // added without this device seeing it created is unverified too).
   const unverified = teams.filter((t) => t.unverified);
 
   const act = async (fn: () => Promise<void>) => {
@@ -71,7 +74,7 @@ export function TeamsPage() {
       setName("");
       navigate(`/teams/${id}/settings`);
     } catch (err) {
-      setError(describeError(err));
+      setError(describeSpaceError(err));
     } finally {
       setBusy(false);
     }

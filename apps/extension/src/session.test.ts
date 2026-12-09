@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
+import { fakeBrowser } from "wxt/testing/fake-browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
 import { VaultAccount } from "@vault/vault-client";
 import { ExtensionSession, deviceName } from "./session";
@@ -543,5 +544,74 @@ describe("deviceName", () => {
       "Chrome extension",
     );
     expect(deviceName("")).toBe("Chrome extension");
+  });
+});
+
+describe("ExtensionSession.regions", () => {
+  const TWO = {
+    current: "eu",
+    regions: [
+      { id: "eu", name: "EU", origin: "https://vault.gekophetweb.nl" },
+      { id: "usa", name: "USA", origin: "https://usa.vault.example.test" },
+    ],
+  };
+  beforeEach(() => {
+    fakeBrowser.reset();
+    installFastArgon2();
+  });
+
+  it("returns the server's list and keeps it for that server", async () => {
+    const server = await fakeServer({ regions: TWO });
+    const s = newSession(server.fetch);
+    await s.ready;
+    expect(await s.regions()).toEqual(TWO);
+    expect(await local.getRegions()).toEqual({ server: "https://vault.gekophetweb.nl", info: TWO });
+  });
+
+  it("falls back to the kept list when the server fails", async () => {
+    const server = await fakeServer({ regions: TWO });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.regions();
+    server.state.regions = "fail";
+    expect(await s.regions()).toEqual(TWO);
+  });
+
+  it("does not use another server's kept list", async () => {
+    const server = await fakeServer({ regions: TWO });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.regions();
+    server.state.regions = "fail";
+    await s.setServer("https://usa.vault.example.test");
+    expect(await s.regions()).toBeNull();
+  });
+
+  it("gives null for an older server without the endpoint, and sign-in still works", async () => {
+    const server = await fakeServer({ regions: "404" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    expect(await s.regions()).toBeNull();
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().phase).toBe("unlocked");
+  });
+});
+
+describe("ExtensionSession: changing server mid sign-in", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("drops a pending 2FA login, so its credential never reaches the new server", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().totpRequired).toBe(true);
+    await s.setServer("https://usa.vault.example.test");
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false, server: "https://usa.vault.example.test" });
+    const before = server.fetch.mock.calls.length;
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+    expect(server.fetch.mock.calls.slice(before).map((c) => String(c[0]))).not.toContain("https://usa.vault.example.test/api/auth/login");
   });
 });

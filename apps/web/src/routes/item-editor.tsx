@@ -5,7 +5,7 @@ import { CONFLICT_FIELD, type DecryptedItem } from "@vault/vault-client";
 import { CopyButton } from "../components/CopyButton";
 import { folderOptions } from "../components/FolderTree";
 import { itemPath } from "../components/ItemList";
-import { MoveToTeam } from "../components/MoveToTeam";
+import { MoveToTeam, targetNoun } from "../components/MoveToTeam";
 import { PasswordField } from "../components/PasswordField";
 import { QrScanner } from "../components/QrScanner";
 import { SecretInput } from "../components/SecretInput";
@@ -424,7 +424,7 @@ function ItemEditor({ id }: { id: string | null }) {
             teams.length > 0 &&
             !moving && (
               <button type="button" className="btn btn-small" disabled={dirty} onClick={() => setMoving(true)}>
-                Move to team…
+                Move to {targetNoun(teams)}…
               </button>
             )
           ) : (

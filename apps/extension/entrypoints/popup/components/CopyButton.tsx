@@ -4,7 +4,19 @@ import { send } from "../../../src/messages";
 /**
  * Copies `value()` to the clipboard, then tells the background so it arms the 30 s clipboard clear
  * (the popup may be gone by then). `value` may be async (a TOTP code is computed on click).
+ * Answers whether the copy worked.
  */
+export async function copyText(value: () => string | Promise<string>): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(await value());
+  } catch {
+    return false;
+  }
+  send({ type: "copied" }).catch(() => undefined);
+  return true;
+}
+
+/** A button that copies `value()`, showing "Copied" or "Can't copy" for a moment. */
 export function CopyButton({
   value,
   label,
@@ -32,16 +44,7 @@ export function CopyButton({
       aria-label={label}
       title={label}
       disabled={disabled}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(await value());
-        } catch {
-          setState("failed");
-          return;
-        }
-        setState("copied");
-        send({ type: "copied" }).catch(() => undefined);
-      }}
+      onClick={async () => setState((await copyText(value)) ? "copied" : "failed")}
     >
       {state === "copied" ? "Copied" : state === "failed" ? "Can't copy" : text}
     </button>

@@ -42,7 +42,13 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            apps/mobile/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      # apps/mobile is a separate install (its own lockfile); root typecheck and test cover it too.
+      - run: pnpm --dir apps/mobile install --frozen-lockfile
+      - run: pnpm check:mobile-react
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test

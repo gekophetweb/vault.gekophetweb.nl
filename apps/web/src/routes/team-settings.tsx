@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import type { TeamView, VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
@@ -28,7 +28,7 @@ const EVENT_LABELS: Record<string, string> = {
   team_deleted: "Team deleted",
 };
 
-const Alert = ({ error }: { error: string | null }) =>
+export const Alert = ({ error }: { error: string | null }) =>
   error ? (
     <p className="form-error" role="alert">
       {error}
@@ -49,6 +49,8 @@ export function TeamSettingsPage() {
       </section>
     );
   }
+  // A personal vault has no members or invites: its own settings page.
+  if (team.kind === "personal") return <Navigate to={`/vaults/${encodeURIComponent(team.id)}/settings`} replace />;
   return <TeamSettings key={team.id} team={team} />;
 }
 
@@ -206,7 +208,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   );
 }
 
-function RenameBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+/** Renames a team, or a personal vault (`vault`). */
+export function RenameBlock({ account, team, vault = false }: { account: VaultAccount; team: TeamView; vault?: boolean }) {
   const id = useId();
   const [name, setName] = useState(team.name);
   const [error, setError] = useState<string | null>(null);
@@ -225,7 +228,7 @@ function RenameBlock({ account, team }: { account: VaultAccount; team: TeamView 
     }
   };
   return (
-    <Block title="Team name">
+    <Block title={vault ? "Vault name" : "Team name"}>
       <form onSubmit={submit} noValidate>
         <div className="field">
           <label htmlFor={`${id}-name`}>Name</label>
@@ -277,7 +280,8 @@ function ActivityBlock({ teamId }: { teamId: string }) {
   );
 }
 
-function DeleteTeamBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+/** Deletes a team, or a personal vault (`vault`), after the master password (and TOTP code when needed). */
+export function DeleteTeamBlock({ account, team, vault = false }: { account: VaultAccount; team: TeamView; vault?: boolean }) {
   const session = useSession();
   const navigate = useNavigate();
   const id = useId();
@@ -296,7 +300,7 @@ function DeleteTeamBlock({ account, team }: { account: VaultAccount; team: TeamV
       const { authKey, accountKey } = await session.confirmPassword(pw);
       accountKey.fill(0);
       await account.deleteTeam(team.id, authKey, needCode ? code.trim() : undefined);
-      navigate("/teams", { replace: true });
+      navigate(vault ? "/vault" : "/teams", { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
       setError(describeError(err));
@@ -304,9 +308,11 @@ function DeleteTeamBlock({ account, team }: { account: VaultAccount; team: TeamV
     }
   };
   return (
-    <Block title="Delete team">
+    <Block title={vault ? "Delete vault" : "Delete team"}>
       <p className="notice notice-danger">
-        This deletes {team.name} and every item in it for all its members. It can&apos;t be undone.
+        {vault
+          ? `This deletes ${team.name} and every item in it. It can't be undone.`
+          : `This deletes ${team.name} and every item in it for all its members. It can't be undone.`}
       </p>
       <form onSubmit={submit} noValidate>
         <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
@@ -326,7 +332,7 @@ function DeleteTeamBlock({ account, team }: { account: VaultAccount; team: TeamV
         )}
         <Alert error={error} />
         <button type="submit" className="btn btn-danger" disabled={busy || !pw || (needCode && !code)}>
-          {busy ? "Deleting…" : "Delete team"}
+          {busy ? "Deleting…" : vault ? "Delete vault" : "Delete team"}
         </button>
       </form>
     </Block>

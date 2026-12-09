@@ -5,8 +5,21 @@ import { folderOptions } from "./FolderTree";
 
 export const MOVE_WARNING =
   "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+/** The warning when the target is one of the user's personal vaults (no one else sees it). */
+export const MOVE_WARNING_VAULT =
+  "This item will belong to the vault. You can copy it back to My vault later, but you can't move it back.";
 
-/** Moves a personal item into one of the user's teams (and one of its folders). There is no way back out. */
+/** What the targets are called: "team", "vault" (all personal vaults) or "vault or team" (both). */
+export function targetNoun(teams: readonly TeamView[]): string {
+  const personal = teams.some((t) => t.kind === "personal");
+  const team = teams.some((t) => t.kind !== "personal");
+  return personal && team ? "vault or team" : personal ? "vault" : "team";
+}
+
+/**
+ * Moves a personal item into one of the user's teams or personal vaults (and one of its folders).
+ * There is no way back out.
+ */
 export function MoveToTeam({
   account,
   itemId,
@@ -26,6 +39,8 @@ export function MoveToTeam({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const team = teams.find((t) => t.id === teamId);
+  const personal = team?.kind === "personal";
+  const noun = targetNoun(teams);
   let folders: { id: string; label: string }[];
   try {
     folders = team ? folderOptions(team.vault.folders()) : [];
@@ -49,10 +64,10 @@ export function MoveToTeam({
 
   return (
     <form className="move-panel" onSubmit={submit} aria-labelledby={`${id}-title`}>
-      <h3 id={`${id}-title`}>Move to a team</h3>
-      <p className="notice notice-warn">{MOVE_WARNING}</p>
+      <h3 id={`${id}-title`}>Move to a {noun}</h3>
+      <p className="notice notice-warn">{personal ? MOVE_WARNING_VAULT : MOVE_WARNING}</p>
       <div className="field">
-        <label htmlFor={`${id}-team`}>Team</label>
+        <label htmlFor={`${id}-team`}>{noun === "team" ? "Team" : noun === "vault" ? "Vault" : "Vault or team"}</label>
         <select
           id={`${id}-team`}
           value={teamId}
@@ -69,7 +84,7 @@ export function MoveToTeam({
         </select>
       </div>
       <div className="field">
-        <label htmlFor={`${id}-folder`}>Team folder</label>
+        <label htmlFor={`${id}-folder`}>{personal ? "Folder" : "Team folder"}</label>
         <select id={`${id}-folder`} value={folderId} onChange={(e) => setFolderId(e.target.value)}>
           <option value="">No folder</option>
           {folders.map((o) => (
@@ -86,7 +101,7 @@ export function MoveToTeam({
       )}
       <div className="actions">
         <button type="submit" className="btn btn-primary" disabled={!team || busy}>
-          {busy ? "Moving…" : "Move to team"}
+          {busy ? "Moving…" : personal ? "Move to vault" : "Move to team"}
         </button>
         <button type="button" className="btn btn-quiet" onClick={onCancel}>
           Cancel
