@@ -34,6 +34,11 @@ export default tseslint.config(
     files: ["scripts/**/*.mjs"],
     languageOptions: { globals: { console: "readonly", process: "readonly" } },
   },
+  // The mobile app's Node scripts (make-icons.mjs).
+  {
+    files: ["apps/mobile/scripts/**/*.mjs"],
+    languageOptions: { globals: { console: "readonly", process: "readonly", Buffer: "readonly" } },
+  },
   // Expo, Metro, Babel and Jest load these configs as CommonJS under Node.
   {
     files: ["apps/mobile/*.config.js", "apps/mobile/plugins/*.js"],

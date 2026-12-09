@@ -31,7 +31,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       "android.permission.DETECT_SCREEN_CAPTURE",
     ],
     adaptiveIcon: {
-      backgroundColor: "#E6F4FE",
+      // The web app's favicon teal. The images come from scripts/make-icons.mjs.
+      backgroundColor: "#1F5C52",
       foregroundImage: "./assets/images/android-icon-foreground.png",
       backgroundImage: "./assets/images/android-icon-background.png",
       monochromeImage: "./assets/images/android-icon-monochrome.png",
@@ -40,16 +41,16 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   plugins: [
     "expo-router",
-    // FLAG_SECURE from the first frame (spec §8.9); the runtime call in the app shell is only a backup.
+    // FLAG_SECURE from the first frame (spec §8.9). This plugin is the only screen guard.
     "./plugins/with-flag-secure",
     // The camera is for the 2FA QR code only: no microphone. The picture picker is the system photo picker.
     ["expo-camera", { cameraPermission: "To scan the 2FA QR code a site shows you", recordAudioAndroid: false }],
     [
       "expo-splash-screen",
       {
-        backgroundColor: "#208AEF",
+        backgroundColor: "#1F5C52",
         image: "./assets/images/splash-icon.png",
-        imageWidth: 76,
+        imageWidth: 80,
       },
     ],
     [
