@@ -10,8 +10,10 @@ import {
   sealTeamKey,
   utf8,
   type SpaceList,
+  type TeamKeyAnchor,
 } from "@vault/core";
 import { MemoryStorage, SPACE_LIST_ROLLBACK, VaultAccount } from "../src/index.js";
+import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
@@ -493,5 +495,86 @@ describe("VaultAccount space list", () => {
     await a.sync();
     expect(puts(w, A)).toBe(before);
     expect((await serverList(w, A))!.opaque).toEqual({ [hostile]: future });
+  });
+});
+
+describe("SpaceListSync anchors", () => {
+  const T = "0190a0a0-0000-7000-8000-0000000000d4";
+  const none = { known: [] as string[], dropped: [] as [string, number][], personal: new Set<string>() };
+  const at0 = "2026-12-01T00:00:00.000Z";
+  const h1 = "a".repeat(43);
+  const h2 = "b".repeat(43);
+  const anchor = (h: string, v = 1, when = "2026-12-02T00:00:00.000Z"): TeamKeyAnchor => ({ v, h, at: when });
+  const listOf = (version: number, a?: TeamKeyAnchor): SpaceList => ({
+    version,
+    entries: { [T]: { state: "known", kind: "team", at: at0, ...(a ? { anchor: a } : {}) } },
+  });
+
+  function setup() {
+    const key = generateKey();
+    const sync = new SpaceListSync(spaceListCrypto(key, A), async () => {}, clock());
+    const dto = async (list: SpaceList, revision = 1) => ({ enc: await encryptSpaceList(key, A, list), revision });
+    return { key, sync, dto };
+  }
+
+  it("setAnchor keeps the entry's at and state", async () => {
+    const { sync, dto } = setup();
+    await sync.receive(await dto(listOf(1)), none);
+    sync.setAnchor(T, anchor(h1));
+    expect(sync.entry(T)).toEqual({ state: "known", kind: "team", at: at0, anchor: anchor(h1) });
+  });
+
+  it("setAnchor with no entry is a no-op", async () => {
+    const { sync, dto } = setup();
+    await sync.receive(await dto({ version: 1, entries: {} }), none);
+    sync.setAnchor(T, anchor(h1));
+    expect(sync.entry(T)).toBeUndefined();
+    expect(sync.canUpload()).toBe(false);
+  });
+
+  it("set keeps an existing anchor", async () => {
+    const { sync, dto } = setup();
+    await sync.receive(await dto(listOf(1)), none);
+    sync.setAnchor(T, anchor(h1));
+    sync.set(T, { state: "known", kind: "team" });
+    expect(sync.entry(T)?.anchor).toEqual(anchor(h1));
+    expect(sync.entry(T)?.at).not.toBe(at0);
+  });
+
+  it("a list that differs only in an anchor is uploaded", async () => {
+    const { key, sync, dto } = setup();
+    await sync.receive(await dto(listOf(1)), none);
+    expect(sync.canUpload()).toBe(false);
+    sync.setAnchor(T, anchor(h1));
+    expect(sync.canUpload()).toBe(true);
+    let sent = "";
+    expect(await sync.uploadOnce(async (b) => ((sent = b.enc), { revision: 2 }))).toBe("done");
+    expect((await decryptSpaceList(key, A, sent)).entries[T]?.anchor).toEqual(anchor(h1));
+    // the same anchor again changes nothing
+    sync.setAnchor(T, anchor(h1));
+    expect(sync.canUpload()).toBe(false);
+  });
+
+  it("a server list without the anchor does not erase ours", async () => {
+    const { key, sync, dto } = setup();
+    await sync.receive(await dto(listOf(1, anchor(h1))), none);
+    expect(sync.canUpload()).toBe(false);
+    await sync.receive(await dto(listOf(2), 2), none);
+    expect(sync.entry(T)?.anchor).toEqual(anchor(h1));
+    expect(sync.canUpload()).toBe(true);
+    let sent = "";
+    await sync.uploadOnce(async (b) => ((sent = b.enc), { revision: 3 }));
+    expect((await decryptSpaceList(key, A, sent)).entries[T]?.anchor).toEqual(anchor(h1));
+  });
+
+  it("an anchor conflict is reported", async () => {
+    const { sync, dto } = setup();
+    await sync.receive(await dto(listOf(1, anchor(h1))), none);
+    expect(sync.anchorConflicts()).toEqual([]);
+    await sync.receive(await dto(listOf(2, anchor(h2, 1, "2026-12-03T00:00:00.000Z")), 2), none);
+    expect(sync.anchorConflicts()).toEqual([T]);
+    // a later merge without a conflict clears it
+    await sync.receive(await dto(listOf(3), 3), none);
+    expect(sync.anchorConflicts()).toEqual([]);
   });
 });
