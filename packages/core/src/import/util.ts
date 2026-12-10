@@ -113,7 +113,7 @@ export function buildPayload(d: ItemDraft): ItemPayload {
     name: d.name && d.name !== "" ? d.name : "Untitled",
     ...(d.username ? { username: d.username } : {}),
     ...(d.password ? { password: d.password } : {}),
-    urls: cleanUrls(d.urls).map((url) => ({ url, match: "domain" as const })),
+    urls: cleanUrls(d.urls).map((url) => ({ url, match: "host" as const })),
     ...(d.totp ? { totp: d.totp } : {}),
     ...(d.notes ? { notes: d.notes } : {}),
     fields: d.fields ?? [],

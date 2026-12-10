@@ -127,7 +127,7 @@ describe("plain exports", () => {
     expect(a!.fields).toEqual([]);
     expect(a!.favorite).toBe(false);
     expect(a!.passwordHistory).toEqual([]);
-    expect(a!.urls.map((u) => u.match)).toEqual(["domain", "domain"]);
+    expect(a!.urls.map((u) => u.match)).toEqual(["host", "host"]);
     expect((a as Record<string, unknown>).futureKey).toBeUndefined();
   });
 });
