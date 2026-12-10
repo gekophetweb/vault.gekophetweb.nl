@@ -147,6 +147,15 @@ export class SpaceListSync {
     return [...this.conflicts.keys()];
   }
 
+  /**
+   * Forgets the conflict recorded for `id` on this device (check again, or a reset, there): this device no
+   * longer holds the key that failed the winning anchor. A later merge that meets the two anchors again
+   * records it again.
+   */
+  clearConflict(id: string): void {
+    this.conflicts.delete(id);
+  }
+
   /** Records the conflicts of a merge, against the anchor the merged list holds. */
   private noteConflicts(ids: string[]): void {
     for (const id of ids) {

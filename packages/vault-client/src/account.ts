@@ -929,6 +929,8 @@ export class VaultAccount {
       const at = existing ? this.nowAfter(existing.at) : this.clock().toISOString();
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.lists.set(teamId, { state: "known", kind, anchor: { reset: true, at } });
+      // The reset replaces the anchor the conflict was recorded against.
+      this.lists.clearConflict(teamId);
       this.known.add(teamId);
       this.tombstones.delete(teamId);
       s.rejoin = false;
@@ -957,16 +959,19 @@ export class VaultAccount {
       if (!s || !s.anchorMismatch || !s.confirmed || !this.hasRealAnchor(teamId)) {
         throw new VaultError("unknown_team", "That team's key is not in question");
       }
+      // This device's key failed the anchor that won a conflict here; dropping it ends this device's part
+      // in it, and the next key is checked against that anchor.
+      this.lists.clearConflict(teamId);
       await this.wipeTeamLocally(s);
     });
     await this.offerTeamAfresh(teamId);
     await this.spaces.get(teamId)?.vault?.sync();
   }
 
-  /** A real anchor the devices agree on: checking again can settle a team against it (a reset, or a conflict, can't). */
+  /** A real anchor (not a reset): checking again can settle a team against it. Under a conflict, the one that won. */
   private hasRealAnchor(teamId: string): boolean {
     const anchor = this.lists.entry(teamId)?.anchor;
-    return !!anchor && !("reset" in anchor) && !this.lists.anchorConflicts().includes(teamId);
+    return !!anchor && !("reset" in anchor);
   }
 
   /**

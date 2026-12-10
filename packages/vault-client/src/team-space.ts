@@ -45,6 +45,11 @@ export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
 /** The held-key check couldn't be made (links missing, unopenable or unreachable); see `heldVerdict`. */
 const CANT_TELL = Symbol("cant-tell");
 const COULDNT_CHECK_KEY = "This team's key couldn't be checked yet";
+/**
+ * Shown (TEAM_KEY_UNTRUSTED) on a team that stays open: its anchors disagreed in a merge here, and the
+ * key held here matches the one that won (the first).
+ */
+export const OTHER_DEVICE_KEY = "Another of your devices trusts a different key for this team. Check that device.";
 /** A held key that can't be checked, taken after the anchor was written: it gets no trust from that. */
 const UNCHECKABLE_KEY = "This team's key couldn't be checked against the one your account trusts, and this device took it after that was set";
 /**
@@ -443,7 +448,9 @@ export class TeamSpace {
    * Checks the keys this device holds against the account's anchor (spec §5.3, held keys) and sets
    * `anchorMismatch` from it: a real anchor must match the key held at its version (or the key the
    * chain gives, walked down from the oldest key held above it); a reset must be older than the key
-   * (`trustedAt`); anchors that disagreed in a merge here trust neither key. When it can't be checked
+   * (`trustedAt`). Anchors that disagreed in a merge here don't close the team by themselves: the key is
+   * checked against the anchor that won (the first), and a match stays open with a warning
+   * (OTHER_DEVICE_KEY, TEAM_KEY_UNTRUSTED) about the device that wrote the other. When it can't be checked
    * (the anchor is newer than every key held, or the links it needs are missing, unopenable or
    * unreachable), a key this device held before the anchor was written keeps its trust (nothing changes,
    * or only `lastError` says so: TEAM_KEY_UNTRUSTED); any other key is a mismatch.
@@ -461,10 +468,14 @@ export class TeamSpace {
       return;
     }
     if (verdict === true) {
-      if (this.lastError?.code === TEAM_KEY_UNTRUSTED && this.lastError.message === COULDNT_CHECK_KEY) this.lastError = null;
-      if (!this.anchorMismatch) return;
-      this.anchorMismatch = false;
-      if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      const warning = ctx.anchorConflict(this.id) ? OTHER_DEVICE_KEY : null;
+      const shown = this.lastError?.code === TEAM_KEY_UNTRUSTED ? this.lastError.message : null;
+      if (shown === COULDNT_CHECK_KEY || (shown === OTHER_DEVICE_KEY && warning === null)) this.lastError = null;
+      if (this.anchorMismatch) {
+        this.anchorMismatch = false;
+        if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      }
+      if (warning !== null && shown !== warning) this.untrusted(warning, ctx.clock().toISOString());
       return;
     }
     if (this.anchorMismatch && this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH && this.lastError.message === verdict) return;
@@ -478,9 +489,7 @@ export class TeamSpace {
    * (silent).
    */
   private async heldVerdict(ctx: ActivateContext): Promise<true | string | typeof CANT_TELL | null> {
-    if (ctx.anchorConflict(this.id)) {
-      return "Your devices trust different keys for this team; the key on this device can't be trusted until you reset it";
-    }
+    // Under a conflict this is the anchor that won the merge here (the first real one).
     const a = ctx.anchor(this.id);
     if (!a) return true;
     if ("reset" in a) {
