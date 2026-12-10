@@ -1,5 +1,5 @@
 import type { FolderDto, ItemDto, TeamDto } from "@vault/api-client";
-import type { SpaceList } from "@vault/core";
+import type { SpaceList, TeamKeyAnchor } from "@vault/core";
 
 export type PendingOp =
   | "putItem"
@@ -119,6 +119,11 @@ export type CachedTeams = {
    * Absent in caches written before it: the keys are checked again.
    */
   checkedAnchor?: { teamId: string; anchor: string }[];
+  /**
+   * Teams reset on this device that wait for a key to take on trust, each with the anchor the reset
+   * replaces (VaultAccount.pendingResets): the new anchor is written once the key is taken.
+   */
+  pendingResets?: { teamId: string; replaces: TeamKeyAnchor }[];
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */
