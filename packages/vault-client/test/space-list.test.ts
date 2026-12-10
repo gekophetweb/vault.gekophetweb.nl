@@ -1312,6 +1312,24 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(anchor);
   });
 
+  it("checkTeamAgain keeps the conflict recorded here when the wipe fails", async () => {
+    const { teamId, n, y } = await forgedAroundAnchor(1, false);
+    await y.sync();
+    await n.sync();
+    expect(n.spaceListError()).toMatchObject({ code: TEAM_ANCHOR_CONFLICT });
+    expect(n.mismatchedTeamDetails().map((t) => t.canCheckAgain)).toEqual([true]);
+    const storage = (n as unknown as { storage: MemoryStorage }).storage;
+    const removeSpace = storage.removeSpace.bind(storage);
+    storage.removeSpace = async () => {
+      throw new Error("disk full");
+    };
+    await expect(n.checkTeamAgain(teamId)).rejects.toThrow("disk full");
+    expect(n.spaceListError()).toMatchObject({ code: TEAM_ANCHOR_CONFLICT });
+    storage.removeSpace = removeSpace;
+    await n.checkTeamAgain(teamId);
+    expect(n.spaceListError()).toBeNull();
+  });
+
   it("a reset made after a future-dated anchor is dated after it, and wins the merge when that anchor comes back", async () => {
     const w = world();
     // Writing off: the team has no anchor until the fast-clock device writes the first one.

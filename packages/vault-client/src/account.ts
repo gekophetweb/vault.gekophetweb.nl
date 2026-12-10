@@ -1015,10 +1015,11 @@ export class VaultAccount {
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
       if (!s || !this.canCheckAgain(s)) throw new VaultError("unknown_team", "That team's key is not in question");
-      // This device's key failed the anchor that won a conflict here; dropping it ends this device's part
-      // in it, and the next key is checked against that anchor.
-      this.lists.clearConflict(teamId);
       await this.wipeTeamLocally(s);
+      // This device's key failed the anchor that won a conflict here; once it is dropped, this device has
+      // no part in it, and the next key is checked against that anchor.
+      this.lists.clearConflict(teamId);
+      await this.saveCache();
     });
     await this.offerTeamAfresh(teamId);
     await this.spaces.get(teamId)?.vault?.sync();
