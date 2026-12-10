@@ -101,6 +101,9 @@ async function serveList(w: World, userId: string, list: SpaceList): Promise<voi
 const spaceIn = (acct: VaultAccount, teamId: string) =>
   (acct as unknown as { spaces: Map<string, { keys: Map<number, Uint8Array>; sealed: Map<number, string>; pending: unknown; lastError: { code: string } | null }> }).spaces.get(teamId)!;
 
+/** A device's space list (internals). */
+const spaceListOf = (acct: VaultAccount) => (acct as unknown as { lists: SpaceListSync }).lists;
+
 const forgedAnchor1 = async (w: World, teamId: string, v = 1): Promise<TeamKeyAnchor> => ({
   v,
   h: await teamKeyAnchor(createTeamKey(), { teamId, keyVersion: v }),
@@ -1136,6 +1139,76 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(a2.mismatchedTeams()).toEqual([]);
     await a2.sync();
     expect(a2.spaceListError()).toBeNull();
+  });
+
+  it("a reset made after a future-dated anchor is dated after it, and wins the merge when that anchor comes back", async () => {
+    const w = world();
+    // Writing off: the team has no anchor until the fast-clock device writes the first one.
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    // A device with a fast clock wrote the first anchor (here: one this device's key fails).
+    const future = { ...(await forgedAnchor1(w, teamId)), at: "2100-01-01T00:00:00.000Z" };
+    const list = (await serverList(w, A))!;
+    list.entries[teamId] = { ...list.entries[teamId]!, anchor: future };
+    await serveList(w, A, list);
+    await a.sync();
+    expect(a.mismatchedTeams()).toEqual([teamId]);
+    // The reset goes up bare: no key is offered in the same call.
+    const member = w.server.team(teamId).members.get(A)!;
+    member.wrappedTeamKey = null;
+    await a.resetTeamAnchor(teamId);
+    const reset = (await serverList(w, A))!.entries[teamId]!.anchor!;
+    expect("reset" in reset).toBe(true);
+    expect(reset.at).toBe("2100-01-01T00:00:00.001Z");
+    // The server replays the list with the future anchor: the reset still wins.
+    await serveList(w, A, list);
+    await a.sync();
+    expect(spaceListOf(a).entry(teamId)!.anchor).toEqual(reset);
+  });
+
+  it("an anchor written over a reset dated ahead of this device's clock is dated 1ms after it", async () => {
+    const w = world();
+    const x = await open(w, A);
+    await x.sync();
+    const teamId = await x.createTeam("Ops");
+    await putServerAnchor(w, A, teamId, { reset: true, at: "2100-01-01T00:00:00.000Z" });
+    const n = await open(w, A, new MemoryStorage(), true);
+    await n.sync();
+    expect(n.team(teamId)?.keyVersion).toBe(1);
+    const anchor = realAnchor((await serverList(w, A))!, teamId);
+    expect(anchor.at).toBe("2100-01-01T00:00:00.001Z");
+    expect(await checkTeamKeyAnchor(await keyOf(n, teamId, 1), { teamId, keyVersion: 1 }, anchor.h)).toBe(true);
+  });
+
+  it("an anchor time that can't be read never throws inside unlock, sync or a reset", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    a.lock();
+    // A cached list (not checked against the wire schema) with a reset whose time doesn't parse, and
+    // sorts before the key's own time: the key counts as taken after it, so an anchor is written over it.
+    const cached = storage.teamsSnapshot(A)!;
+    cached.spaceList!.entries[teamId] = { ...cached.spaceList!.entries[teamId]!, anchor: { reset: true, at: "0000-garbage" } };
+    await storage.saveTeams(A, cached);
+    const a2 = await open(w, A, storage, true);
+    await a2.sync();
+    a2.lock();
+    await a2.unlock(w.keys[A]!, null);
+    expect(a2.team(teamId)?.keyVersion).toBe(1);
+    expect(spaceListOf(a2).entry(teamId)!.anchor).toMatchObject({ v: 1 });
+    // One that sorts after it: the key is mismatched, and the reset still goes through.
+    a2.lock();
+    const c2 = storage.teamsSnapshot(A)!;
+    c2.spaceList!.entries[teamId] = { ...c2.spaceList!.entries[teamId]!, anchor: { reset: true, at: "zzz" } };
+    await storage.saveTeams(A, c2);
+    const a3 = await open(w, A, storage, true);
+    expect(a3.mismatchedTeams()).toEqual([teamId]);
+    await a3.resetTeamAnchor(teamId);
+    expect(a3.mismatchedTeams()).toEqual([]);
+    expect(a3.team(teamId)?.keyVersion).toBe(1);
   });
 
   it("writing off: neither unlock nor sync writes or uploads an anchor for known teams", async () => {

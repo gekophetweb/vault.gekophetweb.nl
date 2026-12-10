@@ -460,11 +460,10 @@ export class VaultAccount {
       if (!current) continue;
       const h = await teamKeyAnchor(current.key, current.ref);
       const before = this.lists.entry(s.id)?.anchor;
-      // Over a reset the anchor must be written strictly after it (a reset wins a merge at or after a real anchor's `at`),
-      // even when this device's clock is behind the reset's.
-      const now = this.clock().toISOString();
-      const resetAt = before && "reset" in before ? new Date(Date.parse(before.at) + 1).toISOString() : "";
-      this.lists.setAnchor(s.id, { v: current.ref.keyVersion, h, at: now > resetAt ? now : resetAt });
+      // Over a reset the anchor must be written strictly after it (a reset wins a merge at or after a real
+      // anchor's `at`), even when this device's clock is behind the reset's.
+      const at = before && "reset" in before ? this.nowAfter(before.at) : this.clock().toISOString();
+      this.lists.setAnchor(s.id, { v: current.ref.keyVersion, h, at });
       if (this.lists.entry(s.id)?.anchor !== before) changed = true;
     }
     return changed;
@@ -924,7 +923,10 @@ export class VaultAccount {
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
       if (!s || !s.anchorMismatch || !s.confirmed) throw new VaultError("unknown_team", "That team's key is not in question");
-      const at = this.clock().toISOString();
+      // After the anchor it replaces, even one dated ahead of this device's clock: a real anchor dated
+      // after the reset would win the merge over it and silently undo it.
+      const existing = this.lists.entry(teamId)?.anchor;
+      const at = existing ? this.nowAfter(existing.at) : this.clock().toISOString();
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.lists.set(teamId, { state: "known", kind, anchor: { reset: true, at } });
       this.known.add(teamId);
@@ -1228,6 +1230,18 @@ export class VaultAccount {
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
     };
     return this.storage.saveTeams(this.userId, v);
+  }
+
+  /**
+   * Now, or 1ms after `at` when that is later (an anchor time from another device's clock). An `at` that
+   * doesn't parse sets no lower bound (it must never throw inside sync or unlock).
+   */
+  private nowAfter(at: string): string {
+    const now = this.clock().toISOString();
+    const t = Date.parse(at);
+    if (!Number.isFinite(t)) return now;
+    const after = new Date(t + 1);
+    return Number.isFinite(after.getTime()) && after.toISOString() > now ? after.toISOString() : now;
   }
 
   private errorOf(e: unknown): SyncError {
