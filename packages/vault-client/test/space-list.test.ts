@@ -753,7 +753,7 @@ describe("VaultAccount team key anchors", () => {
     expect(c.team(teamId)?.unverified).toBe(false);
   });
 
-  it("resetTeamAnchor wipes a forged key held on this device", async () => {
+  it("resetTeamAnchor wipes a forged key held on this device from before a reset", async () => {
     const w = world();
     const a = await open(w, A);
     await a.sync();
@@ -765,12 +765,13 @@ describe("VaultAccount team key anchors", () => {
     await b.sync();
     const forgedSealed = storage.teamsSnapshot(A)!.sealedKeys.find((k) => k.teamId === teamId)!.wrappedTeamKey;
     const held = (b as unknown as { spaces: Map<string, { keys: Map<number, Uint8Array> }> }).spaces.get(teamId)!.keys.get(1)!;
-    // The server goes back to the real key; this device holds the forged one and refuses it. Another
-    // device of the user's anchored the real key first (an earlier `at` than this device's anchor): the
-    // key held here fails the anchor that wins.
+    // The server goes back to the real key; another device of the user's reset the team's trusted key
+    // after this device took the forged one: the key held here is no longer trusted. (Under a real
+    // anchor the reset here would keep the key held here instead: see the held-key reset tests.)
     w.server.team(teamId).members.get(A)!.wrappedTeamKey = real;
-    await putServerAnchor(w, A, teamId, { v: 1, h: await teamKeyAnchor(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" });
+    await putServerAnchor(w, A, teamId, { reset: true, at: "2100-01-01T00:00:00.000Z" });
     await b.sync();
+    expect(b.mismatchedTeamDetails().map((t) => t.heldKeyMismatch)).toEqual([false]);
     expect(storage.teamsSnapshot(A)!.sealedKeys.find((k) => k.teamId === teamId)!.wrappedTeamKey).toBe(forgedSealed);
     expect(b.mismatchedTeams()).toEqual([teamId]);
     await b.resetTeamAnchor(teamId);
@@ -784,7 +785,7 @@ describe("VaultAccount team key anchors", () => {
     expect(sealed).not.toContain(forgedSealed);
   });
 
-  it("resetTeamAnchor never uploads an edit made under the forged key", async () => {
+  it("resetTeamAnchor never uploads an edit made under a forged key held from before a reset", async () => {
     const w = world();
     const a = await open(w, A);
     await a.sync();
@@ -800,11 +801,13 @@ describe("VaultAccount team key anchors", () => {
     await b.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Secret" }), null).catch(() => undefined);
     expect(b.team(teamId)!.vault.pendingWrites()).toHaveLength(1);
     space.offline = false;
-    // The server goes back to the real key (same version), which another device anchored first: the user resets.
+    // The server goes back to the real key (same version); another device reset the team's trusted key
+    // after this device took the forged one: the user resets here too.
     w.server.team(teamId).members.get(A)!.wrappedTeamKey = real;
-    await putServerAnchor(w, A, teamId, { v: 1, h: await teamKeyAnchor(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" });
+    await putServerAnchor(w, A, teamId, { reset: true, at: "2100-01-01T00:00:00.000Z" });
     await b.sync();
     expect(b.mismatchedTeams()).toEqual([teamId]);
+    expect(b.mismatchedTeamDetails().map((t) => t.heldKeyMismatch)).toEqual([false]);
     // The edit made under the forged key is not pushed while the team is mismatched.
     expect(space.itemRows.size).toBe(0);
     await b.resetTeamAnchor(teamId);
@@ -1320,19 +1323,22 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const list = (await serverList(w, A))!;
     list.entries[teamId] = { ...list.entries[teamId]!, anchor: future };
     await serveList(w, A, list);
-    await a.sync();
-    expect(a.mismatchedTeams()).toEqual([teamId]);
+    // A new device, offered the real key, refuses it: a first-key mismatch (a device holding a key
+    // would keep it and anchor it before the future anchor instead).
+    const n = await open(w, A, new MemoryStorage(), true);
+    await n.sync();
+    expect(n.mismatchedTeamDetails().map((t) => t.heldKeyMismatch)).toEqual([false]);
     // The reset goes up bare: no key is offered in the same call.
     const member = w.server.team(teamId).members.get(A)!;
     member.wrappedTeamKey = null;
-    await a.resetTeamAnchor(teamId);
+    await n.resetTeamAnchor(teamId);
     const reset = (await serverList(w, A))!.entries[teamId]!.anchor!;
     expect("reset" in reset).toBe(true);
     expect(reset.at).toBe("2100-01-01T00:00:00.001Z");
     // The server replays the list with the future anchor: the reset still wins.
     await serveList(w, A, list);
-    await a.sync();
-    expect(spaceListOf(a).entry(teamId)!.anchor).toEqual(reset);
+    await n.sync();
+    expect(spaceListOf(n).entry(teamId)!.anchor).toEqual(reset);
   });
 
   it("an anchor written over a reset dated ahead of this device's clock is dated 1ms after it", async () => {
@@ -1626,6 +1632,167 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
 async function keyOf(acct: VaultAccount, teamId: string, version: number): Promise<Uint8Array> {
   return spaceIn(acct, teamId).keys.get(version)!;
 }
+
+/**
+ * The genuine key is held by two honest devices (`one`, `two`) from before any anchor; the server
+ * forges a key, a new device `f` takes it on trust and anchors it first (F). The server keeps offering
+ * the forged key. `one` and `two` (writing on) hold the genuine key, which fails F: held-key
+ * mismatches, offered only the reset (their keys are older than F).
+ */
+async function forgedEarlierAnchor() {
+  const w = world();
+  const storage1 = new MemoryStorage();
+  const storage2 = new MemoryStorage();
+  const d1 = await open(w, A, storage1);
+  await d1.sync();
+  const teamId = await d1.createTeam("Ops");
+  await d1.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "One" }), null);
+  await d1.sync();
+  const member = w.server.team(teamId).members.get(A)!;
+  const realSealed = member.wrappedTeamKey;
+  const realKey = await serverKey(w, teamId, A, 1);
+  const d2 = await open(w, A, storage2);
+  await d2.sync();
+  expect(d2.team(teamId)?.keyVersion).toBe(1);
+  await forgeKey(w, teamId, 1);
+  const f = await open(w, A, new MemoryStorage(), true);
+  await f.sync();
+  const forged = realAnchor((await serverList(w, A))!, teamId);
+  expect(await checkTeamKeyAnchor(realKey, { teamId, keyVersion: 1 }, forged.h)).toBe(false);
+  d1.lock();
+  d2.lock();
+  const one = await open(w, A, storage1, true);
+  await one.sync();
+  expect(one.mismatchedTeamDetails()).toEqual([{ id: teamId, name: "Ops", role: "admin", memberCount: 1, canCheckAgain: false, heldKeyMismatch: true }]);
+  const two = await open(w, A, storage2, true);
+  await two.sync();
+  expect(two.mismatchedTeams()).toEqual([teamId]);
+  return { w, teamId, member, realSealed, realKey, forged, f, one, two, storage1 };
+}
+
+/** One millisecond before `at`. */
+const msBefore = (at: string) => new Date(Date.parse(at) - 1).toISOString();
+
+describe("VaultAccount resetTeamAnchor on a device that holds a key: keeps that key (writing on)", () => {
+  it("stays open on its own key, writes the winning anchor, takes no server offer, and is no longer mismatched", async () => {
+    const { w, teamId, realSealed, realKey, forged, one, storage1 } = await forgedEarlierAnchor();
+    const sealedOf = () => storage1.teamsSnapshot(A)!.sealedKeys.filter((k) => k.teamId === teamId).map((k) => k.wrappedTeamKey);
+    expect(sealedOf()).toEqual([realSealed]);
+    const before = w.server.calls.length;
+    // The server still offers the forged key: the reset must not take it.
+    await one.resetTeamAnchor(teamId);
+    expect(w.server.calls.slice(before)).not.toContain(`${A} listTeams`);
+    expect(one.mismatchedTeams()).toEqual([]);
+    expect(one.mismatchedTeamDetails()).toEqual([]);
+    const view = one.team(teamId)!;
+    expect(view.keyVersion).toBe(1);
+    expect(view.lastError).toBeNull();
+    expect(view.vault.items().map((i) => i.payload.name)).toEqual(["One"]);
+    expect(await checkTeamKeyAnchor(await keyOf(one, teamId, 1), { teamId, keyVersion: 1 }, forged.h)).toBe(false);
+    expect(sealedOf()).toEqual([realSealed]);
+    // The anchor of this device's key, dated just before the one it replaces: the first real anchor wins every merge.
+    const anchor = realAnchor((await serverList(w, A))!, teamId);
+    expect(await checkTeamKeyAnchor(realKey, { teamId, keyVersion: 1 }, anchor.h)).toBe(true);
+    expect(anchor).toEqual({ v: 1, h: anchor.h, at: msBefore(forged.at) });
+    expect(spaceListOf(one).entry(teamId)!.anchor).toEqual(anchor);
+    expect(spaceListOf(one).entry(teamId)!.state).toBe("known");
+    // Nothing left to reset.
+    await expect(one.resetTeamAnchor(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    await one.sync();
+    expect(one.mismatchedTeams()).toEqual([]);
+    expect(realAnchor((await serverList(w, A))!, teamId)).toEqual(anchor);
+  });
+
+  it("another honest device then sees no mismatch, and the forged device is flagged; F never comes back", async () => {
+    const { w, teamId, forged, f, one, two } = await forgedEarlierAnchor();
+    await one.resetTeamAnchor(teamId);
+    const anchor = realAnchor((await serverList(w, A))!, teamId);
+    // The honest device merges its cached F with the new anchor: the new one wins, its key matches.
+    await two.sync();
+    expect(two.mismatchedTeams()).toEqual([]);
+    expect(two.team(teamId)?.keyVersion).toBe(1);
+    expect(two.team(teamId)?.vault.items().map((i) => i.payload.name)).toEqual(["One"]);
+    // It met both anchors (same version, different hash): it warns about the device holding the other key.
+    expect(two.team(teamId)?.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: OTHER_DEVICE });
+    expect(realAnchor((await serverList(w, A))!, teamId)).toEqual(anchor);
+    // The device holding the forged key (and F in its cache) is flagged, and F stays gone.
+    await f.sync();
+    expect(f.mismatchedTeams()).toEqual([teamId]);
+    expect(f.team(teamId)).toBeUndefined();
+    expect(spaceListOf(f).entry(teamId)!.anchor).toEqual(anchor);
+    expect(realAnchor((await serverList(w, A))!, teamId)).toEqual(anchor);
+    await one.sync();
+    await two.sync();
+    await f.sync();
+    expect(one.mismatchedTeams()).toEqual([]);
+    expect(two.mismatchedTeams()).toEqual([]);
+    expect(f.mismatchedTeams()).toEqual([teamId]);
+    const final = realAnchor((await serverList(w, A))!, teamId);
+    expect(final).toEqual(anchor);
+    expect(final.h).not.toBe(forged.h);
+  });
+
+  it("a device with F in a pending or a cached list can't bring it back (merge on receive, merge on a 409)", async () => {
+    const { w, teamId, forged, one } = await forgedEarlierAnchor();
+    // p holds F with a list change waiting for an upload; q holds F in its cached list.
+    const p = await open(w, A, new MemoryStorage(), true);
+    await p.sync();
+    const q = await open(w, A, new MemoryStorage(), true);
+    await q.sync();
+    expect(spaceListOf(p).entry(teamId)!.anchor).toEqual(forged);
+    expect(spaceListOf(q).entry(teamId)!.anchor).toEqual(forged);
+    w.server.failSpaceListPuts = 100;
+    await p.createVault("Offline");
+    w.server.failSpaceListPuts = 0;
+    expect(spaceListOf(p).canUpload()).toBe(true);
+    await one.resetTeamAnchor(teamId);
+    const anchor = realAnchor((await serverList(w, A))!, teamId);
+    // p receives the new list and merges its pending F into it: the new anchor wins, and goes up.
+    await p.sync();
+    expect(spaceListOf(p).entry(teamId)!.anchor).toEqual(anchor);
+    expect(realAnchor((await serverList(w, A))!, teamId)).toEqual(anchor);
+    // q writes on its stale revision without syncing: a 409, the server's list is merged in, F loses.
+    const before = puts(w, A);
+    await q.createVault("Stale");
+    expect(puts(w, A) - before).toBe(2);
+    expect(spaceListOf(q).entry(teamId)!.anchor).toEqual(anchor);
+    expect(realAnchor((await serverList(w, A))!, teamId)).toEqual(anchor);
+    await one.sync();
+    expect(one.mismatchedTeams()).toEqual([]);
+  });
+
+  it("a first-key mismatch reset is unchanged: the key the server offers is taken on trust and anchored after the reset", async () => {
+    const { w, teamId, member, realSealed, forged } = await forgedEarlierAnchor();
+    member.wrappedTeamKey = realSealed;
+    const n = await open(w, A, new MemoryStorage(), true);
+    await n.sync();
+    expect(n.mismatchedTeamDetails().map((t) => ({ c: t.canCheckAgain, h: t.heldKeyMismatch }))).toEqual([{ c: false, h: false }]);
+    const before = w.server.calls.length;
+    await n.resetTeamAnchor(teamId);
+    expect(w.server.calls.slice(before)).toContain(`${A} listTeams`);
+    expect(n.mismatchedTeams()).toEqual([]);
+    expect(n.team(teamId)?.keyVersion).toBe(1);
+    const anchor = realAnchor((await serverList(w, A))!, teamId);
+    expect(await checkTeamKeyAnchor(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }, anchor.h)).toBe(true);
+    expect(anchor.at > forged.at).toBe(true);
+  });
+
+  it("a held key whose anchor time can't be read: the reset refuses, keeps the key and takes no offer", async () => {
+    const { w, teamId, one, storage1 } = await forgedEarlierAnchor();
+    one.lock();
+    const cached = storage1.teamsSnapshot(A)!;
+    const e = cached.spaceList!.entries[teamId]!;
+    cached.spaceList!.entries[teamId] = { ...e, anchor: { ...(e.anchor as { v: number; h: string; at: string }), at: "garbage" } };
+    await storage1.saveTeams(A, cached);
+    const one2 = await open(w, A, storage1, true);
+    expect(one2.mismatchedTeamDetails().map((t) => t.heldKeyMismatch)).toEqual([true]);
+    const before = w.server.calls.length;
+    await expect(one2.resetTeamAnchor(teamId)).rejects.toMatchObject({ code: "team_key" });
+    expect(w.server.calls.slice(before)).toEqual([]);
+    expect(spaceIn(one2, teamId).keys.size).toBe(1);
+    expect(one2.mismatchedTeams()).toEqual([teamId]);
+  });
+});
 
 describe("SpaceListSync anchors", () => {
   const T = "0190a0a0-0000-7000-8000-0000000000d4";

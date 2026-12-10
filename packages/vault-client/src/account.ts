@@ -110,7 +110,9 @@ export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
  * of it. `name` is the one the key held here still opens (null when this device holds none); `role`
  * and `memberCount` are the server's own (not encrypted), to tell nameless rows apart.
  * `heldKeyMismatch`: this device holds a key for the team (`currentKey`) and the list's anchor is real
- * (not a reset): another of the user's devices trusts a different key.
+ * (not a reset): another of the user's devices trusts a different key. `resetTeamAnchor` then keeps
+ * the key held here and makes it the account's anchor (it takes nothing the server offers); without
+ * it, the reset takes the next key the server offers on trust.
  * `canCheckAgain`: `heldKeyMismatch`, and this device took its key after the anchor was written
  * (`trustedAt` known and at or after the anchor's `at`), so this device is the late one and its key the
  * suspect: `checkTeamAgain` applies. A key held from before the anchor (or of unknown age) is not
@@ -921,19 +923,29 @@ export class VaultAccount {
 
   /**
    * "Reset this team's trusted key" (spec §5.5): the way out when the team's anchor was written from
-   * a forged first key. Writes a reset anchor (an explicit user action: the entry is set `known`, at
-   * now) and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache)
-   * along with its local vault cache (rows, queued and refused writes are never uploaded); the team
-   * stays. The key the server offers now is then taken on trust and anchored again (a later
-   * `at`, replacing the reset). Only for a team in `mismatchedTeams()` (else VaultError
-   * `unknown_team`). The UI confirms the master password before calling this. Needs the account
-   * unlocked.
+   * a forged key. Only for a team in `mismatchedTeams()` (else VaultError `unknown_team`). The UI
+   * confirms the master password before calling this. Needs the account unlocked.
+   *
+   * - This device holds a key for the team (`MismatchedTeam.heldKeyMismatch`): that key is kept and
+   *   becomes the account's anchor; nothing the server offers is taken. The anchor is written 1ms
+   *   before the real anchor it replaces (an explicit user action: the entry is set `known`, at now),
+   *   so under "the first real anchor wins" it beats that anchor in every merge on every device, also
+   *   on one that still holds it in a cached or pending list. The team opens here again at once.
+   * - Otherwise (no key here, or the anchor is a reset made after the key held here): writes a reset
+   *   anchor and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache)
+   *   along with its local vault cache (rows, queued and refused writes are never uploaded); the team
+   *   stays. The key the server offers now is then taken on trust and anchored again (a later `at`,
+   *   replacing the reset).
    */
   async resetTeamAnchor(teamId: string): Promise<void> {
     this.requireUnlocked();
-    await this.exclusive(async () => {
+    const kept = await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
       if (!s || !s.anchorMismatch || !s.confirmed) throw new VaultError("unknown_team", "That team's key is not in question");
+      if (this.heldKeyMismatch(s)) {
+        await this.anchorHeldKey(s);
+        return true;
+      }
       // After the anchor it replaces, even one dated ahead of this device's clock: a real anchor dated
       // after the reset would win the merge over it and silently undo it.
       const existing = this.lists.entry(teamId)?.anchor;
@@ -946,11 +958,44 @@ export class VaultAccount {
       this.tombstones.delete(teamId);
       s.rejoin = false;
       await this.wipeTeamLocally(s);
+      return false;
     });
-    await this.offerTeamAfresh(teamId);
-    await this.backfillAnchors();
+    if (!kept) {
+      await this.offerTeamAfresh(teamId);
+      await this.backfillAnchors();
+    }
     await this.uploadSpaceList();
     await this.spaces.get(teamId)?.vault?.sync();
+  }
+
+  /**
+   * The reset on a device that holds a key (`heldKeyMismatch`): the anchor of the key held here (its
+   * current version), at 1ms before the real anchor it replaces. "The first real anchor wins", so it
+   * beats that anchor in every merge, on any device, whatever lists it still holds; a later `at` would
+   * lose to it. The entry is set `known` (at now), the conflict recorded here is forgotten, and the
+   * held key is checked against the new anchor, which opens the team again. An anchor time that
+   * can't be read (an older cache) sets no bound to write before: VaultError `team_key`, nothing
+   * changes. Runs inside `exclusive`.
+   */
+  private async anchorHeldKey(s: TeamSpace): Promise<void> {
+    const existing = this.lists.entry(s.id)?.anchor;
+    const current = s.currentKey();
+    if (!existing || "reset" in existing || !current) throw new VaultError("unknown_team", "That team's key is not in question");
+    const at = msBefore(existing.at);
+    if (at === null) {
+      throw new VaultError("team_key", "This team's trusted key can't be reset on this device: the time of the key your account trusts can't be read");
+    }
+    const h = await teamKeyAnchor(current.key, current.ref);
+    const kind = this.lists.entry(s.id)?.kind ?? (this.personalIds.has(s.id) ? "personal" : "team");
+    this.lists.set(s.id, { state: "known", kind, anchor: { v: current.ref.keyVersion, h, at } });
+    // The anchor the conflict was recorded against is replaced.
+    this.lists.clearConflict(s.id);
+    this.known.add(s.id);
+    this.tombstones.delete(s.id);
+    s.rejoin = false;
+    await this.activate(s);
+    await this.saveCache();
+    this.emit();
   }
 
   /**
@@ -1289,6 +1334,19 @@ export class VaultAccount {
       }
     }
   }
+}
+
+/**
+ * 1ms before `at`, as `toISOString` writes it and sorting before `at` as a string (anchors merge on
+ * that order); null when `at` doesn't parse or there is no such time.
+ */
+function msBefore(at: string): string | null {
+  const t = Date.parse(at);
+  if (!Number.isFinite(t)) return null;
+  const before = new Date(t - 1);
+  if (!Number.isFinite(before.getTime())) return null;
+  const iso = before.toISOString();
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(iso) && iso < at ? iso : null;
 }
 
 /** A team this user administers that waits for a key rotation, with an open vault. */
