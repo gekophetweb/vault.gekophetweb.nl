@@ -859,8 +859,9 @@ export class VaultAccount {
   /**
    * "Reset this team's trusted key" (spec §5.5): the way out when the team's anchor was written from
    * a forged first key. Writes a reset anchor (an explicit user action: the entry is set `known`, at
-   * now) and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache);
-   * the team stays. The key the server offers now is then taken on trust and anchored again (a later
+   * now) and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache)
+   * along with its local vault cache (rows, queued and refused writes are never uploaded); the team
+   * stays. The key the server offers now is then taken on trust and anchored again (a later
    * `at`, replacing the reset). The UI confirms the master password before calling this. Needs the
    * account unlocked.
    */
@@ -875,10 +876,13 @@ export class VaultAccount {
       this.known.add(teamId);
       this.tombstones.delete(teamId);
       s.rejoin = false;
-      // Locks the vault (it keeps its cache, and is handed the new key by `activate`) and zeroes the keys.
-      s.lock();
-      s.sealed.clear();
-      s.pending = null;
+      // Every key the space held is untrusted now, whatever its version: wipe its local cache (rows,
+      // queued and refused writes) as dropTeam does, close the vault and zero the keys, so nothing
+      // made under them is ever uploaded. The space stays; `activate` opens a fresh vault under the
+      // key taken next, which syncs the team from the server.
+      await s.wipe(this.storage, this.userId);
+      s.vault = null;
+      s.vaultVersion = null;
       s.anchorMismatch = false;
       s.lastError = null;
       await this.saveCache();

@@ -722,6 +722,38 @@ describe("VaultAccount team key anchors", () => {
     expect(sealed).not.toContain(forgedSealed);
   });
 
+  it("resetTeamAnchor never uploads an edit made under the forged key", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const real = w.server.team(teamId).members.get(A)!.wrappedTeamKey;
+    await forgeKey(w, teamId, 1);
+    const storage = new MemoryStorage();
+    const b = await open(w, A, storage, true);
+    await b.sync();
+    // B's team space is offline while the user saves an item under the forged (version 1) key.
+    const space = w.server.team(teamId).space;
+    space.offline = true;
+    await b.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Secret" }), null).catch(() => undefined);
+    expect(b.team(teamId)!.vault.pendingWrites()).toHaveLength(1);
+    space.offline = false;
+    // The server goes back to the real key (same version); the user resets.
+    w.server.team(teamId).members.get(A)!.wrappedTeamKey = real;
+    await b.resetTeamAnchor(teamId);
+    await b.sync();
+    await b.sync();
+    expect(space.itemRows.size).toBe(0);
+    expect(b.team(teamId)!.vault.pendingWrites()).toEqual([]);
+    expect(b.team(teamId)!.vault.rejected()).toEqual([]);
+    expect(b.team(teamId)!.vault.items()).toEqual([]);
+    expect(b.team(teamId)!.lastError).toBeNull();
+    // The genuine device sees nothing it can't read.
+    await a.sync();
+    expect(a.team(teamId)!.vault.items()).toEqual([]);
+    expect(a.team(teamId)!.vault.rejected()).toEqual([]);
+  });
+
   it("an anchor conflict shows as a space list error", async () => {
     const w = world();
     const a = await open(w, A, new MemoryStorage(), true);
