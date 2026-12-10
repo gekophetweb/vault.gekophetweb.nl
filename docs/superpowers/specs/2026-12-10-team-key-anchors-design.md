@@ -163,54 +163,74 @@ anchor adds no trust of its own; it pins the key this device already holds.
   "before any reset"). A device holding a key taken before the reset `at` treats the reset as "the
   key held here is no longer trusted": the team is mismatched there (§5.3) and offered the reset,
   and nothing is written. `sync()` writes anchors for keys taken in that sync before it uploads the
-  list, so a reset made offline never goes up bare when the same sync can anchor the new key.
+  list. *(Since Ruling 9 a reset made here never goes up bare at all, §5.5; a reset anchor in the list
+  comes only from an earlier build or a replay.)*
 
 ### 5.5 When it doesn't match
 
 - The "I know this team" prompt does **not** override a mismatch.
 - A separate action, **"Reset this team's trusted key"** (web and phone, in the team's settings,
-  behind a warning and re-entering the master password), writes `anchor: { r: 1, at: now }` and
-  forgets the team's keys on this device. The next key is then taken on trust and anchored again
-  (a later `at`, so it replaces the reset). This is the way out when the anchor was itself written
-  from a forged first key.
-- *(Amended 2026-12-10, user decision after the release B fix-wave re-review.)* **A device that holds
-  a key keeps it.** When the device running the reset holds a key for the team and the anchor is real
-  (`heldKeyMismatch`), the reset neither wipes that key nor takes the server's offer (a hostile
-  server would offer the forged key): it makes this device's key the account's anchor,
-  `anchor(current key, current version)`, and the team opens here at once. Still behind the warning
-  and the master password. The anchor is written at **the replaced anchor's `at` minus 1ms**, not at
-  now: under "the first real anchor wins" (§5.5b(1)) a later real anchor loses to the forged one,
-  and a reset followed by a real anchor can't help either, because the entry holds one anchor (once
-  the real anchor replaces the reset locally, other devices only ever see a real anchor with a later
-  `at`). Devices always merge a received list into their own, never adopt it (`receive`, and a 409
-  in `uploadOnce`), so every device that saw the forged anchor keeps it in its cached or pending list;
-  only an earlier real anchor beats it there. With the earlier `at` the new anchor wins every merge on
-  every release B device, whatever lists they still hold. The entry's own `at` is set to now (an
-  explicit user action, as before). No wire change. Consequences:
-  - Devices whose key matches the new anchor open (an honest device's mismatch clears by itself);
-    those that held the old anchor record a conflict (same version, different hash) and show the
-    "Check that device" warning until the team's anchor changes again. The device holding the forged
-    key fails the new anchor and is closed.
-  - 0.1.18 apps merge "later wins": one that holds the old anchor keeps it and re-uploads it, and
-    release B devices merge it away again (re-upload churn until it updates, and a recorded conflict
-    each time; 0.1.18 apps don't check anchors). A brand-new device that receives the list such an
-    app uploaded, before any release B device answers it, can take the forged key against the old
-    anchor; it is flagged (with check again) once it sees the new one.
-  - Edge: an older reset dated exactly 1ms before the replaced anchor (possible when that anchor was
-    written over it by a device whose clock was behind) ties with the new anchor and wins over it on
-    a device that holds that reset but not the replaced anchor.
-  - An anchor time that can't be read (an older cache) gives no bound to write before: the reset
-    refuses (`team_key`) and changes nothing.
-  With no key held here (a first-key mismatch), or a reset anchor made after the key held here, the
-  reset is as before: wipe, take the next key on trust, anchor it.
-- *Known issue (found 2026-12-10, not fixed): that no-key path is not durable either.* The reset and
-  the anchor written right after it at a later `at` go up as one real anchor; any device still holding
-  the forged anchor (every device that synced while it won) merges it back in as the earlier one, and
-  the resetting device is mismatched again. Fixing it needs the same earlier-`at` rule for the anchor
-  written after a no-key reset.
+  behind a warning and re-entering the master password), is the way out when the anchor was itself
+  written from a forged key. *(Rewritten 2026-12-10 after the keep-key review, Ruling 9; the user
+  decided that a device holding a key keeps it.)* The final rules:
+  - **Who may reset.** Only a team in `mismatchedTeams()` that check again doesn't apply to. A key
+    this device took after the anchor (`canCheckAgain`, §5.5b(2)) is the suspect one: the reset is
+    refused (`VaultError` `unknown_team`) and the apps show only "Check again on this device" there.
+    Otherwise web and phone show the reset.
+  - **Why the new anchor is dated before the old one.** The new anchor is always a real anchor dated
+    *before* the anchor it replaces. Under "the first real anchor wins" (§5.5b(1)), an anchor with a
+    later `at` loses to the old one. A reset followed by a real anchor doesn't help either: the entry
+    holds one anchor, so other devices only ever see the real anchor. Devices always merge a received
+    list into their own and never adopt it (`receive`, and a 409 in `uploadOnce`), so every device
+    that saw the old anchor keeps it in a cached or pending list. There, only an earlier real anchor
+    beats it. The entry is set `known` at now (an explicit user action). No wire change.
+  - **Held key** (`heldKeyMismatch` and not `canCheckAgain`: a key held from before the real anchor
+    it fails, or of unknown age). The reset keeps that key and takes nothing the server offers (a
+    hostile server would offer the forged key). It anchors `anchor(current key, current version)` at
+    the time this device took its key (`trustedAt`), or 1ms before the replaced anchor if that is
+    earlier or `trustedAt` is unknown. The team opens here at once. Dating it at `trustedAt` means a
+    device that took a different key after this one fails the new anchor *and* is the late one, so it
+    gets check again, not the reset. It also stops a future-dated replaced anchor from passing its
+    skew on.
+  - **No key** (a first-key mismatch, or a key from before a reset anchor). This device forgets its
+    keys and local copy of the team, and the next key the server offers is taken on trust. *Nothing
+    is uploaded until then.* The reset is kept on this device (`pendingResets`, with the replaced
+    anchor, cached across reloads). Once the key is taken, the anchor is set with `lists.set` and
+    uploaded: 1ms before a replaced real anchor (no later than `trustedAt`), or 1ms after a replaced
+    reset. A bare reset never goes up. *(This fixes a regression of release B's Task 1: under
+    0.1.18's "later wins", the old reset-then-anchor flow was durable; under "first wins", a device
+    still holding the replaced anchor merged it back.)*
+  - An anchor time that can't be read (an older cache), with no `trustedAt` to fall back on, gives no
+    bound to write before. The reset refuses (`team_key`) and changes nothing.
+  - **Consequences and known limits.**
+    - Devices whose key matches the new anchor open. Those that held the old one record a conflict
+      (same version, different hash) and show the "Check that device" warning until the anchor
+      changes again. The device with the other key fails the new anchor and is closed.
+    - *The rules are symmetric.* A device that holds the wrong key from before the new anchor's
+      time, or whose `trustedAt` is unknown (a 0.1.17-or-older cache), is offered the reset too. If
+      the user resets there, that device's key wins, because the last reset wins. After a no-key
+      reset, the device that wrote the forged anchor usually took its key just before that anchor
+      (that is, before the new one), so it is offered the reset as well. The warning says "If you
+      aren't sure, don't reset here. A key that's wrong can't open the items your team already had:
+      if your other device shows them, that one has the right key." (Reworded from the review's
+      suggestion "the device that shows this team's items": a mismatched device shows nothing, so
+      the hint points at items the other device can open.)
+    - 0.1.18 apps merge "later wins": one that holds the old anchor keeps it and re-uploads it, and
+      release B devices merge it away again (re-upload churn, and a conflict recorded each time;
+      0.1.18 apps don't check anchors). A brand-new device that receives such a list before a
+      release B device answers it can take the forged key against the old anchor. It is flagged,
+      with check again, once it sees the new anchor.
+    - *Resets in lists.* A reset wins against a real anchor dated at or before it. The new anchor is
+      dated before the replaced one, so a bare reset dated between the two still held somewhere wins
+      against it. One case is an older reset dated exactly 1ms before the replaced anchor (written
+      over it by a device whose clock was behind). Another is a bare reset uploaded by a build of
+      this branch before Ruling 9, or replayed by the server. This client no longer uploads bare
+      resets, so a server can only replay what earlier builds wrote; 0.1.18 never wrote anchors. The
+      other way round, an anchor written over a reset in the list (dated after it) loses on a device
+      that still holds the real anchor that reset had replaced.
 - *(Amended 2026-12-10, final review.)* `VaultAccount.resetTeamAnchor` itself only acts on a team in
-  `mismatchedTeams()` (first-key and held-key mismatches alike); any other id throws `VaultError`
-  `unknown_team`. The apps name a mismatched team when the key held here still opens its name, and
+  `mismatchedTeams()` (first-key and held-key mismatches alike, except where check again applies);
+  any other id throws `VaultError` `unknown_team`. The apps name a mismatched team when the key held here still opens its name, and
   otherwise show "A team (name hidden until its key is trusted)" with the role and member count
   the server lists (not encrypted), so nameless rows can be told apart.
 - **Known limit (Ruling 4).** A server that withholds the list from a brand-new device (or says the
@@ -291,8 +311,11 @@ the entry and anchor shapes stay as in §5.2, so 0.1.18 apps keep reading everyt
    is done in the web app. For a key held there from before a real anchor it gives no sign-out advice
    (signing in again would take the server's offer, the forged key under a forged anchor): "Another of
    your devices trusts a different key for a team, so it stays closed here. If this browser has the
-   right key, reset the team's trusted key in the web app on a device that has it." A web reset keeps
-   the key of the device it runs on, not the browser's.
+   right key, reset the team's trusted key in the web app or on your phone, on a device that has the
+   right key too. The extension can't make its own key the trusted one, so if only this browser has
+   the right key, it can't become the trusted key." A web reset keeps the key of the device it runs on,
+   not the browser's. Where `canCheckAgain` holds, the reset is refused and web and phone show only
+   check again (§5.5).
 3. **A missing link is "can't tell", not a mismatch.** In the held-key check, a key links answer
    that lacks a link, or a link that doesn't open, no longer flags the team: the device keeps the
    key it holds, shows a `team_key_untrusted` error ("This team's key couldn't be checked yet"),
@@ -313,11 +336,15 @@ the entry and anchor shapes stay as in §5.2, so 0.1.18 apps keep reading everyt
    `canCheckAgain` in (2)) compare this device's clock (`trustedAt`) with another device's (the
    anchor's `at`), so skew between them can tip either way: a key taken just after the anchor on a
    slow device counts as held before it (only the reset offered; "can't tell" keeps it), and one taken
-   just before it on a fast device counts as taken after.
-5. **Reset and anchor times** *(added 2026-12-10, release B final review)*. A reset is written at
-   `max(now, anchor it replaces + 1ms)`, so a real anchor dated ahead of this device's clock (a
-   fast-clock device's first anchor) can't win the merge back and silently undo the reset; an anchor
-   written over a reset is likewise at least 1ms after it. An anchor time must be an ISO datetime
+   just before it on a fast device counts as taken after. A reset's anchor is dated before the anchor
+   it replaces (§5.5), so a device that took the genuine key between the new anchor's `at` and now (for
+   example through a 0.1.18 app, which recorded the time) counts as having taken it after the anchor:
+   it loses the "can't tell" grace of (3) for that anchor (a missing link closes it, with check again)
+   and is offered check again rather than the reset if its key ever fails.
+5. **Reset and anchor times** *(added 2026-12-10, release B final review; superseded for resets by
+   §5.5 after Ruling 9: a reset no longer writes a reset anchor, it writes a real anchor dated before the
+   one it replaces)*. An anchor written over a reset anchor already in the list is at least 1ms after
+   it, even when this device's clock is behind. An anchor time must be an ISO datetime
    with milliseconds, as `toISOString` writes it (core schema; anything else makes the entry
    opaque, no change for valid data or the vectors), and one that still can't be parsed (from an
    older cache) sets no lower bound instead of throwing inside sync or unlock.
@@ -356,8 +383,12 @@ of different versions only cause re-upload churn with 0.1.18 apps (§5.5b(1)).
   - a re-join is checked against the anchor kept on the dropped entry;
   - reset trust, then a new key is taken and anchored;
   - reset on a device holding the genuine key under an earlier forged anchor: it keeps its key,
-    takes no offer, its anchor wins on the other devices (also against a cached or pending forged
-    anchor, and on a 409), an honest device opens, and the forged device is flagged.
+    takes no offer, its anchor (dated at its `trustedAt`) wins on the other devices (also against a
+    cached or pending forged anchor, and on a 409), an honest device opens, and the forged device is
+    flagged with check again and its reset refused; a forged key held under an earlier genuine anchor
+    can't be reset into the anchor;
+  - a no-key reset: nothing uploaded until a key is taken (also across a reload), no list ever carries
+    a reset anchor, and its anchor survives a device holding the replaced one (receive and 409).
 - e2e: sign in on a second browser context, open a team, check it works; then swap the sealed key
   on the server and check the team stays closed with the message.
 
