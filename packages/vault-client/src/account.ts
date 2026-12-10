@@ -943,9 +943,9 @@ export class VaultAccount {
    * cache, queued and refused writes) and wait for the key the server offers next, which is checked
    * against the anchor like a first key. Writes nothing to the space list, uploads nothing and needs no
    * master password: the account's anchor stays as it is. Refused (like any other team) when the anchor
-   * is a reset or the devices' anchors conflict: only a reset settles those. A forged offer is refused again; offline, the
-   * team stays closed (no key) until the next sync offers one. Any other team: VaultError
-   * `unknown_team`. Needs the account unlocked.
+   * is a reset or the devices' anchors conflict: only a reset settles those. A forged offer is refused
+   * again; offline, the team stays closed (no key) until the next sync offers one. Any other team:
+   * VaultError `unknown_team`. Needs the account unlocked.
    */
   async checkTeamAgain(teamId: string): Promise<void> {
     this.requireUnlocked();

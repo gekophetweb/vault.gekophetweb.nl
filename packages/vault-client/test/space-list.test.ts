@@ -1198,7 +1198,12 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     await putServerAnchor(w, A, teamId, realAnchorEntry);
     await b.sync();
     expect(b.mismatchedTeams()).toEqual([teamId]);
-    return { w, a, b, storage, teamId, member, real, realKey };
+    // The device the user then works on runs with anchor writing on.
+    b.lock();
+    const b2 = await open(w, A, storage, true);
+    await b2.sync();
+    expect(b2.mismatchedTeams()).toEqual([teamId]);
+    return { w, a, b: b2, storage, teamId, member, real, realKey };
   }
 
   it("checkTeamAgain: a device holding a forged key drops it and takes the real key the server offers next, checked against the anchor", async () => {
@@ -1208,7 +1213,6 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const listBefore = await serverList(w, A);
     const before = puts(w, A);
     await b.checkTeamAgain(teamId);
-    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
     expect(puts(w, A)).toBe(before);
     expect(await serverList(w, A)).toEqual(listBefore);
     expect(held.every((x) => x === 0)).toBe(true);
@@ -1226,7 +1230,6 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const listBefore = await serverList(w, A);
     const before = puts(w, A);
     await b.checkTeamAgain(teamId);
-    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
     expect(b.mismatchedTeams()).toEqual([teamId]);
     expect(b.team(teamId)).toBeUndefined();
     expect(spaceIn(b, teamId).lastError).toMatchObject({ code: TEAM_KEY_ANCHOR_MISMATCH });
@@ -1245,20 +1248,24 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const real = member.wrappedTeamKey;
     const realKey = await serverKey(w, teamId, A, 1);
     await forgeKey(w, teamId, 1);
-    const b = await open(w, A);
-    await b.sync();
+    const storage = new MemoryStorage();
+    const b0 = await open(w, A, storage);
+    await b0.sync();
     const space = w.server.team(teamId).space;
     space.offline = true;
-    await b.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Secret" }), null).catch(() => undefined);
-    expect(b.team(teamId)!.vault.pendingWrites()).toHaveLength(1);
+    await b0.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Secret" }), null).catch(() => undefined);
+    expect(b0.team(teamId)!.vault.pendingWrites()).toHaveLength(1);
     space.offline = false;
     member.wrappedTeamKey = real;
     await putServerAnchor(w, A, teamId, { v: 1, h: await teamKeyAnchor(realKey, { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" });
+    // Reopened with anchor writing on, from the same storage (the queued edit comes with it).
+    b0.lock();
+    const b = await open(w, A, storage, true);
     await b.sync();
     expect(b.mismatchedTeams()).toEqual([teamId]);
     expect(space.itemRows.size).toBe(0);
+    const before = puts(w, A);
     await b.checkTeamAgain(teamId);
-    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
     await b.sync();
     await b.sync();
     expect(space.itemRows.size).toBe(0);
@@ -1266,6 +1273,7 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(b.team(teamId)!.vault.rejected()).toEqual([]);
     expect(b.team(teamId)!.vault.items()).toEqual([]);
     expect(b.team(teamId)!.lastError).toBeNull();
+    expect(puts(w, A)).toBe(before);
   });
 
   it("checkTeamAgain offline: closed, no key, re-checked on the next sync", async () => {
@@ -1279,7 +1287,6 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const listBefore = await serverList(w, A);
     const before = puts(w, A);
     await b.checkTeamAgain(teamId);
-    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
     expect(b.team(teamId)).toBeUndefined();
     expect(spaceIn(b, teamId).keys.size).toBe(0);
     expect(puts(w, A)).toBe(before);
