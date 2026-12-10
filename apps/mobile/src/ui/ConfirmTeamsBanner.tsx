@@ -1,10 +1,54 @@
 import { useRef, useState } from "react";
 import { Modal, Pressable, Text, View } from "react-native";
-import { Button, ErrorText } from "./components";
+import { Button, ErrorText, Field, Notice } from "./components";
 import { describeError } from "./errors";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
+
+const MISMATCH_WARNING = "This team's key doesn't match the one your account trusts.";
+const RESET_WARNING =
+  "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+
+/**
+ * A team whose key doesn't match the anchor: its name when this phone's key still opens it, otherwise a stand-in
+ * with the role and member count (see VaultData.mismatchedTeams). Resetting asks for the master password (checked
+ * on this phone).
+ */
+function MismatchedTeamRow({ id, name, hint }: { id: string; name: string; hint: string | null }) {
+  const { session } = useSession();
+  const t = useTheme();
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const working = useRef(false);
+  const reset = async () => {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await session.resetTeamAnchor(id, password);
+      setPassword("");
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  };
+  return (
+    <View style={{ gap: 8, padding: 12, borderRadius: SIZES.r, backgroundColor: t.bg, borderWidth: 1, borderColor: t.line }}>
+      <Text style={{ color: t.ink, fontSize: SIZES.text }}>{name}</Text>
+      {hint !== null && <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{hint}</Text>}
+      <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{MISMATCH_WARNING}</Text>
+      <Notice>{RESET_WARNING}</Notice>
+      <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
+      {error && <ErrorText>{error}</ErrorText>}
+      <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />
+    </View>
+  );
+}
 
 /**
  * "N teams need your OK on this device": the unverified spaces and the teams that were dropped from this phone and
@@ -19,8 +63,10 @@ export function ConfirmTeamsBanner() {
   const [acknowledging, setAcknowledging] = useState<string | null>(null);
   const working = useRef(false);
   const teams = session.teamsToConfirm();
-  if (teams.length === 0 && !open) return null;
-  const label = `${teams.length} ${teams.length === 1 ? "team needs" : "teams need"} your OK on this device`;
+  const mismatched = session.mismatchedTeams();
+  const count = teams.length + mismatched.length;
+  if (count === 0 && !open) return null;
+  const label = `${count} ${count === 1 ? "team needs" : "teams need"} your OK on this device`;
 
   const acknowledge = async (id: string) => {
     if (working.current) return;
@@ -39,7 +85,7 @@ export function ConfirmTeamsBanner() {
 
   return (
     <>
-      {teams.length > 0 && (
+      {count > 0 && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={label}
@@ -61,6 +107,9 @@ export function ConfirmTeamsBanner() {
                 <Text style={{ color: t.ink, fontSize: SIZES.text }}>{team.name}</Text>
                 <Button title="I know this team" busy={acknowledging === team.id} disabled={acknowledging !== null} onPress={() => void acknowledge(team.id)} />
               </View>
+            ))}
+            {mismatched.map((row) => (
+              <MismatchedTeamRow key={row.id} {...row} />
             ))}
             <Button title="Close" onPress={() => setOpen(false)} />
           </View>

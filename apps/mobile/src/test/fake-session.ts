@@ -39,6 +39,7 @@ export class FakeSession {
   folderData: FolderRow[] = [];
   options: VaultOption[] = [{ id: "personal", name: "My vault", kind: "mine" }];
   teams: { id: string; name: string; rejoined: boolean }[] = [];
+  mismatched: { id: string; name: string; hint: string | null }[] = [];
   status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
   private readonly dataListeners = new Set<() => void>();
 
@@ -74,6 +75,8 @@ export class FakeSession {
   readonly vaultOptions = jest.fn(() => this.options);
   readonly teamsToConfirm = jest.fn(() => this.teams);
   readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
+  readonly mismatchedTeams = jest.fn(() => this.mismatched);
+  readonly resetTeamAnchor = jest.fn<Promise<void>, [teamId: string, password: string]>(async () => {});
   readonly createVault = jest.fn<Promise<string>, [name: string]>(async () => "new-vault");
   readonly createTeam = jest.fn<Promise<string>, [name: string]>(async () => "new-team");
   readonly renameSpace = jest.fn<Promise<void>, [id: string, name: string]>(async () => {});

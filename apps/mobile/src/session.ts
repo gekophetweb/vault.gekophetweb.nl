@@ -17,7 +17,7 @@ import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSe
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
-import { VaultData, totpNow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
+import { VaultData, totpNow, type MismatchedTeamRow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
 import type { EditStart, FolderRow, ItemRow } from "./views";
 
 const SYNC_SOON_MS = 1000;
@@ -588,6 +588,24 @@ export class MobileSession {
 
   acknowledgeTeam(teamId: string): Promise<void> {
     return this.data.acknowledgeTeam(teamId);
+  }
+
+  mismatchedTeams(): MismatchedTeamRow[] {
+    return this.data.mismatchedTeams();
+  }
+
+  /**
+   * Resets a mismatched team's trusted key after the master password (checked on this phone): this phone then
+   * accepts the next key the server offers for it, and drops what it holds of the team.
+   */
+  async resetTeamAnchor(teamId: string, password: string): Promise<void> {
+    const { accountKey } = await this.confirmPassword(password);
+    accountKey.fill(0);
+    try {
+      await this.data.resetTeamAnchor(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
   }
 
   /** A new personal vault; resolves to its id. */

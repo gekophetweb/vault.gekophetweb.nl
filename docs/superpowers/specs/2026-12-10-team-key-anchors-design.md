@@ -91,7 +91,12 @@ anchor(teamKey, teamId, keyVersion) =
   later anchor `at` wins, and an anchor is never lost because the other side lacks one. Same `at`:
   a reset wins, then the larger `h` (deterministic). Two real anchors with the same `v` and a
   different `h` mean something is wrong (a correct client can't produce that): the device records
-  a sync error (`team_anchor_conflict`).
+  a sync error (`team_anchor_conflict`). *(Amended 2026-12-10, final review: the conflict is kept
+  on the device that merged it, cached across reloads, until that team's anchor `at` changes (a
+  reset or a new anchor); it no longer clears on the next merge of two agreeing lists. It shows
+  through `spaceListError()` behind a refused list or a failed upload. Only the merging device
+  records it (no wire change); the other devices see the same problem through the held-key check
+  below.)*
 - New vectors in `space-list.json` for entries with an anchor (both states) and for the merge rules.
 
 ### 5.3 Taking a key (vault-client)
@@ -114,6 +119,28 @@ anchor(teamKey, teamId, keyVersion) =
 - Offline, or links can't be fetched: the key stays pending and the team stays closed until the
   next try, the same as `verifyPending` today.
 
+*(Amended 2026-12-10, final review, controller Ruling 9.)* Checking only the first key let a device
+take a key with no anchor in view (a server withholding the list or replaying a pre-anchor one, or
+`invites()` refreshing the team list before the first personal sync) and then, with writing on,
+anchor the forged key with a later `at`, which replaced the real anchor everywhere. So:
+
+- **No first key before a list.** A first key on trust is only taken once this device has received
+  a space list from a server that has lists (accepted one, or been told the user has none yet;
+  cached as `spaceListReceived`). Until then it stays pending ("anchor unknown, wait"). A server
+  without lists at all (no `spaceList` in the sync answer) keeps trust on first use, from its first
+  personal sync on.
+- **Held keys are checked.** Whenever the list holds a real anchor and this device holds the key at
+  `anchor.v` (or a newer key it can walk down from to `anchor.v` through the links), the key is
+  checked with `checkTeamKeyAnchor` (on activation, after every list merge, on unlock and load; a
+  match is remembered per anchor in memory). A mismatch, or a conflict recorded for the team
+  (above: neither key can be trusted), marks the team mismatched on this device: it is closed (vault
+  closed, not in `teams()`, nothing synced), listed in `mismatchedTeams()` with the reset path, and
+  no anchor is ever written for it. The list is not "repaired" automatically. The flag clears by
+  itself once the anchor matches the held key again (for example after the bad device reset and
+  anchored the genuine key). Can't tell (the anchor is newer than every key held, links
+  unreachable): nothing changes until the next try.
+- **Mismatches survive a reload** (cached as `anchorMismatch`); no key is taken because of it.
+
 ### 5.4 Writing anchors (vault-client)
 
 Anchors are only written for entries that are already `known` through an explicit user action. The
@@ -128,6 +155,13 @@ anchor adds no trust of its own; it pins the key this device already holds.
   fewer writes)*.
 - **Re-join:** a `dropped` entry keeps its anchor. After the user acknowledges the team, the
   offered key is checked against it (§5.3) instead of being taken on trust.
+- **Over a reset** *(amended 2026-12-10, final review)*: only with a key this device took after the
+  reset. Each team records when this device took its first key (the root of the keys it holds,
+  cached as `trustedAt`; later keys verified through the chain keep it; absent in older caches:
+  "before any reset"). A device holding a key taken before the reset `at` treats the reset as "the
+  key held here is no longer trusted": the team is mismatched there (§5.3) and offered the reset,
+  and nothing is written. `sync()` writes anchors for keys taken in that sync before it uploads the
+  list, so a reset made offline never goes up bare when the same sync can anchor the new key.
 
 ### 5.5 When it doesn't match
 
@@ -137,6 +171,15 @@ anchor adds no trust of its own; it pins the key this device already holds.
   forgets the team's keys on this device. The next key is then taken on trust and anchored again
   (a later `at`, so it replaces the reset). This is the way out when the anchor was itself written
   from a forged first key.
+- *(Amended 2026-12-10, final review.)* `VaultAccount.resetTeamAnchor` itself only acts on a team in
+  `mismatchedTeams()` (first-key and held-key mismatches alike); any other id throws `VaultError`
+  `unknown_team`. The apps name a mismatched team when the key held here still opens its name, and
+  otherwise show "A team (name hidden until its key is trusted)" with the role and member count
+  the server lists (not encrypted), so nameless rows can be told apart.
+- **Known limit (Ruling 4).** A server that withholds the list from a brand-new device (or says the
+  user has none) still gets trust on first use there. It no longer spreads: if that device anchors
+  the forged key, every other device checks the anchor against the keys it holds and flags the
+  team (and the merge records a conflict), so the user resets the bad device.
 
 ### 5.6 Rollout *(my call)*
 

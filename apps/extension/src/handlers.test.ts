@@ -167,6 +167,18 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
   });
 
+  it("status says a team's key doesn't match the anchor, without hiding a sync error", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
+    const mismatched = vi.spyOn(s.account()!, "mismatchedTeams").mockReturnValue(["t9"]);
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.status.lastError).toBe("A team's key doesn't match the one your account trusts. Open the web app to review it.");
+    expect(st.vaults.map((v) => v.id)).toEqual(["personal"]);
+    mismatched.mockReturnValue([]);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
+  });
+
   it("saves into a team's vault", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

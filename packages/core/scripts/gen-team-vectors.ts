@@ -10,6 +10,7 @@ import {
   teamFolderAad,
   teamItemKeyAad,
   teamKeyAad,
+  teamKeyAnchor,
   teamKeyChainAad,
   teamNameAad,
   teamNotesAad,
@@ -60,5 +61,6 @@ const out = {
   rosterEnc: await encryptWithIv(teamKey, seq(12, 0xf0), utf8(JSON.stringify(roster)), teamRosterAad(ref)),
   prevTeamKeyHex: toHex(prevTeamKey),
   keyLink: await encryptWithIv(teamKey, seq(12, 0x60), prevTeamKey, teamKeyChainAad(ref)),
+  anchor: await teamKeyAnchor(teamKey, ref),
 };
 writeFileSync(new URL("../test-vectors/team.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");

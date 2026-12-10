@@ -84,6 +84,8 @@ export { generateKeyPair, seal, openSealed, fingerprint, type SealedString, type
 export { createUserKeys, openUserKeys, type UserKeys, type UserKeysUpload } from "./user-keys.js";
 export {
   createTeamKey,
+  teamKeyAnchor,
+  checkTeamKeyAnchor,
   sealTeamKey,
   openTeamKey,
   encryptTeamItem,
@@ -111,6 +113,8 @@ export {
   encryptSpaceList,
   decryptSpaceList,
   mergeSpaceLists,
+  mergeAnchors,
+  type TeamKeyAnchor,
   type SpaceList,
   type SpaceListEntry,
 } from "./space-list.js";

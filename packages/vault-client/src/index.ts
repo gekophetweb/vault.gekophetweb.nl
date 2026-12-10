@@ -31,7 +31,16 @@ export {
   type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";
-export { TEAM_UNVERIFIED, USER_KEYS_CHANGED, VaultAccount, type AccountApi, type AccountOptions, type TeamView } from "./account.js";
+export {
+  TEAM_ANCHOR_CONFLICT,
+  TEAM_UNVERIFIED,
+  USER_KEYS_CHANGED,
+  VaultAccount,
+  type AccountApi,
+  type AccountOptions,
+  type MismatchedTeam,
+  type TeamView,
+} from "./account.js";
 export { SPACE_LIST_ROLLBACK } from "./space-list-sync.js";
 export { MEMBER_KEY_MISMATCH, ROSTER_MISSING, SELF_NOT_IN_ROTATION } from "./rotation.js";
-export { TEAM_KEY_UNTRUSTED } from "./team-space.js";
+export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED } from "./team-space.js";

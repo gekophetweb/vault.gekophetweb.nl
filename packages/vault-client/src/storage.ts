@@ -97,6 +97,23 @@ export type CachedTeams = {
   spaceListRevision?: number;
   /** True while local space list changes wait for an upload. */
   pendingSpaceList?: boolean;
+  /**
+   * True once a server that has the space list answered with one (or said there is none yet): a first
+   * team key is only taken after that. Absent in caches written before it: `spaceListRevision` decides.
+   */
+  spaceListReceived?: boolean;
+  /**
+   * Teams whose anchors disagreed in a merge on this device, with the anchor `at` they had then: shown
+   * (TEAM_ANCHOR_CONFLICT) until that team's anchor changes (a reset or a new anchor).
+   */
+  anchorConflicts?: { teamId: string; at: string }[];
+  /** Teams whose key failed the anchor check on this device (TeamSpace.anchorMismatch). */
+  anchorMismatch?: string[];
+  /**
+   * When this device took each team's first key (the root of the keys it holds now), to tell a key
+   * taken after a reset anchor from one held before it. Absent: before any reset.
+   */
+  trustedAt?: { teamId: string; at: string }[];
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */
