@@ -3,6 +3,7 @@ import vectors from "../test-vectors/team.json";
 import {
   DecryptError,
   UnsupportedPayloadError,
+  checkTeamKeyAnchor,
   createTeamKey,
   decryptItem,
   decryptTeamFolderName,
@@ -25,6 +26,7 @@ import {
   reencryptTeamItem,
   rotateTeam,
   sealTeamKey,
+  teamKeyAnchor,
   toB64url,
   unwrapTeamKeyLink,
   utf8,
@@ -192,5 +194,25 @@ describe("team crypto", () => {
     expect(await decryptTeamRoster(tk, vref, v.rosterEnc)).toEqual(v.roster);
     expect(fromB64url(v.roster.members[0]!.publicKey)).toEqual(hex(v.userPublicHex));
     expect(await unwrapTeamKeyLink(tk, v.keyLink, vref)).toEqual(hex(v.prevTeamKeyHex));
+  });
+
+  it("team key anchor matches the vector", async () => {
+    const v = vectors;
+    expect(await teamKeyAnchor(hex(v.teamKeyHex), { teamId: v.teamId, keyVersion: v.keyVersion })).toBe(v.anchor);
+  });
+
+  it("anchor differs per team id and per version", async () => {
+    const v = vectors;
+    const key = hex(v.teamKeyHex);
+    expect(await teamKeyAnchor(key, { teamId: "team-2", keyVersion: v.keyVersion })).not.toBe(v.anchor);
+    expect(await teamKeyAnchor(key, { teamId: v.teamId, keyVersion: v.keyVersion + 1 })).not.toBe(v.anchor);
+  });
+
+  it("checkTeamKeyAnchor accepts the right key and refuses another", async () => {
+    const v = vectors;
+    const vref = { teamId: v.teamId, keyVersion: v.keyVersion };
+    expect(await checkTeamKeyAnchor(hex(v.teamKeyHex), vref, v.anchor)).toBe(true);
+    expect(await checkTeamKeyAnchor(createTeamKey(), vref, v.anchor)).toBe(false);
+    expect(await checkTeamKeyAnchor(hex(v.teamKeyHex), vref, "junk")).toBe(false);
   });
 });

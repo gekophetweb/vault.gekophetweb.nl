@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
-import { fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
+import { fromB64url, fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
 import { openSealed, seal, type SealedString } from "./crypto/seal.js";
 import { decodePayload, itemAad, parsePayload, type EncryptedItem, type ItemPayload } from "./item.js";
@@ -45,6 +45,48 @@ export const teamRosterAad = (r: TeamRef) => utf8(`team-roster:${r.teamId}:${r.k
  * differs from the earlier forward links ("team-key-chain"), so those can never be read as these.
  */
 export const teamKeyChainAad = (r: TeamRef) => utf8(`team-key-back:${r.teamId}:${r.keyVersion}`);
+
+/** Internal: not exported from index. Changing this label breaks every stored anchor. */
+const teamKeyAnchorMsg = (r: TeamRef): Uint8Array => utf8(`team-key-anchor:${r.teamId}:${r.keyVersion}`);
+
+async function hmacAnchor(teamKey: Uint8Array, ref: TeamRef): Promise<Uint8Array> {
+  const k = await globalThis.crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(teamKey),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", k, new Uint8Array(teamKeyAnchorMsg(ref))));
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
+
+/**
+ * A fingerprint of the team key for this team and version: HMAC-SHA256 keyed by the team key over
+ * `team-key-anchor:<teamId>:<keyVersion>`, b64url. A device records it so a later, different key
+ * offered for the same team and version is noticed. It reveals nothing usable about the key.
+ */
+export async function teamKeyAnchor(teamKey: Uint8Array, ref: TeamRef): Promise<string> {
+  return toB64url(await hmacAnchor(teamKey, ref));
+}
+
+/** True when `h` is the anchor of `teamKey` at `ref`. Malformed `h` gives false, never a throw. */
+export async function checkTeamKeyAnchor(teamKey: Uint8Array, ref: TeamRef, h: string): Promise<boolean> {
+  let given: Uint8Array;
+  try {
+    given = fromB64url(h);
+  } catch {
+    return false;
+  }
+  if (given.length !== 32) return false;
+  return sameBytes(given, await hmacAnchor(teamKey, ref));
+}
 
 export function createTeamKey(): Uint8Array {
   return generateKey();
