@@ -114,6 +114,11 @@ export type CachedTeams = {
    * taken after a reset anchor from one held before it. Absent: before any reset.
    */
   trustedAt?: { teamId: string; at: string }[];
+  /**
+   * The real anchor (`v:h`) each team's held keys were last verified against (TeamSpace.checkedAnchor).
+   * Absent in caches written before it: the keys are checked again.
+   */
+  checkedAnchor?: { teamId: string; anchor: string }[];
 };
 
 /** The space a cache belongs to (a cache from before spaces is the personal one). */

@@ -1195,12 +1195,14 @@ export class VaultAccount {
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
       const mismatched = new Set(cached.anchorMismatch ?? []);
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
+      const checkedAnchor = new Map((cached.checkedAnchor ?? []).map((c) => [c.teamId, c.anchor]));
       const at = this.clock().toISOString();
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
         const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])));
         s.rejoin = this.tombstones.has(d.id);
         s.trustedAt = trustedAt.get(d.id) ?? null;
+        s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
           s.anchorMismatch = true;
@@ -1228,6 +1230,7 @@ export class VaultAccount {
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
+      checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),
     };
     return this.storage.saveTeams(this.userId, v);
   }
