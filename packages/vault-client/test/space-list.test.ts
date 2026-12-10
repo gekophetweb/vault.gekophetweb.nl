@@ -1290,6 +1290,21 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(await serverList(w, A)).toEqual(listBefore);
   });
 
+  it("a team with an anchor conflict: canCheckAgain false and checkTeamAgain refuses", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await putServerAnchor(w, A, teamId, await forgedAnchor1(w, teamId));
+    await a.sync();
+    expect(a.spaceListError()).toMatchObject({ code: TEAM_ANCHOR_CONFLICT });
+    expect(a.mismatchedTeamDetails().map((t) => t.canCheckAgain)).toEqual([false]);
+    const before = puts(w, A);
+    await expect(a.checkTeamAgain(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    expect(puts(w, A)).toBe(before);
+    expect(spaceIn(a, teamId).keys.size).toBe(1);
+  });
+
   it("checkTeamAgain refuses a team that isn't mismatched, or whose anchor is a reset", async () => {
     const w = world();
     const a = await open(w, A, new MemoryStorage(), true);

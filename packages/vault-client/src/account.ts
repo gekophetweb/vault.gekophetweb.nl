@@ -109,7 +109,8 @@ export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
  * of it. `name` is the one the key held here still opens (null when this device holds none); `role`
  * and `memberCount` are the server's own (not encrypted), to tell nameless rows apart.
  * `canCheckAgain`: this device holds a key for the team (`currentKey`) and the list's anchor is real
- * (not a reset), so `checkTeamAgain` applies.
+ * (not a reset) that this account's devices agree on (no anchor conflict, which only a reset clears),
+ * so `checkTeamAgain` applies.
  */
 export type MismatchedTeam = { id: string; name: string | null; role: TeamRole; memberCount: number | null; canCheckAgain: boolean };
 
@@ -941,7 +942,8 @@ export class VaultAccount {
    * `MismatchedTeam.canCheckAgain`), drop everything this device holds for the team (keys zeroed, local
    * cache, queued and refused writes) and wait for the key the server offers next, which is checked
    * against the anchor like a first key. Writes nothing to the space list, uploads nothing and needs no
-   * master password: the account's anchor stays as it is. A forged offer is refused again; offline, the
+   * master password: the account's anchor stays as it is. Refused (like any other team) when the anchor
+   * is a reset or the devices' anchors conflict: only a reset settles those. A forged offer is refused again; offline, the
    * team stays closed (no key) until the next sync offers one. Any other team: VaultError
    * `unknown_team`. Needs the account unlocked.
    */
@@ -958,9 +960,10 @@ export class VaultAccount {
     await this.spaces.get(teamId)?.vault?.sync();
   }
 
+  /** A real anchor the devices agree on: checking again can settle a team against it (a reset, or a conflict, can't). */
   private hasRealAnchor(teamId: string): boolean {
     const anchor = this.lists.entry(teamId)?.anchor;
-    return !!anchor && !("reset" in anchor);
+    return !!anchor && !("reset" in anchor) && !this.lists.anchorConflicts().includes(teamId);
   }
 
   /**
