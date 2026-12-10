@@ -221,6 +221,9 @@ describe("teams whose key doesn't match the anchor", () => {
   const CHECK_EXPLANATION =
     "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
 
+  const CHECK_CAUTION =
+    "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
   it("offers only Check again on this device when canCheckAgain, with no password and no reset", async () => {
     const w = await teamWorld();
     const check = vi.spyOn(w.session.account!, "checkTeamAgain").mockResolvedValue(undefined);
@@ -230,6 +233,7 @@ describe("teams whose key doesn't match the anchor", () => {
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     const button = block.getByRole("button", { name: "Check again on this device" });
     expect(block.getByText(CHECK_EXPLANATION)).toBeTruthy();
+    expect(block.getByText(CHECK_CAUTION)).toBeTruthy();
     // This device took its key after the anchor: its key is the suspect, so it can't be made the trusted one here.
     expect(block.queryByRole("button", { name: "Reset trusted key" })).toBeNull();
     expect(block.queryByLabelText("Master password")).toBeNull();

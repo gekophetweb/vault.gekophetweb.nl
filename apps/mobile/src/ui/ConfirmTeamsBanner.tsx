@@ -18,6 +18,10 @@ const HELD_RESET_WARNING =
 const OTHER_DEVICE_RESET =
   "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
 
+/** Check again takes the key that matches the account's anchor, whichever device's reset put it there. */
+const CHECK_AGAIN_CAUTION =
+  "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
 const CHECK_AGAIN_EXPLANATION =
   "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
 
@@ -71,6 +75,7 @@ function MismatchedTeamRow({ id, name, hint, canCheckAgain, heldKeyMismatch }: M
         <>
           <Notice>{CHECK_AGAIN_EXPLANATION}</Notice>
           <Button title="Check again on this device" busy={busy} disabled={busy} onPress={() => void checkAgain()} />
+          <Notice>{CHECK_AGAIN_CAUTION}</Notice>
         </>
       )}
       {/* A key taken after the anchor is the suspect: check again is its only way out, never the reset. */}

@@ -76,6 +76,10 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
             <button type="button" className="btn" onClick={() => void checkAgain()} disabled={busy}>
               Check again on this device
             </button>
+            <p className="notice">
+              If you believe this device has the right key, don&apos;t check again here: checking again takes the key your
+              account now trusts.
+            </p>
           </>
         ) : (
           <>

@@ -6,6 +6,13 @@ const CHECK_AGAIN_EXPLANATION =
   "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
 
 /**
+ * Check again takes the key that matches the account's anchor. If another device's reset made a wrong key
+ * the anchor, that is the wrong key, and this device's reset is refused: shown with every check again.
+ */
+const CHECK_AGAIN_CAUTION =
+  "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
+/**
  * "All vaults", every vault the user can see, the teams that still need "I know this team", and the
  * teams whose key this browser holds and the account doesn't trust ("Check again on this device").
  * After a change it asks for the state again itself (`onStateChanged`); the select shows the pick at
@@ -89,6 +96,7 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
             Teams to check again
           </h2>
           <p className="hint">{CHECK_AGAIN_EXPLANATION}</p>
+          <p className="hint">{CHECK_AGAIN_CAUTION}</p>
           <ul className="plain-list">
             {state.teamsToCheck.map((t) => (
               <li key={t.id} className="team-row">

@@ -169,6 +169,11 @@ describe("Main", () => {
         "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.",
       ),
     ).toBeTruthy();
+    expect(
+      within(group).getByText(
+        "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.",
+      ),
+    ).toBeTruthy();
     await user.click(within(group).getAllByRole("button", { name: "Check again on this device" })[0]!);
     expect(sendMock).toHaveBeenCalledWith({ type: "checkTeamAgain", teamId: "t9" });
   });

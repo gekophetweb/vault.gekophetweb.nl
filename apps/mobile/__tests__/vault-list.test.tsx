@@ -229,6 +229,9 @@ describe("teams to confirm banner", () => {
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     expect(screen.getByRole("button", { name: "Check again on this device" })).toBeTruthy();
+    expect(
+      screen.getByText("If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts."),
+    ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Reset trusted key" })).toBeNull();
     expect(screen.queryByLabelText("Master password")).toBeNull();
     expect(screen.queryByText(HELD_RESET_COPY)).toBeNull();
