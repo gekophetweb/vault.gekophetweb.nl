@@ -109,11 +109,21 @@ export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
  * A confirmed team whose key doesn't match the account's anchor (`mismatchedTeams`): what can be shown
  * of it. `name` is the one the key held here still opens (null when this device holds none); `role`
  * and `memberCount` are the server's own (not encrypted), to tell nameless rows apart.
- * `canCheckAgain`: this device holds a key for the team (`currentKey`) and the list's anchor is real
- * (not a reset) that this account's devices agree on (no anchor conflict, which only a reset clears),
- * so `checkTeamAgain` applies.
+ * `heldKeyMismatch`: this device holds a key for the team (`currentKey`) and the list's anchor is real
+ * (not a reset): another of the user's devices trusts a different key.
+ * `canCheckAgain`: `heldKeyMismatch`, and this device took its key after the anchor was written
+ * (`trustedAt` known and at or after the anchor's `at`), so this device is the late one and its key the
+ * suspect: `checkTeamAgain` applies. A key held from before the anchor (or of unknown age) is not
+ * dropped for it: the anchor itself may be the wrong one, so only the reset is offered.
  */
-export type MismatchedTeam = { id: string; name: string | null; role: TeamRole; memberCount: number | null; canCheckAgain: boolean };
+export type MismatchedTeam = {
+  id: string;
+  name: string | null;
+  role: TeamRole;
+  memberCount: number | null;
+  canCheckAgain: boolean;
+  heldKeyMismatch: boolean;
+};
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -367,7 +377,8 @@ export class VaultAccount {
       name: s.currentKey() && s.name ? s.name : null,
       role: s.dto.role,
       memberCount: s.dto.memberCount ?? null,
-      canCheckAgain: s.currentKey() !== null && this.hasRealAnchor(s.id),
+      canCheckAgain: this.canCheckAgain(s),
+      heldKeyMismatch: this.heldKeyMismatch(s),
     }));
   }
 
@@ -943,22 +954,22 @@ export class VaultAccount {
   }
 
   /**
-   * "Check again on this device" (spec §5.5b): for a mismatched team whose anchor is real (see
-   * `MismatchedTeam.canCheckAgain`), drop everything this device holds for the team (keys zeroed, local
-   * cache, queued and refused writes) and wait for the key the server offers next, which is checked
-   * against the anchor like a first key. Writes nothing to the space list, uploads nothing and needs no
-   * master password: the account's anchor stays as it is. Refused (like any other team) when the anchor
-   * is a reset or the devices' anchors conflict: only a reset settles those. A forged offer is refused
-   * again; offline, the team stays closed (no key) until the next sync offers one. Any other team:
-   * VaultError `unknown_team`. Needs the account unlocked.
+   * "Check again on this device" (spec §5.5b): for a team `MismatchedTeam.canCheckAgain` offers it for
+   * (a held key, taken after the real anchor was written, that fails it), drop everything this device
+   * holds for the team (keys zeroed, local cache, queued and refused writes) and wait for the key the
+   * server offers next, which is checked against the anchor like a first key. Writes nothing to the
+   * space list, uploads nothing and needs no master password: the account's anchor stays as it is. An
+   * anchor conflict recorded here for the team is forgotten (this device no longer holds the key that
+   * failed the winning anchor). A forged offer is refused again; offline, the team stays closed (no
+   * key) until the next sync offers one. Any team `canCheckAgain` doesn't offer it for (a first-key
+   * mismatch, a reset anchor, a key held from before the anchor, any other team): VaultError
+   * `unknown_team`. Needs the account unlocked.
    */
   async checkTeamAgain(teamId: string): Promise<void> {
     this.requireUnlocked();
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
-      if (!s || !s.anchorMismatch || !s.confirmed || !this.hasRealAnchor(teamId)) {
-        throw new VaultError("unknown_team", "That team's key is not in question");
-      }
+      if (!s || !this.canCheckAgain(s)) throw new VaultError("unknown_team", "That team's key is not in question");
       // This device's key failed the anchor that won a conflict here; dropping it ends this device's part
       // in it, and the next key is checked against that anchor.
       this.lists.clearConflict(teamId);
@@ -968,10 +979,20 @@ export class VaultAccount {
     await this.spaces.get(teamId)?.vault?.sync();
   }
 
-  /** A real anchor (not a reset): checking again can settle a team against it. Under a conflict, the one that won. */
-  private hasRealAnchor(teamId: string): boolean {
-    const anchor = this.lists.entry(teamId)?.anchor;
-    return !!anchor && !("reset" in anchor);
+  /** MismatchedTeam.heldKeyMismatch: a mismatched team, a key held here, and a real anchor (under a conflict, the one that won). */
+  private heldKeyMismatch(s: TeamSpace): boolean {
+    const anchor = this.lists.entry(s.id)?.anchor;
+    return s.anchorMismatch && s.confirmed && s.currentKey() !== null && !!anchor && !("reset" in anchor);
+  }
+
+  /**
+   * MismatchedTeam.canCheckAgain, and exactly what `checkTeamAgain` accepts: a held-key mismatch where
+   * this device took its key after the anchor was written.
+   */
+  private canCheckAgain(s: TeamSpace): boolean {
+    const anchor = this.lists.entry(s.id)?.anchor;
+    if (!this.heldKeyMismatch(s) || !anchor) return false;
+    return s.trustedAt !== null && s.trustedAt >= anchor.at;
   }
 
   /**
