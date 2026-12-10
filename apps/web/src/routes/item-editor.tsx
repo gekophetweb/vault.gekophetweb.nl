@@ -540,7 +540,7 @@ function ItemEditor({ id }: { id: string | null }) {
             <button
               type="button"
               className="btn btn-small btn-quiet"
-              onClick={() => set({ urls: [...draft.urls, { url: "", match: "domain" }] })}
+              onClick={() => set({ urls: [...draft.urls, { url: "", match: "host" }] })}
             >
               Add website
             </button>

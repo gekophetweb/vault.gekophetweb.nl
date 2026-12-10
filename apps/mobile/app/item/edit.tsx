@@ -200,7 +200,7 @@ export default function ItemEditScreen() {
             <Choice label={`Match rule ${i + 1}`} value={u.match} options={MATCH_RULES} onChange={(match) => set({ urls: values.urls.map((x, j) => (j === i ? { ...x, match } : x)) })} />
           </View>
         ))}
-        <Button title="Add website" onPress={() => set({ urls: [...values.urls, { url: "", match: "domain" }] })} />
+        <Button title="Add website" onPress={() => set({ urls: [...values.urls, { url: "", match: "host" }] })} />
       </View>
 
       <Field label="Notes" value={values.notes} onChangeText={(notes) => set({ notes })} multiline autoCapitalize="sentences" />

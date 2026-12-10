@@ -146,12 +146,12 @@ describe("adding an item", () => {
 });
 
 describe("websites", () => {
-  it("saves the match rule chosen for each website, and a new website starts as Same domain", async () => {
+  it("saves the match rule chosen for each website, and a new website starts as Same host", async () => {
     const { fake } = await setup();
     await fireEvent.changeText(screen.getByLabelText("Name"), "Mail");
     await fireEvent.press(screen.getByRole("button", { name: "Add website" }));
     await fireEvent.changeText(screen.getByLabelText("Website 1"), "https://mail.example");
-    expect(screen.getByRole("button", { name: "Match rule 1: Same domain" }).props.accessibilityState.selected).toBe(true);
+    expect(screen.getByRole("button", { name: "Match rule 1: Same host" }).props.accessibilityState.selected).toBe(true);
     await fireEvent.press(screen.getByRole("button", { name: "Match rule 1: Exact address" }));
     await fireEvent.press(screen.getByRole("button", { name: "Add website" }));
     await fireEvent.changeText(screen.getByLabelText("Website 2"), "https://other.example");
@@ -159,7 +159,7 @@ describe("websites", () => {
     await waitFor(() => expect(fake.saveItem).toHaveBeenCalled());
     expect(fake.saveItem.mock.calls[0]![0].urls).toEqual([
       { url: "https://mail.example", match: "exact" },
-      { url: "https://other.example", match: "domain" },
+      { url: "https://other.example", match: "host" },
     ]);
   });
 
