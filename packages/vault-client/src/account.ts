@@ -21,6 +21,7 @@ import {
   fromB64url,
   openUserKeys,
   sealTeamKey,
+  teamKeyAnchor,
   toB64url,
   type TeamNotes,
   type TeamRoster,
@@ -86,12 +87,22 @@ export type AccountOptions = {
    */
   reloadUserKeys?: () => Promise<UserKeysDto | null>;
   now?: () => Date;
+  /**
+   * Write team key anchors into the space list (after a first key is taken, and as a backfill on
+   * unlock and after each sync). Off by default; reading, merging and checking anchors are always on.
+   */
+  writeTeamAnchors?: boolean;
 };
 
 /** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
 export const USER_KEYS_CHANGED = "user_keys_changed";
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
+/**
+ * `SyncError` code (`spaceListError`): the user's devices wrote different anchors for the same key
+ * version of a team, so one of them took a key the other did not.
+ */
+export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -186,9 +197,13 @@ export class VaultAccount {
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
   private readonly inviteTeams = new Map<string, string>();
+  private readonly writeTeamAnchors: boolean;
+  /** The anchor conflict error last shown, kept while the conflicting ids stay the same (stable `at`). */
+  private conflictError: { ids: string; error: SyncError } | null = null;
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
+    this.writeTeamAnchors = o.writeTeamAnchors ?? false;
     this.storage = o.storage;
     this.userId = o.userId;
     this.clock = o.now ?? (() => new Date());
@@ -298,10 +313,35 @@ export class VaultAccount {
   /**
    * Why the space list last failed to sync: a list from the server that was refused (it did not
    * decrypt, or is older than one this device accepted; cleared by the next accepted one), or an
-   * upload that failed (cleared when one lands). Null when neither.
+   * upload that failed (cleared when one lands). Without either, TEAM_ANCHOR_CONFLICT when the last
+   * merge found anchors that disagree. Null when none of these.
    */
   spaceListError(): SyncError | null {
-    return this.lists.lastError();
+    const err = this.lists.lastError();
+    if (err) return err;
+    const conflicts = this.lists.anchorConflicts();
+    if (conflicts.length === 0) return null;
+    const ids = [...conflicts].sort().join(",");
+    if (this.conflictError?.ids !== ids) {
+      this.conflictError = {
+        ids,
+        error: {
+          code: TEAM_ANCHOR_CONFLICT,
+          message: "Your devices trust different keys for a team; check its key before you use it",
+          at: this.clock().toISOString(),
+        },
+      };
+    }
+    return { ...this.conflictError.error };
+  }
+
+  /**
+   * Ids of confirmed teams whose key was refused because it doesn't match the anchor in the space
+   * list (TEAM_KEY_ANCHOR_MISMATCH). They stay closed (no vault, no name) until a key that matches is
+   * offered, or the user resets the team's anchor (`resetTeamAnchor`).
+   */
+  mismatchedTeams(): string[] {
+    return [...this.spaces.values()].filter((s) => s.anchorMismatch && s.confirmed).map((s) => s.id);
   }
 
   /**
@@ -351,10 +391,46 @@ export class VaultAccount {
     await Promise.all([...this.spaces.values()].map((s) => s.vault?.sync()));
     // A space list that could not go up before (or was refused from the server) goes up now.
     await this.uploadSpaceList();
-    if (!this.userKeys) return;
-    for (const s of [...this.spaces.values()]) {
-      if (isRotator(s)) await this.rotate(s.id);
+    if (this.userKeys) {
+      for (const s of [...this.spaces.values()]) {
+        if (isRotator(s)) await this.rotate(s.id);
+      }
     }
+    await this.backfillAnchors();
+  }
+
+  /**
+   * Anchors every team the space list holds as `known` without a real anchor (none, or reset), whose
+   * current key this device has open: `anchor(current key, current version)`, at now. The entry's own
+   * `at` and `state` stay as they are (`setAnchor`). Returns whether anything changed. Runs inside
+   * `exclusive`; a no-op unless `writeTeamAnchors`.
+   */
+  private async writeAnchors(): Promise<boolean> {
+    if (!this.writeTeamAnchors || !this.userKeys) return false;
+    let changed = false;
+    for (const s of this.spaces.values()) {
+      const entry = this.lists.entry(s.id);
+      if (entry?.state !== "known" || (entry.anchor && !("reset" in entry.anchor))) continue;
+      if (!s.confirmed || s.rejoin || s.anchorMismatch) continue;
+      const current = s.currentKey();
+      if (!current) continue;
+      const h = await teamKeyAnchor(current.key, current.ref);
+      const before = this.lists.entry(s.id)?.anchor;
+      this.lists.setAnchor(s.id, { v: current.ref.keyVersion, h, at: this.clock().toISOString() });
+      if (this.lists.entry(s.id)?.anchor !== before) changed = true;
+    }
+    return changed;
+  }
+
+  /** `writeAnchors`, then one upload when it changed anything. */
+  private async backfillAnchors(): Promise<void> {
+    if (!this.writeTeamAnchors) return;
+    const changed = await this.exclusive(async () => {
+      const c = await this.writeAnchors();
+      if (c) await this.saveCache();
+      return c;
+    });
+    if (changed) await this.uploadSpaceList();
   }
 
   /**
@@ -631,6 +707,8 @@ export class VaultAccount {
       this.lists.set(id, { state: "known", kind });
       await this.saveCache();
       await this.activate(s);
+      // Goes up with the entry, in the same upload.
+      if (await this.writeAnchors()) await this.saveCache();
       this.emit();
     });
     await this.uploadSpaceList();
@@ -768,11 +846,55 @@ export class VaultAccount {
       // Keeps the kind the list already has: a vault created on another device stays personal.
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.lists.set(teamId, { state: "known", kind });
+      // The key just taken (if any) goes up with the entry, in the same upload.
+      await this.writeAnchors();
       await this.saveCache();
       this.emit();
     });
     await this.uploadSpaceList();
     // A rejoined team's space opens empty: fetch it now.
+    await this.spaces.get(teamId)?.vault?.sync();
+  }
+
+  /**
+   * "Reset this team's trusted key" (spec §5.5): the way out when the team's anchor was written from
+   * a forged first key. Writes a reset anchor (an explicit user action: the entry is set `known`, at
+   * now) and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache);
+   * the team stays. The key the server offers now is then taken on trust and anchored again (a later
+   * `at`, replacing the reset). The UI confirms the master password before calling this. Needs the
+   * account unlocked.
+   */
+  async resetTeamAnchor(teamId: string): Promise<void> {
+    this.requireUnlocked();
+    await this.exclusive(async () => {
+      const s = this.spaces.get(teamId);
+      if (!s) throw new VaultError("not_found", "No such team");
+      const at = this.clock().toISOString();
+      const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
+      this.lists.set(teamId, { state: "known", kind, anchor: { reset: true, at } });
+      this.known.add(teamId);
+      this.tombstones.delete(teamId);
+      s.rejoin = false;
+      // Locks the vault (it keeps its cache, and is handed the new key by `activate`) and zeroes the keys.
+      s.lock();
+      s.sealed.clear();
+      s.pending = null;
+      s.anchorMismatch = false;
+      s.lastError = null;
+      await this.saveCache();
+      this.emit();
+    });
+    // The server's current entry, offered afresh (a key this device held is not re-taken from its
+    // own copy of the entry). Offline: the next sync offers it.
+    try {
+      await this.refreshTeams();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "unauthorized") throw err;
+      const s = this.spaces.get(teamId);
+      if (s) this.setError(s, this.errorOf(err));
+    }
+    await this.backfillAnchors();
+    await this.uploadSpaceList();
     await this.spaces.get(teamId)?.vault?.sync();
   }
 
@@ -917,11 +1039,14 @@ export class VaultAccount {
       throw new VaultLockedError();
     }
     this.lists.unlock(spaceListCrypto(accountKey, this.userId));
-    await this.exclusive(async () => {
+    const anchored = await this.exclusive(async () => {
       for (const s of this.spaces.values()) await this.activate(s);
+      const changed = await this.writeAnchors();
       await this.saveCache();
       this.emit();
+      return changed;
     });
+    if (anchored) await this.uploadSpaceList();
   }
 
   /** Ends the account for good (sign-out): closes and locks every space. */

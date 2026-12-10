@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  checkTeamKeyAnchor,
   createTeamKey,
   decryptSpaceList,
   encrypt,
@@ -7,12 +8,16 @@ import {
   encryptTeamName,
   fromB64url,
   generateKey,
+  newItemPayload,
+  openTeamKey,
+  openUserKeys,
   sealTeamKey,
+  teamKeyAnchor,
   utf8,
   type SpaceList,
   type TeamKeyAnchor,
 } from "@vault/core";
-import { MemoryStorage, SPACE_LIST_ROLLBACK, VaultAccount } from "../src/index.js";
+import { MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, VaultAccount } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
 
@@ -32,8 +37,9 @@ function world(): World {
   return { server, keys, now: clock() };
 }
 
-function open(w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> {
+function open(w: World, userId: string, storage = new MemoryStorage(), writeTeamAnchors = false): Promise<VaultAccount> {
   return VaultAccount.open({
+    writeTeamAnchors,
     api: w.server.client(userId),
     storage,
     userId,
@@ -56,6 +62,31 @@ async function serverList(w: World, userId: string): Promise<SpaceList | null> {
 }
 
 const puts = (w: World, userId: string) => w.server.calls.filter((c) => c === `${userId} putSpaceList`).length;
+
+/** The team key of `version` as `userId` opens it from what the server holds for them. */
+async function serverKey(w: World, teamId: string, userId: string, version: number): Promise<Uint8Array> {
+  const keys = await openUserKeys(w.keys[userId]!, w.server.user(userId).keys!);
+  return openTeamKey(keys, w.server.team(teamId).members.get(userId)!.wrappedTeamKey!, { teamId, keyVersion: version }, userId);
+}
+
+/** A hostile server's own team key at `version`, sealed to every confirmed member. */
+async function forgeKey(w: World, teamId: string, version: number): Promise<Uint8Array> {
+  const t = w.server.team(teamId);
+  const key = createTeamKey();
+  for (const [id, m] of t.members) {
+    if (m.status !== "confirmed") continue;
+    m.wrappedTeamKey = await sealTeamKey(key, fromB64url(w.server.user(id).keys!.publicKey), { teamId, keyVersion: version }, id);
+  }
+  t.space.keyVersion = version;
+  return key;
+}
+
+/** The real (not reset) anchor of `teamId` in `list`. */
+function realAnchor(list: SpaceList, teamId: string): { v: number; h: string; at: string } {
+  const a = list.entries[teamId]?.anchor;
+  if (!a || "reset" in a) throw new Error(`no real anchor for ${teamId}`);
+  return a;
+}
 
 /** `member` accepts an invite to `teamId` and `admin` confirms them; both then sync. */
 async function join(admin: VaultAccount, member: VaultAccount, memberId: string, teamId: string): Promise<void> {
@@ -498,6 +529,220 @@ describe("VaultAccount space list", () => {
   });
 });
 
+describe("VaultAccount team key anchors", () => {
+  it("creating a team and a personal vault writes an anchor for each", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const vaultId = await a.createVault("Private");
+    const list = (await serverList(w, A))!;
+    for (const id of [teamId, vaultId]) {
+      const anchor = realAnchor(list, id);
+      expect(anchor.v).toBe(1);
+      expect(await checkTeamKeyAnchor(await serverKey(w, id, A, 1), { teamId: id, keyVersion: 1 }, anchor.h)).toBe(true);
+      // The anchor never moves the entry's own time.
+      expect(list.entries[id]).toMatchObject({ state: "known" });
+    }
+  });
+
+  it("backfill anchors every known team in one upload", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const a = await open(w, A, storage);
+    await a.sync();
+    const ids = [await a.createTeam("One"), await a.createTeam("Two"), await a.createVault("Three")];
+    for (const id of ids) expect((await serverList(w, A))!.entries[id]?.anchor).toBeUndefined();
+    a.lock();
+    const before = puts(w, A);
+    const again = await open(w, A, storage, true);
+    await again.sync();
+    expect(puts(w, A) - before).toBe(1);
+    const list = (await serverList(w, A))!;
+    for (const id of ids) {
+      expect(await checkTeamKeyAnchor(await serverKey(w, id, A, 1), { teamId: id, keyVersion: 1 }, realAnchor(list, id).h)).toBe(true);
+    }
+    // Nothing more to write.
+    await again.sync();
+    expect(puts(w, A) - before).toBe(1);
+  });
+
+  it("an anchor write does not undo a leave on another device", async () => {
+    const w = world();
+    const one = await open(w, A);
+    await one.sync();
+    const teamId = await one.createTeam("Ops");
+    const key = await serverKey(w, teamId, A, 1);
+    const storage2 = new MemoryStorage();
+    const two = await open(w, A, storage2);
+    await two.sync();
+    expect(two.team(teamId)?.unverified).toBe(false);
+    two.lock();
+
+    await one.leave(teamId);
+    // Device 2 comes back from its cache with an older list and backfills before it hears of the leave.
+    const two2 = await open(w, A, storage2, true);
+    two2.lock();
+    await two2.unlock(w.keys[A]!, null);
+    await one.sync();
+    await two2.sync();
+    expect(one.team(teamId)).toBeUndefined();
+    expect(two2.team(teamId)).toBeUndefined();
+    const list = (await serverList(w, A))!;
+    expect(list.entries[teamId]).toMatchObject({ state: "dropped" });
+    expect(await checkTeamKeyAnchor(key, { teamId, keyVersion: 1 }, realAnchor(list, teamId).h)).toBe(true);
+  });
+
+  it("a rejoined team is checked against the anchor on its dropped entry", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const member = { ...w.server.team(teamId).members.get(A)! };
+    await a.leave(teamId);
+    const dropped = (await serverList(w, A))!.entries[teamId]!;
+    expect(dropped).toMatchObject({ state: "dropped" });
+    expect(realAnchor((await serverList(w, A))!, teamId).v).toBe(1);
+    // The server lists the user again, with a key of its own.
+    w.server.team(teamId).members.set(A, member);
+    await forgeKey(w, teamId, 1);
+    const b = await open(w, A, new MemoryStorage(), true);
+    await b.sync();
+    expect(b.rejoinedTeams()).toEqual([teamId]);
+    await b.acknowledgeTeam(teamId);
+    expect(b.team(teamId)).toBeUndefined();
+    expect(b.mismatchedTeams()).toEqual([teamId]);
+  });
+
+  it("with writeTeamAnchors off nothing is written, but anchors are still checked", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await forgeKey(w, teamId, 1);
+    const b = await open(w, A);
+    await b.sync();
+    expect(b.team(teamId)).toBeUndefined();
+    expect(b.mismatchedTeams()).toEqual([teamId]);
+    const vaultId = await b.createVault("Private");
+    await b.sync();
+    const list = (await serverList(w, A))!;
+    expect(list.entries[vaultId]).toMatchObject({ state: "known", kind: "personal" });
+    expect(list.entries[vaultId]!.anchor).toBeUndefined();
+  });
+
+  it("no anchor is written for a team that isn't known", async () => {
+    const w = world();
+    const c = await open(w, C, new MemoryStorage(), true);
+    await c.sync();
+    await c.createTeam("Mine");
+    const hostile = await serverMadeTeam(w, C);
+    await c.sync();
+    await c.sync();
+    expect(c.team(hostile)?.unverified).toBe(true);
+    expect((await serverList(w, C))!.entries[hostile]).toBeUndefined();
+  });
+
+  /**
+   * A forged anchor: device B took the server's own key on trust and anchored it. A new device C,
+   * offered the real key, is refused.
+   */
+  async function forgedAnchor() {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await a.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "One" }), null);
+    await a.sync();
+    const real = w.server.team(teamId).members.get(A)!.wrappedTeamKey;
+    const realKey = await serverKey(w, teamId, A, 1);
+    await forgeKey(w, teamId, 1);
+    const b = await open(w, A, new MemoryStorage(), true);
+    await b.sync();
+    const forged = realAnchor((await serverList(w, A))!, teamId);
+    w.server.team(teamId).members.get(A)!.wrappedTeamKey = real;
+    const c = await open(w, A, new MemoryStorage(), true);
+    await c.sync();
+    return { w, teamId, realKey, forged, c };
+  }
+
+  it("resetTeamAnchor: next key taken on trust and anchored again", async () => {
+    const { w, teamId, realKey, forged, c } = await forgedAnchor();
+    expect(c.team(teamId)).toBeUndefined();
+    await c.resetTeamAnchor(teamId);
+    const view = c.team(teamId)!;
+    expect(view.keyVersion).toBe(1);
+    expect(view.lastError).toBeNull();
+    expect(view.vault.items().map((i) => i.payload.name)).toEqual(["One"]);
+    const list = (await serverList(w, A))!;
+    const anchor = realAnchor(list, teamId);
+    expect(await checkTeamKeyAnchor(realKey, { teamId, keyVersion: 1 }, anchor.h)).toBe(true);
+    expect(anchor.h).not.toBe(forged.h);
+    // Later than the reset, which set the entry's own time.
+    expect(anchor.at > list.entries[teamId]!.at).toBe(true);
+    expect(anchor.at > forged.at).toBe(true);
+    // A fresh device now takes the real key.
+    const d = await open(w, A);
+    await d.sync();
+    expect(d.team(teamId)?.keyVersion).toBe(1);
+  });
+
+  it("mismatchedTeams lists a mismatched team, and not after resetTeamAnchor lets the real key in", async () => {
+    const { teamId, c } = await forgedAnchor();
+    expect(c.mismatchedTeams()).toEqual([teamId]);
+    await c.resetTeamAnchor(teamId);
+    expect(c.mismatchedTeams()).toEqual([]);
+    expect(c.team(teamId)?.unverified).toBe(false);
+  });
+
+  it("resetTeamAnchor wipes a forged key held on this device", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const real = w.server.team(teamId).members.get(A)!.wrappedTeamKey;
+    await forgeKey(w, teamId, 1);
+    const storage = new MemoryStorage();
+    const b = await open(w, A, storage, true);
+    await b.sync();
+    const forgedSealed = storage.teamsSnapshot(A)!.sealedKeys.find((k) => k.teamId === teamId)!.wrappedTeamKey;
+    const held = (b as unknown as { spaces: Map<string, { keys: Map<number, Uint8Array> }> }).spaces.get(teamId)!.keys.get(1)!;
+    // The server goes back to the real key; this device holds the forged one and refuses it.
+    w.server.team(teamId).members.get(A)!.wrappedTeamKey = real;
+    await b.sync();
+    expect(storage.teamsSnapshot(A)!.sealedKeys.find((k) => k.teamId === teamId)!.wrappedTeamKey).toBe(forgedSealed);
+    await b.resetTeamAnchor(teamId);
+    expect(held.every((x) => x === 0)).toBe(true);
+    // The key the server offers now is taken (on trust) and anchored; the forged one is gone.
+    expect(b.team(teamId)!.lastError).toBeNull();
+    expect(await checkTeamKeyAnchor(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }, realAnchor((await serverList(w, A))!, teamId).h)).toBe(true);
+    await b.sync();
+    const sealed = storage.teamsSnapshot(A)!.sealedKeys.filter((k) => k.teamId === teamId).map((k) => k.wrappedTeamKey);
+    expect(sealed).toEqual([real]);
+    expect(sealed).not.toContain(forgedSealed);
+  });
+
+  it("an anchor conflict shows as a space list error", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    expect(a.spaceListError()).toBeNull();
+    const u = w.server.user(A);
+    const list = (await serverList(w, A))!;
+    const h = await teamKeyAnchor(createTeamKey(), { teamId, keyVersion: 1 });
+    const at = new Date(Date.UTC(2030, 0, 1)).toISOString();
+    list.entries[teamId] = { ...list.entries[teamId]!, anchor: { v: 1, h, at } };
+    u.spaceList = { enc: await encryptSpaceList(w.keys[A]!, A, { ...list, version: list.version + 1 }), revision: u.spaceList!.revision + 1 };
+    await a.sync();
+    expect(a.spaceListError()).toMatchObject({ code: TEAM_ANCHOR_CONFLICT });
+    // A refused list is the error shown first (the conflict doesn't mask it).
+    u.spaceList = { enc: await encryptSpaceList(generateKey(), A, list), revision: u.spaceList!.revision + 1 };
+    await a.sync();
+    expect(a.spaceListError()).toMatchObject({ code: "decrypt" });
+  });
+});
+
 describe("SpaceListSync anchors", () => {
   const T = "0190a0a0-0000-7000-8000-0000000000d4";
   const none = { known: [] as string[], dropped: [] as [string, number][], personal: new Set<string>() };
@@ -539,6 +784,16 @@ describe("SpaceListSync anchors", () => {
     sync.set(T, { state: "known", kind: "team" });
     expect(sync.entry(T)?.anchor).toEqual(anchor(h1));
     expect(sync.entry(T)?.at).not.toBe(at0);
+  });
+
+  it("set with an explicit anchor replaces an existing real anchor", async () => {
+    const { sync, dto } = setup();
+    await sync.receive(await dto(listOf(1, anchor(h1, 1, "2026-12-20T00:00:00.000Z"))), none);
+    const reset: TeamKeyAnchor = { reset: true, at: "2026-12-05T00:00:00.000Z" };
+    sync.set(T, { state: "known", kind: "team", anchor: reset });
+    // Replaced outright, not merged (a merge would keep the later real anchor).
+    expect(sync.entry(T)?.anchor).toEqual(reset);
+    expect(sync.canUpload()).toBe(true);
   });
 
   it("a list that differs only in an anchor is uploaded", async () => {
