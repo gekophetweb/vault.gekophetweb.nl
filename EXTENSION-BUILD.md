@@ -34,15 +34,10 @@ The zip is written to `apps/extension/.output/`.
 
 ## Notes
 
-- `apps/extension/wxt.config.ts` generates `manifest.json`. The Firefox-specific keys are there too: the gecko id, `data_collection_permissions` and `optional_permissions`.
-- `wxt.config.ts` also holds a small Vite plugin, `zodWithoutEvalProbe`. It removes zod's `new Function("")` probe from the bundle, so the extension never calls the Function constructor. Its comment explains why.
+- `apps/extension/wxt.config.ts` generates `manifest.json`. The Firefox-specific keys are there too: the gecko id, `data_collection_permissions` and the minimum versions.
+- `wxt.config.ts` also patches two dependencies at build time (`amoPatches`). The extension never uses this code:
+  - zod's `new Function("")` eval probe is replaced by its answer, "no eval". The CSP forbids eval anyway.
+  - React DOM's two `innerHTML` writes now throw instead. One creates `<script>` elements and the other applies `dangerouslySetInnerHTML`; the popup uses neither.
+
+  Each patch must match the dependency code exactly, otherwise the build fails. The built add-on therefore contains no Function constructor and no `innerHTML` writes.
 - The source tree uses no code generation or remote code. The only build-time value is the version string, which `wxt.config.ts` reads from `apps/extension/package.json`.
-
-## Linter warnings
-
-The validator reports two "Unsafe assignment to innerHTML" warnings in `chunks/popup-*.js`. Both are inside React DOM 19, bundled unchanged from npm:
-
-- `o.innerHTML = "<script></script>"` is a fixed string. React uses it to create a script element that won't run.
-- `e.innerHTML = n` is React's handling of the `dangerouslySetInnerHTML` prop.
-
-The extension's own code never uses `dangerouslySetInnerHTML` or `innerHTML`, so the second line never runs. You can check this with `grep -rn "innerHTML" apps/extension packages/*/src`: the only match is a test file (`fill.test.ts`), which is not part of the build.
