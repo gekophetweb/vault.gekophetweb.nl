@@ -180,3 +180,42 @@ describe("team settings as a member", () => {
     w.session.dispose();
   });
 });
+
+describe("team settings: a warning about the key this device holds", () => {
+  /** `account.teams()` with `lastError` set on `teamId` (stable until the account's own view changes). */
+  function withError(account: VaultAccount, teamId: string, lastError: { code: string; message: string; at: string }) {
+    const teams = account.teams.bind(account);
+    let seen: ReturnType<typeof teams> | null = null;
+    let shown: ReturnType<typeof teams> = [];
+    vi.spyOn(account, "teams").mockImplementation(() => {
+      const now = teams();
+      if (now !== seen) {
+        seen = now;
+        shown = now.map((t) => (t.id === teamId ? { ...t, lastError } : t));
+      }
+      return shown;
+    });
+  }
+
+  it("team_key_untrusted shows its message as a warning, not as a failed key change", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    const message = "Another of your devices trusts a different key for this team. Check that device.";
+    withError(w.session.account!, teamId, { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" });
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const warning = await screen.findByText(message);
+    expect(warning.className).toContain("notice-warn");
+    expect(screen.queryByText(/The team key could not be changed/)).toBeNull();
+    w.session.dispose();
+  });
+
+  it("any other error is a failed key change", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    withError(w.session.account!, teamId, { code: "network", message: "offline", at: "2026-12-10T00:00:00.000Z" });
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const failed = await screen.findByText("The team key could not be changed: offline");
+    expect(failed.className).toContain("notice-danger");
+    w.session.dispose();
+  });
+});
