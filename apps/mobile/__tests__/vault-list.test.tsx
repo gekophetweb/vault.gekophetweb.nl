@@ -136,7 +136,7 @@ describe("teams to confirm banner", () => {
 
   it("a mismatched team shows the warning, and the reset asks for the master password first", async () => {
     const { fake } = await setup();
-    fake.mismatched = [{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members" }];
+    fake.mismatched = [{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members", canCheckAgain: false }];
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     expect(screen.getByText("This team's key doesn't match the one your account trusts.")).toBeTruthy();
@@ -157,16 +157,49 @@ describe("teams to confirm banner", () => {
 
   it("a mismatched team whose key this phone holds shows its name, without a hint", async () => {
     const { fake } = await setup();
-    fake.mismatched = [{ id: "m1", name: "Ops", hint: null }];
+    fake.mismatched = [{ id: "m1", name: "Ops", hint: null, canCheckAgain: false }];
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     expect(screen.getByText("Ops")).toBeTruthy();
     expect(screen.queryByText("A team (name hidden until its key is trusted)")).toBeNull();
   });
 
+  it("Check again on this device shows for canCheckAgain, asks for no password and calls checkTeamAgain", async () => {
+    const { fake } = await setup();
+    fake.mismatched = [{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members", canCheckAgain: true }];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
+    expect(
+      screen.getByText(
+        "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.",
+      ),
+    ).toBeTruthy();
+    await fireEvent.press(screen.getByRole("button", { name: "Check again on this device" }));
+    await waitFor(() => expect(fake.checkTeamAgain).toHaveBeenCalledWith("m1"));
+    expect(fake.checkTeamAgain).toHaveBeenCalledTimes(1);
+  });
+
+  it("no Check again button without canCheckAgain", async () => {
+    const { fake } = await setup();
+    fake.mismatched = [{ id: "m1", name: "Ops", hint: null, canCheckAgain: false }];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
+    expect(screen.queryByRole("button", { name: "Check again on this device" })).toBeNull();
+  });
+
+  it("shows a failed check again", async () => {
+    const { fake } = await setup();
+    fake.mismatched = [{ id: "m1", name: "Ops", hint: null, canCheckAgain: true }];
+    fake.checkTeamAgain.mockRejectedValue(new Error("That team's key is not in question"));
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Check again on this device" }));
+    expect(await screen.findByText("That team's key is not in question")).toBeTruthy();
+  });
+
   it("shows a failed reset (a wrong password)", async () => {
     const { fake } = await setup();
-    fake.mismatched = [{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members" }];
+    fake.mismatched = [{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members", canCheckAgain: false }];
     fake.resetTeamAnchor.mockRejectedValue(new Error("Wrong master password"));
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));

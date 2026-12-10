@@ -25,6 +25,19 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
   const [pw, setPw] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const checkAgain = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.checkTeamAgain(team.id);
+      onDone();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!pw || busy) return;
@@ -47,6 +60,17 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
       <div>
         <strong>{team.name ?? NAMELESS_MISMATCHED_TEAM}</strong>
         {team.name === null && <span className="hint">{teamHint(team)}</span>}
+        {team.canCheckAgain && (
+          <>
+            <p className="notice">
+              This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this
+              device that haven&apos;t synced yet are discarded.
+            </p>
+            <button type="button" className="btn" onClick={() => void checkAgain()} disabled={busy}>
+              Check again on this device
+            </button>
+          </>
+        )}
         <p className="notice notice-warn">
           Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
           trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.

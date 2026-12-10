@@ -47,7 +47,8 @@ export type AccountLike = {
   rejoinedTeams(): string[];
   acknowledgeTeam(teamId: string): Promise<void>;
   mismatchedTeams(): string[];
-  mismatchedTeamDetails(): readonly { id: string; name: string | null; role: string; memberCount: number | null }[];
+  mismatchedTeamDetails(): readonly { id: string; name: string | null; role: string; memberCount: number | null; canCheckAgain: boolean }[];
+  checkTeamAgain(teamId: string): Promise<void>;
   resetTeamAnchor(teamId: string): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
@@ -56,7 +57,7 @@ export type AccountLike = {
 export type VaultOption = { id: string; name: string; kind: "mine" | "vault" | "team" };
 export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
 /** A team whose key doesn't match the anchor: its name, or a stand-in with what the server says of it (`hint`). */
-export type MismatchedTeamRow = { id: string; name: string; hint: string | null };
+export type MismatchedTeamRow = { id: string; name: string; hint: string | null; canCheckAgain: boolean };
 export type SyncStatus = { pending: number; error: string | null; rejected: number };
 
 /**
@@ -193,11 +194,24 @@ export class VaultData {
    */
   mismatchedTeams(): MismatchedTeamRow[] {
     return (this.account()?.mismatchedTeamDetails() ?? []).map((t) => {
-      if (t.name !== null) return { id: t.id, name: t.name, hint: null };
+      if (t.name !== null) return { id: t.id, name: t.name, hint: null, canCheckAgain: t.canCheckAgain };
       const role = t.role === "admin" ? "Admin" : "Member";
       const count = t.memberCount !== null ? ` · ${t.memberCount} ${t.memberCount === 1 ? "member" : "members"}` : "";
-      return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count };
+      return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count, canCheckAgain: t.canCheckAgain };
     });
+  }
+
+  /**
+   * Drops what this phone holds of a mismatched team and waits for the key the account trusts. No password, nothing
+   * written to the synced list. Only for a team that `mismatchedTeams` says can be checked again.
+   */
+  async checkTeamAgain(teamId: string): Promise<void> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!account.mismatchedTeamDetails().some((t) => t.id === teamId && t.canCheckAgain)) {
+      throw new VaultError("unknown_team", "That team's key is not in question");
+    }
+    await account.checkTeamAgain(teamId);
   }
 
   /** Trusts the next key the server offers for a mismatched team. The caller checks the master password first. */
