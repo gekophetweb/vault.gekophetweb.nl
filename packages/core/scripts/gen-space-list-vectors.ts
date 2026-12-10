@@ -32,4 +32,31 @@ const out = {
   plaintextLength: plaintext.length,
   enc: await encryptWithIv(accountKey, seq(12, 0x80), plaintext, spaceListAad(userId)),
 };
-writeFileSync(new URL("../test-vectors/space-list.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");
+
+// Entries with a team key anchor (both states, and a reset), under their own key so the frozen keys above stay as they are.
+const anchorH = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"; // a 43-char b64url value
+const anchoredList: SpaceList = {
+  version: 9,
+  entries: {
+    "team-known": { state: "known", kind: "team", anchor: { v: 2, h: anchorH, at: "2026-12-05T10:00:00.000Z" }, at: "2026-12-02T11:00:00.000Z" },
+    "team-dropped": {
+      state: "dropped",
+      kind: "team",
+      highestVersion: 3,
+      anchor: { v: 3, h: anchorH, at: "2026-12-06T10:00:00.000Z" },
+      at: "2026-12-03T12:00:00.000Z",
+    },
+    "team-reset": { state: "known", kind: "team", anchor: { reset: true, at: "2026-12-07T10:00:00.000Z" }, at: "2026-12-04T09:00:00.000Z" },
+  },
+};
+const anchoredPlaintext = encodeSpaceList(anchoredList);
+const withAnchors = {
+  userId,
+  accountKeyHex: toHex(accountKey),
+  list: anchoredList,
+  plaintextJson: new TextDecoder().decode(anchoredPlaintext).trimEnd(),
+  plaintextLength: anchoredPlaintext.length,
+  enc: await encryptWithIv(accountKey, seq(12, 0x81), anchoredPlaintext, spaceListAad(userId)),
+};
+
+writeFileSync(new URL("../test-vectors/space-list.json", import.meta.url), JSON.stringify({ ...out, withAnchors }, null, 2) + "\n");

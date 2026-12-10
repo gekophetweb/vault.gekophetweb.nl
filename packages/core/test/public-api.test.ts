@@ -75,6 +75,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "isWebUrl",
   "matchItem",
   "matchUrl",
+  "mergeAnchors",
   "mergeSpaceLists",
   "newItemPayload",
   "normalizeBase32",

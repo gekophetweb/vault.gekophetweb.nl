@@ -113,6 +113,8 @@ export {
   encryptSpaceList,
   decryptSpaceList,
   mergeSpaceLists,
+  mergeAnchors,
+  type TeamKeyAnchor,
   type SpaceList,
   type SpaceListEntry,
 } from "./space-list.js";
