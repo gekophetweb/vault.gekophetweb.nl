@@ -199,18 +199,32 @@ anchor adds no trust of its own; it pins the key this device already holds.
     uploaded: 1ms before a replaced real anchor (no later than `trustedAt`), or 1ms after a replaced
     reset. A bare reset never goes up. *(This fixes a regression of release B's Task 1: under
     0.1.18's "later wins", the old reset-then-anchor flow was durable; under "first wins", a device
-    still holding the replaced anchor merged it back.)*
+    still holding the replaced anchor merged it back.)* *(Ruling 10.)* If a different real anchor
+    arrives while the reset waits (another device's), the reset ends without writing: the key is
+    judged by that anchor. If the key taken doesn't open, the team is listed as mismatched again with
+    the reset (which drops that key and waits for the next one, for the same replaced anchor), so it
+    is not a dead end.
   - An anchor time that can't be read (an older cache), with no `trustedAt` to fall back on, gives no
     bound to write before. The reset refuses (`team_key`) and changes nothing.
   - **Consequences and known limits.**
     - Devices whose key matches the new anchor open. Those that held the old one record a conflict
       (same version, different hash) and show the "Check that device" warning until the anchor
       changes again. The device with the other key fails the new anchor and is closed.
-    - *The rules are symmetric.* A device that holds the wrong key from before the new anchor's
-      time, or whose `trustedAt` is unknown (a 0.1.17-or-older cache), is offered the reset too. If
-      the user resets there, that device's key wins, because the last reset wins. After a no-key
-      reset, the device that wrote the forged anchor usually took its key just before that anchor
-      (that is, before the new one), so it is offered the reset as well. The warning says "If you
+    - *The rules are symmetric, and the outcome is final* (corrected by Ruling 10; it is not "the
+      last reset wins"). A device that holds the wrong key from before the new anchor's time, or
+      whose `trustedAt` is unknown (a 0.1.17-or-older cache), is offered the reset too. A kept
+      anchor is dated at the resetting device's `trustedAt`, so between two resets **the earliest
+      `trustedAt` wins**, and the loss is final: the losing device took its key after the winning
+      anchor, so it becomes `canCheckAgain`, its reset is refused, and check again installs whatever
+      key matches the winning anchor. Scenario: after an honest no-key reset on device C (anchor G at
+      `msBefore(F.at)`), the device f that wrote the forged anchor F took its key at Tf, usually just
+      before F and so before G. f is offered keep-key. If the user resets there (against the warning,
+      with the master password), F′ is dated at Tf, which is earlier than C's `trustedAt` (C took its
+      key at the no-key reset, always later), and wins. C can't reset back, and C's check again would
+      install the forged key. The server can arrange for the offer to appear, but the reset needs the
+      user and the master password. Web, phone and extension therefore add under every "Check again
+      on this device": "If you believe this device has the right key, don't check again here:
+      checking again takes the key your account now trusts." The reset warning says "If you
       aren't sure, don't reset here. A key that's wrong can't open the items your team already had:
       if your other device shows them, that one has the right key." (Reworded from the review's
       suggestion "the device that shows this team's items": a mismatched device shows nothing, so
