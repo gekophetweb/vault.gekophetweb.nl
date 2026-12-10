@@ -15,6 +15,8 @@ const EMAIL = "a@example.com";
 const own = () => ({ id: browser.runtime.id });
 const MISMATCH_MESSAGE =
   "A team's key doesn't match the one your account trusts, so it stays closed here. Signing out of the extension and in again drops this browser's copy of the team; resetting the team's trusted key is done in the web app.";
+const HELD_KEY_MISMATCH_MESSAGE =
+  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app on a device that has it.";
 type Server = Awaited<ReturnType<typeof fakeServer>>;
 
 async function signedIn(server: Server) {
@@ -173,13 +175,21 @@ describe("handle", () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
+    // No key held here (a first-key or reset-anchor mismatch): signing out and in again is the way out.
     const details = vi
       .spyOn(s.account()!, "mismatchedTeamDetails")
-      .mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: true }]);
+      .mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false }]);
     const st = await ask<PopupState>(s, { type: "state" });
     expect(st.status.lastError).toBe(MISMATCH_MESSAGE);
     expect(st.teamsToCheck).toEqual([]);
     expect(st.vaults.map((v) => v.id)).toEqual(["personal"]);
+    // A key held here from before the anchor: signing in again would take the server's offer, so no
+    // sign-out advice; the reset (on a device that has the right key) keeps that device's key.
+    details.mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: true }]);
+    const held = await ask<PopupState>(s, { type: "state" });
+    expect(held.status.lastError).toBe(HELD_KEY_MISMATCH_MESSAGE);
+    expect(held.status.lastError).not.toMatch(/sign/i);
+    expect(held.teamsToCheck).toEqual([]);
     // One that can be checked again is offered in the popup instead.
     details.mockReturnValue([{ id: "t9", name: "Ops", role: "member", memberCount: 2, canCheckAgain: true, heldKeyMismatch: true }]);
     const st2 = await ask<PopupState>(s, { type: "state" });

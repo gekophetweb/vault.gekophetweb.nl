@@ -57,13 +57,21 @@ function vaultOf(session: ExtensionSession, id: string): Vault {
 }
 
 /**
- * A team whose key doesn't match the anchor and that check again doesn't apply to here (no key held, a
- * reset anchor, or a key held from before the anchor): the reset is on the web app and the phone, and
- * signing out wipes this browser's team state (keys, trust and mismatches), so the next sign-in checks
- * the team's key afresh.
+ * A team whose key doesn't match the anchor, with no key held here (a first key refused) or a key held
+ * from before a reset anchor: the reset is on the web app and the phone, and signing out wipes this
+ * browser's team state (keys, trust and mismatches), so the next sign-in checks the team's key afresh.
  */
 export const MISMATCH_MESSAGE =
   "A team's key doesn't match the one your account trusts, so it stays closed here. Signing out of the extension and in again drops this browser's copy of the team; resetting the team's trusted key is done in the web app.";
+
+/**
+ * A key held here from before the real anchor that it fails (`heldKeyMismatch && !canCheckAgain`): the
+ * anchor itself may be the forged one. Signing in again would take whatever the server offers next, so
+ * that isn't advised. The reset in the web app or on the phone keeps the key of the device it runs on
+ * (not this browser's), so it is done on a device that has the right key.
+ */
+export const HELD_KEY_MISMATCH_MESSAGE =
+  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app on a device that has it.";
 
 async function popupState(session: ExtensionSession): Promise<PopupState> {
   const account = session.account();
@@ -87,7 +95,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     // when that applies, otherwise said what to do.
     for (const t of account.mismatchedTeamDetails()) {
       if (t.canCheckAgain) teamsToCheck.push({ id: t.id, name: t.name });
-      else lastError ??= MISMATCH_MESSAGE;
+      else lastError ??= t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
     }
   }
   return {
