@@ -2,7 +2,7 @@
 
 The extension is not in the Chrome Web Store or on addons.mozilla.org yet. Until it is, build it
 from this repository and load it into the browser yourself. It works in Chrome 116+, Edge 116+,
-Brave, Opera, Opera GX (any release built on Chromium 116 or newer) and Firefox 115+.
+Brave, Opera, Opera GX (any release built on Chromium 116 or newer) and Firefox 140+ (142+ on Android).
 
 ## 1. Build it
 

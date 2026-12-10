@@ -17,7 +17,7 @@ Step-by-step install for everyday use, including keeping it in Firefox: [docs/br
 
 - **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), enable Developer mode, "Load unpacked", pick `apps/extension/.output/chrome-mv3`. Minimum Chrome 116. On Chrome 116 to 119 the clipboard is cleared after about 60 seconds instead of 30, because those versions round `alarms` delays under a minute up to a minute.
 - **Brave / Opera / Opera GX:** the same steps on `brave://extensions` or `opera://extensions`, with the same `chrome-mv3` folder. They need Chromium 116 or newer underneath, which every current release has.
-- **Firefox:** open `about:debugging#/runtime/this-firefox`, "Load Temporary Add-on...", pick `apps/extension/.output/firefox-mv3/manifest.json`. Minimum Firefox 115.
+- **Firefox:** open `about:debugging#/runtime/this-firefox`, "Load Temporary Add-on...", pick `apps/extension/.output/firefox-mv3/manifest.json`. Minimum Firefox 140 (142 on Android).
 
 ## Use a local server
 
@@ -34,7 +34,7 @@ pnpm --filter @vault/extension zip           # .output/vaultextension-<version>-
 pnpm --filter @vault/extension zip:firefox   # .output/vaultextension-<version>-firefox.zip + -sources.zip
 ```
 
-The Chrome zip also goes to Edge Add-ons and Opera Add-ons (addons.opera.com). Brave has no store of its own and installs from the Chrome Web Store. Firefox review needs the sources zip. The `.output` folder is git-ignored.
+The Chrome zip also goes to Edge Add-ons and Opera Add-ons (addons.opera.com). Brave has no store of its own and installs from the Chrome Web Store. Firefox review needs the sources zip. The `.output` folder is git-ignored. The sources zip starts at the repo root and holds the extension, the `packages/` it imports, and the lockfile. That list is in `zip.includeSources` in `wxt.config.ts`. Reviewers rebuild it with [EXTENSION-BUILD.md](../../EXTENSION-BUILD.md) at the root of the zip. If the extension starts importing another workspace package, add it to that list.
 
 ## Before publishing
 
@@ -42,7 +42,7 @@ The Firefox add-on id in `wxt.config.ts` is the placeholder `vault@gekophetweb.n
 
 ## Permissions
 
-`storage`, `alarms`, `activeTab`, `scripting`, `clipboardWrite` (+ `offscreen` in the Chrome build only), host permission for `https://vault.gekophetweb.nl/*`, no content scripts. Other servers are requested at runtime: Chrome lists the patterns `http://*/*` and `https://*/*` under `optional_host_permissions`; the Firefox build puts the same patterns in `optional_permissions`, because Firefox 115 has no `optional_host_permissions` key.
+`storage`, `alarms`, `activeTab`, `scripting`, `clipboardWrite` (+ `offscreen` in the Chrome build only), host permission for `https://vault.gekophetweb.nl/*`, no content scripts. Other servers are requested at runtime through the patterns `http://*/*` and `https://*/*` under `optional_host_permissions`, in both builds.
 
 `node scripts/make-icons.mjs` regenerates the placeholder icons.
 

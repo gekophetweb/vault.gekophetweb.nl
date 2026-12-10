@@ -37,11 +37,11 @@ beforeEach(() => {
 const value = (name: RegExp | string) => (screen.getByLabelText(name) as HTMLInputElement).value;
 
 describe("ItemForm - add", () => {
-  it("prefills the site address with the domain rule and the name from the host", async () => {
+  it("prefills the site address with the host rule and the name from the host", async () => {
     render(<ItemForm {...add()} />);
     expect(screen.getByRole("heading", { name: "Add item" })).toBeTruthy();
     expect(value("Website 1")).toBe("https://www.example.com");
-    expect((screen.getByLabelText("Match rule 1") as HTMLSelectElement).value).toBe("domain");
+    expect((screen.getByLabelText("Match rule 1") as HTMLSelectElement).value).toBe("host");
     expect(value("Name")).toBe("example.com");
   });
 
@@ -95,7 +95,7 @@ describe("ItemForm - add", () => {
       password: "pw-1",
       notes: "hello",
       favorite: true,
-      urls: [{ url: "https://www.example.com", match: "domain" }],
+      urls: [{ url: "https://www.example.com", match: "host" }],
     });
   });
 

@@ -57,7 +57,7 @@ function initialDraft(item: ItemRow | null, tabUrl: string | null, vaults: Vault
     name: nameFromOrigin(origin),
     username: "",
     password: "",
-    urls: origin ? [{ url: origin, match: "domain" }] : [],
+    urls: origin ? [{ url: origin, match: "host" }] : [],
     totp: undefined,
     notes: "",
     favorite: false,
@@ -314,7 +314,7 @@ export function ItemForm({
               </button>
             </div>
           ))}
-          <button type="button" className="btn btn-small" onClick={() => set({ urls: [...draft.urls, { url: "", match: "domain" }] })}>
+          <button type="button" className="btn btn-small" onClick={() => set({ urls: [...draft.urls, { url: "", match: "host" }] })}>
             Add website
           </button>
         </div>

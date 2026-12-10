@@ -88,7 +88,8 @@ export function matchUrl(tabUrl: string, itemUrl: string, rule: UrlRule): UrlMat
       ? "exact"
       : null;
   }
-  const sameHost = tab.host === item.host && tab.port === item.port;
+  // Only exact looks at the port: wv003.example.nl matches wv003.example.nl:8443.
+  const sameHost = tab.host === item.host;
   if (rule === "host") return sameHost ? "host" : null;
   const a = registrable(tab.host);
   const b = registrable(item.host);

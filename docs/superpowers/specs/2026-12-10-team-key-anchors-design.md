@@ -1,0 +1,169 @@
+# Vault — Team Key Anchors in the Space List — Design
+
+Date: 2026-12-10. Status: draft, for review.
+
+## 1. Why
+
+A device that opens a team for the first time takes the first sealed team key the server offers
+on trust (`TeamSpace.offer`, `packages/vault-client/src/team-space.ts`; teams spec §6.4). Every
+later key is checked against the key chain, but that first one isn't. A hostile or compromised server
+could hand a member's **new device** a team key of its own and read what that device then writes
+to the team.
+
+The synced space list (personal vaults spec §5.1) already records, under the account key, which
+teams the user trusts. This change adds a **fingerprint of the team key** (an *anchor*) to each
+entry. A new device then accepts a sealed key only if it matches the anchor, either directly or by
+walking the key chain down to it. The server can't read or forge the list, so it can't fake the anchor.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+- A device that has an anchor for a team never takes that team's key on trust.
+- Every team and personal vault the user already trusts gets an anchor without any user action.
+- No change to the server, the API or the database.
+
+**Non-goals**
+- A newly confirmed member's very first device. No anchor exists yet, so that key is still taken
+  on trust. That gap is the separate "signed seal + safety number" work.
+- Storing team keys themselves in the list (option 2, rejected in §4).
+- Protecting against a leaked account key. Whoever has it can already read everything.
+
+**Anti-goals (failure even if it "works")**
+- An anchor that the server can make a device drop, replace or ignore.
+- The "I know this team" prompt silently overriding an anchor mismatch. That would hand the
+  decision back to the server.
+- Older apps losing their trust in teams, or erasing anchors, during the rollout.
+- The list's size or shape revealing to the server which spaces are teams and which are personal vaults.
+
+## 3. How it works today (what this builds on)
+
+- `SpaceList` entries: `{ state: k|d, kind: t|p, highestVersion?, at }`, parsed with `.strict()`.
+  An entry this version can't parse is kept as **opaque**: carried through merges and never used for trust.
+- `TeamSpace.offer`: refuses older versions and swapped keys for a version it already holds. A
+  newer version goes to `pending` and is checked in `verifyPending` by walking the backward key
+  links (`unwrapTeamKeyLink`) down to the newest key held. **The first key (`sealed.size === 0`) is
+  stored as it comes.**
+- Key links (`team_key_links`) are never deleted, and `GET …/key-links?since=` returns them, so a
+  device can walk down from any version to any earlier one that has back links.
+- Only explicit user actions write trust into the list. Automatic per-device changes stay local.
+
+## 4. Approaches
+
+| | Approach | Trade-off |
+|---|---|---|
+| **1 (chosen)** | A **fingerprint** of one team key version per entry | No key material in a second place. Written once per team; rotations don't change it (the chain walk covers newer keys). |
+| 2 | The **team key** itself per entry | A new device wouldn't need the sealed copy. But the team key also lives under the account key, and every member's list has to be rewritten on every rotation. |
+| 3 | A device-to-device handover (QR or code when adding a device) | Also covers device change, but it needs an old device at hand and new UI on three clients. Out of proportion for this gap. |
+
+Option 1 was picked by Jaap on 2026-12-10.
+
+## 5. Design
+
+### 5.1 The anchor (core)
+
+```
+anchor(teamKey, teamId, keyVersion) =
+  HMAC-SHA256(key = teamKey, msg = utf8("team-key-anchor:<teamId>:<keyVersion>"))   // 32 bytes
+```
+
+- In `packages/core/src/team.ts`: `teamKeyAnchor(teamKey, ref): Promise<string>` (b64url, 43
+  chars) and `checkTeamKeyAnchor(teamKey, ref, anchor): Promise<boolean>` (constant-time compare).
+- HMAC keyed with the team key: the value says nothing about the key, and the label stops it being
+  mixed up with any other HMAC or hash in the vault. *(my call; a domain-separated SHA-256 would be
+  just as safe.)*
+- New frozen test vectors in `packages/core/test-vectors/team.json`. They run on every platform,
+  like the rest.
+
+### 5.2 Space list entry (core)
+
+- A new optional field on **both** states: `anchor: { v: <keyVersion, positive int>, h: <43-char b64url> }`.
+  On a `dropped` entry it stays, so a re-join can be checked too (§5.4).
+- The schema stays `.strict()`, with `anchor` added. An entry with any other unknown field is still opaque.
+- Padding is unchanged (multiples of 512 bytes). Every entry the new app writes gets an anchor once
+  it can, teams and personal vaults alike, so whether an anchor is present doesn't reveal the kind.
+- **The anchor has its own time.** Wire form `anchor: { v, h, at }`, or after a reset (§5.5)
+  `anchor: { r: 1, at }`. Writing an anchor does **not** change the entry's `at`: the entry's `at`
+  decides known vs dropped, and an automatic anchor write must never beat a leave from another
+  device. *(Amended 2026-12-10 while planning: the first draft merged by "higher `v` wins" and a
+  separate `anchorReset` flag, which let an old forged anchor of the same version come back after
+  a reset.)*
+- **Merge** (`mergeEntry`): the anchor is merged on its own, independent of which entry wins: the
+  later anchor `at` wins, and an anchor is never lost because the other side lacks one. Same `at`:
+  a reset wins, then the larger `h` (deterministic). Two real anchors with the same `v` and a
+  different `h` mean something is wrong (a correct client can't produce that): the device records
+  a sync error (`team_anchor_conflict`).
+- New vectors in `space-list.json` for entries with an anchor (both states) and for the merge rules.
+
+### 5.3 Taking a key (vault-client)
+
+`TeamSpace` gets the anchor from `VaultAccount` (through `ActivateContext`, e.g. `anchorOf(teamId)`).
+
+- **First key with an anchor:** `offer` no longer stores it. It goes to `pending`, like a newer key.
+  In `activate` the device opens the offered key (version `N`) and then:
+  - `N < anchor.v`: refused (`TEAM_KEY_UNTRUSTED`). The server is offering something older than
+    the user ever trusted.
+  - `N == anchor.v`: accepted only if `checkTeamKeyAnchor` passes.
+  - `N > anchor.v`: fetch links `since = anchor.v`, walk down from `N` to `anchor.v`, and accept
+    only if the key reached passes `checkTeamKeyAnchor`. The keys passed on the way are the older
+    versions (the vault can use them as `previous`).
+  - On failure the team stays closed and shows a clear error ("This team's key doesn't match the
+    one your account trusts").
+- **First key without an anchor:** as today (trust on first use). Afterwards the anchor is written
+  (§5.4), if the team is `known` in the list.
+- Later keys: unchanged (chain walk from the newest key held).
+- Offline, or links can't be fetched: the key stays pending and the team stays closed until the
+  next try, the same as `verifyPending` today.
+
+### 5.4 Writing anchors (vault-client)
+
+Anchors are only written for entries that are already `known` through an explicit user action. The
+anchor adds no trust of its own; it pins the key this device already holds.
+
+- **After a first key is taken** on a device (creating a team or vault, a confirmed invite, "I know
+  this team"): write `anchor(current key, current version)` once the key is open.
+- **Backfill:** on unlock and after each sync, every `known` entry without an anchor, for which
+  this device has an opened key, gets one at that key's version. One upload for all of them, through
+  the existing `uploadSpaceList` (merge on 409).
+- Rotations don't move the anchor *(my call: the links are never deleted, so the walk always works;
+  fewer writes)*.
+- **Re-join:** a `dropped` entry keeps its anchor. After the user acknowledges the team, the
+  offered key is checked against it (§5.3) instead of being taken on trust.
+
+### 5.5 When it doesn't match
+
+- The "I know this team" prompt does **not** override a mismatch.
+- A separate action, **"Reset this team's trusted key"** (web and phone, in the team's settings,
+  behind a warning and re-entering the master password), writes `anchor: { r: 1, at: now }` and
+  forgets the team's keys on this device. The next key is then taken on trust and anchored again
+  (a later `at`, so it replaces the reset). This is the way out when the anchor was itself written
+  from a forged first key.
+
+### 5.6 Rollout *(my call)*
+
+Older apps treat an entry with `anchor` as opaque. That doesn't remove trust they already cached,
+but a fresh install of an old app would prompt, and an "I know this team" on an old app writes an
+entry without the anchor (new apps then backfill it again). To avoid that:
+
+1. **Release A:** core and all clients accept, keep and merge `anchor`, but never write it.
+2. **Release B:** once the extension and Android builds with release A are out, writing,
+   backfilling and checking go live.
+
+## 6. Testing
+
+- Core: anchor vectors; space-list encode/decode with anchors; merge (one side, both, conflict,
+  reset); fails closed on a malformed anchor (entry becomes opaque).
+- vault-client, against the fake server:
+  - new device with an anchor: the right key is taken; a forged sealed key is refused; an older
+    version is refused; a rotated team (N > anchor.v) is accepted through the walk;
+  - a forged key plus forged links is refused;
+  - backfill writes one upload for all missing anchors;
+  - a re-join is checked against the anchor kept on the dropped entry;
+  - reset trust, then a new key is taken and anchored.
+- e2e: sign in on a second browser context, open a team, check it works; then swap the sealed key
+  on the server and check the team stays closed with the message.
+
+## 7. Left to the builder
+
+- The exact `ActivateContext` shape and where backfill hooks into the sync loop.
+- The wording of the mismatch message and the reset warning (web, extension shows the message only, phone).
+- Whether the extension gets the reset action (my suggestion: no; it links to the web app).
