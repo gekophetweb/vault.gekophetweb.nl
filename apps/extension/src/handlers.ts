@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import type { Vault } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -56,10 +56,20 @@ function vaultOf(session: ExtensionSession, id: string): Vault {
   return v;
 }
 
+/**
+ * A team whose key doesn't match the anchor and that check again doesn't apply to here (no key held, a
+ * reset anchor, or a key held from before the anchor): the reset is on the web app and the phone, and
+ * signing out wipes this browser's team state (keys, trust and mismatches), so the next sign-in checks
+ * the team's key afresh.
+ */
+export const MISMATCH_MESSAGE =
+  "A team's key doesn't match the one your account trusts, so it stays closed here. Signing out of the extension and in again drops this browser's copy of the team; resetting the team's trusted key is done in the web app.";
+
 async function popupState(session: ExtensionSession): Promise<PopupState> {
   const account = session.account();
   const { options, vaults } = spaces(session);
   const teamsToConfirm: PopupState["teamsToConfirm"] = [];
+  const teamsToCheck: PopupState["teamsToCheck"] = [];
   let pending = 0;
   let lastError: string | null = null;
   if (account) {
@@ -70,9 +80,14 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       pending += st.pending;
       lastError ??= st.lastError?.message ?? null;
     }
-    // A team whose key failed the anchor check has no vault here: say so (reviewing and resetting is on the web app).
-    if (account.mismatchedTeams().length > 0) {
-      lastError ??= "A team's key doesn't match the one your account trusts. Open the web app to review it.";
+    // What a team says about the key this browser holds for it (refused, not checked yet, or another
+    // of the user's devices trusting a different key).
+    for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
+    // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
+    // when that applies, otherwise said what to do.
+    for (const t of account.mismatchedTeamDetails()) {
+      if (t.canCheckAgain) teamsToCheck.push({ id: t.id, name: t.name });
+      else lastError ??= MISMATCH_MESSAGE;
     }
   }
   return {
@@ -81,6 +96,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     vaultChoice: await local.getVaultChoice(),
     vaults: options,
     teamsToConfirm,
+    teamsToCheck,
     status: { pending, lastError },
   };
 }
@@ -145,6 +161,15 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       const offered = new Set([...account.teams().filter((t) => t.unverified).map((t) => t.id), ...account.rejoinedTeams()]);
       if (!offered.has(req.teamId)) throw new VaultError("unknown_team", "That team is not waiting for confirmation");
       return account.acknowledgeTeam(req.teamId);
+    }
+    case "checkTeamAgain": {
+      // Drops only what this browser holds of the team; no password, nothing written to the synced list.
+      const account = session.account();
+      if (!account) throw new VaultError("locked", "The vault is locked");
+      if (!account.mismatchedTeamDetails().some((t) => t.id === req.teamId && t.canCheckAgain)) {
+        throw new VaultError("unknown_team", "That team's key is not in question");
+      }
+      return account.checkTeamAgain(req.teamId);
     }
     case "items":
       return items(session, req.query, req.tabUrl);

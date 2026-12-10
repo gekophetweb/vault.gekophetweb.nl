@@ -18,6 +18,7 @@ export type Request =
   | { type: "setAutoLock"; minutes: number }
   | { type: "setVaultChoice"; choice: VaultChoice }
   | { type: "acknowledgeTeam"; teamId: string }
+  | { type: "checkTeamAgain"; teamId: string }
   | { type: "items"; query: string; tabUrl: string | null }
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
@@ -27,7 +28,7 @@ export type Request =
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
 ]);
 
 export function isRequest(m: unknown): m is Request {
@@ -51,6 +52,11 @@ export type PopupState = SessionState & {
   vaults: VaultOption[];
   /** Unverified spaces of any kind (with their name) and teams that were dropped and listed again (no name). */
   teamsToConfirm: { id: string; name: string | null }[];
+  /**
+   * Teams whose key this browser holds and the account doesn't trust, that "Check again on this device"
+   * applies to (MismatchedTeam.canCheckAgain); `name` null when the key held doesn't open it.
+   */
+  teamsToCheck: { id: string; name: string | null }[];
   status: { pending: number; lastError: string | null };
 };
 

@@ -351,8 +351,13 @@ describe("ExtensionSession", () => {
     const s = await signedIn(server, storage);
     await s.account()!.personal.saveItem(null, newItemPayload({ name: "Mail" }), null);
     await s.account()!.personal.idle();
+    // This browser's team state, here a team whose key it holds and the account doesn't trust.
+    await storage.saveTeams(USER_ID, { userId: USER_ID, teams: [], sealedKeys: [], anchorMismatch: ["t9"], trustedAt: [{ teamId: "t9", at: "2026-12-10T00:00:00.000Z" }] });
+    expect(await storage.loadTeams(USER_ID)).not.toBeNull();
     await s.signOut();
     expect(s.state()).toMatchObject({ phase: "anon", userId: null, email: null, notice: null });
+    // Team keys, trust and mismatches go too: signing in again starts this browser's teams afresh.
+    expect(await storage.loadTeams(USER_ID)).toBeNull();
     expect(s.account()).toBeNull();
     expect(server.paths()).toContain("/api/auth/logout");
     expect(await local.getRefreshToken(USER_ID)).toBeNull();
