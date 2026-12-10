@@ -501,6 +501,10 @@ export class VaultAccount {
       clock: this.clock,
       keyLinks: async (teamId, since) => (await this.api.teamKeyLinks(teamId, since)).links,
       stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
+      anchor: (id) => {
+        const a = this.lists.entry(id)?.anchor;
+        return a && !("reset" in a) ? { v: a.v, h: a.h } : null;
+      },
     };
   }
 
