@@ -17,7 +17,7 @@ import {
   type SpaceList,
   type TeamKeyAnchor,
 } from "@vault/core";
-import { MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, VaultAccount } from "../src/index.js";
+import { MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, VaultAccount } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
 
@@ -863,6 +863,83 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(n.mismatchedTeams()).toEqual([teamId]);
     expect(n.team(teamId)).toBeUndefined();
     expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(forged);
+  });
+
+  describe("a held key that can't be checked through the links is 'can't tell', not a mismatch", () => {
+    const COULDNT_CHECK = "This team's key couldn't be checked yet";
+
+    /** A device that holds only version 2, with the genuine anchor of version 1 in the list: the check needs the version-2 link. */
+    async function walkDownSetup() {
+      const w = world();
+      const a = await open(w, A);
+      await a.sync();
+      const teamId = await a.createTeam("Ops");
+      w.server.team(teamId).rotationPending = true;
+      await a.sync();
+      const n = await open(w, A, new MemoryStorage(), true);
+      await n.sync();
+      expect([...spaceIn(n, teamId).keys.keys()]).toEqual([2]);
+      const genuine = { v: 1, h: await teamKeyAnchor(await keyOf(a, teamId, 1), { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" };
+      await putServerAnchor(w, A, teamId, genuine);
+      return { w, a, n, teamId, genuine };
+    }
+
+    async function expectCantTell(w: World, n: VaultAccount, teamId: string, genuine: TeamKeyAnchor) {
+      expect(n.mismatchedTeams()).toEqual([]);
+      expect(n.team(teamId)?.keyVersion).toBe(2);
+      expect(spaceIn(n, teamId).lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: COULDNT_CHECK });
+      expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(genuine);
+    }
+
+    it("held key, links answer lacks a link: not mismatched, team stays open, lastError team_key_untrusted, no anchor written", async () => {
+      const { w, n, teamId, genuine } = await walkDownSetup();
+      w.server.team(teamId).keyLinks.delete(2);
+      await n.sync();
+      await expectCantTell(w, n, teamId, genuine);
+    });
+
+    it("held key, a link doesn't open: same", async () => {
+      const { w, n, teamId, genuine } = await walkDownSetup();
+      w.server.team(teamId).keyLinks.set(2, "AAAA");
+      await n.sync();
+      await expectCantTell(w, n, teamId, genuine);
+    });
+
+    it("links request fails: same, and re-checked on the next sync", async () => {
+      const { w, n, teamId, genuine } = await walkDownSetup();
+      w.server.failKeyLinks = 100; // a sync may activate more than once: every request in it fails
+      await n.sync();
+      await expectCantTell(w, n, teamId, genuine);
+      w.server.failKeyLinks = 0;
+      await n.sync();
+      expect(n.mismatchedTeams()).toEqual([]);
+      expect(spaceIn(n, teamId).lastError).toBeNull();
+    });
+
+    it("once the links are there and match, the error clears", async () => {
+      const { w, n, teamId, genuine } = await walkDownSetup();
+      const link = w.server.team(teamId).keyLinks.get(2)!;
+      w.server.team(teamId).keyLinks.delete(2);
+      await n.sync();
+      await expectCantTell(w, n, teamId, genuine);
+      w.server.team(teamId).keyLinks.set(2, link);
+      await n.sync();
+      expect(n.mismatchedTeams()).toEqual([]);
+      expect(n.team(teamId)?.keyVersion).toBe(2);
+      expect(spaceIn(n, teamId).lastError).toBeNull();
+    });
+
+    it("an already mismatched team stays mismatched, with its mismatch error, when the links can't be fetched", async () => {
+      const { w, n, teamId } = await walkDownSetup();
+      const forged = { ...(await forgedAnchor1(w, teamId, 1)), at: "2000-01-01T00:00:00.000Z" };
+      await putServerAnchor(w, A, teamId, forged);
+      await n.sync();
+      expect(n.mismatchedTeams()).toEqual([teamId]);
+      w.server.failKeyLinks = 1;
+      await n.sync();
+      expect(n.mismatchedTeams()).toEqual([teamId]);
+      expect(spaceIn(n, teamId).lastError?.code).toBe(TEAM_KEY_ANCHOR_MISMATCH);
+    });
   });
 
   it("invites() before the first sync on a new device takes no first key; the sync then checks it", async () => {
