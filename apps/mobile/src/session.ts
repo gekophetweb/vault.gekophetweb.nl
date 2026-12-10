@@ -604,8 +604,9 @@ export class MobileSession {
   }
 
   /**
-   * Resets a mismatched team's trusted key after the master password (checked on this phone): this phone then
-   * accepts the next key the server offers for it, and drops what it holds of the team.
+   * Resets a mismatched team's trusted key after the master password (checked on this phone): a key this phone
+   * holds for it becomes the account's trusted key; holding none, this phone accepts the next key the server
+   * offers for it, and drops what it holds of the team.
    */
   async resetTeamAnchor(teamId: string, password: string): Promise<void> {
     const { accountKey } = await this.confirmPassword(password);

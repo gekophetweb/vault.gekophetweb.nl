@@ -236,7 +236,10 @@ export class VaultData {
     await account.checkTeamAgain(teamId);
   }
 
-  /** Trusts the next key the server offers for a mismatched team. The caller checks the master password first. */
+  /**
+   * Resets a mismatched team's trusted key: a key held here becomes the trusted one, otherwise the next key the
+   * server offers is trusted. The caller checks the master password first.
+   */
   async resetTeamAnchor(teamId: string): Promise<void> {
     const account = this.account();
     if (!account) throw new VaultError("locked", "The vault is locked");

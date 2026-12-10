@@ -11,6 +11,10 @@ const MISMATCH_WARNING = "This team's key doesn't match the one your account tru
 const RESET_WARNING =
   "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
 
+/** The reset on a phone that holds a key for the team keeps that key and makes it the trusted one. */
+const HELD_RESET_WARNING =
+  "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
+
 const OTHER_DEVICE_RESET =
   "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
 
@@ -70,7 +74,7 @@ function MismatchedTeamRow({ id, name, hint, canCheckAgain, heldKeyMismatch }: M
         </>
       )}
       {heldKeyMismatch && !canCheckAgain && <Notice>{OTHER_DEVICE_RESET}</Notice>}
-      <Notice>{RESET_WARNING}</Notice>
+      <Notice>{heldKeyMismatch ? HELD_RESET_WARNING : RESET_WARNING}</Notice>
       <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
       {error && <ErrorText>{error}</ErrorText>}
       <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />

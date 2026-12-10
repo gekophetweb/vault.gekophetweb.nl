@@ -138,6 +138,8 @@ describe("teams to confirm banner", () => {
     "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
   const RESET_COPY =
     "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+  const HELD_RESET_COPY =
+    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
 
   it("a mismatched team shows the warning, and the reset asks for the master password first", async () => {
     const { fake } = await setup();
@@ -198,7 +200,10 @@ describe("teams to confirm banner", () => {
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     expect(screen.getByText(OTHER_DEVICE_RESET)).toBeTruthy();
-    expect(screen.getByText(RESET_COPY)).toBeTruthy();
+    // The reset keeps this phone's key: it no longer says it accepts the next key the server offers.
+    expect(screen.getByText(HELD_RESET_COPY)).toBeTruthy();
+    expect(screen.queryByText(RESET_COPY)).toBeNull();
+    expect(screen.queryByText(/next key the server offers/)).toBeNull();
     expect(screen.getByRole("button", { name: "Reset trusted key" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Check again on this device" })).toBeNull();
   });
@@ -213,6 +218,9 @@ describe("teams to confirm banner", () => {
     await fireEvent.press(screen.getByRole("button", { name: "2 teams need your OK on this device" }));
     expect(screen.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(2);
     expect(screen.queryByText(OTHER_DEVICE_RESET)).toBeNull();
+    // Each reset says what it does: keep the key held here (m1), or take the server's next key (m2).
+    expect(screen.getAllByText(HELD_RESET_COPY)).toHaveLength(1);
+    expect(screen.getAllByText(RESET_COPY)).toHaveLength(1);
   });
 
   it("shows a failed check again", async () => {
