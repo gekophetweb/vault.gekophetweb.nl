@@ -841,18 +841,22 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     await n.sync();
     expect(realAnchor((await serverList(w, A))!, teamId).v).toBe(2);
     expect([...spaceIn(n, teamId).keys.keys()]).toEqual([2]);
-    // The genuine anchor of version 1 (later `at`): checked through the link, and fine.
-    await putServerAnchor(w, A, teamId, { v: 1, h: await teamKeyAnchor(await keyOf(a, teamId, 1), { teamId, keyVersion: 1 }), at: w.now().toISOString() });
+    // The genuine anchor of version 1, written before the held one: it wins the merge, and is checked through the link, and fine.
+    const genuine = { v: 1, h: await teamKeyAnchor(await keyOf(a, teamId, 1), { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" };
+    await putServerAnchor(w, A, teamId, genuine);
     await n.sync();
     expect(n.mismatchedTeams()).toEqual([]);
     expect(n.team(teamId)?.keyVersion).toBe(2);
-    // A forged anchor written later than the one this device holds does not replace it: the first real anchor wins.
+    expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(genuine);
+    // A forged anchor of the same version written later does not replace the genuine one: the first real anchor wins.
     const later = await forgedAnchor1(w, teamId, 1);
     await putServerAnchor(w, A, teamId, later);
     await n.sync();
-    expect(n.mismatchedTeams()).toEqual([]);
-    expect(n.team(teamId)?.keyVersion).toBe(2);
-    // A forged one of version 1 that is earlier than the held anchor wins the merge: the held key does not lead to it.
+    // Same version, different hash: the disagreement is surfaced (the team closes), but the genuine anchor stays.
+    expect(n.mismatchedTeams()).toEqual([teamId]);
+    expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(genuine);
+    expect((await serverList(w, A))!.entries[teamId]!.anchor).not.toEqual(later);
+    // A forged one of version 1 that is earlier than the genuine anchor wins the merge: the held key does not lead to it.
     const forged = { ...(await forgedAnchor1(w, teamId, 1)), at: "2000-01-01T00:00:00.000Z" };
     await putServerAnchor(w, A, teamId, forged);
     await n.sync();

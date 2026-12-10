@@ -434,7 +434,9 @@ export class VaultAccount {
 
   /**
    * Anchors every team the space list holds as `known` without a real anchor, whose current key this
-   * device has open and trusts: `anchor(current key, current version)`, at now. Over a reset only with
+   * device has open and trusts: `anchor(current key, current version)`, at now (over a reset: at
+   * `max(now, reset.at + 1ms)`, strictly after it, since a reset wins a merge at or after a real anchor's
+   * `at`, even when this device's clock is behind). Over a reset only with
    * a key this device took after it (`trustedAt`): a key held from before is no longer trusted (the
    * team is mismatched here). Never for a mismatched team. The entry's own `at` and `state` stay as
    * they are (`setAnchor`). Returns whether anything changed. Runs inside `exclusive`; a no-op unless
