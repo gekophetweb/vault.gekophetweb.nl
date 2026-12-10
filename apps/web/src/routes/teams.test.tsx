@@ -159,7 +159,7 @@ describe("teams whose key doesn't match the anchor", () => {
   const RESET_WARNING =
     "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
   const HELD_RESET_WARNING =
-    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
+    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server. If you aren't sure, don't reset here. A key that's wrong can't open the items your team already had: if your other device shows them, that one has the right key.";
 
   it("shows the warning and the reset block", async () => {
     const w = await teamWorld();
@@ -221,7 +221,7 @@ describe("teams whose key doesn't match the anchor", () => {
   const CHECK_EXPLANATION =
     "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
 
-  it("offers Check again on this device before the reset form when canCheckAgain, with no password", async () => {
+  it("offers only Check again on this device when canCheckAgain, with no password and no reset", async () => {
     const w = await teamWorld();
     const check = vi.spyOn(w.session.account!, "checkTeamAgain").mockResolvedValue(undefined);
     vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: true, heldKeyMismatch: true }]);
@@ -230,7 +230,10 @@ describe("teams whose key doesn't match the anchor", () => {
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     const button = block.getByRole("button", { name: "Check again on this device" });
     expect(block.getByText(CHECK_EXPLANATION)).toBeTruthy();
-    expect(button.compareDocumentPosition(block.getByLabelText("Master password")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // This device took its key after the anchor: its key is the suspect, so it can't be made the trusted one here.
+    expect(block.queryByRole("button", { name: "Reset trusted key" })).toBeNull();
+    expect(block.queryByLabelText("Master password")).toBeNull();
+    expect(block.queryByText(HELD_RESET_WARNING)).toBeNull();
     await user.click(button);
     await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
     expect(check).toHaveBeenCalledWith("t9");
@@ -265,10 +268,10 @@ describe("teams whose key doesn't match the anchor", () => {
     ]);
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
-    expect(block.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(2);
+    // Only the team without a key here gets a reset (t8 gets check again), and it takes the server's next key.
+    expect(block.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(1);
     expect(block.queryByText(OTHER_DEVICE_RESET)).toBeNull();
-    // Each reset says what it does: keep the key held here (t8), or take the server's next key (t9).
-    expect(block.getAllByText(HELD_RESET_WARNING)).toHaveLength(1);
+    expect(block.queryByText(HELD_RESET_WARNING)).toBeNull();
     expect(block.getAllByText(RESET_WARNING)).toHaveLength(1);
     w.session.dispose();
   });

@@ -19,7 +19,8 @@ const teamHint = (t: MismatchedTeamInfo) =>
  * A team whose key doesn't match the anchor: named when the key this device holds still opens its name,
  * otherwise listed by what the server says of it. Resetting (spec §5.5) makes the key this device holds the
  * account's trusted key, or, with none held here, takes the key the server offers next on trust; either way
- * it grants trust, so it asks for the master password.
+ * it grants trust, so it asks for the master password. A device that took its key after the anchor
+ * (`canCheckAgain`) holds the suspect key: it is offered only "Check again on this device".
  */
 function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team: MismatchedTeamInfo; onDone: () => void }) {
   const session = useSession();
@@ -61,46 +62,55 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
       <div>
         <strong>{team.name ?? NAMELESS_MISMATCHED_TEAM}</strong>
         {team.name === null && <span className="hint">{teamHint(team)}</span>}
-        {team.canCheckAgain && (
+        {team.canCheckAgain ? (
           <>
             <p className="notice">
               This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this
               device that haven&apos;t synced yet are discarded.
             </p>
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
             <button type="button" className="btn" onClick={() => void checkAgain()} disabled={busy}>
               Check again on this device
             </button>
           </>
-        )}
-        {team.heldKeyMismatch && !team.canCheckAgain && (
-          <p className="notice">
-            Another of your devices trusts a different key for this team. If this device has the right key, reset the
-            trusted key here.
-          </p>
-        )}
-        {team.heldKeyMismatch ? (
-          <p className="notice notice-warn">
-            Only do this if you&apos;re sure the key on this device is the right one: your account will trust it from then on,
-            and your devices that hold a different key close this team. This device keeps its key and its copy of the team;
-            it takes no key from the server.
-          </p>
         ) : (
-          <p className="notice notice-warn">
-            Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
-            trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
-          </p>
+          <>
+            {team.heldKeyMismatch && (
+              <p className="notice">
+                Another of your devices trusts a different key for this team. If this device has the right key, reset the
+                trusted key here.
+              </p>
+            )}
+            {team.heldKeyMismatch ? (
+              <p className="notice notice-warn">
+                Only do this if you&apos;re sure the key on this device is the right one: your account will trust it from then
+                on, and your devices that hold a different key close this team. This device keeps its key and its copy of the
+                team; it takes no key from the server. If you aren&apos;t sure, don&apos;t reset here. A key that&apos;s wrong
+                can&apos;t open the items your team already had: if your other device shows them, that one has the right key.
+              </p>
+            ) : (
+              <p className="notice notice-warn">
+                Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers
+                and trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
+              </p>
+            )}
+            <form onSubmit={submit} noValidate>
+              <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
+              {error && (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              )}
+              <button type="submit" className="btn btn-danger" disabled={busy || !pw}>
+                Reset trusted key
+              </button>
+            </form>
+          </>
         )}
-        <form onSubmit={submit} noValidate>
-          <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
-            </p>
-          )}
-          <button type="submit" className="btn btn-danger" disabled={busy || !pw}>
-            Reset trusted key
-          </button>
-        </form>
       </div>
     </li>
   );
