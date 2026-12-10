@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "@vault/api-client";
 import {
   checkTeamKeyAnchor,
   createTeamKey,
@@ -1148,12 +1149,164 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     const teamId = await a.createTeam("Ops");
     await putServerAnchor(w, A, teamId, await forgedAnchor1(w, teamId));
     await a.sync();
-    expect(a.mismatchedTeamDetails()).toEqual([{ id: teamId, name: "Ops", role: "admin", memberCount: 1 }]);
+    expect(a.mismatchedTeamDetails()).toEqual([{ id: teamId, name: "Ops", role: "admin", memberCount: 1, canCheckAgain: true }]);
     // A device that never took the key has no name for it.
     await forgeKey(w, teamId, 1);
     const n = await open(w, A);
     await n.sync();
-    expect(n.mismatchedTeamDetails()).toEqual([{ id: teamId, name: null, role: "admin", memberCount: 1 }]);
+    expect(n.mismatchedTeamDetails()).toEqual([{ id: teamId, name: null, role: "admin", memberCount: 1, canCheckAgain: false }]);
+  });
+
+  it("canCheckAgain is true for a held-key mismatch and false for a first-key mismatch", async () => {
+    // Held key, real anchor.
+    const h = await heldForgedKey();
+    expect(h.b.mismatchedTeamDetails()).toEqual([{ id: h.teamId, name: null, role: "admin", memberCount: 1, canCheckAgain: true }]);
+    // First key refused by a real anchor: nothing held here.
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await putServerAnchor(w, A, teamId, await forgedAnchor1(w, teamId));
+    await forgeKey(w, teamId, 1);
+    const n = await open(w, A);
+    await n.sync();
+    expect(n.mismatchedTeamDetails().map((t) => t.canCheckAgain)).toEqual([false]);
+    // Held key, but the anchor is a reset: nothing to check against.
+    const r = await heldForgedKey();
+    await putServerAnchor(r.w, A, r.teamId, { reset: true, at: "2100-01-01T00:00:00.000Z" });
+    await r.b.sync();
+    expect(r.b.mismatchedTeamDetails().map((t) => t.canCheckAgain)).toEqual([false]);
+  });
+
+  /**
+   * B holds a forged team key (taken on trust, writing off so it anchors nothing); the user's other
+   * device then anchors the real key: B holds a key at the anchor's version that fails it.
+   */
+  async function heldForgedKey() {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const member = w.server.team(teamId).members.get(A)!;
+    const real = member.wrappedTeamKey;
+    const realKey = await serverKey(w, teamId, A, 1);
+    await forgeKey(w, teamId, 1);
+    const storage = new MemoryStorage();
+    const b = await open(w, A, storage);
+    await b.sync();
+    const realAnchorEntry = { v: 1, h: await teamKeyAnchor(realKey, { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" };
+    await putServerAnchor(w, A, teamId, realAnchorEntry);
+    await b.sync();
+    expect(b.mismatchedTeams()).toEqual([teamId]);
+    return { w, a, b, storage, teamId, member, real, realKey };
+  }
+
+  it("checkTeamAgain: a device holding a forged key drops it and takes the real key the server offers next, checked against the anchor", async () => {
+    const { w, b, teamId, member, real, realKey } = await heldForgedKey();
+    const held = spaceIn(b, teamId).keys.get(1)!;
+    member.wrappedTeamKey = real;
+    const listBefore = await serverList(w, A);
+    const before = puts(w, A);
+    await b.checkTeamAgain(teamId);
+    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
+    expect(puts(w, A)).toBe(before);
+    expect(await serverList(w, A)).toEqual(listBefore);
+    expect(held.every((x) => x === 0)).toBe(true);
+    expect(b.mismatchedTeams()).toEqual([]);
+    expect(b.team(teamId)!.keyVersion).toBe(1);
+    expect(b.team(teamId)!.lastError).toBeNull();
+    expect(await checkTeamKeyAnchor(await keyOf(b, teamId, 1), { teamId, keyVersion: 1 }, realAnchor((await serverList(w, A))!, teamId).h)).toBe(true);
+    expect(await keyOf(b, teamId, 1)).toEqual(realKey);
+    await b.sync();
+    expect(puts(w, A)).toBe(before);
+  });
+
+  it("checkTeamAgain while the server still offers the forged key: team stays mismatched, nothing written", async () => {
+    const { w, b, teamId } = await heldForgedKey();
+    const listBefore = await serverList(w, A);
+    const before = puts(w, A);
+    await b.checkTeamAgain(teamId);
+    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
+    expect(b.mismatchedTeams()).toEqual([teamId]);
+    expect(b.team(teamId)).toBeUndefined();
+    expect(spaceIn(b, teamId).lastError).toMatchObject({ code: TEAM_KEY_ANCHOR_MISMATCH });
+    expect(puts(w, A)).toBe(before);
+    expect(await serverList(w, A)).toEqual(listBefore);
+    // First-key mismatch now: nothing held, so nothing to check again.
+    expect(b.mismatchedTeamDetails().map((t) => t.canCheckAgain)).toEqual([false]);
+  });
+
+  it("checkTeamAgain discards edits queued under the dropped key", async () => {
+    const w = world();
+    const a = await open(w, A);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    const member = w.server.team(teamId).members.get(A)!;
+    const real = member.wrappedTeamKey;
+    const realKey = await serverKey(w, teamId, A, 1);
+    await forgeKey(w, teamId, 1);
+    const b = await open(w, A);
+    await b.sync();
+    const space = w.server.team(teamId).space;
+    space.offline = true;
+    await b.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Secret" }), null).catch(() => undefined);
+    expect(b.team(teamId)!.vault.pendingWrites()).toHaveLength(1);
+    space.offline = false;
+    member.wrappedTeamKey = real;
+    await putServerAnchor(w, A, teamId, { v: 1, h: await teamKeyAnchor(realKey, { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" });
+    await b.sync();
+    expect(b.mismatchedTeams()).toEqual([teamId]);
+    expect(space.itemRows.size).toBe(0);
+    await b.checkTeamAgain(teamId);
+    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
+    await b.sync();
+    await b.sync();
+    expect(space.itemRows.size).toBe(0);
+    expect(b.team(teamId)!.vault.pendingWrites()).toEqual([]);
+    expect(b.team(teamId)!.vault.rejected()).toEqual([]);
+    expect(b.team(teamId)!.vault.items()).toEqual([]);
+    expect(b.team(teamId)!.lastError).toBeNull();
+  });
+
+  it("checkTeamAgain offline: closed, no key, re-checked on the next sync", async () => {
+    const { w, b, teamId, member, real } = await heldForgedKey();
+    member.wrappedTeamKey = real;
+    const api = (b as unknown as { api: { listTeams: () => Promise<unknown> } }).api;
+    const listTeams = api.listTeams;
+    api.listTeams = async () => {
+      throw new ApiError("network", "offline");
+    };
+    const listBefore = await serverList(w, A);
+    const before = puts(w, A);
+    await b.checkTeamAgain(teamId);
+    console.log("DBG", JSON.stringify(spaceIn(b, teamId).lastError), JSON.stringify((await serverList(w, A))!.entries[teamId]));
+    expect(b.team(teamId)).toBeUndefined();
+    expect(spaceIn(b, teamId).keys.size).toBe(0);
+    expect(puts(w, A)).toBe(before);
+    api.listTeams = listTeams;
+    await b.sync();
+    expect(b.mismatchedTeams()).toEqual([]);
+    expect(b.team(teamId)!.keyVersion).toBe(1);
+    expect(await serverList(w, A)).toEqual(listBefore);
+  });
+
+  it("checkTeamAgain refuses a team that isn't mismatched, or whose anchor is a reset", async () => {
+    const w = world();
+    const a = await open(w, A, new MemoryStorage(), true);
+    await a.sync();
+    const teamId = await a.createTeam("Ops");
+    await expect(a.checkTeamAgain(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    await expect(a.checkTeamAgain("0190a0a0-0000-7000-8000-00000000ffff")).rejects.toMatchObject({ code: "unknown_team" });
+    expect(a.team(teamId)?.keyVersion).toBe(1);
+    // A reset anchor: the held key is mismatched, but there is nothing to check against.
+    const h = await heldForgedKey();
+    await putServerAnchor(h.w, A, h.teamId, { reset: true, at: "2100-01-01T00:00:00.000Z" });
+    await h.b.sync();
+    expect(h.b.mismatchedTeams()).toEqual([h.teamId]);
+    const before = puts(h.w, A);
+    await expect(h.b.checkTeamAgain(h.teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    expect(puts(h.w, A)).toBe(before);
+    expect(spaceIn(h.b, h.teamId).keys.size).toBe(1);
   });
 });
 

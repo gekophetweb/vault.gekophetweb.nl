@@ -108,8 +108,10 @@ export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
  * A confirmed team whose key doesn't match the account's anchor (`mismatchedTeams`): what can be shown
  * of it. `name` is the one the key held here still opens (null when this device holds none); `role`
  * and `memberCount` are the server's own (not encrypted), to tell nameless rows apart.
+ * `canCheckAgain`: this device holds a key for the team (`currentKey`) and the list's anchor is real
+ * (not a reset), so `checkTeamAgain` applies.
  */
-export type MismatchedTeam = { id: string; name: string | null; role: TeamRole; memberCount: number | null };
+export type MismatchedTeam = { id: string; name: string | null; role: TeamRole; memberCount: number | null; canCheckAgain: boolean };
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -363,6 +365,7 @@ export class VaultAccount {
       name: s.currentKey() && s.name ? s.name : null,
       role: s.dto.role,
       memberCount: s.dto.memberCount ?? null,
+      canCheckAgain: s.currentKey() !== null && this.hasRealAnchor(s.id),
     }));
   }
 
@@ -925,20 +928,63 @@ export class VaultAccount {
       this.known.add(teamId);
       this.tombstones.delete(teamId);
       s.rejoin = false;
-      // Every key the space held is untrusted now, whatever its version: wipe its local cache (rows,
-      // queued and refused writes) as dropTeam does, close the vault and zero the keys, so nothing
-      // made under them is ever uploaded. The space stays; `activate` opens a fresh vault under the
-      // key taken next, which syncs the team from the server.
-      await s.wipe(this.storage, this.userId);
-      s.vault = null;
-      s.vaultVersion = null;
-      s.anchorMismatch = false;
-      s.lastError = null;
-      await this.saveCache();
-      this.emit();
+      await this.wipeTeamLocally(s);
     });
-    // The server's current entry, offered afresh (a key this device held is not re-taken from its
-    // own copy of the entry). Offline: the next sync offers it.
+    await this.offerTeamAfresh(teamId);
+    await this.backfillAnchors();
+    await this.uploadSpaceList();
+    await this.spaces.get(teamId)?.vault?.sync();
+  }
+
+  /**
+   * "Check again on this device" (spec §5.5b): for a mismatched team whose anchor is real (see
+   * `MismatchedTeam.canCheckAgain`), drop everything this device holds for the team (keys zeroed, local
+   * cache, queued and refused writes) and wait for the key the server offers next, which is checked
+   * against the anchor like a first key. Writes nothing to the space list, uploads nothing and needs no
+   * master password: the account's anchor stays as it is. A forged offer is refused again; offline, the
+   * team stays closed (no key) until the next sync offers one. Any other team: VaultError
+   * `unknown_team`. Needs the account unlocked.
+   */
+  async checkTeamAgain(teamId: string): Promise<void> {
+    this.requireUnlocked();
+    await this.exclusive(async () => {
+      const s = this.spaces.get(teamId);
+      if (!s || !s.anchorMismatch || !s.confirmed || !this.hasRealAnchor(teamId)) {
+        throw new VaultError("unknown_team", "That team's key is not in question");
+      }
+      await this.wipeTeamLocally(s);
+    });
+    await this.offerTeamAfresh(teamId);
+    await this.spaces.get(teamId)?.vault?.sync();
+  }
+
+  private hasRealAnchor(teamId: string): boolean {
+    const anchor = this.lists.entry(teamId)?.anchor;
+    return !!anchor && !("reset" in anchor);
+  }
+
+  /**
+   * Every key the space held is untrusted: wipe its local cache (rows, queued and refused writes) as
+   * dropTeam does, close the vault and zero the keys, so nothing made under them is ever uploaded, and
+   * clear the mismatch (a still-forged offer flags it again, a genuine one opens it). The space stays;
+   * `activate` opens a fresh vault under the key taken next, which syncs the team from the server.
+   * Runs inside `exclusive`.
+   */
+  private async wipeTeamLocally(s: TeamSpace): Promise<void> {
+    await s.wipe(this.storage, this.userId);
+    s.vault = null;
+    s.vaultVersion = null;
+    s.anchorMismatch = false;
+    s.lastError = null;
+    await this.saveCache();
+    this.emit();
+  }
+
+  /**
+   * The server's current entry, offered afresh (a key this device held is not re-taken from its own
+   * copy of the entry). Offline: the next sync offers it.
+   */
+  private async offerTeamAfresh(teamId: string): Promise<void> {
     try {
       await this.refreshTeams();
     } catch (err) {
@@ -946,9 +992,6 @@ export class VaultAccount {
       const s = this.spaces.get(teamId);
       if (s) this.setError(s, this.errorOf(err));
     }
-    await this.backfillAnchors();
-    await this.uploadSpaceList();
-    await this.spaces.get(teamId)?.vault?.sync();
   }
 
   /**
