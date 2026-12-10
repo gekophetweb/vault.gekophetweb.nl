@@ -39,7 +39,7 @@ export class FakeSession {
   folderData: FolderRow[] = [];
   options: VaultOption[] = [{ id: "personal", name: "My vault", kind: "mine" }];
   teams: { id: string; name: string; rejoined: boolean }[] = [];
-  mismatched: string[] = [];
+  mismatched: { id: string; name: string; hint: string | null }[] = [];
   status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
   private readonly dataListeners = new Set<() => void>();
 

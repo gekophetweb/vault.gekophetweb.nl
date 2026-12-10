@@ -161,13 +161,31 @@ describe("teams whose key doesn't match the anchor", () => {
 
   it("shows the warning and the reset block", async () => {
     const w = await teamWorld();
-    vi.spyOn(w.session.account!, "mismatchedTeams").mockReturnValue(["t9"]);
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3 }]);
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     expect(block.getByText(WARNING)).toBeTruthy();
     expect(block.getByText(RESET_WARNING)).toBeTruthy();
-    expect(block.getByText("A team you were in before")).toBeTruthy();
+    expect(block.getByText("A team (name hidden until its key is trusted)")).toBeTruthy();
+    expect(block.queryByText("A team you were in before")).toBeNull();
     expect(block.getByRole("button", { name: "Reset trusted key" })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("names a team whose key this device still holds; nameless ones show their role and member count", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([
+      { id: "t1", name: "Ops", role: "admin", memberCount: 4 },
+      { id: "t2", name: null, role: "admin", memberCount: 2 },
+      { id: "t3", name: null, role: "member", memberCount: 1 },
+    ]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    expect(block.getByText("Ops")).toBeTruthy();
+    expect(block.getAllByText("A team (name hidden until its key is trusted)")).toHaveLength(2);
+    expect(block.getByText("Admin · 2 members")).toBeTruthy();
+    expect(block.getByText("Member · 1 member")).toBeTruthy();
+    expect(block.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(3);
     w.session.dispose();
   });
 
@@ -182,7 +200,7 @@ describe("teams whose key doesn't match the anchor", () => {
   it("reset asks for the master password, then calls resetTeamAnchor", async () => {
     const w = await teamWorld();
     const reset = vi.spyOn(w.session.account!, "resetTeamAnchor").mockResolvedValue(undefined);
-    vi.spyOn(w.session.account!, "mismatchedTeams").mockReturnValue(["t9"]);
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3 }]);
     const user = userEvent.setup();
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));

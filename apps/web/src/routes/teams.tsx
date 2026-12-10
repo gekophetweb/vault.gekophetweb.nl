@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
-import type { VaultAccount } from "@vault/vault-client";
+import type { MismatchedTeam as MismatchedTeamInfo, VaultAccount } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -9,11 +9,18 @@ import { Block } from "./settings-security";
 
 export const roleLabel = (role: string) => (role === "admin" ? "Admin" : "Member");
 
+export const NAMELESS_MISMATCHED_TEAM = "A team (name hidden until its key is trusted)";
+
+/** What the server says of a team (not encrypted): tells nameless rows apart. */
+const teamHint = (t: MismatchedTeamInfo) =>
+  `${roleLabel(t.role)}${t.memberCount !== null ? ` · ${t.memberCount} ${t.memberCount === 1 ? "member" : "members"}` : ""}`;
+
 /**
- * A team whose first key failed the anchor check has no key here, so no name: it is listed by what it is.
- * Resetting takes the key the server offers next on trust (spec §5.5), so it asks for the master password.
+ * A team whose key doesn't match the anchor: named when the key this device holds still opens its name,
+ * otherwise listed by what the server says of it. Resetting takes the key the server offers next on trust
+ * (spec §5.5), so it asks for the master password.
  */
-function MismatchedTeam({ account, teamId, onDone }: { account: VaultAccount; teamId: string; onDone: () => void }) {
+function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team: MismatchedTeamInfo; onDone: () => void }) {
   const session = useSession();
   const [pw, setPw] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +33,7 @@ function MismatchedTeam({ account, teamId, onDone }: { account: VaultAccount; te
     try {
       const { accountKey } = await session.confirmPassword(pw);
       accountKey.fill(0);
-      await account.resetTeamAnchor(teamId);
+      await account.resetTeamAnchor(team.id);
       setPw("");
       onDone();
     } catch (err) {
@@ -38,8 +45,8 @@ function MismatchedTeam({ account, teamId, onDone }: { account: VaultAccount; te
   return (
     <li>
       <div>
-        <strong>A team you were in before</strong>
-        <span className="hint">Its name shows once its key is trusted</span>
+        <strong>{team.name ?? NAMELESS_MISMATCHED_TEAM}</strong>
+        {team.name === null && <span className="hint">{teamHint(team)}</span>}
         <p className="notice notice-warn">
           Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
           trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
@@ -68,7 +75,7 @@ export function TeamsPage() {
   const [invites, setInvites] = useState<InviteForMeDto[] | null>(null);
   const [waiting, setWaiting] = useState<string[]>([]);
   const [rejoined, setRejoined] = useState<string[]>([]);
-  const [mismatched, setMismatched] = useState<string[]>([]);
+  const [mismatched, setMismatched] = useState<MismatchedTeamInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -79,7 +86,7 @@ export function TeamsPage() {
       setInvites(await account.invites()); // also refreshes the team list
       setWaiting(account.waitingTeams());
       setRejoined(account.rejoinedTeams());
-      setMismatched(account.mismatchedTeams());
+      setMismatched(account.mismatchedTeamDetails());
       setError(null);
     } catch (e) {
       setError(describeError(e));
@@ -93,7 +100,7 @@ export function TeamsPage() {
       account?.subscribe(() => {
         setWaiting(account.waitingTeams());
         setRejoined(account.rejoinedTeams());
-        setMismatched(account.mismatchedTeams());
+        setMismatched(account.mismatchedTeamDetails());
       }),
     [account],
   );
@@ -204,8 +211,8 @@ export function TeamsPage() {
         <Block title="Teams with a key you don't trust">
           <p className="notice notice-danger">This team&apos;s key doesn&apos;t match the one your account trusts.</p>
           <ul className="device-list">
-            {mismatched.map((id) => (
-              <MismatchedTeam key={id} account={account} teamId={id} onDone={() => void load()} />
+            {mismatched.map((t) => (
+              <MismatchedTeam key={t.id} account={account} team={t} onDone={() => void load()} />
             ))}
           </ul>
         </Block>

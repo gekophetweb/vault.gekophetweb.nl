@@ -6,17 +6,16 @@ import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
 
-// As REJOINED_TEAM_NAME in vault-data.ts (Jest cannot load that module).
-const NAMELESS_TEAM = "A team you were in before";
 const MISMATCH_WARNING = "This team's key doesn't match the one your account trusts.";
 const RESET_WARNING =
   "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
 
 /**
- * A team whose key failed the anchor check has no key here, so no name: it is shown like a nameless rejoined team.
- * Resetting asks for the master password (checked on this phone).
+ * A team whose key doesn't match the anchor: its name when this phone's key still opens it, otherwise a stand-in
+ * with the role and member count (see VaultData.mismatchedTeams). Resetting asks for the master password (checked
+ * on this phone).
  */
-function MismatchedTeamRow({ id }: { id: string }) {
+function MismatchedTeamRow({ id, name, hint }: { id: string; name: string; hint: string | null }) {
   const { session } = useSession();
   const t = useTheme();
   const [password, setPassword] = useState("");
@@ -40,7 +39,8 @@ function MismatchedTeamRow({ id }: { id: string }) {
   };
   return (
     <View style={{ gap: 8, padding: 12, borderRadius: SIZES.r, backgroundColor: t.bg, borderWidth: 1, borderColor: t.line }}>
-      <Text style={{ color: t.ink, fontSize: SIZES.text }}>{NAMELESS_TEAM}</Text>
+      <Text style={{ color: t.ink, fontSize: SIZES.text }}>{name}</Text>
+      {hint !== null && <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{hint}</Text>}
       <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{MISMATCH_WARNING}</Text>
       <Notice>{RESET_WARNING}</Notice>
       <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
@@ -108,8 +108,8 @@ export function ConfirmTeamsBanner() {
                 <Button title="I know this team" busy={acknowledging === team.id} disabled={acknowledging !== null} onPress={() => void acknowledge(team.id)} />
               </View>
             ))}
-            {mismatched.map((id) => (
-              <MismatchedTeamRow key={id} id={id} />
+            {mismatched.map((row) => (
+              <MismatchedTeamRow key={row.id} {...row} />
             ))}
             <Button title="Close" onPress={() => setOpen(false)} />
           </View>

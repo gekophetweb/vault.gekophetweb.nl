@@ -17,7 +17,7 @@ import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSe
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
-import { VaultData, totpNow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
+import { VaultData, totpNow, type MismatchedTeamRow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
 import type { EditStart, FolderRow, ItemRow } from "./views";
 
 const SYNC_SOON_MS = 1000;
@@ -590,7 +590,7 @@ export class MobileSession {
     return this.data.acknowledgeTeam(teamId);
   }
 
-  mismatchedTeams(): string[] {
+  mismatchedTeams(): MismatchedTeamRow[] {
     return this.data.mismatchedTeams();
   }
 

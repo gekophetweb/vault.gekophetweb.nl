@@ -7,6 +7,7 @@ export { PERSONAL };
 
 export const PERSONAL_NAME = "My vault";
 export const REJOINED_TEAM_NAME = "A team you were in before";
+export const NAMELESS_MISMATCHED_TEAM = "A team (name hidden until its key is trusted)";
 
 /** What VaultData reads of a Vault (@vault/vault-client): the real class fits, a fake does in tests. */
 export type VaultLike = {
@@ -46,6 +47,7 @@ export type AccountLike = {
   rejoinedTeams(): string[];
   acknowledgeTeam(teamId: string): Promise<void>;
   mismatchedTeams(): string[];
+  mismatchedTeamDetails(): readonly { id: string; name: string | null; role: string; memberCount: number | null }[];
   resetTeamAnchor(teamId: string): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
@@ -53,6 +55,8 @@ export type AccountLike = {
 /** "mine" is My vault, "vault" a personal vault, "team" a team. */
 export type VaultOption = { id: string; name: string; kind: "mine" | "vault" | "team" };
 export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
+/** A team whose key doesn't match the anchor: its name, or a stand-in with what the server says of it (`hint`). */
+export type MismatchedTeamRow = { id: string; name: string; hint: string | null };
 export type SyncStatus = { pending: number; error: string | null; rejected: number };
 
 /**
@@ -182,11 +186,18 @@ export class VaultData {
   }
 
   /**
-   * Teams whose key doesn't match the one this account trusts (no vault, no name here). They are not in
-   * `teamsToConfirm`: confirming them would not help, they need `resetTeamAnchor`.
+   * Teams whose key doesn't match the one this account trusts (no vault here). Named when the key this phone holds
+   * still opens the name; otherwise a stand-in, with the role and member count the server lists (not encrypted) so
+   * nameless rows can be told apart. They are not in `teamsToConfirm`: confirming them would not help, they need
+   * `resetTeamAnchor`.
    */
-  mismatchedTeams(): string[] {
-    return this.account()?.mismatchedTeams() ?? [];
+  mismatchedTeams(): MismatchedTeamRow[] {
+    return (this.account()?.mismatchedTeamDetails() ?? []).map((t) => {
+      if (t.name !== null) return { id: t.id, name: t.name, hint: null };
+      const role = t.role === "admin" ? "Admin" : "Member";
+      const count = t.memberCount !== null ? ` · ${t.memberCount} ${t.memberCount === 1 ? "member" : "members"}` : "";
+      return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count };
+    });
   }
 
   /** Trusts the next key the server offers for a mismatched team. The caller checks the master password first. */
