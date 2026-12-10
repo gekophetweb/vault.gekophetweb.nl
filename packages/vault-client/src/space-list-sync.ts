@@ -85,8 +85,13 @@ export class SpaceListSync {
   private receiveError: SyncError | null = null;
   /** An upload that failed; cleared by the next one that lands. */
   private uploadError: SyncError | null = null;
-  /** Ids whose anchors disagreed in the most recent merge (memory only). */
-  private conflicts: string[] = [];
+  /**
+   * Ids whose anchors disagreed in a merge on this device, with the anchor `at` they had after it:
+   * kept (and cached) until that team's anchor changes (a reset or a new anchor).
+   */
+  private conflicts = new Map<string, string>();
+  /** A server that has the list answered with one this device accepted, or with none yet (cached). */
+  private got = false;
 
   constructor(
     crypto: SpaceListCrypto,
@@ -102,25 +107,52 @@ export class SpaceListSync {
     this.list = cached.spaceList ?? { version: this.accepted, entries: {} };
     this.revision = cached.spaceListRevision;
     this.pending = cached.pendingSpaceList ?? false;
+    this.got = cached.spaceListReceived ?? cached.spaceListRevision !== undefined;
+    this.conflicts = new Map((cached.anchorConflicts ?? []).map((c) => [c.teamId, c.at]));
   }
 
   /** The cache fields of the list (see CachedTeams). */
-  cacheFields(): Pick<CachedTeams, "spaceList" | "spaceListVersion" | "spaceListRevision" | "pendingSpaceList"> {
+  cacheFields(): Pick<
+    CachedTeams,
+    "spaceList" | "spaceListVersion" | "spaceListRevision" | "pendingSpaceList" | "spaceListReceived" | "anchorConflicts"
+  > {
     return {
       spaceList: this.list,
       spaceListVersion: this.accepted,
       ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
       pendingSpaceList: this.pending,
+      spaceListReceived: this.got,
+      anchorConflicts: this.anchorConflicts().map((teamId) => ({ teamId, at: this.conflicts.get(teamId)! })),
     };
+  }
+
+  /**
+   * True once a server that has the list answered with one this device accepted, or said the user
+   * has none yet. Until then no first team key is taken (the anchor is unknown).
+   */
+  received(): boolean {
+    return this.got;
   }
 
   entry(id: string): SpaceListEntry | undefined {
     return this.list.entries[id];
   }
 
-  /** Team ids whose anchors disagreed (same key version, different hash) in the most recent merge. */
+  /**
+   * Team ids whose anchors disagreed (same key version, different hash) in a merge on this device,
+   * as long as their anchor is still the one the merge left (a reset or a new anchor clears it).
+   */
   anchorConflicts(): string[] {
-    return [...this.conflicts];
+    for (const [id, at] of this.conflicts) if (this.list.entries[id]?.anchor?.at !== at) this.conflicts.delete(id);
+    return [...this.conflicts.keys()];
+  }
+
+  /** Records the conflicts of a merge, against the anchor the merged list holds. */
+  private noteConflicts(ids: string[]): void {
+    for (const id of ids) {
+      const at = this.list.entries[id]?.anchor?.at;
+      if (at !== undefined) this.conflicts.set(id, at);
+    }
   }
 
   lastError(): SyncError | null {
@@ -214,16 +246,19 @@ export class SpaceListSync {
     }
     const prev = this.list;
     let next = prev;
+    let conflicts: string[] = [];
     if (remote) {
-      const { list: merged, conflicts } = mergeLists(prev, remote);
-      this.conflicts = [...new Set(conflicts)];
-      next = sameEntries(merged, remote) ? remote : merged;
+      const merged = mergeLists(prev, remote);
+      conflicts = merged.conflicts;
+      next = sameEntries(merged.list, remote) ? remote : merged.list;
     }
     if (remote) this.accepted = Math.max(this.accepted, remote.version);
     if (firstRun) next = this.withLocal(next, local);
     // Local changes, or the server has none while this device does: ours goes up.
     if (next !== remote && Object.keys(next.entries).length > 0) this.pending = true;
     this.list = next;
+    this.noteConflicts(conflicts);
+    this.got = true;
     this.receiveError = null;
     await this.apply(prev, next);
   }
@@ -274,8 +309,8 @@ export class SpaceListSync {
         if (remote && remote.version >= this.accepted) {
           const prev = this.list;
           const { list, conflicts } = mergeLists(prev, remote);
-          this.conflicts = [...new Set(conflicts)];
           this.list = list;
+          this.noteConflicts(conflicts);
           this.accepted = remote.version;
           await this.apply(prev, this.list);
         }

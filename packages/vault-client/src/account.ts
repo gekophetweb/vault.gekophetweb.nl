@@ -34,7 +34,7 @@ import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
-import { TeamSpace, type ActivateContext } from "./team-space.js";
+import { TEAM_KEY_ANCHOR_MISMATCH, TeamSpace, type ActivateContext } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
@@ -103,6 +103,13 @@ export const TEAM_UNVERIFIED = "team_unverified";
  * version of a team, so one of them took a key the other did not.
  */
 export const TEAM_ANCHOR_CONFLICT = "team_anchor_conflict";
+
+/**
+ * A confirmed team whose key doesn't match the account's anchor (`mismatchedTeams`): what can be shown
+ * of it. `name` is the one the key held here still opens (null when this device holds none); `role`
+ * and `memberCount` are the server's own (not encrypted), to tell nameless rows apart.
+ */
+export type MismatchedTeam = { id: string; name: string | null; role: TeamRole; memberCount: number | null };
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -200,6 +207,8 @@ export class VaultAccount {
   private readonly writeTeamAnchors: boolean;
   /** The anchor conflict error last shown, kept while the conflicting ids stay the same (stable `at`). */
   private conflictError: { ids: string; error: SyncError } | null = null;
+  /** A personal sync came without a space list: an older server, which has none (first keys on trust). */
+  private listsUnsupported = false;
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
@@ -275,7 +284,7 @@ export class VaultAccount {
     if (!this.view) {
       const out: TeamView[] = [];
       for (const s of this.spaces.values()) {
-        if (!s.vault || !s.confirmed) continue;
+        if (!s.vault || !s.confirmed || s.anchorMismatch) continue;
         out.push(
           Object.freeze({
             id: s.id,
@@ -313,8 +322,9 @@ export class VaultAccount {
   /**
    * Why the space list last failed to sync: a list from the server that was refused (it did not
    * decrypt, or is older than one this device accepted; cleared by the next accepted one), or an
-   * upload that failed (cleared when one lands). Without either, TEAM_ANCHOR_CONFLICT when the last
-   * merge found anchors that disagree. Null when none of these.
+   * upload that failed (cleared when one lands). Without either, TEAM_ANCHOR_CONFLICT while a merge on
+   * this device found anchors that disagree (kept, across reloads, until that team's anchor changes: a
+   * reset or a new anchor). Null when none of these.
    */
   spaceListError(): SyncError | null {
     const err = this.lists.lastError();
@@ -336,12 +346,28 @@ export class VaultAccount {
   }
 
   /**
-   * Ids of confirmed teams whose key was refused because it doesn't match the anchor in the space
-   * list (TEAM_KEY_ANCHOR_MISMATCH). They stay closed (no vault, no name) until a key that matches is
-   * offered, or the user resets the team's anchor (`resetTeamAnchor`).
+   * Ids of confirmed teams whose key doesn't match the anchor in the space list
+   * (TEAM_KEY_ANCHOR_MISMATCH): a first key that was refused, or a key held here that the account no
+   * longer trusts (another anchor for it, a reset made after it was taken, or anchors that disagree).
+   * They stay closed (no vault, not in `teams()`) until the anchor matches again, or the user resets
+   * the team's anchor (`resetTeamAnchor`).
    */
   mismatchedTeams(): string[] {
-    return [...this.spaces.values()].filter((s) => s.anchorMismatch && s.confirmed).map((s) => s.id);
+    return this.mismatched().map((s) => s.id);
+  }
+
+  /** `mismatchedTeams` with what can be shown of each (see MismatchedTeam). */
+  mismatchedTeamDetails(): MismatchedTeam[] {
+    return this.mismatched().map((s) => ({
+      id: s.id,
+      name: s.currentKey() && s.name ? s.name : null,
+      role: s.dto.role,
+      memberCount: s.dto.memberCount ?? null,
+    }));
+  }
+
+  private mismatched(): TeamSpace[] {
+    return [...this.spaces.values()].filter((s) => s.anchorMismatch && s.confirmed);
   }
 
   /**
@@ -389,6 +415,13 @@ export class VaultAccount {
   async sync(): Promise<void> {
     await this.personal.sync();
     await Promise.all([...this.spaces.values()].map((s) => s.vault?.sync()));
+    // A key taken in this sync is anchored before the list goes up: a reset this device made offline
+    // never goes up bare when it could carry the anchor that replaces it.
+    if (this.writeTeamAnchors) {
+      await this.exclusive(async () => {
+        if (await this.writeAnchors()) await this.saveCache();
+      });
+    }
     // A space list that could not go up before (or was refused from the server) goes up now.
     await this.uploadSpaceList();
     if (this.userKeys) {
@@ -400,17 +433,21 @@ export class VaultAccount {
   }
 
   /**
-   * Anchors every team the space list holds as `known` without a real anchor (none, or reset), whose
-   * current key this device has open: `anchor(current key, current version)`, at now. The entry's own
-   * `at` and `state` stay as they are (`setAnchor`). Returns whether anything changed. Runs inside
-   * `exclusive`; a no-op unless `writeTeamAnchors`.
+   * Anchors every team the space list holds as `known` without a real anchor, whose current key this
+   * device has open and trusts: `anchor(current key, current version)`, at now. Over a reset only with
+   * a key this device took after it (`trustedAt`): a key held from before is no longer trusted (the
+   * team is mismatched here). Never for a mismatched team. The entry's own `at` and `state` stay as
+   * they are (`setAnchor`). Returns whether anything changed. Runs inside `exclusive`; a no-op unless
+   * `writeTeamAnchors`.
    */
   private async writeAnchors(): Promise<boolean> {
     if (!this.writeTeamAnchors || !this.userKeys) return false;
     let changed = false;
     for (const s of this.spaces.values()) {
       const entry = this.lists.entry(s.id);
-      if (entry?.state !== "known" || (entry.anchor && !("reset" in entry.anchor))) continue;
+      const anchor = entry?.anchor;
+      if (entry?.state !== "known" || (anchor && !("reset" in anchor))) continue;
+      if (anchor && !(s.trustedAt !== null && s.trustedAt >= anchor.at)) continue;
       if (!s.confirmed || s.rejoin || s.anchorMismatch) continue;
       const current = s.currentKey();
       if (!current) continue;
@@ -442,6 +479,9 @@ export class VaultAccount {
     return this.exclusive(async () => {
       if (spaceList !== undefined) {
         await this.lists.receive(spaceList, { known: this.known, dropped: this.tombstones, personal: this.personalIds });
+      } else if (teams) {
+        // An older server: it has no space list, so no anchor will ever come (first keys on trust).
+        this.listsUnsupported = true;
       }
       if (teams) await this.applyTeams(teams);
       else if (spaceList !== undefined) this.emit();
@@ -480,6 +520,8 @@ export class VaultAccount {
         this.tombstones.set(id, Math.max(this.tombstones.get(id) ?? 0, e.highestVersion ?? 0));
       }
     }
+    // The keys held (and first keys waiting for the list) are checked against the anchors it holds now.
+    for (const s of this.spaces.values()) await this.activate(s);
     await this.saveCache();
     // Listeners hear of it from the caller, once the team list is applied too (removals first).
     this.view = null;
@@ -577,10 +619,9 @@ export class VaultAccount {
       clock: this.clock,
       keyLinks: async (teamId, since) => (await this.api.teamKeyLinks(teamId, since)).links,
       stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
-      anchor: (id) => {
-        const a = this.lists.entry(id)?.anchor;
-        return a && !("reset" in a) ? { v: a.v, h: a.h } : null;
-      },
+      anchor: (id) => this.lists.entry(id)?.anchor,
+      listKnown: () => this.lists.received() || this.listsUnsupported,
+      anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
     };
   }
 
@@ -699,6 +740,7 @@ export class VaultAccount {
     }
     await this.exclusive(async () => {
       const s = new TeamSpace(dto, new Map([[1, sealed]]));
+      s.trustedAt = this.clock().toISOString();
       if (this.userKeys) s.addKey(1, teamKey);
       else teamKey.fill(0);
       this.spaces.set(id, s);
@@ -862,14 +904,15 @@ export class VaultAccount {
    * now) and forgets the team's keys on this device (zeroed, sealed copies dropped from the cache)
    * along with its local vault cache (rows, queued and refused writes are never uploaded); the team
    * stays. The key the server offers now is then taken on trust and anchored again (a later
-   * `at`, replacing the reset). The UI confirms the master password before calling this. Needs the
-   * account unlocked.
+   * `at`, replacing the reset). Only for a team in `mismatchedTeams()` (else VaultError
+   * `unknown_team`). The UI confirms the master password before calling this. Needs the account
+   * unlocked.
    */
   async resetTeamAnchor(teamId: string): Promise<void> {
     this.requireUnlocked();
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
-      if (!s) throw new VaultError("not_found", "No such team");
+      if (!s || !s.anchorMismatch || !s.confirmed) throw new VaultError("unknown_team", "That team's key is not in question");
       const at = this.clock().toISOString();
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.lists.set(teamId, { state: "known", kind, anchor: { reset: true, at } });
@@ -1078,6 +1121,7 @@ export class VaultAccount {
     this.requireUnlocked();
     const s = this.spaces.get(teamId);
     if (!s?.confirmed) throw new VaultError("not_found", "No such team");
+    if (s.anchorMismatch) throw new VaultError(TEAM_KEY_ANCHOR_MISMATCH, "This team's key doesn't match the one your account trusts");
     const current = s.currentKey();
     if (!current) throw new VaultError("team_key", "The team key is not available");
     return current;
@@ -1094,10 +1138,19 @@ export class VaultAccount {
       for (const id of cached.personal ?? []) this.personalIds.add(id);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
+      const mismatched = new Set(cached.anchorMismatch ?? []);
+      const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
+      const at = this.clock().toISOString();
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
         const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])));
         s.rejoin = this.tombstones.has(d.id);
+        s.trustedAt = trustedAt.get(d.id) ?? null;
+        if (mismatched.has(d.id)) {
+          // Still closed after a reload (no key is taken by it); activation checks a held key again.
+          s.anchorMismatch = true;
+          s.lastError = { code: TEAM_KEY_ANCHOR_MISMATCH, message: "This team's key doesn't match the one your account trusts", at };
+        }
         this.spaces.set(d.id, s);
       }
     }
@@ -1118,6 +1171,8 @@ export class VaultAccount {
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
       personal: [...this.personalIds],
       ...this.lists.cacheFields(),
+      anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
+      trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
     };
     return this.storage.saveTeams(this.userId, v);
   }

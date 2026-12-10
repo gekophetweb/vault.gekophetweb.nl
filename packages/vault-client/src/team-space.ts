@@ -5,6 +5,7 @@ import {
   decryptTeamName,
   openTeamKey,
   unwrapTeamKeyLink,
+  type TeamKeyAnchor,
   type TeamRef,
   type UserKeys,
 } from "@vault/core";
@@ -24,17 +25,26 @@ export type ActivateContext = {
   /** False once the account was locked (or its keys replaced) since the activation started. */
   stillUnlocked(): boolean;
   /**
-   * The team key anchor the account's space list holds for the team (null: none, or reset). A first
-   * key is only taken if it matches it (spec §5.3).
+   * The team key anchor the account's space list holds for the team (a real one or a reset;
+   * undefined: none). A first key is only taken if it matches a real one (spec §5.3), and the keys
+   * this device holds are checked against it (§5.3, held keys).
    */
-  anchor(teamId: string): { v: number; h: string } | null;
+  anchor(teamId: string): TeamKeyAnchor | undefined;
+  /**
+   * True once the account's space list came from a server that has it (or the server has no lists
+   * at all): until then the anchor is unknown, and a first key waits.
+   */
+  listKnown(): boolean;
+  /** True while the team's anchors disagreed in a merge on this device (TEAM_ANCHOR_CONFLICT). */
+  anchorConflict(teamId: string): boolean;
 };
 
 /** SyncError code: the server offered a team key this device can't trust; it was not taken. */
 export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
 /**
- * SyncError code: the team's first key on this device doesn't match the anchor in the account's space
- * list (the key the user's account trusts); it was not taken and the team stays closed.
+ * SyncError code: the team's key doesn't match the anchor in the account's space list (the key the
+ * user's account trusts): a first key was not taken, or the key this device holds is no longer trusted
+ * (another anchor, a reset after it was taken, or anchors that disagree). The team stays closed.
  */
 export const TEAM_KEY_ANCHOR_MISMATCH = "team_key_anchor_mismatch";
 
@@ -57,7 +67,12 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  *   then the team stays on the key it has;
  * - the first key of a team on this device is checked against the anchor in the account's space
  *   list, directly or by walking the key chain down to it (team key anchors spec §5.3); without an
- *   anchor it is taken on trust (teams spec §6.4). Either way it waits in `pending` for `activate`.
+ *   anchor it is taken on trust (teams spec §6.4), but only once the list was received (until then
+ *   the anchor is unknown). Either way it waits in `pending` for `activate`;
+ * - the keys held are checked against every anchor the list later holds (directly, or walking the
+ *   chain down to its version). A mismatch, a reset made after the key was taken, or anchors that
+ *   disagree close the team on this device (`anchorMismatch`) until the anchor matches again or the
+ *   user resets it.
  */
 export class TeamSpace {
   dto: TeamDto;
@@ -79,10 +94,18 @@ export class TeamSpace {
   /** Why the last key rotation, or opening or verifying the team key, failed; null after a success. */
   lastError: SyncError | null = null;
   /**
-   * The first key offered for this team didn't match the account's anchor (TEAM_KEY_ANCHOR_MISMATCH):
-   * the team stays closed. Cleared when a key is taken.
+   * The team's key doesn't match the account's anchor (TEAM_KEY_ANCHOR_MISMATCH): a first key offered
+   * that was refused (cleared when a key is taken), or the key held here no longer trusted (cleared
+   * once the anchor matches it again). The team stays closed.
    */
   anchorMismatch = false;
+  /**
+   * When this device took the team's first key, the root of the keys it holds (later keys follow
+   * from it through the chain); null: unknown, before any reset. Persisted (CachedTeams.trustedAt).
+   */
+  trustedAt: string | null = null;
+  /** The real anchor the keys held were last found to match (`v:h`; memory only). */
+  private checkedAnchor: string | null = null;
 
   constructor(dto: TeamDto, sealed: Map<number, string> = new Map()) {
     this.dto = dto;
@@ -183,12 +206,19 @@ export class TeamSpace {
     try {
       await this.openKeys(ctx);
       await this.verifyPending(ctx);
+      await this.checkHeld(ctx);
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
+      if (this.anchorMismatch) {
+        // Closed on this device: nothing is synced or written under a key the account doesn't trust.
+        this.closeVault();
+        this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
+        return;
+      }
       if (!key) {
-        // A first key that failed the anchor, or waits for its links: lastError says why.
-        if (this.anchorMismatch || this.pending) return;
+        // A first key that waits for the space list or its links: lastError says why, if anything.
+        if (this.pending && this.sealed.size === 0) return;
         throw new VaultError("team_key", "The team key could not be opened");
       }
       if (!ctx.stillUnlocked()) return;
@@ -240,8 +270,12 @@ export class TeamSpace {
     const opened = [...this.keys.keys()].filter((v) => v < target);
     if (opened.length === 0) {
       const anchor = ctx.anchor(this.id);
-      if (anchor) return this.verifyFirst(ctx, d, anchor);
-      if (this.sealed.size === 0) return this.trustFirst(ctx, d);
+      if (anchor && !("reset" in anchor)) return this.verifyFirst(ctx, d, anchor);
+      if (this.sealed.size === 0) {
+        // No anchor known yet: the space list hasn't come. The key waits for it.
+        if (!ctx.listKnown()) return;
+        return this.trustFirst(ctx, d);
+      }
       this.pending = null;
       this.untrusted("The team's new key can't be checked: no earlier key could be opened", at());
       return;
@@ -295,8 +329,8 @@ export class TeamSpace {
   }
 
   /**
-   * No anchor for the team's first key on this device: it is taken on trust (teams spec §6.4), as it
-   * always was. A key that doesn't open is kept sealed; `activate` reports it.
+   * No anchor for the team's first key on this device (none, or a reset): it is taken on trust (teams
+   * spec §6.4), as it always was. A key that doesn't open is kept sealed; `activate` reports it.
    */
   private async trustFirst(ctx: ActivateContext, d: TeamDto): Promise<void> {
     const target = d.keyVersion ?? 0;
@@ -304,6 +338,10 @@ export class TeamSpace {
     this.sealed.set(target, d.wrappedTeamKey!);
     this.dto = d;
     this.anchorMismatch = false;
+    // Taken after the reset the list shows (if any), even when this device's clock is behind it.
+    const now = ctx.clock().toISOString();
+    const a = ctx.anchor(this.id);
+    this.trustedAt = a && "reset" in a && a.at > now ? a.at : now;
     let key: Uint8Array;
     try {
       key = await openTeamKey(ctx.me, d.wrappedTeamKey!, { teamId: this.id, keyVersion: target }, ctx.userId);
@@ -354,7 +392,10 @@ export class TeamSpace {
     try {
       offered = await openTeamKey(ctx.me, d.wrappedTeamKey!, { teamId: this.id, keyVersion: target }, ctx.userId);
     } catch {
-      return; // Not openable: `activate` reports that the team key could not be opened.
+      // Not openable: `activate` reports that the team key could not be opened (not an earlier mismatch).
+      this.anchorMismatch = false;
+      if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      return;
     }
     // Walk down from the offered key to the anchored version; every key on the way is kept only if
     // the last one matches the anchor.
@@ -384,7 +425,92 @@ export class TeamSpace {
     for (const [v, k] of chain) this.addKey(v, k);
     this.dto = d;
     this.anchorMismatch = false;
+    this.trustedAt = at();
+    this.checkedAnchor = `${anchor.v}:${anchor.h}`;
     this.lastError = null;
+  }
+
+  /**
+   * Checks the keys this device holds against the account's anchor (spec §5.3, held keys) and sets
+   * `anchorMismatch` from it: a real anchor must match the key held at its version (or the key the
+   * chain gives, walked down from the oldest key held above it); a reset must be older than the key
+   * (`trustedAt`); anchors that disagreed in a merge here trust neither key. Nothing changes when it
+   * can't be checked (no key held, the anchor is newer than every key held, links unreachable).
+   */
+  private async checkHeld(ctx: ActivateContext): Promise<void> {
+    if (this.keys.size === 0) return;
+    const verdict = await this.heldVerdict(ctx);
+    if (verdict === null) return;
+    if (verdict === true) {
+      if (!this.anchorMismatch) return;
+      this.anchorMismatch = false;
+      if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      return;
+    }
+    if (this.anchorMismatch && this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH && this.lastError.message === verdict) return;
+    this.anchorMismatch = true;
+    this.lastError = { code: TEAM_KEY_ANCHOR_MISMATCH, message: verdict, at: ctx.clock().toISOString() };
+  }
+
+  /** True: the keys held are trusted; a string: why not; null: can't tell now. */
+  private async heldVerdict(ctx: ActivateContext): Promise<true | string | null> {
+    if (ctx.anchorConflict(this.id)) {
+      return "Your devices trust different keys for this team; the key on this device can't be trusted until you reset it";
+    }
+    const a = ctx.anchor(this.id);
+    if (!a) return true;
+    if ("reset" in a) {
+      return this.trustedAt !== null && this.trustedAt >= a.at
+        ? true
+        : "This team's trusted key was reset; the key this device took before that is no longer trusted";
+    }
+    const memo = `${a.v}:${a.h}`;
+    if (this.checkedAnchor === memo) return true;
+    const ref = { teamId: this.id, keyVersion: a.v };
+    let ok: boolean;
+    const held = this.keys.get(a.v);
+    if (held) {
+      ok = await checkTeamKeyAnchor(held, ref, a.h);
+    } else {
+      const above = [...this.keys.keys()].filter((v) => v > a.v);
+      if (above.length === 0) return null;
+      const from = Math.min(...above);
+      let links: Map<number, string>;
+      try {
+        links = new Map((await ctx.keyLinks(this.id, a.v)).map((l) => [l.keyVersion, l.linkEnc]));
+      } catch {
+        return null; // Offline or refused: checked again on the next activation.
+      }
+      if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      const start = this.keys.get(from);
+      if (!start) return null;
+      let walked: Uint8Array | null = new Uint8Array(start);
+      for (let v = from; v > a.v && walked; v--) {
+        const link = links.get(v);
+        const next: Uint8Array = walked;
+        try {
+          walked = link ? await unwrapTeamKeyLink(next, link, { teamId: this.id, keyVersion: v }) : null;
+        } catch {
+          walked = null;
+        }
+        next.fill(0);
+      }
+      ok = walked !== null && (await checkTeamKeyAnchor(walked, ref, a.h));
+      walked?.fill(0);
+    }
+    if (ok) {
+      this.checkedAnchor = memo;
+      return true;
+    }
+    return "This team's key doesn't match the one your account trusts";
+  }
+
+  /** Closes the vault (it writes and syncs nothing more); `activate` opens a fresh one once trusted. */
+  private closeVault(): void {
+    if (!this.vault) return;
+    this.vault.close();
+    this.vault = null;
+    this.vaultVersion = null;
   }
 
   /** Fresh cryptos of every opened key older than `version`. */
@@ -431,6 +557,8 @@ export class TeamSpace {
     this.lock();
     this.sealed.clear();
     this.pending = null;
+    this.trustedAt = null;
+    this.checkedAnchor = null;
     if (vault) {
       // A save already in flight may have recreated the slot.
       await vault.idle();

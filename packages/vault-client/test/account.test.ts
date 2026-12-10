@@ -936,6 +936,61 @@ describe("VaultAccount", () => {
       expect(s.lastError).toBeNull();
     });
 
+    it("a mismatch survives a reload (no key taken by it), and is checked again on the next sync", async () => {
+      const { w, teamId } = await anchored();
+      await anchor(w, teamId, 1);
+      await forgeKey(w, teamId, 1);
+      const { b, storage } = await newDevice(w);
+      expect(b.mismatchedTeams()).toEqual([teamId]);
+      b.lock();
+      const b2 = await open(w, A, storage);
+      expect(b2.mismatchedTeams()).toEqual([teamId]);
+      expect(closed(b2, storage, teamId).lastError?.code).toBe(TEAM_KEY_ANCHOR_MISMATCH);
+      await b2.sync();
+      expect(b2.mismatchedTeams()).toEqual([teamId]);
+      expect(closed(b2, storage, teamId).lastError?.code).toBe(TEAM_KEY_ANCHOR_MISMATCH);
+    });
+
+    it("a newly offered key that won't open clears the mismatch and reports the open failure", async () => {
+      const { w, teamId } = await anchored();
+      await anchor(w, teamId, 1);
+      await forgeKey(w, teamId, 1);
+      const { b, storage } = await newDevice(w);
+      expect(b.mismatchedTeams()).toEqual([teamId]);
+      // A key sealed to someone else's public key: it doesn't open here.
+      const other = generateKeyPair();
+      w.server.team(teamId).members.get(A)!.wrappedTeamKey = await sealTeamKey(createTeamKey(), other.publicKey, { teamId, keyVersion: 1 }, A);
+      await b.sync();
+      const s = closed(b, storage, teamId);
+      expect(s.anchorMismatch).toBe(false);
+      expect(b.mismatchedTeams()).toEqual([]);
+      expect(s.lastError?.code).toBe("team_key");
+    });
+
+    it("a device that holds keys reports a current key that won't open, even with a newer key pending", async () => {
+      const { w, a, teamId } = await anchored();
+      await anchor(w, teamId, 1);
+      const { b, storage } = await newDevice(w);
+      expect(b.team(teamId)!.keyVersion).toBe(1);
+      b.lock();
+      // The sealed key cached on this device is damaged: it no longer opens.
+      const other = generateKeyPair();
+      const cached = storage.teamsSnapshot(A)!;
+      cached.sealedKeys = await Promise.all(
+        cached.sealedKeys.map(async (k) =>
+          k.teamId === teamId ? { ...k, wrappedTeamKey: await sealTeamKey(createTeamKey(), other.publicKey, { teamId, keyVersion: 1 }, A) } : k,
+        ),
+      );
+      await storage.saveTeams(A, cached);
+      w.server.team(teamId).rotationPending = true;
+      await a.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      w.server.failKeyLinks = 1;
+      const b2 = await open(w, A, storage);
+      await b2.sync();
+      expect(space(b2, teamId).lastError?.code).toBe("team_key");
+    });
+
     it("acknowledgeTeam does not open a team whose key fails the anchor", async () => {
       const { w, teamId } = await anchored();
       await anchor(w, teamId, 1);
