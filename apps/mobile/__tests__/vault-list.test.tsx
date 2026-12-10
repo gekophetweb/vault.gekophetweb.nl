@@ -139,7 +139,7 @@ describe("teams to confirm banner", () => {
   const RESET_COPY =
     "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
   const HELD_RESET_COPY =
-    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
+    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server. If you aren't sure, don't reset here. A key that's wrong can't open the items your team already had: if your other device shows them, that one has the right key.";
 
   it("a mismatched team shows the warning, and the reset asks for the master password first", async () => {
     const { fake } = await setup();
@@ -216,11 +216,22 @@ describe("teams to confirm banner", () => {
     ];
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "2 teams need your OK on this device" }));
-    expect(screen.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(2);
+    // Only the team without a key here gets a reset (m1 gets check again), and it takes the server's next key.
+    expect(screen.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(1);
     expect(screen.queryByText(OTHER_DEVICE_RESET)).toBeNull();
-    // Each reset says what it does: keep the key held here (m1), or take the server's next key (m2).
-    expect(screen.getAllByText(HELD_RESET_COPY)).toHaveLength(1);
+    expect(screen.queryByText(HELD_RESET_COPY)).toBeNull();
     expect(screen.getAllByText(RESET_COPY)).toHaveLength(1);
+  });
+
+  it("a key taken after the anchor (canCheckAgain) gets only Check again: no reset, no master password", async () => {
+    const { fake } = await setup();
+    fake.mismatched = [{ id: "m1", name: "Ops", hint: null, canCheckAgain: true, heldKeyMismatch: true }];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
+    expect(screen.getByRole("button", { name: "Check again on this device" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Reset trusted key" })).toBeNull();
+    expect(screen.queryByLabelText("Master password")).toBeNull();
+    expect(screen.queryByText(HELD_RESET_COPY)).toBeNull();
   });
 
   it("shows a failed check again", async () => {

@@ -13,7 +13,7 @@ const RESET_WARNING =
 
 /** The reset on a phone that holds a key for the team keeps that key and makes it the trusted one. */
 const HELD_RESET_WARNING =
-  "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
+  "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server. If you aren't sure, don't reset here. A key that's wrong can't open the items your team already had: if your other device shows them, that one has the right key.";
 
 const OTHER_DEVICE_RESET =
   "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
@@ -73,11 +73,16 @@ function MismatchedTeamRow({ id, name, hint, canCheckAgain, heldKeyMismatch }: M
           <Button title="Check again on this device" busy={busy} disabled={busy} onPress={() => void checkAgain()} />
         </>
       )}
-      {heldKeyMismatch && !canCheckAgain && <Notice>{OTHER_DEVICE_RESET}</Notice>}
-      <Notice>{heldKeyMismatch ? HELD_RESET_WARNING : RESET_WARNING}</Notice>
-      <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
+      {/* A key taken after the anchor is the suspect: check again is its only way out, never the reset. */}
+      {!canCheckAgain && (
+        <>
+          {heldKeyMismatch && <Notice>{OTHER_DEVICE_RESET}</Notice>}
+          <Notice>{heldKeyMismatch ? HELD_RESET_WARNING : RESET_WARNING}</Notice>
+          <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
+        </>
+      )}
       {error && <ErrorText>{error}</ErrorText>}
-      <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />
+      {!canCheckAgain && <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />}
     </View>
   );
 }
