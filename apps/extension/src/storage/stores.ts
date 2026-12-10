@@ -1,4 +1,5 @@
 import { browser } from "wxt/browser";
+import type { RegionsInfo } from "@vault/api-client";
 import { DEFAULT_PASSWORD_OPTIONS, fromB64url, toB64url, type PassphraseOptions, type PasswordOptions } from "@vault/core";
 
 export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
@@ -34,6 +35,12 @@ export const local = {
     return (await read<string>("local", "server")) ?? DEFAULT_SERVER;
   },
   setServer: (origin: string) => area.local.set({ server: origin }),
+
+  /** The last region list fetched, with the server it came from (one entry). */
+  async getRegions(): Promise<{ server: string; info: RegionsInfo } | null> {
+    return (await read<{ server: string; info: RegionsInfo }>("local", "regions")) ?? null;
+  },
+  setRegions: (v: { server: string; info: RegionsInfo }) => area.local.set({ regions: v }),
 
   async getLastUser(): Promise<{ userId: string; email: string } | null> {
     return (await read<{ userId: string; email: string }>("local", "lastUser")) ?? null;

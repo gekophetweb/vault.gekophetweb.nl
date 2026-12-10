@@ -61,8 +61,8 @@ describe("bitwarden-json", () => {
     expect(cafe.payload.notes).toBe(NOTE);
     expect(cafe.payload.favorite).toBe(true);
     expect(cafe.payload.urls).toEqual([
-      { url: "https://cafe.example.com/login", match: "domain" },
-      { url: "https://cafe.example.org", match: "domain" },
+      { url: "https://cafe.example.com/login", match: "host" },
+      { url: "https://cafe.example.org", match: "host" },
     ]);
     expect(cafe.payload.totp?.secret).toBe(CAFE_TOTP);
     expect(cafe.payload.totp?.issuer).toBe("Cafe");
@@ -115,7 +115,7 @@ describe("1password-csv", () => {
     expect(r.items).toHaveLength(2);
     const cafe = byName(r, "Café ☕");
     expect(cafe.payload.username).toBe("barista");
-    expect(cafe.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "domain" }]);
+    expect(cafe.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "host" }]);
     expect(cafe.payload.totp?.secret).toBe(CAFE_TOTP);
     expect(cafe.payload.notes).toBe(NOTE);
     expect(byName(r, "Bad totp").payload.totp).toBeUndefined();
@@ -210,7 +210,7 @@ describe("browser-csv", () => {
     const cafe = byName(r, "Café ☕");
     expect(cafe.payload.notes).toBe(NOTE.replace("\n", "\r\n"));
     expect(cafe.payload.password).toBe("p@ss,word");
-    expect(cafe.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "domain" }]);
+    expect(cafe.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "host" }]);
     expect(byName(r, "example.org").payload.notes).toBeUndefined();
   });
 
@@ -279,7 +279,7 @@ describe("generic-csv", () => {
     expect(r.items).toHaveLength(1);
     const it = byName(r, "Café ☕");
     expect(it.payload.username).toBe("barista");
-    expect(it.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "domain" }]);
+    expect(it.payload.urls).toEqual([{ url: "https://cafe.example.com", match: "host" }]);
     expect(it.payload.totp?.secret).toBe(CAFE_TOTP);
     expect(it.payload.notes).toBe(NOTE);
     expect(r.folders).toEqual([

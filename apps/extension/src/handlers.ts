@@ -26,18 +26,25 @@ function failure(e: unknown): Response<never> {
 
 type Spaces = { options: VaultOption[]; vaults: Map<string, Vault> };
 
-/** Personal + teams that are not unverified (an unverified team is not used until acknowledged). */
+/** My vault, personal vaults by name, then teams; spaces that are unverified are left out until acknowledged. */
 function spaces(session: ExtensionSession): Spaces {
   const options: VaultOption[] = [];
   const vaults = new Map<string, Vault>();
   const account = session.account();
   if (!account) return { options, vaults };
-  options.push({ id: PERSONAL, name: PERSONAL_NAME });
+  options.push({ id: PERSONAL, name: PERSONAL_NAME, kind: "main" });
   vaults.set(PERSONAL, account.personal);
-  for (const t of account.teams()) {
-    if (t.unverified) continue;
-    options.push({ id: t.id, name: t.name });
-    vaults.set(t.id, t.vault);
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
+  const groups = [
+    { kind: "personal", list: [...account.personalVaults()].sort(byName) },
+    { kind: "team", list: [...account.realTeams()].sort(byName) },
+  ] as const;
+  for (const { kind, list } of groups) {
+    for (const t of list) {
+      if (t.unverified) continue;
+      options.push({ id: t.id, name: t.name, kind });
+      vaults.set(t.id, t.vault);
+    }
   }
   return { options, vaults };
 }
@@ -57,7 +64,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   let lastError: string | null = null;
   if (account) {
     for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: t.name });
-    for (const id of account.rejoinedTeams()) teamsToConfirm.push({ id, name: null });
+    for (const id of account.rejoinedTeams()) if (!teamsToConfirm.some((t) => t.id === id)) teamsToConfirm.push({ id, name: null });
     for (const v of vaults.values()) {
       const st = v.status();
       pending += st.pending;
@@ -118,6 +125,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       return session.signOut();
     case "setServer":
       return session.setServer(req.origin);
+    case "regions":
+      return session.regions();
     case "setAutoLock":
       return session.setAutoLockMinutes(req.minutes);
     case "setVaultChoice":

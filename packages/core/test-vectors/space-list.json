@@ -1,0 +1,35 @@
+{
+  "userId": "user-1",
+  "accountKeyHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+  "list": {
+    "version": 7,
+    "entries": {
+      "team-personal": {
+        "state": "known",
+        "kind": "personal",
+        "at": "2026-12-01T10:00:00.000Z"
+      },
+      "team-shared": {
+        "state": "known",
+        "kind": "team",
+        "at": "2026-12-02T11:00:00.000Z"
+      },
+      "team-left": {
+        "state": "dropped",
+        "kind": "team",
+        "highestVersion": 3,
+        "at": "2026-12-03T12:00:00.000Z"
+      }
+    },
+    "opaque": {
+      "team-future": {
+        "state": "k",
+        "kind": "x",
+        "at": "2026-12-04T13:00:00.000Z"
+      }
+    }
+  },
+  "plaintextJson": "{\"version\":7,\"entries\":{\"team-future\":{\"state\":\"k\",\"kind\":\"x\",\"at\":\"2026-12-04T13:00:00.000Z\"},\"team-personal\":{\"state\":\"k\",\"kind\":\"p\",\"at\":\"2026-12-01T10:00:00.000Z\"},\"team-shared\":{\"state\":\"k\",\"kind\":\"t\",\"at\":\"2026-12-02T11:00:00.000Z\"},\"team-left\":{\"state\":\"d\",\"kind\":\"t\",\"highestVersion\":3,\"at\":\"2026-12-03T12:00:00.000Z\"}}}",
+  "plaintextLength": 512,
+  "enc": "v1.gIGCg4SFhoeIiYqL.2diQ0QS6IxETqw_l-zRhdVevLrQR01OgFMHWJBAnODWlWLJOoWoQTB9xBzbUumW5bKEU8bMZwstzVDpR7bS00_7QeY4eWknPFBhLvzIzQKHshR53N-I6SlCnuYOKzmz5n0xNYCTYkaGYslBe2L6VsqXqcib2fTk2yWeyKFeq4zNAnFvhEVVRVTfH2JTj28uGMxDd7Uwu4IkCU-tjMdYemq8fL9OWHqyXSDLykixmyD7fNqg6QiTx485EY4TDo6JeJlr_4Jdr5HjZ8lOTvnyGuES-7arTWYF6RCrJnSc4NS6AK6OexUcXr0cTPlTWs1ljWCx8jmpVgSwC6DufRvJ_UhD2ywHmvrdOATp7ZAgkStb64Wc1WNIpiq3Z2EeF5JFnvm2nyQ5atwP7tGTLaLISlYtOMujkWXV5C_bQ1_vKF6WVoAcaNMHJQwlLmu6V3WsKS8oPP8tBFbpjOnzcbujLlK7MY_X2gX9ZB1zJ2U0BKB7LLhZ0i4cWUUdg7xchys5LBuRkWSPcw_WGR8qlhCd1ObpfmWvBgLO7L55fWXRrsbiSY8h3CU_gg-KA4EfyLbWINhz56kfXdebwuoJdeS4f7eWI-pJUDUURnYCQ54tTVcEa3ugNZbv-s_7RJYiSJBFimZTTLm9bUjDrrjbFKMeTbHsrtkDwwHyVBgE1bZyWHPx1LxFe3kp3rKwj3odiA71u"
+}

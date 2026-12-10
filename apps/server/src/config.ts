@@ -2,6 +2,9 @@ import { z } from "zod";
 
 export type KdfMin = { memoryKiB: number; iterations: number };
 
+/** One deployment of the vault: its own server, database and accounts (data residency). */
+export type Region = { id: string; name: string; origin: string };
+
 export type Config = {
   port: number;
   databaseUrl: string;
@@ -17,6 +20,10 @@ export type Config = {
   webDistDir?: string;
   /** Drizzle migrations folder; unset means the source-relative default. */
   migrationsDir?: string;
+  /** Every region, in REGIONS order (this one alone when REGIONS is unset). */
+  regions: Region[];
+  /** The id of this deployment's own region. */
+  region: string;
   /** NODE_ENV=production: enables HSTS. */
   production: boolean;
 };
@@ -42,6 +49,63 @@ const EncKey = z.string().transform((v, ctx) => {
   return key;
 });
 
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+/** An https origin with no path (http only for the local machine), or null. */
+function regionOrigin(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (u.origin !== raw) return null;
+    if (u.protocol === "https:") return raw;
+    return u.protocol === "http:" && LOCAL_HOSTS.includes(u.hostname) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * REGIONS: comma-separated `id=Name=origin`. Entries are trimmed and empty ones (a trailing comma)
+ * ignored. Throws an Error naming the bad entry; ids, names and origins must be unique.
+ */
+export function parseRegions(raw: string): Region[] {
+  const regions: Region[] = [];
+  for (const entry of raw.split(",").map((e) => e.trim()).filter((e) => e !== "")) {
+    const parts = entry.split("=").map((p) => p.trim());
+    if (parts.length !== 3) throw new Error(`"${entry}" is not id=Name=origin`);
+    const [id, name, rawOrigin] = parts as [string, string, string];
+    if (!/^[a-z0-9-]+$/.test(id)) throw new Error(`"${entry}": the id may only hold a-z, 0-9 and -`);
+    if (name === "") throw new Error(`"${entry}": the name is empty`);
+    const origin = regionOrigin(rawOrigin);
+    if (!origin) throw new Error(`"${entry}": the origin must be https://host with no path (http only for localhost)`);
+    if (regions.some((r) => r.id === id)) throw new Error(`the id "${id}" appears twice`);
+    if (regions.some((r) => r.name === name)) throw new Error(`the name "${name}" appears twice`);
+    if (regions.some((r) => r.origin === origin)) throw new Error(`the origin "${origin}" appears twice`);
+    regions.push({ id, name, origin });
+  }
+  if (regions.length === 0) throw new Error("lists no region");
+  return regions;
+}
+
+/** The regions and this deployment's own, or the problems as `NAME: message` lines. */
+function loadRegions(e: { REGIONS?: string | undefined; REGION?: string | undefined; APP_ORIGIN: string }): { regions: Region[]; region: string } | string[] {
+  const self = new URL(e.APP_ORIGIN).origin;
+  if (e.REGIONS === undefined) {
+    if (e.REGION !== undefined) return ["  REGION: set without REGIONS"];
+    return { regions: [{ id: "default", name: new URL(self).hostname, origin: self }], region: "default" };
+  }
+  let regions: Region[];
+  try {
+    regions = parseRegions(e.REGIONS);
+  } catch (err) {
+    return [`  REGIONS: ${(err as Error).message}`];
+  }
+  if (e.REGION === undefined) return ["  REGION: required when REGIONS is set"];
+  const own = regions.find((r) => r.id === e.REGION);
+  if (!own) return [`  REGION: "${e.REGION}" is not an id in REGIONS`];
+  if (own.origin !== self) return [`  REGION: "${e.REGION}" has origin ${own.origin}, but APP_ORIGIN is ${self}`];
+  return { regions, region: own.id };
+}
+
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   JWT_SECRET: z.string().min(32, "must be at least 32 characters"),
@@ -55,6 +119,8 @@ const envSchema = z.object({
   WEB_DIST_DIR: z.string().min(1).optional(),
   MIGRATIONS_DIR: z.string().min(1).optional(),
   NODE_ENV: z.string().optional(),
+  REGIONS: z.string().min(1).optional(),
+  REGION: z.string().min(1).optional(),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
@@ -69,7 +135,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     throw new Error(`Invalid environment configuration:\n${lines.join("\n")}`);
   }
   const e = parsed.data;
+  const regions = loadRegions(e);
+  if (Array.isArray(regions)) throw new Error(`Invalid environment configuration:\n${regions.join("\n")}`);
   return {
+    ...regions,
     port: e.PORT,
     databaseUrl: e.DATABASE_URL,
     jwtSecret: e.JWT_SECRET,

@@ -6,6 +6,7 @@ import { accountRoutes, recoveryRoutes } from "./account/routes.js";
 import { twoFactorRoutes } from "./account/two-factor.js";
 import { feedbackAdminRoutes } from "./feedback/admin-routes.js";
 import { feedbackRoutes } from "./feedback/routes.js";
+import { regionRoutes } from "./regions.js";
 import { teamInviteRoutes } from "./teams/members.js";
 import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
@@ -37,6 +38,8 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ status: "error", db: "error" }, 503);
     }
   });
+
+  app.route("/api/regions", regionRoutes(deps));
 
   app.route("/api/auth", authRoutes(deps));
   app.route("/api/auth", recoveryRoutes(deps));

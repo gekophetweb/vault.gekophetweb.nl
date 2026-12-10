@@ -56,7 +56,7 @@ export {
   type ItemPayload,
   type EncryptedItem,
 } from "./item.js";
-export { encryptFolderName, decryptFolderName } from "./folder.js";
+export { encryptFolderName, decryptFolderName, compareFolderNames, FOLDER_LAST_PREFIX } from "./folder.js";
 export { randomInt } from "./generator/random.js";
 export {
   GeneratorOptionsError,
@@ -107,3 +107,10 @@ export {
   type RotateTeamBody,
 } from "./team.js";
 export { MATCH_RANK, isWebUrl, matchItem, matchUrl, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
+export {
+  encryptSpaceList,
+  decryptSpaceList,
+  mergeSpaceLists,
+  type SpaceList,
+  type SpaceListEntry,
+} from "./space-list.js";

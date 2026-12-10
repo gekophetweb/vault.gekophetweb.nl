@@ -1,0 +1,18 @@
+// Opt-in Gradle init script for Windows hosts: moves every module's CMake build tree to a short path.
+//
+// Why: this repo often lives in a long path with spaces, and the native (CMake/ninja) build of the React Native
+// modules passes Windows' 260 character MAX_PATH limit and fails. Here every module's CMake tree goes under a
+// short root, and CMake hashes object paths that would pass 240 characters.
+//
+// The root is the VAULT_CXX_DIR environment variable, default C:/vcx. Use forward slashes.
+// Use:  android/gradlew app:assembleDebug -x lint -x test -PreactNativeArchitectures=x86_64 -I apps/mobile/scripts/windows-short-cxx.gradle
+// Clean the root (delete the folder) after changing it or after a dependency upgrade.
+def cxxRoot = System.getenv("VAULT_CXX_DIR") ?: "C:/vcx"
+allprojects { p ->
+  ["com.android.library", "com.android.application"].each { id ->
+    p.plugins.withId(id) {
+      p.android.externalNativeBuild.cmake.buildStagingDirectory = new File("${cxxRoot}/${p.name.take(12)}")
+      p.android.defaultConfig.externalNativeBuild.cmake.arguments("-DCMAKE_OBJECT_PATH_MAX=240")
+    }
+  }
+}

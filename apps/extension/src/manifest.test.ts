@@ -36,14 +36,13 @@ describe("manifest", () => {
 
   });
 
-  it("offers other servers as optional permissions (Firefox: match patterns in optional_permissions)", async () => {
+  it("offers other servers as optional host permissions", async () => {
     const patterns = ["http://*/*", "https://*/*"];
-    const chrome = await manifestFor("chrome");
-    expect(chrome.optional_host_permissions).toEqual(patterns);
-    expect(chrome.optional_permissions).toBeUndefined();
-    const ff = await manifestFor("firefox");
-    expect(ff.optional_permissions).toEqual(patterns);
-    expect(ff.optional_host_permissions).toBeUndefined();
+    for (const browser of ["chrome", "firefox"] as const) {
+      const m = await manifestFor(browser);
+      expect(m.optional_host_permissions).toEqual(patterns);
+      expect(m.optional_permissions).toBeUndefined();
+    }
   });
 
   it("sets the minimum Chrome version for Chrome only", async () => {
@@ -53,7 +52,9 @@ describe("manifest", () => {
 
   it("sets gecko settings for Firefox only", async () => {
     const ff = await manifestFor("firefox");
-    expect(ff.browser_specific_settings?.gecko?.strict_min_version).toBe("115.0");
+    // data_collection_permissions needs Firefox 140 (desktop) and 142 (Android).
+    expect(ff.browser_specific_settings?.gecko?.strict_min_version).toBe("140.0");
+    expect(ff.browser_specific_settings?.gecko_android?.strict_min_version).toBe("142.0");
     expect((await manifestFor("chrome")).browser_specific_settings).toBeUndefined();
   });
 });

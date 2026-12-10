@@ -19,3 +19,14 @@ export async function decryptFolderName(
 ): Promise<string> {
   return fromUtf8(await decrypt(accountKey, enc, folderAad(folderId)));
 }
+
+/** A folder whose name starts with this is listed after all other folders (the name is shown as is). */
+export const FOLDER_LAST_PREFIX = "~";
+
+/** Folder order on every client: by name, ignoring case, with names starting with `~` last. */
+export function compareFolderNames(a: string, b: string): number {
+  const lastA = a.startsWith(FOLDER_LAST_PREFIX);
+  const lastB = b.startsWith(FOLDER_LAST_PREFIX);
+  if (lastA !== lastB) return lastA ? 1 : -1;
+  return a.localeCompare(b, undefined, { sensitivity: "base" });
+}

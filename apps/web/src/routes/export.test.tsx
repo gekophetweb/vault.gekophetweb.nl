@@ -287,6 +287,33 @@ describe("export page: teams", () => {
     w.session.dispose();
   });
 
+  it("a personal vault is offered as Export this vault, with no team activity log claim", async () => {
+    const w = await teamWorld();
+    const vaultId = await w.session.account!.createVault("Hobby");
+    await w.session.account!.team(vaultId)!.vault.saveItem(null, newItemPayload({ name: "Bike lock" }), null);
+    await w.session.syncAndWait();
+    const download = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SessionProvider session={w.session}>
+        <MemoryRouter initialEntries={[`/vault/export?space=${vaultId}`]}>
+          <ExportPage download={download} />
+        </MemoryRouter>
+      </SessionProvider>,
+    );
+    expect(screen.queryByRole("radio", { name: "Export this team" })).toBeNull();
+    await user.click(screen.getByRole("radio", { name: "Export this vault" }));
+    expect(screen.getByText("Every item and folder of Hobby.")).toBeTruthy();
+    expect(screen.queryByText(/activity log/)).toBeNull();
+    await user.type(screen.getByLabelText("Export password"), STRONG);
+    await user.type(screen.getByLabelText("Repeat export password"), STRONG);
+    await user.click(screen.getByRole("button", { name: "Download encrypted export" }));
+    await waitFor(() => expect(download).toHaveBeenCalled());
+    const data = await importEncrypted(download.mock.calls[0]![1] as string, STRONG);
+    expect(data.items.map((i) => i.payload.name)).toEqual(["Bike lock"]);
+    w.session.dispose();
+  });
+
   it("a plain member is not offered a team export", async () => {
     const w = await teamWorld();
     const teamId = await sharedTeam(w, "Ops");

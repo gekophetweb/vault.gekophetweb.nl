@@ -1,0 +1,130 @@
+import { describe, expect, it } from "vitest";
+import { newItemPayload } from "@vault/core";
+import { filterItems, type DecryptedItem } from "@vault/vault-client";
+import { buildList, folderOutline, type ItemRow } from "./views";
+
+let n = 0;
+function row(over: Partial<{ name: string; favorite: boolean; username: string; urls: string[]; folderId: string | null }> = {}): ItemRow {
+  const id = `i${++n}`;
+  return {
+    id,
+    vault: "personal",
+    vaultName: "My vault",
+    folderId: over.folderId ?? null,
+    revision: 1,
+    version: "v",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    payload: newItemPayload({
+      name: over.name ?? id,
+      favorite: over.favorite ?? false,
+      ...(over.username ? { username: over.username } : {}),
+      urls: (over.urls ?? []).map((url) => ({ url })),
+    }),
+  };
+}
+const names = (rows: ItemRow[]) => rows.map((r) => r.payload.name);
+const NO_FOLDERS: { id: string; parentId: string | null }[] = [];
+
+describe("buildList order", () => {
+  it("puts favourites first, then sorts by name ignoring case", () => {
+    const rows = [row({ name: "banana" }), row({ name: "Zed", favorite: true }), row({ name: "Apple" }), row({ name: "avocado", favorite: true })];
+    expect(names(buildList(rows, "", null, NO_FOLDERS))).toEqual(["avocado", "Zed", "Apple", "banana"]);
+  });
+
+  it("does not change the rows it is given", () => {
+    const rows = [row({ name: "b" }), row({ name: "a" })];
+    buildList(rows, "", null, NO_FOLDERS);
+    expect(names(rows)).toEqual(["b", "a"]);
+  });
+});
+
+describe("buildList query", () => {
+  const rows = [
+    row({ name: "Bank", username: "jan@example.nl", urls: ["https://login.mybank.example/path"] }),
+    row({ name: "Mail", username: "someone", urls: ["mail.example.org:8443/inbox"] }),
+    row({ name: "Plain" }),
+  ];
+
+  it("matches the name, the username and the URL host, case-insensitively", () => {
+    expect(names(buildList(rows, "BAN", null, NO_FOLDERS))).toEqual(["Bank"]);
+    expect(names(buildList(rows, "jan@", null, NO_FOLDERS))).toEqual(["Bank"]);
+    expect(names(buildList(rows, "mybank", null, NO_FOLDERS))).toEqual(["Bank"]);
+    expect(names(buildList(rows, " mail.example.org ", null, NO_FOLDERS))).toEqual(["Mail"]);
+  });
+
+  it("does not match the URL path or the port", () => {
+    expect(buildList(rows, "inbox", null, NO_FOLDERS)).toEqual([]);
+    expect(buildList(rows, "8443", null, NO_FOLDERS)).toEqual([]);
+  });
+
+  it("agrees with filterItems of vault-client", () => {
+    const asItem = (r: ItemRow): DecryptedItem => ({ id: r.id, folderId: r.folderId, revision: 1, updatedAt: r.updatedAt, deletedAt: null, version: "v", payload: r.payload });
+    for (const q of ["", "b", "bank", "example", "mail", "someone", "zzz", "login.mybank"]) {
+      const expected = filterItems(rows.map(asItem), q).map((i) => i.id).sort();
+      expect(buildList(rows, q, null, NO_FOLDERS).map((r) => r.id).sort()).toEqual(expected);
+    }
+  });
+});
+
+describe("buildList folder", () => {
+  const folders = [
+    { id: "work", parentId: null },
+    { id: "work-sub", parentId: "work" },
+    { id: "work-deep", parentId: "work-sub" },
+    { id: "home", parentId: null },
+  ];
+  const rows = [
+    row({ name: "root" }),
+    row({ name: "w", folderId: "work" }),
+    row({ name: "ws", folderId: "work-sub" }),
+    row({ name: "wd", folderId: "work-deep" }),
+    row({ name: "h", folderId: "home" }),
+    row({ name: "ghost", folderId: "gone" }),
+  ];
+
+  it("null shows every item", () => {
+    expect(buildList(rows, "", null, folders)).toHaveLength(6);
+  });
+
+  it("a folder includes the items of its subfolders, at any depth", () => {
+    expect(names(buildList(rows, "", "work", folders))).toEqual(["w", "wd", "ws"]);
+    expect(names(buildList(rows, "", "work-sub", folders))).toEqual(["wd", "ws"]);
+    expect(names(buildList(rows, "", "home", folders))).toEqual(["h"]);
+  });
+
+  it("combines with the query", () => {
+    expect(names(buildList(rows, "ws", "work", folders))).toEqual(["ws"]);
+  });
+
+  it("survives a folder loop and an unknown folder", () => {
+    const loop = [{ id: "a", parentId: "b" }, { id: "b", parentId: "a" }];
+    const r = [row({ name: "x", folderId: "a" }), row({ name: "y", folderId: "b" })];
+    expect(names(buildList(r, "", "a", loop))).toEqual(["x", "y"]);
+    expect(buildList(r, "", "nope", loop)).toEqual([]);
+  });
+});
+
+describe("folderOutline", () => {
+  const f = (id: string, name: string, parentId: string | null, vault = "personal") => ({ id, name, parentId, vault });
+
+  it("lists subfolders right after their parent, by name, with their depth", () => {
+    const out = folderOutline([f("b", "beta", null), f("a2", "Sub b", "a"), f("a", "Alpha", null), f("a1", "sub a", "a"), f("a1x", "deep", "a1")]);
+    expect(out.map((o) => [o.name, o.depth])).toEqual([["Alpha", 0], ["sub a", 1], ["deep", 2], ["Sub b", 1], ["beta", 0]]);
+  });
+
+  it("lists folders starting with ~ last, at every level", () => {
+    const out = folderOutline([f("z", "~Archive", null), f("a", "Work", null), f("s1", "~Old", "a"), f("s2", "Clients", "a")]);
+    expect(out.map((o) => o.name)).toEqual(["Work", "Clients", "~Old", "~Archive"]);
+  });
+
+  it("groups by vault, in the order the vaults come", () => {
+    const out = folderOutline([f("t", "Ops", null, "team1"), f("p", "Work", null), f("t2", "Admin", null, "team1")]);
+    expect(out.map((o) => `${o.vault}:${o.name}`)).toEqual(["team1:Admin", "team1:Ops", "personal:Work"]);
+  });
+
+  it("keeps a folder with an unknown parent and a loop on top level", () => {
+    const out = folderOutline([f("x", "Orphan", "gone"), f("l1", "Loop1", "l2"), f("l2", "Loop2", "l1"), f("s", "Self", "s")]);
+    expect(out.map((o) => o.name).sort()).toEqual(["Loop1", "Loop2", "Orphan", "Self"]);
+    expect(out.every((o) => o.depth === 0)).toBe(true);
+  });
+});

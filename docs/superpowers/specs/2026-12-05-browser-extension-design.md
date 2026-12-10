@@ -180,10 +180,10 @@ without asking for the password again.
 - **URL matching** goes in `packages/core` (pure, tested): given a tab URL and an item URL with its
   rule, does it match, and how strongly.
   - `exact`: same scheme, host, port and path (query and fragment ignored) *(my call)*.
-  - `host`: same host (and port when either gives one).
+  - `host`: same host; the port is ignored (`example.com` matches `example.com:8443`).
   - `domain`: same registrable domain (`login.example.co.uk` matches `example.co.uk`), using the
     Public Suffix List via a maintained library (e.g. `tldts`) *(my call)*. IP addresses and
-    `localhost` match by host.
+    `localhost` match by host, port ignored.
   - `never`: no match.
   - Only `http:` and `https:` tabs get suggestions; an item URL without a scheme is read as `https://`.
 - **"Suggested for this site"** above the full list: matching items, strongest first (exact, host,

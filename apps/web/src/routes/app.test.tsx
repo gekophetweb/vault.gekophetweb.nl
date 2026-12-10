@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
+import { ApiError } from "@vault/api-client";
 import { newItemPayload } from "@vault/core";
 import { VaultLockedError } from "@vault/vault-client";
 import { AppRoutes } from "../App";
@@ -11,6 +12,8 @@ import { AUTO_LOCK_KEY, Session } from "../session";
 import { SessionProvider } from "../session-context";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
 import { decodeQrImage } from "../qr";
+import { APP_VERSION } from "../version";
+import { sharedTeam, teamWorld } from "../test/teams";
 
 // jsdom has no canvas: the image decode is stubbed here and covered with real pixels in qr.test.ts.
 vi.mock("../qr", async (importOriginal) => ({
@@ -111,6 +114,16 @@ describe("app flows", () => {
     await user.click(screen.getByRole("button", { name: "Save item" }));
     await waitFor(() => expect(session.vault!.items()).toHaveLength(1));
     expect(session.vault!.items()[0]!.payload.totp).toMatchObject({ secret: "JBSWY3DPEHPK3PXP", issuer: "Mail", label: "bob" });
+    session.dispose();
+  });
+
+  it("the header shows the release version", async () => {
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    renderAt(session, "/vault");
+    const banner = await screen.findByRole("banner");
+    expect(APP_VERSION).toMatch(/\S/);
+    expect(within(banner).getByText(APP_VERSION).getAttribute("title")).toBe("Version");
     session.dispose();
   });
 
@@ -314,5 +327,97 @@ describe("storage notices", () => {
     expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
     set(null);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("personal vaults in the vault shell", () => {
+  const options = () => within(screen.getByLabelText("Space")).getAllByRole("option").map((o) => o.textContent);
+
+  it("switcher lists My vault, then personal vaults, then teams", async () => {
+    const w = await teamWorld();
+    await sharedTeam(w, "Ops");
+    await w.session.account!.createVault("Zeta");
+    await w.session.account!.createVault("Alpha");
+    renderAt(w.session, "/vault");
+    await screen.findByLabelText("Space");
+    expect(options()).toEqual(["My vault", "Alpha", "Zeta", "Ops", "All items"]);
+    w.session.dispose();
+  });
+
+  it("New vault creates and switches to it", async () => {
+    const w = await teamWorld();
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault");
+    await user.click(await screen.findByRole("button", { name: "New vault" }));
+    await user.type(screen.getByLabelText("Vault name"), "Hobby");
+    await user.click(screen.getByRole("button", { name: "Create vault" }));
+    await waitFor(() => expect(w.session.account!.personalVaults().map((t) => t.name)).toEqual(["Hobby"]));
+    const created = w.session.account!.personalVaults()[0]!;
+    await waitFor(() => expect((screen.getByLabelText("Space") as HTMLSelectElement).value).toBe(created.id));
+    expect(await screen.findByRole("link", { name: "Vault settings" })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("the limit error on New vault shows the limit message", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "createVault").mockRejectedValue(new ApiError("limit", "Team limit reached", 400));
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault");
+    await user.click(await screen.findByRole("button", { name: "New vault" }));
+    await user.type(screen.getByLabelText("Vault name"), "Hobby");
+    await user.click(screen.getByRole("button", { name: "Create vault" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("You've reached the limit of 20 teams and vaults.");
+    w.session.dispose();
+  });
+
+  it('banner shows "N teams need your OK on this device" and its button opens the confirm list', async () => {
+    const w = await teamWorld();
+    for (const name of ["One", "Two"]) {
+      const id = await w.b.createTeam(name);
+      w.world.team(id).members.set(USER_ID, { role: "member", status: "accepted", wrappedTeamKey: null });
+      await (await w.b.confirm(id, USER_ID)).commit();
+    }
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault");
+    expect(await screen.findByText("2 teams need your OK on this device")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const odd = within(await screen.findByRole("region", { name: "Added without an invite you accepted" }));
+    await user.click(odd.getAllByRole("button", { name: "I know this team" })[0]!);
+    expect(await screen.findByText("1 team needs your OK on this device")).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("an unverified personal vault counts in the banner, and Review leads to where it is acknowledged", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const id = await account.createVault("Hobby");
+    // This device never saw the vault being made (as when another device of the user added it).
+    const internals = account as unknown as { known: Set<string>; view: unknown };
+    internals.known.delete(id);
+    internals.view = null;
+    expect(account.team(id)!.unverified).toBe(true);
+    expect(account.team(id)!.kind).toBe("personal");
+    const user = userEvent.setup();
+    renderAt(w.session, "/vault");
+    expect(await screen.findByText("1 team needs your OK on this device")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const odd = within(await screen.findByRole("region", { name: "Added without an invite you accepted" }));
+    expect(odd.getByText("Hobby")).toBeTruthy();
+    await user.click(odd.getByRole("button", { name: "I know this team" }));
+    await waitFor(() => expect(screen.queryByText(/needs? your OK on this device/)).toBeNull());
+    expect(account.team(id)!.unverified).toBe(false);
+    expect(within(screen.getByLabelText("Space")).getByText("Hobby")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Your teams" })).queryByText("Hobby")).toBeNull();
+    w.session.dispose();
+  });
+
+  it("no banner when every team is confirmed here", async () => {
+    const w = await teamWorld();
+    await sharedTeam(w, "Ops");
+    renderAt(w.session, "/vault");
+    await screen.findByLabelText("Space");
+    expect(screen.queryByText(/need.* your OK on this device/)).toBeNull();
+    w.session.dispose();
   });
 });

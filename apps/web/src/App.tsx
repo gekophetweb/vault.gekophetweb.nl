@@ -24,6 +24,7 @@ import { TeamsPage } from "./routes/teams";
 import { TrashPage } from "./routes/trash";
 import { UnlockPage } from "./routes/unlock";
 import { VaultLayout } from "./routes/vault";
+import { VaultSettingsPage } from "./routes/vault-settings";
 import { VerifyPage } from "./routes/verify";
 
 const home: Record<Exclude<Phase, "loading">, string> = { anon: "/login", locked: "/unlock", unlocked: "/vault" };
@@ -191,6 +192,16 @@ export function AppRoutes() {
       >
         <Route index element={<TeamsPage />} />
         <Route path=":id/settings" element={<TeamSettingsPage />} />
+      </Route>
+      <Route
+        path="/vaults"
+        element={
+          <Gate allow={["unlocked"]}>
+            <VaultLayout />
+          </Gate>
+        }
+      >
+        <Route path=":id/settings" element={<VaultSettingsPage />} />
       </Route>
       <Route
         path="/feedback"

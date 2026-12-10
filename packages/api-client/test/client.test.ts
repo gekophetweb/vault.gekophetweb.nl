@@ -538,3 +538,15 @@ describe("team vault calls", () => {
     expect(JSON.parse(String(init?.body))).toEqual(body);
   });
 });
+
+describe("regions", () => {
+  it("GETs /api/regions without a token and returns the list", async () => {
+    const body = { current: "eu", regions: [{ id: "eu", name: "EU", origin: "https://vault.test" }] };
+    const { client, fetchMock } = setup(() => json(200, body));
+    expect(await client.regions()).toEqual(body);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://vault.test/api/regions");
+    expect(init?.method).toBe("GET");
+    expect(auth(init!)).toBeUndefined();
+  });
+});

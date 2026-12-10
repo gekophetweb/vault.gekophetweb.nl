@@ -1,0 +1,259 @@
+import { describe, expect, it } from "vitest";
+import vector from "../test-vectors/space-list.json";
+import { encryptWithIv } from "../src/crypto/aead.js";
+import { fromB64url } from "../src/crypto/encoding.js";
+import { encodeSpaceList, spaceListAad } from "../src/space-list.js";
+import {
+  DecryptError,
+  decryptSpaceList,
+  encrypt,
+  encryptSpaceList,
+  generateKey,
+  mergeSpaceLists,
+  utf8,
+  type SpaceList,
+  type SpaceListEntry,
+} from "../src/index";
+
+const list: SpaceList = {
+  version: 3,
+  entries: {
+    a: { state: "known", kind: "personal", highestVersion: 2, at: "2026-01-01T00:00:00.000Z" },
+    b: { state: "dropped", kind: "team", at: "2026-01-02T00:00:00.000Z" },
+  },
+};
+
+describe("space list", () => {
+  it("round trips", async () => {
+    const key = generateKey();
+    const enc = await encryptSpaceList(key, "u1", list);
+    expect(await decryptSpaceList(key, "u1", enc)).toEqual(list);
+  });
+
+  it("wrong userId fails", async () => {
+    const key = generateKey();
+    const enc = await encryptSpaceList(key, "u1", list);
+    await expect(decryptSpaceList(key, "u2", enc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("wrong key fails", async () => {
+    const enc = await encryptSpaceList(generateKey(), "u1", list);
+    await expect(decryptSpaceList(generateKey(), "u1", enc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rejects junk", async () => {
+    const key = generateKey();
+    const enc = await encrypt(key, utf8(JSON.stringify({ version: "x" })), utf8("space-list:u1"));
+    await expect(decryptSpaceList(key, "u1", enc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rejects a malformed envelope", async () => {
+    const key = generateKey();
+    for (const junk of ["[]", "null", '"x"', '{"version":-1,"entries":{}}', '{"version":1,"entries":[]}', '{"version":1}', "{"]) {
+      const enc = await encrypt(key, utf8(junk), utf8("space-list:u1"));
+      await expect(decryptSpaceList(key, "u1", enc)).rejects.toBeInstanceOf(DecryptError);
+    }
+  });
+});
+
+describe("space list padding", () => {
+  const encLength = async (l: SpaceList) => (await encryptSpaceList(generateKey(), "u1", l)).length;
+
+  it("a list that differs only in kind encrypts to the same length", async () => {
+    const team: SpaceList = { version: 1, entries: { x: { state: "known", kind: "team", at: "2026-01-01T00:00:00.000Z" } } };
+    const personal: SpaceList = { version: 1, entries: { x: { state: "known", kind: "personal", at: "2026-01-01T00:00:00.000Z" } } };
+    expect(encodeSpaceList(team).length).toBe(encodeSpaceList(personal).length);
+    expect(await encLength(team)).toBe(await encLength(personal));
+  });
+
+  it("every kind and state encodes to the same length, also at a bucket edge", () => {
+    // Grow a list until one more byte would cross the first bucket: the kind still must not tip it.
+    const at = "2026-01-01T00:00:00.000Z";
+    for (let n = 1; n < 12; n++) {
+      const ids = Array.from({ length: n }, (_, i) => `id-${i}`);
+      const sizes = new Set<number>();
+      for (const state of ["known", "dropped"] as const) {
+        for (const kind of ["team", "personal"] as const) {
+          sizes.add(encodeSpaceList({ version: 1, entries: Object.fromEntries(ids.map((id) => [id, { state, kind, at }])) }).length);
+        }
+      }
+      expect(sizes.size).toBe(1);
+    }
+  });
+
+  it("small size changes within a bucket do not change the length", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const lengths = new Set<number>();
+    const variants: Record<string, SpaceListEntry>[] = [
+      {},
+      { a: { state: "known" as const, kind: "team" as const, at } },
+      { a: { state: "known" as const, kind: "personal" as const, at }, b: { state: "dropped" as const, kind: "team" as const, at } },
+      { a: { state: "dropped" as const, kind: "personal" as const, highestVersion: 12, at } },
+    ];
+    for (const entries of variants) {
+      expect(encodeSpaceList({ version: 3, entries }).length).toBe(512);
+      lengths.add(await encLength({ version: 3, entries }));
+    }
+    expect(lengths.size).toBe(1);
+  });
+
+  it("pads to a multiple of 512 bytes, and the padding is ignored on decrypt", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const big: SpaceList = {
+      version: 2,
+      entries: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`team-${i}`, { state: "known" as const, kind: "team" as const, at }])),
+    };
+    const plain = encodeSpaceList(big);
+    expect(plain.length % 512).toBe(0);
+    expect(plain.length).toBeGreaterThan(512);
+    expect(plain[plain.length - 1]).toBe(0x20);
+    const key = generateKey();
+    expect(await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", big))).toEqual(big);
+  });
+});
+
+describe("space list forward compatibility", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const encRaw = (key: Uint8Array, json: unknown) => encrypt(key, utf8(JSON.stringify(json)), utf8("space-list:u1"));
+
+  it("an entry with an unknown kind, state or field is kept opaque; the others apply", async () => {
+    const key = generateKey();
+    const enc = await encRaw(key, {
+      version: 4,
+      entries: {
+        ok: { state: "k", kind: "p", at },
+        newKind: { state: "k", kind: "shared", at },
+        newState: { state: "archived", kind: "t", at },
+        newField: { state: "k", kind: "t", at, color: "red" },
+        notAnObject: 5,
+      },
+    });
+    const list = await decryptSpaceList(key, "u1", enc);
+    expect(list.version).toBe(4);
+    expect(list.entries).toEqual({ ok: { state: "known", kind: "personal", at } });
+    expect(list.opaque).toEqual({
+      newKind: { state: "k", kind: "shared", at },
+      newState: { state: "archived", kind: "t", at },
+      newField: { state: "k", kind: "t", at, color: "red" },
+      notAnObject: 5,
+    });
+  });
+
+  it("opaque entries survive a merge and an upload round trip unchanged", async () => {
+    const key = generateKey();
+    const future = { state: "k", kind: "shared", at: "2026-03-01T00:00:00.000Z", extra: [1, 2] };
+    const remote = await decryptSpaceList(key, "u1", await encRaw(key, { version: 2, entries: { f: future, x: { state: "k", kind: "t", at } } }));
+    const local: SpaceList = { version: 2, entries: { y: { state: "dropped", kind: "team", at } } };
+    const merged = mergeSpaceLists(local, remote);
+    expect(merged.opaque).toEqual({ f: future });
+    expect(Object.keys(merged.entries).sort()).toEqual(["x", "y"]);
+    const again = await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", merged));
+    expect(again).toEqual(merged);
+  });
+
+  it("a later opaque entry replaces a readable one, an older one does not", () => {
+    const known = { state: "known" as const, kind: "team" as const, at: "2026-02-01T00:00:00.000Z" };
+    const later = { state: "k", kind: "shared", at: "2026-03-01T00:00:00.000Z" };
+    const earlier = { state: "k", kind: "shared", at: "2026-01-01T00:00:00.000Z" };
+    const a: SpaceList = { version: 1, entries: { x: known } };
+    for (const [raw, wins] of [[later, true], [earlier, false]] as const) {
+      const b: SpaceList = { version: 1, entries: {}, opaque: { x: raw } };
+      for (const m of [mergeSpaceLists(a, b), mergeSpaceLists(b, a)]) {
+        if (wins) {
+          expect(m.entries.x).toBeUndefined();
+          expect(m.opaque).toEqual({ x: raw });
+        } else {
+          expect(m.entries.x).toEqual(known);
+          expect(m.opaque).toBeUndefined();
+        }
+      }
+    }
+  });
+});
+
+describe("frozen space list vector", () => {
+  const hex = (s: string): Uint8Array => new Uint8Array((s.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+
+  it("decrypts to the frozen list (the unknown entry kept opaque)", async () => {
+    expect(await decryptSpaceList(hex(vector.accountKeyHex), vector.userId, vector.enc)).toEqual(vector.list);
+  });
+
+  it("encodes byte-identically (wire format and padding are frozen)", async () => {
+    const plain = encodeSpaceList(vector.list as SpaceList);
+    expect(plain.length).toBe(vector.plaintextLength);
+    expect(new TextDecoder().decode(plain).trimEnd()).toBe(vector.plaintextJson);
+    const iv = fromB64url(vector.enc.split(".")[1]!);
+    expect(await encryptWithIv(hex(vector.accountKeyHex), iv, plain, spaceListAad(vector.userId))).toBe(vector.enc);
+  });
+});
+
+describe("mergeSpaceLists", () => {
+  const e = (state: "known" | "dropped", at: string, highestVersion?: number) => ({
+    state,
+    kind: "team" as const,
+    at,
+    ...(highestVersion === undefined ? {} : { highestVersion }),
+  });
+
+  it("merge: later at wins", () => {
+    const a: SpaceList = { version: 1, entries: { x: e("dropped", "2026-01-01") } };
+    const b: SpaceList = { version: 1, entries: { x: e("known", "2026-02-01") } };
+    expect(mergeSpaceLists(a, b).entries.x?.state).toBe("known");
+    expect(mergeSpaceLists(b, a).entries.x?.state).toBe("known");
+  });
+
+  it("merge: tie prefers dropped", () => {
+    const a: SpaceList = { version: 1, entries: { x: e("known", "2026-01-01") } };
+    const b: SpaceList = { version: 1, entries: { x: e("dropped", "2026-01-01") } };
+    expect(mergeSpaceLists(a, b).entries.x?.state).toBe("dropped");
+    expect(mergeSpaceLists(b, a).entries.x?.state).toBe("dropped");
+  });
+
+  it("merge: highestVersion is max", () => {
+    const a: SpaceList = { version: 1, entries: { x: e("known", "2026-02-01", 2) } };
+    const b: SpaceList = { version: 1, entries: { x: e("dropped", "2026-01-01", 5) } };
+    expect(mergeSpaceLists(a, b).entries.x?.highestVersion).toBe(5);
+    const c: SpaceList = { version: 1, entries: { x: e("known", "2026-01-01") } };
+    expect(mergeSpaceLists(a, c).entries.x?.highestVersion).toBe(2);
+    expect(mergeSpaceLists(c, c).entries.x).not.toHaveProperty("highestVersion");
+  });
+
+  it("merge: version is max+1", () => {
+    expect(mergeSpaceLists({ version: 4, entries: {} }, { version: 7, entries: {} }).version).toBe(8);
+  });
+
+  it("merge: when both are known, personal wins the kind (commutative)", () => {
+    const team = { state: "known" as const, kind: "team" as const, at: "2026-03-01" };
+    const personal = { state: "known" as const, kind: "personal" as const, at: "2026-01-01" };
+    const a: SpaceList = { version: 1, entries: { x: team } };
+    const b: SpaceList = { version: 1, entries: { x: personal } };
+    expect(mergeSpaceLists(a, b).entries.x).toEqual({ state: "known", kind: "personal", at: "2026-03-01" });
+    expect(mergeSpaceLists(b, a).entries).toEqual(mergeSpaceLists(a, b).entries);
+  });
+
+  it("merge: kind is commutative for every pair of entries", () => {
+    const all: SpaceListEntry[] = [];
+    for (const state of ["known", "dropped"] as const)
+      for (const kind of ["team", "personal"] as const)
+        for (const at of ["2026-01-01", "2026-02-01"]) all.push({ state, kind, at });
+    for (const x of all) {
+      for (const y of all) {
+        const a: SpaceList = { version: 1, entries: { id: x } };
+        const b: SpaceList = { version: 1, entries: { id: y } };
+        expect(mergeSpaceLists(a, b).entries).toEqual(mergeSpaceLists(b, a).entries);
+      }
+    }
+  });
+
+  it("merge: a later drop keeps its own kind", () => {
+    const a: SpaceList = { version: 1, entries: { x: { state: "known", kind: "personal", at: "2026-01-01" } } };
+    const b: SpaceList = { version: 1, entries: { x: { state: "dropped", kind: "team", at: "2026-02-01" } } };
+    expect(mergeSpaceLists(a, b).entries.x).toEqual({ state: "dropped", kind: "team", at: "2026-02-01" });
+  });
+
+  it("merge keeps entries only in one side", () => {
+    const a: SpaceList = { version: 1, entries: { x: e("known", "2026-01-01") } };
+    const b: SpaceList = { version: 1, entries: { y: e("dropped", "2026-01-01") } };
+    expect(Object.keys(mergeSpaceLists(a, b).entries).sort()).toEqual(["x", "y"]);
+  });
+});

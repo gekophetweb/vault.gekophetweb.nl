@@ -19,6 +19,7 @@ TypeScript everywhere, in a pnpm monorepo:
 | `apps/server` | API: Hono + PostgreSQL (Drizzle) |
 | `apps/web` | Web app: React |
 | `apps/extension` | Browser extension (Chrome, Firefox): WXT, Manifest V3. See [docs/browser-extension-install.md](docs/browser-extension-install.md) to install it by hand |
+| `apps/mobile` | Android app: Expo (React Native). Has its own install, outside the pnpm workspace. See [docs/android-app.md](docs/android-app.md) to run and release it, and [docs/android-install-and-registration.md](docs/android-install-and-registration.md) for the store setup and installing it on a phone |
 | `packages/core` | Shared crypto, item model, TOTP, generator, import / export |
 | `packages/vault-client` | Client-side vault logic shared by every client |
 | `packages/api-client` | Typed client for the server API |
