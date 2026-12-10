@@ -17,8 +17,9 @@ const teamHint = (t: MismatchedTeamInfo) =>
 
 /**
  * A team whose key doesn't match the anchor: named when the key this device holds still opens its name,
- * otherwise listed by what the server says of it. Resetting takes the key the server offers next on trust
- * (spec §5.5), so it asks for the master password.
+ * otherwise listed by what the server says of it. Resetting (spec §5.5) makes the key this device holds the
+ * account's trusted key, or, with none held here, takes the key the server offers next on trust; either way
+ * it grants trust, so it asks for the master password.
  */
 function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team: MismatchedTeamInfo; onDone: () => void }) {
   const session = useSession();
@@ -77,10 +78,18 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
             trusted key here.
           </p>
         )}
-        <p className="notice notice-warn">
-          Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
-          trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
-        </p>
+        {team.heldKeyMismatch ? (
+          <p className="notice notice-warn">
+            Only do this if you&apos;re sure the key on this device is the right one: your account will trust it from then on,
+            and your devices that hold a different key close this team. This device keeps its key and its copy of the team;
+            it takes no key from the server.
+          </p>
+        ) : (
+          <p className="notice notice-warn">
+            Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
+            trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
+          </p>
+        )}
         <form onSubmit={submit} noValidate>
           <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
           {error && (

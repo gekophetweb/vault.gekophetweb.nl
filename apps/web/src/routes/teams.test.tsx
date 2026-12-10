@@ -158,6 +158,8 @@ describe("teams whose key doesn't match the anchor", () => {
   const WARNING = "This team's key doesn't match the one your account trusts.";
   const RESET_WARNING =
     "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+  const HELD_RESET_WARNING =
+    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server.";
 
   it("shows the warning and the reset block", async () => {
     const w = await teamWorld();
@@ -246,7 +248,10 @@ describe("teams whose key doesn't match the anchor", () => {
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     expect(block.getByText(OTHER_DEVICE_RESET)).toBeTruthy();
-    expect(block.getByText(RESET_WARNING)).toBeTruthy();
+    // The reset keeps this device's key: it no longer says it accepts the next key the server offers.
+    expect(block.getByText(HELD_RESET_WARNING)).toBeTruthy();
+    expect(block.queryByText(RESET_WARNING)).toBeNull();
+    expect(block.queryByText(/next key the server offers/)).toBeNull();
     expect(block.getByRole("button", { name: "Reset trusted key" })).toBeTruthy();
     expect(block.queryByRole("button", { name: "Check again on this device" })).toBeNull();
     w.session.dispose();
@@ -262,6 +267,9 @@ describe("teams whose key doesn't match the anchor", () => {
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     expect(block.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(2);
     expect(block.queryByText(OTHER_DEVICE_RESET)).toBeNull();
+    // Each reset says what it does: keep the key held here (t8), or take the server's next key (t9).
+    expect(block.getAllByText(HELD_RESET_WARNING)).toHaveLength(1);
+    expect(block.getAllByText(RESET_WARNING)).toHaveLength(1);
     w.session.dispose();
   });
 
