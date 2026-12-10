@@ -10,7 +10,7 @@ import { useVaultData } from "./use-vault-data";
 const NAMELESS_TEAM = "A team you were in before";
 const MISMATCH_WARNING = "This team's key doesn't match the one your account trusts.";
 const RESET_WARNING =
-  "Only do this if you're sure the team is genuine: this phone will accept the next key the server offers and trust it from then on. Changes to this team on this phone that haven't synced yet are discarded.";
+  "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
 
 /**
  * A team whose key failed the anchor check has no key here, so no name: it is shown like a nameless rejoined team.

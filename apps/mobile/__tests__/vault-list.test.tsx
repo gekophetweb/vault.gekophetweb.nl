@@ -140,7 +140,11 @@ describe("teams to confirm banner", () => {
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "1 team needs your OK on this device" }));
     expect(screen.getByText("This team's key doesn't match the one your account trusts.")).toBeTruthy();
-    expect(screen.getByText(/Only do this if you're sure the team is genuine/)).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.",
+      ),
+    ).toBeTruthy();
     expect(screen.getByText("A team you were in before")).toBeTruthy();
     await fireEvent.press(screen.getByRole("button", { name: "Reset trusted key" }));
     expect(fake.resetTeamAnchor).not.toHaveBeenCalled();
