@@ -68,10 +68,12 @@ export const MISMATCH_MESSAGE =
  * A key held here from before the real anchor that it fails (`heldKeyMismatch && !canCheckAgain`): the
  * anchor itself may be the forged one. Signing in again would take whatever the server offers next, so
  * that isn't advised. The reset in the web app or on the phone keeps the key of the device it runs on
- * (not this browser's), so it is done on a device that has the right key.
+ * (not this browser's), so it is done on a device that has the right key; when only this browser has
+ * it, the message says plainly that it can't become the trusted key. A key taken here after the anchor
+ * (`canCheckAgain`) is offered "Check again on this device" in the popup instead.
  */
 export const HELD_KEY_MISMATCH_MESSAGE =
-  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app on a device that has it.";
+  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app or on your phone, on a device that has the right key too. The extension can't make its own key the trusted one, so if only this browser has the right key, it can't become the trusted key.";
 
 async function popupState(session: ExtensionSession): Promise<PopupState> {
   const account = session.account();

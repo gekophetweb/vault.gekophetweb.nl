@@ -16,7 +16,7 @@ const own = () => ({ id: browser.runtime.id });
 const MISMATCH_MESSAGE =
   "A team's key doesn't match the one your account trusts, so it stays closed here. Signing out of the extension and in again drops this browser's copy of the team; resetting the team's trusted key is done in the web app.";
 const HELD_KEY_MISMATCH_MESSAGE =
-  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app on a device that has it.";
+  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app or on your phone, on a device that has the right key too. The extension can't make its own key the trusted one, so if only this browser has the right key, it can't become the trusted key.";
 type Server = Awaited<ReturnType<typeof fakeServer>>;
 
 async function signedIn(server: Server) {
