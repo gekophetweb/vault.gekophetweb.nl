@@ -5,10 +5,14 @@ import { describeError } from "./errors";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
+import type { MismatchedTeamRow as MismatchedTeamRowData } from "../vault-data";
 
 const MISMATCH_WARNING = "This team's key doesn't match the one your account trusts.";
 const RESET_WARNING =
   "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+
+const OTHER_DEVICE_RESET =
+  "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
 
 const CHECK_AGAIN_EXPLANATION =
   "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
@@ -18,7 +22,7 @@ const CHECK_AGAIN_EXPLANATION =
  * with the role and member count (see VaultData.mismatchedTeams). Resetting asks for the master password (checked
  * on this phone).
  */
-function MismatchedTeamRow({ id, name, hint, canCheckAgain }: { id: string; name: string; hint: string | null; canCheckAgain: boolean }) {
+function MismatchedTeamRow({ id, name, hint, canCheckAgain, heldKeyMismatch }: MismatchedTeamRowData) {
   const { session } = useSession();
   const t = useTheme();
   const [password, setPassword] = useState("");
@@ -65,6 +69,7 @@ function MismatchedTeamRow({ id, name, hint, canCheckAgain }: { id: string; name
           <Button title="Check again on this device" busy={busy} disabled={busy} onPress={() => void checkAgain()} />
         </>
       )}
+      {heldKeyMismatch && !canCheckAgain && <Notice>{OTHER_DEVICE_RESET}</Notice>}
       <Notice>{RESET_WARNING}</Notice>
       <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
       {error && <ErrorText>{error}</ErrorText>}

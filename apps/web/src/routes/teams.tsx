@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
-import type { MismatchedTeam as MismatchedTeamInfo, VaultAccount } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -70,6 +70,12 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
               Check again on this device
             </button>
           </>
+        )}
+        {team.heldKeyMismatch && !team.canCheckAgain && (
+          <p className="notice">
+            Another of your devices trusts a different key for this team. If this device has the right key, reset the
+            trusted key here.
+          </p>
         )}
         <p className="notice notice-warn">
           Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
@@ -300,6 +306,11 @@ export function TeamsPage() {
                   <span className="hint">
                     {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
                   </span>
+                  {t.lastError?.code === TEAM_KEY_UNTRUSTED && (
+                    <p className="notice notice-warn" role="status">
+                      {t.lastError.message}
+                    </p>
+                  )}
                 </div>
                 <div className="actions actions-tight">
                   <Link className="btn btn-small" to={{ pathname: "/vault", search: spaceSearch(t.id) }}>

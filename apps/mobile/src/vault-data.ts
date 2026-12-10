@@ -3,6 +3,9 @@ import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, type EditStart, type FolderRow, type ItemRow } from "./views";
 
+/** A team's error about the key this phone holds (vault-client's TEAM_KEY_UNTRUSTED). */
+const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
+
 export { PERSONAL };
 
 export const PERSONAL_NAME = "My vault";
@@ -33,7 +36,15 @@ export type VaultLike = {
 };
 
 /** What VaultData reads of a VaultAccount. */
-type SpaceView = { id: string; name: string; unverified: boolean; kind: "team" | "personal"; vault: VaultLike };
+type SpaceView = {
+  id: string;
+  name: string;
+  unverified: boolean;
+  kind: "team" | "personal";
+  vault: VaultLike;
+  /** The team's own error (TeamView.lastError): a key refused, a key that couldn't be checked, a warning. */
+  lastError?: { code: string; message: string } | null;
+};
 export type AccountLike = {
   personal: VaultLike;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
@@ -47,7 +58,14 @@ export type AccountLike = {
   rejoinedTeams(): string[];
   acknowledgeTeam(teamId: string): Promise<void>;
   mismatchedTeams(): string[];
-  mismatchedTeamDetails(): readonly { id: string; name: string | null; role: string; memberCount: number | null; canCheckAgain: boolean }[];
+  mismatchedTeamDetails(): readonly {
+    id: string;
+    name: string | null;
+    role: string;
+    memberCount: number | null;
+    canCheckAgain: boolean;
+    heldKeyMismatch: boolean;
+  }[];
   checkTeamAgain(teamId: string): Promise<void>;
   resetTeamAnchor(teamId: string): Promise<void>;
   subscribe(fn: () => void): () => void;
@@ -56,8 +74,11 @@ export type AccountLike = {
 /** "mine" is My vault, "vault" a personal vault, "team" a team. */
 export type VaultOption = { id: string; name: string; kind: "mine" | "vault" | "team" };
 export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
-/** A team whose key doesn't match the anchor: its name, or a stand-in with what the server says of it (`hint`). */
-export type MismatchedTeamRow = { id: string; name: string; hint: string | null; canCheckAgain: boolean };
+/**
+ * A team whose key doesn't match the anchor: its name, or a stand-in with what the server says of it (`hint`).
+ * `heldKeyMismatch`: this phone holds a key another of the user's devices doesn't trust (MismatchedTeam).
+ */
+export type MismatchedTeamRow = { id: string; name: string; hint: string | null; canCheckAgain: boolean; heldKeyMismatch: boolean };
 export type SyncStatus = { pending: number; error: string | null; rejected: number };
 
 /**
@@ -194,10 +215,11 @@ export class VaultData {
    */
   mismatchedTeams(): MismatchedTeamRow[] {
     return (this.account()?.mismatchedTeamDetails() ?? []).map((t) => {
-      if (t.name !== null) return { id: t.id, name: t.name, hint: null, canCheckAgain: t.canCheckAgain };
+      const { canCheckAgain, heldKeyMismatch } = t;
+      if (t.name !== null) return { id: t.id, name: t.name, hint: null, canCheckAgain, heldKeyMismatch };
       const role = t.role === "admin" ? "Admin" : "Member";
       const count = t.memberCount !== null ? ` · ${t.memberCount} ${t.memberCount === 1 ? "member" : "members"}` : "";
-      return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count, canCheckAgain: t.canCheckAgain };
+      return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count, canCheckAgain, heldKeyMismatch };
     });
   }
 
@@ -239,6 +261,11 @@ export class VaultData {
       pending += st.pending;
       rejected += st.rejected;
       error ??= st.lastError?.message ?? null;
+    }
+    // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
+    // another of the user's devices trusting a different key).
+    for (const t of this.account()?.teams() ?? []) {
+      if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
     }
     return { pending, error, rejected };
   }

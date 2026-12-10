@@ -41,9 +41,9 @@ class FakeAccount implements AccountLike {
   listeners = new Set<() => void>();
   constructor(
     public personal: FakeVault,
-    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault }[] = [],
+    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null }[] = [],
     public rejoined: string[] = [],
-    public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean }[] = [],
+    public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
   teams = () => this.teamList.map((t) => ({ ...t, kind: t.kind ?? ("team" as const) }));
   personalVaults = () => this.teams().filter((t) => t.kind === "personal");
@@ -199,28 +199,28 @@ describe("VaultData", () => {
   });
 
   it("mismatchedTeams lists the teams whose key failed the anchor check, apart from the teams to confirm", () => {
-    const d = setup(new FakeAccount(new FakeVault([]), [], [], [{ id: "m1", name: null, role: "member", memberCount: 3, canCheckAgain: false }]));
-    expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members", canCheckAgain: false }]);
+    const d = setup(new FakeAccount(new FakeVault([]), [], [], [{ id: "m1", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]));
+    expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 3 members", canCheckAgain: false, heldKeyMismatch: false }]);
     expect(d.teamsToConfirm()).toEqual([]);
   });
 
   it("mismatchedTeams names a team whose key this phone still holds, and gives nameless ones a hint", () => {
     const d = setup(
       new FakeAccount(new FakeVault([]), [], [], [
-        { id: "m1", name: "Ops", role: "admin", memberCount: 4, canCheckAgain: false },
-        { id: "m2", name: null, role: "admin", memberCount: 1, canCheckAgain: false },
-        { id: "m3", name: null, role: "member", memberCount: null, canCheckAgain: false },
+        { id: "m1", name: "Ops", role: "admin", memberCount: 4, canCheckAgain: false, heldKeyMismatch: false },
+        { id: "m2", name: null, role: "admin", memberCount: 1, canCheckAgain: false, heldKeyMismatch: false },
+        { id: "m3", name: null, role: "member", memberCount: null, canCheckAgain: false, heldKeyMismatch: false },
       ]),
     );
     expect(d.mismatchedTeams()).toEqual([
-      { id: "m1", name: "Ops", hint: null, canCheckAgain: false },
-      { id: "m2", name: "A team (name hidden until its key is trusted)", hint: "Admin · 1 member", canCheckAgain: false },
-      { id: "m3", name: "A team (name hidden until its key is trusted)", hint: "Member", canCheckAgain: false },
+      { id: "m1", name: "Ops", hint: null, canCheckAgain: false, heldKeyMismatch: false },
+      { id: "m2", name: "A team (name hidden until its key is trusted)", hint: "Admin · 1 member", canCheckAgain: false, heldKeyMismatch: false },
+      { id: "m3", name: "A team (name hidden until its key is trusted)", hint: "Member", canCheckAgain: false, heldKeyMismatch: false },
     ]);
   });
 
   it("resetTeamAnchor only for a mismatched team", async () => {
-    const acc = new FakeAccount(personal, [{ id: "ok", name: "Ok", unverified: false, vault: team }], [], [{ id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: false }]);
+    const acc = new FakeAccount(personal, [{ id: "ok", name: "Ok", unverified: false, vault: team }], [], [{ id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false }]);
     const d = setup(acc);
     await expect(d.resetTeamAnchor("ok")).rejects.toMatchObject({ code: "unknown_team" });
     expect(acc.resetTeamAnchor).not.toHaveBeenCalled();
@@ -230,8 +230,8 @@ describe("VaultData", () => {
   });
 
   it("mismatchedTeams carries canCheckAgain", () => {
-    const d = setup(new FakeAccount(new FakeVault([]), [], [], [{ id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: true }]));
-    expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 2 members", canCheckAgain: true }]);
+    const d = setup(new FakeAccount(new FakeVault([]), [], [], [{ id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: true, heldKeyMismatch: false }]));
+    expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "A team (name hidden until its key is trusted)", hint: "Member · 2 members", canCheckAgain: true, heldKeyMismatch: false }]);
   });
 
   it("checkTeamAgain only for a mismatched team that can be checked again", async () => {
@@ -240,8 +240,8 @@ describe("VaultData", () => {
       [{ id: "ok", name: "Ok", unverified: false, vault: team }],
       [],
       [
-        { id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: true },
-        { id: "m2", name: null, role: "member", memberCount: 2, canCheckAgain: false },
+        { id: "m1", name: null, role: "member", memberCount: 2, canCheckAgain: true, heldKeyMismatch: false },
+        { id: "m2", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false },
       ],
     );
     const d = setup(acc);
@@ -311,6 +311,25 @@ describe("VaultData", () => {
     const t = new FakeVault([], [], { pending: 1, rejected: 0, lastError: { message: "Can't reach the server" } });
     const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
     expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1 });
+  });
+
+  it("mismatchedTeams carries heldKeyMismatch", () => {
+    const d = setup(new FakeAccount(new FakeVault([]), [], [], [{ id: "m1", name: "Ops", role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: true }]));
+    expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "Ops", hint: null, canCheckAgain: false, heldKeyMismatch: true }]);
+  });
+
+  it("syncStatus shows a warning about a team's key (team_key_untrusted) when no vault has an error", () => {
+    const message = "Another of your devices trusts a different key for this team. Check that device.";
+    const t = new FakeVault([]);
+    const acc = new FakeAccount(new FakeVault([]), [{ id: "t", name: "T", unverified: false, vault: t, lastError: { code: "team_key_untrusted", message } }]);
+    const d = setup(acc);
+    expect(d.syncStatus()).toEqual({ pending: 0, error: message, rejected: 0 });
+    // A vault's own error comes first; other team errors (a failed rotation) are not this.
+    t.st = { pending: 0, rejected: 0, lastError: { message: "Can't reach the server" } };
+    expect(d.syncStatus().error).toBe("Can't reach the server");
+    t.st = { pending: 0, rejected: 0, lastError: null };
+    acc.teamList = acc.teamList.map((x) => ({ ...x, lastError: { code: "conflict", message: "Rotation failed" } }));
+    expect(d.syncStatus().error).toBeNull();
   });
 
   it("everything is empty while locked", async () => {

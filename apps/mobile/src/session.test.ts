@@ -1237,7 +1237,7 @@ describe("MobileSession: vault data for the screens", () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     const account = s.account()!;
-    vi.spyOn(account, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 1, canCheckAgain: true }]);
+    vi.spyOn(account, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 1, canCheckAgain: true, heldKeyMismatch: true }]);
     const check = vi.spyOn(account, "checkTeamAgain").mockResolvedValue(undefined);
     await s.checkTeamAgain("t9");
     expect(check).toHaveBeenCalledTimes(1);
