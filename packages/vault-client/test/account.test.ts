@@ -51,8 +51,10 @@ function world(): World {
   return { server, keys };
 }
 
-function open(w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> {
+/** `writeTeamAnchors` left out takes the account's default (on); pass `false` to keep anchors hand-written. */
+function open(w: World, userId: string, storage = new MemoryStorage(), writeTeamAnchors?: boolean): Promise<VaultAccount> {
   return VaultAccount.open({
+    ...(writeTeamAnchors === undefined ? {} : { writeTeamAnchors }),
     api: w.server.client(userId),
     storage,
     userId,
@@ -60,6 +62,9 @@ function open(w: World, userId: string, storage = new MemoryStorage()): Promise<
     userKeys: w.server.user(userId).keys,
   });
 }
+
+/** `open` under another name, for a describe that shadows `open` with its own default. */
+const openAccount = open;
 
 /** `member` accepts an invite to `teamId` and `admin` confirms them; both then sync. */
 async function join(admin: VaultAccount, member: VaultAccount, memberId: string, teamId: string): Promise<void> {
@@ -779,7 +784,11 @@ describe("VaultAccount", () => {
   });
 
   describe("hostile server: a new device checks a team's first key against the anchor", () => {
-    /** A creates a team with one item; A's space list on the server gets the anchor of key version 1. */
+    // Writing off for every device here: each test writes the anchors it means (`anchor`), and "no
+    // anchor" must really mean none (writing is on by default since release B).
+    const open = (w: World, userId: string, storage = new MemoryStorage()) => openAccount(w, userId, storage, false);
+
+    /** A creates a team with one item, with no anchor; `anchor` then writes the one a test needs. */
     async function anchored() {
       const w = world();
       const a = await open(w, A);
@@ -896,6 +905,10 @@ describe("VaultAccount", () => {
 
     it("no anchor: the first key is still taken on trust", async () => {
       const { w, teamId } = await anchored();
+      // Really no anchor on the server: the key below is taken on trust, not by a match.
+      const list = await decryptSpaceList(w.keys[A]!, A, w.server.user(A).spaceList!.enc);
+      expect(list.entries[teamId]).toMatchObject({ state: "known" });
+      expect(list.entries[teamId]?.anchor).toBeUndefined();
       const { b, storage } = await newDevice(w);
       expect(b.team(teamId)!.keyVersion).toBe(1);
       expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);

@@ -221,7 +221,8 @@ entry without the anchor (new apps then backfill it again). To avoid that:
 2. **Release B:** once the extension and Android builds with release A are out, writing,
    backfilling and checking go live.
 
-**Status (2026-12-10): release B is on.** `VaultAccount` writes anchors by default
+**Status (2026-12-10): release B is on.** Release A (0.1.18) clients, which read, keep and merge
+`anchor` without writing it, are out. `VaultAccount` writes anchors by default
 (`writeTeamAnchors` defaults to `true`); web, extension and mobile pass no option, so all three
 write and backfill. `writeTeamAnchors: false` remains only for tests of the off state.
 
