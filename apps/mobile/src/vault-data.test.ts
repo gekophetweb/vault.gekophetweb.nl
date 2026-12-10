@@ -43,6 +43,7 @@ class FakeAccount implements AccountLike {
     public personal: FakeVault,
     public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault }[] = [],
     public rejoined: string[] = [],
+    public mismatched: string[] = [],
   ) {}
   teams = () => this.teamList.map((t) => ({ ...t, kind: t.kind ?? ("team" as const) }));
   personalVaults = () => this.teams().filter((t) => t.kind === "personal");
@@ -64,6 +65,11 @@ class FakeAccount implements AccountLike {
   acknowledgeTeam = vi.fn(async (id: string) => {
     this.teamList = this.teamList.map((t) => (t.id === id ? { ...t, unverified: false } : t));
     this.rejoined = this.rejoined.filter((r) => r !== id);
+    this.listeners.forEach((f) => f());
+  });
+  mismatchedTeams = () => this.mismatched;
+  resetTeamAnchor = vi.fn(async (id: string) => {
+    this.mismatched = this.mismatched.filter((m) => m !== id);
     this.listeners.forEach((f) => f());
   });
   subscribe = (fn: () => void) => {
@@ -187,6 +193,22 @@ describe("VaultData", () => {
     expect(d.teamsToConfirm()).toEqual([]);
   });
 
+  it("mismatchedTeams lists the teams whose key failed the anchor check, apart from the teams to confirm", () => {
+    const d = setup(new FakeAccount(new FakeVault([]), [], [], ["m1"]));
+    expect(d.mismatchedTeams()).toEqual(["m1"]);
+    expect(d.teamsToConfirm()).toEqual([]);
+  });
+
+  it("resetTeamAnchor only for a mismatched team", async () => {
+    const acc = new FakeAccount(personal, [{ id: "ok", name: "Ok", unverified: false, vault: team }], [], ["m1"]);
+    const d = setup(acc);
+    await expect(d.resetTeamAnchor("ok")).rejects.toMatchObject({ code: "unknown_team" });
+    expect(acc.resetTeamAnchor).not.toHaveBeenCalled();
+    await d.resetTeamAnchor("m1");
+    expect(acc.resetTeamAnchor).toHaveBeenCalledWith("m1");
+    expect(d.mismatchedTeams()).toEqual([]);
+  });
+
   it("deleteItem goes to that vault only", async () => {
     const p = new FakeVault([item("a", "A")]);
     const t = new FakeVault([item("t", "T")]);
@@ -252,6 +274,7 @@ describe("VaultData", () => {
     expect(d.rows("all")).toEqual([]);
     expect(d.folders("all")).toEqual([]);
     expect(d.teamsToConfirm()).toEqual([]);
+    expect(d.mismatchedTeams()).toEqual([]);
     expect(d.vaultOptions()).toEqual([]);
     expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0 });
     expect(d.item("personal", "a")).toBeNull();
@@ -259,6 +282,7 @@ describe("VaultData", () => {
     await expect(d.saveItem({ ...newItemDefaults("all"), name: "X" })).rejects.toMatchObject({ code: "locked" });
     expect(d.writableVaults()).toEqual([]);
     await expect(d.acknowledgeTeam("x")).rejects.toMatchObject({ code: "locked" });
+    await expect(d.resetTeamAnchor("x")).rejects.toMatchObject({ code: "locked" });
   });
 
   it("subscribe hears changes in any vault and in the team list, and follows new teams", () => {

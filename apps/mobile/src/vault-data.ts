@@ -45,6 +45,8 @@ export type AccountLike = {
   deleteTeam(teamId: string, authKey: string, totpCode?: string): Promise<void>;
   rejoinedTeams(): string[];
   acknowledgeTeam(teamId: string): Promise<void>;
+  mismatchedTeams(): string[];
+  resetTeamAnchor(teamId: string): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
 
@@ -177,6 +179,22 @@ export class VaultData {
     const offered = new Set([...account.teams().filter((t) => t.unverified).map((t) => t.id), ...account.rejoinedTeams()]);
     if (!offered.has(teamId)) throw new VaultError("unknown_team", "That team is not waiting for confirmation");
     await account.acknowledgeTeam(teamId);
+  }
+
+  /**
+   * Teams whose key doesn't match the one this account trusts (no vault, no name here). They are not in
+   * `teamsToConfirm`: confirming them would not help, they need `resetTeamAnchor`.
+   */
+  mismatchedTeams(): string[] {
+    return this.account()?.mismatchedTeams() ?? [];
+  }
+
+  /** Trusts the next key the server offers for a mismatched team. The caller checks the master password first. */
+  async resetTeamAnchor(teamId: string): Promise<void> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!account.mismatchedTeams().includes(teamId)) throw new VaultError("unknown_team", "That team's key is not in question");
+    await account.resetTeamAnchor(teamId);
   }
 
   /** Moves the item to the trash. The caller syncs soon afterwards. */

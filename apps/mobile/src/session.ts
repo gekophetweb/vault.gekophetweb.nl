@@ -590,6 +590,24 @@ export class MobileSession {
     return this.data.acknowledgeTeam(teamId);
   }
 
+  mismatchedTeams(): string[] {
+    return this.data.mismatchedTeams();
+  }
+
+  /**
+   * Resets a mismatched team's trusted key after the master password (checked on this phone): this phone then
+   * accepts the next key the server offers for it, and drops what it holds of the team.
+   */
+  async resetTeamAnchor(teamId: string, password: string): Promise<void> {
+    const { accountKey } = await this.confirmPassword(password);
+    accountKey.fill(0);
+    try {
+      await this.data.resetTeamAnchor(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
   /** A new personal vault; resolves to its id. */
   createVault(name: string): Promise<string> {
     return this.data.createVault(name).catch((e: unknown) => {

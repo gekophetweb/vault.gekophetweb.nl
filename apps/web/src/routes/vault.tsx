@@ -319,10 +319,14 @@ export function VaultLayout() {
     },
   });
 
-  /** Teams this device must approve: added without an invite accepted here, or listing us again after we left. */
+  /**
+   * Teams this device must approve: added without an invite accepted here, listing us again after we left, or
+   * whose key doesn't match the anchor (reviewed, and reset, on the Teams page).
+   */
   const needOk = new Set([
     ...(account?.teams().filter((t) => t.unverified).map((t) => t.id) ?? []),
     ...(account?.rejoinedTeams() ?? []),
+    ...(account?.mismatchedTeams() ?? []),
   ]).size;
 
   const createVault = async (name: string) => {

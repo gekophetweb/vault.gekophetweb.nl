@@ -154,6 +154,51 @@ describe("teams this device was dropped from", () => {
   });
 });
 
+describe("teams whose key doesn't match the anchor", () => {
+  const WARNING = "This team's key doesn't match the one your account trusts.";
+  const RESET_WARNING =
+    "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+
+  it("shows the warning and the reset block", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "mismatchedTeams").mockReturnValue(["t9"]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    expect(block.getByText(WARNING)).toBeTruthy();
+    expect(block.getByText(RESET_WARNING)).toBeTruthy();
+    expect(block.getByText("A team you were in before")).toBeTruthy();
+    expect(block.getByRole("button", { name: "Reset trusted key" })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("shows nothing without a mismatched team", async () => {
+    const w = await teamWorld();
+    renderAt(w.session, "/teams");
+    await screen.findByRole("region", { name: "Your teams" });
+    expect(screen.queryByText(WARNING)).toBeNull();
+    w.session.dispose();
+  });
+
+  it("reset asks for the master password, then calls resetTeamAnchor", async () => {
+    const w = await teamWorld();
+    const reset = vi.spyOn(w.session.account!, "resetTeamAnchor").mockResolvedValue(undefined);
+    vi.spyOn(w.session.account!, "mismatchedTeams").mockReturnValue(["t9"]);
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    await user.type(block.getByLabelText("Master password"), "not the password");
+    await user.click(block.getByRole("button", { name: "Reset trusted key" }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(reset).not.toHaveBeenCalled();
+    await user.clear(block.getByLabelText("Master password"));
+    await user.type(block.getByLabelText("Master password"), w.server.password);
+    await user.click(block.getByRole("button", { name: "Reset trusted key" }));
+    await waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
+    expect(reset).toHaveBeenCalledWith("t9");
+    w.session.dispose();
+  });
+});
+
 describe("item actions", () => {
   it("a personal item offers Move to team… with the warning, and moves it", async () => {
     const w = await teamWorld();
