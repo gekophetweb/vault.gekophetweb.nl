@@ -453,7 +453,11 @@ export class VaultAccount {
       if (!current) continue;
       const h = await teamKeyAnchor(current.key, current.ref);
       const before = this.lists.entry(s.id)?.anchor;
-      this.lists.setAnchor(s.id, { v: current.ref.keyVersion, h, at: this.clock().toISOString() });
+      // Over a reset the anchor must be written strictly after it (a reset wins a merge at or after a real anchor's `at`),
+      // even when this device's clock is behind the reset's.
+      const now = this.clock().toISOString();
+      const resetAt = before && "reset" in before ? new Date(Date.parse(before.at) + 1).toISOString() : "";
+      this.lists.setAnchor(s.id, { v: current.ref.keyVersion, h, at: now > resetAt ? now : resetAt });
       if (this.lists.entry(s.id)?.anchor !== before) changed = true;
     }
     return changed;

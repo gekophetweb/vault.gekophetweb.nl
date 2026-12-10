@@ -846,8 +846,14 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     await n.sync();
     expect(n.mismatchedTeams()).toEqual([]);
     expect(n.team(teamId)?.keyVersion).toBe(2);
-    // A forged one of version 1: the held key does not lead to it.
-    const forged = await forgedAnchor1(w, teamId, 1);
+    // A forged anchor written later than the one this device holds does not replace it: the first real anchor wins.
+    const later = await forgedAnchor1(w, teamId, 1);
+    await putServerAnchor(w, A, teamId, later);
+    await n.sync();
+    expect(n.mismatchedTeams()).toEqual([]);
+    expect(n.team(teamId)?.keyVersion).toBe(2);
+    // A forged one of version 1 that is earlier than the held anchor wins the merge: the held key does not lead to it.
+    const forged = { ...(await forgedAnchor1(w, teamId, 1)), at: "2000-01-01T00:00:00.000Z" };
     await putServerAnchor(w, A, teamId, forged);
     await n.sync();
     expect(n.mismatchedTeams()).toEqual([teamId]);
@@ -922,9 +928,9 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
       await n.sync();
       expect(n.mismatchedTeams()).toEqual([teamId]);
       expect(n.team(teamId)).toBeUndefined();
-      // The device that holds the real key is not misled by what the new one wrote.
+      // The device that holds the real key is not misled by what the new one wrote: the first real anchor wins.
       await y.sync();
-      expect(y.mismatchedTeams()).toEqual(write ? [teamId] : []);
+      expect(y.mismatchedTeams()).toEqual([]);
     });
   }
 
