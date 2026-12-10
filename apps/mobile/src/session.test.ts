@@ -1220,6 +1220,19 @@ describe("MobileSession: vault data for the screens", () => {
     await account.personal.idle();
   });
 
+  it("resetTeamAnchor checks the master password first: a wrong one never reaches the account", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const account = s.account()!;
+    vi.spyOn(account, "mismatchedTeams").mockReturnValue(["t9"]);
+    const reset = vi.spyOn(account, "resetTeamAnchor").mockResolvedValue(undefined);
+    await expect(s.resetTeamAnchor("t9", "not the password")).rejects.toBeInstanceOf(WrongPasswordError);
+    expect(reset).not.toHaveBeenCalled();
+    await s.resetTeamAnchor("t9", server.password);
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(reset).toHaveBeenCalledWith("t9");
+  });
+
   it("has no data while locked", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

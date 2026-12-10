@@ -31,5 +31,47 @@
   },
   "plaintextJson": "{\"version\":7,\"entries\":{\"team-future\":{\"state\":\"k\",\"kind\":\"x\",\"at\":\"2026-12-04T13:00:00.000Z\"},\"team-personal\":{\"state\":\"k\",\"kind\":\"p\",\"at\":\"2026-12-01T10:00:00.000Z\"},\"team-shared\":{\"state\":\"k\",\"kind\":\"t\",\"at\":\"2026-12-02T11:00:00.000Z\"},\"team-left\":{\"state\":\"d\",\"kind\":\"t\",\"highestVersion\":3,\"at\":\"2026-12-03T12:00:00.000Z\"}}}",
   "plaintextLength": 512,
-  "enc": "v1.gIGCg4SFhoeIiYqL.2diQ0QS6IxETqw_l-zRhdVevLrQR01OgFMHWJBAnODWlWLJOoWoQTB9xBzbUumW5bKEU8bMZwstzVDpR7bS00_7QeY4eWknPFBhLvzIzQKHshR53N-I6SlCnuYOKzmz5n0xNYCTYkaGYslBe2L6VsqXqcib2fTk2yWeyKFeq4zNAnFvhEVVRVTfH2JTj28uGMxDd7Uwu4IkCU-tjMdYemq8fL9OWHqyXSDLykixmyD7fNqg6QiTx485EY4TDo6JeJlr_4Jdr5HjZ8lOTvnyGuES-7arTWYF6RCrJnSc4NS6AK6OexUcXr0cTPlTWs1ljWCx8jmpVgSwC6DufRvJ_UhD2ywHmvrdOATp7ZAgkStb64Wc1WNIpiq3Z2EeF5JFnvm2nyQ5atwP7tGTLaLISlYtOMujkWXV5C_bQ1_vKF6WVoAcaNMHJQwlLmu6V3WsKS8oPP8tBFbpjOnzcbujLlK7MY_X2gX9ZB1zJ2U0BKB7LLhZ0i4cWUUdg7xchys5LBuRkWSPcw_WGR8qlhCd1ObpfmWvBgLO7L55fWXRrsbiSY8h3CU_gg-KA4EfyLbWINhz56kfXdebwuoJdeS4f7eWI-pJUDUURnYCQ54tTVcEa3ugNZbv-s_7RJYiSJBFimZTTLm9bUjDrrjbFKMeTbHsrtkDwwHyVBgE1bZyWHPx1LxFe3kp3rKwj3odiA71u"
+  "enc": "v1.gIGCg4SFhoeIiYqL.2diQ0QS6IxETqw_l-zRhdVevLrQR01OgFMHWJBAnODWlWLJOoWoQTB9xBzbUumW5bKEU8bMZwstzVDpR7bS00_7QeY4eWknPFBhLvzIzQKHshR53N-I6SlCnuYOKzmz5n0xNYCTYkaGYslBe2L6VsqXqcib2fTk2yWeyKFeq4zNAnFvhEVVRVTfH2JTj28uGMxDd7Uwu4IkCU-tjMdYemq8fL9OWHqyXSDLykixmyD7fNqg6QiTx485EY4TDo6JeJlr_4Jdr5HjZ8lOTvnyGuES-7arTWYF6RCrJnSc4NS6AK6OexUcXr0cTPlTWs1ljWCx8jmpVgSwC6DufRvJ_UhD2ywHmvrdOATp7ZAgkStb64Wc1WNIpiq3Z2EeF5JFnvm2nyQ5atwP7tGTLaLISlYtOMujkWXV5C_bQ1_vKF6WVoAcaNMHJQwlLmu6V3WsKS8oPP8tBFbpjOnzcbujLlK7MY_X2gX9ZB1zJ2U0BKB7LLhZ0i4cWUUdg7xchys5LBuRkWSPcw_WGR8qlhCd1ObpfmWvBgLO7L55fWXRrsbiSY8h3CU_gg-KA4EfyLbWINhz56kfXdebwuoJdeS4f7eWI-pJUDUURnYCQ54tTVcEa3ugNZbv-s_7RJYiSJBFimZTTLm9bUjDrrjbFKMeTbHsrtkDwwHyVBgE1bZyWHPx1LxFe3kp3rKwj3odiA71u",
+  "withAnchors": {
+    "userId": "user-1",
+    "accountKeyHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+    "list": {
+      "version": 9,
+      "entries": {
+        "team-known": {
+          "state": "known",
+          "kind": "team",
+          "anchor": {
+            "v": 2,
+            "h": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "at": "2026-12-05T10:00:00.000Z"
+          },
+          "at": "2026-12-02T11:00:00.000Z"
+        },
+        "team-dropped": {
+          "state": "dropped",
+          "kind": "team",
+          "highestVersion": 3,
+          "anchor": {
+            "v": 3,
+            "h": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "at": "2026-12-06T10:00:00.000Z"
+          },
+          "at": "2026-12-03T12:00:00.000Z"
+        },
+        "team-reset": {
+          "state": "known",
+          "kind": "team",
+          "anchor": {
+            "reset": true,
+            "at": "2026-12-07T10:00:00.000Z"
+          },
+          "at": "2026-12-04T09:00:00.000Z"
+        }
+      }
+    },
+    "plaintextJson": "{\"version\":9,\"entries\":{\"team-known\":{\"state\":\"k\",\"kind\":\"t\",\"anchor\":{\"v\":2,\"h\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"at\":\"2026-12-05T10:00:00.000Z\"},\"at\":\"2026-12-02T11:00:00.000Z\"},\"team-dropped\":{\"state\":\"d\",\"kind\":\"t\",\"highestVersion\":3,\"anchor\":{\"v\":3,\"h\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"at\":\"2026-12-06T10:00:00.000Z\"},\"at\":\"2026-12-03T12:00:00.000Z\"},\"team-reset\":{\"state\":\"k\",\"kind\":\"t\",\"anchor\":{\"r\":1,\"at\":\"2026-12-07T10:00:00.000Z\"},\"at\":\"2026-12-04T09:00:00.000Z\"}}}",
+    "plaintextLength": 512,
+    "enc": "v1.gYKDhIWGh4iJiouM.Z2hKHUOl300S40es82gApH4dnU63GsVg-cKTcqmaP_QaD2-491KpOOlOa2AoQQFCI5MD0swcpiToJQ8qwpS4CGm0pYl3RhsFNs43bZVGie1x_unlDCvX73_QTgnvEm-Th-1XPtYISHqDxA9PqwzCXtoVtGNsvco63FP3GV2a9lusgfFbjx0182W4wF89CpPxi0967RBqQWEQhlz7fhTUmoD0jWhBeQnL1lqDL_LKVq_kIx9mm1vxTHk1sdX4pyZhtQpf_ep4jMG_WoNcIpbrCMvRMU_3c842uK5w0IPzsNCK-iwuMrWvnRlJOs3C-QFqVTvFdMOyITGAdkJx8_tjpbXpd2yOU2cKiSLVDC6BVW9Zm4NQOve2ZwhlHDkDMPLytiRAtAdx2SEBrkwoYuOwm6BpljVU8HhCGHf0XsRAR1fmL6Q5eIUHckgMt0LmDuOOx8szqbmZJjcPafRcvU7MmjOjk1emM0sU9ooYupzwqW2VwrSPumTjOOEtNuekWAuE7wdTJ87h6dMbeDrKSilzTcmpbXwR-9CcquShydhXtgFm38Ull_BL-OlzZ60bcQUW-hyolrxrnjh1pLxn_DSTbF6w7Bk78s2tb1ZEpfVR_Yr-YD-6ge2_1rRULqDktFij0ViKycfhPN9V1ul4BApVN_aOKlwJUEV0v1QeLlRt7lJ54gA8rcV4a1umf9QvcdDN"
+  }
 }

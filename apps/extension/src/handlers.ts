@@ -70,6 +70,10 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       pending += st.pending;
       lastError ??= st.lastError?.message ?? null;
     }
+    // A team whose key failed the anchor check has no vault here: say so (reviewing and resetting is on the web app).
+    if (account.mismatchedTeams().length > 0) {
+      lastError ??= "A team's key doesn't match the one your account trusts. Open the web app to review it.";
+    }
   }
   return {
     ...session.state(),

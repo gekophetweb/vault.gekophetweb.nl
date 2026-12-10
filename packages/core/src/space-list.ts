@@ -3,12 +3,20 @@ import { decrypt, encrypt, type EncString } from "./crypto/aead.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
 
+/**
+ * The team key anchor (design §5.1/§5.2): the HMAC of the team key for one key version, with its own
+ * time, or a reset that clears it. Merged on its own `at`, never changing the entry's `at` or state.
+ */
+export type TeamKeyAnchor = { v: number; h: string; at: string } | { reset: true; at: string };
+
 /** One space this account has seen or dropped (see the design, §5.1). */
 export type SpaceListEntry = {
   state: "known" | "dropped";
   kind: "team" | "personal";
   /** For "dropped": the highest team key version held. A positive integer when present. */
   highestVersion?: number;
+  /** The team key anchor, on either state; it has its own time and does not change `at`. */
+  anchor?: TeamKeyAnchor;
   /** ISO time of the last change to this entry. */
   at: string;
 };
@@ -47,9 +55,20 @@ const WireEntry = z
     state: z.enum(["k", "d"]),
     kind: z.enum(["t", "p"]),
     highestVersion: z.number().int().positive().optional(),
+    anchor: z
+      .union([
+        z.object({ v: z.number().int().positive(), h: z.string().regex(/^[A-Za-z0-9_-]{43}$/), at: z.string() }).strict(),
+        z.object({ r: z.literal(1), at: z.string() }).strict(),
+      ])
+      .optional(),
     at: z.string(),
   })
   .strict();
+
+type WireAnchor = NonNullable<z.infer<typeof WireEntry>["anchor"]>;
+
+const anchorToWire = (a: TeamKeyAnchor): WireAnchor => ("reset" in a ? { r: 1, at: a.at } : { v: a.v, h: a.h, at: a.at });
+const anchorFromWire = (a: WireAnchor): TeamKeyAnchor => ("r" in a ? { reset: true, at: a.at } : { v: a.v, h: a.h, at: a.at });
 
 /** The envelope: a malformed one (bad version, entries not an object) fails to decrypt. */
 const WireList = z.object({
@@ -64,6 +83,7 @@ function toWire(e: SpaceListEntry): Record<string, unknown> {
     state: STATE_CODES[e.state],
     kind: KIND_CODES[e.kind],
     ...(e.highestVersion !== undefined ? { highestVersion: e.highestVersion } : {}),
+    ...(e.anchor !== undefined ? { anchor: anchorToWire(e.anchor) } : {}),
     at: e.at,
   };
 }
@@ -102,8 +122,14 @@ export function decodeSpaceList(plaintext: Uint8Array): SpaceList {
       opaque[id] = raw;
       continue;
     }
-    const { state, kind, highestVersion, at } = e.data;
-    entries[id] = { state: STATES[state], kind: KINDS[kind], ...(highestVersion !== undefined ? { highestVersion } : {}), at };
+    const { state, kind, highestVersion, anchor, at } = e.data;
+    entries[id] = {
+      state: STATES[state],
+      kind: KINDS[kind],
+      ...(highestVersion !== undefined ? { highestVersion } : {}),
+      ...(anchor !== undefined ? { anchor: anchorFromWire(anchor) } : {}),
+      at,
+    };
   }
   return { version: parsed.data.version, entries, ...(Object.keys(opaque).length > 0 ? { opaque } : {}) };
 }
@@ -119,6 +145,22 @@ export async function decryptSpaceList(accountKey: Uint8Array, userId: string, e
 const personalIf = (a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry["kind"] =>
   a.kind === "personal" || b.kind === "personal" ? "personal" : "team";
 
+/**
+ * Merges two anchors on their own time: the later `at` wins; the same `at`: a reset wins, then the
+ * larger `h` (then the larger `v`, to stay deterministic). One side lacking an anchor never loses it.
+ * `conflict` is true when both are real anchors for the same `v` with a different `h`: a correct client
+ * cannot produce that.
+ */
+export function mergeAnchors(a?: TeamKeyAnchor, b?: TeamKeyAnchor): { anchor?: TeamKeyAnchor; conflict: boolean } {
+  if (!a || !b) return a || b ? { anchor: (a ?? b)!, conflict: false } : { conflict: false };
+  const conflict = !("reset" in a) && !("reset" in b) && a.v === b.v && a.h !== b.h;
+  if (a.at !== b.at) return { anchor: a.at > b.at ? a : b, conflict };
+  if ("reset" in a) return { anchor: a, conflict };
+  if ("reset" in b) return { anchor: b, conflict };
+  if (a.h !== b.h) return { anchor: a.h > b.h ? a : b, conflict };
+  return { anchor: a.v >= b.v ? a : b, conflict };
+}
+
 function mergeEntry(a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry {
   const winner = a.at > b.at ? a : b.at > a.at ? b : a.state === "dropped" ? a : b.state === "dropped" ? b : a;
   // Both known (or an exact tie): "personal" wins the kind. Only createVault writes it, and a device
@@ -128,9 +170,11 @@ function mergeEntry(a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry {
   const tie = a.at === b.at && a.state === b.state;
   const kind = bothKnown || tie ? personalIf(a, b) : winner.kind;
   const highest = Math.max(a.highestVersion ?? 0, b.highestVersion ?? 0);
+  const { anchor } = mergeAnchors(a.anchor, b.anchor);
   const rest: SpaceListEntry = { ...winner };
   delete rest.highestVersion;
-  return highest > 0 ? { ...rest, kind, highestVersion: highest } : { ...rest, kind };
+  delete rest.anchor;
+  return { ...rest, kind, ...(highest > 0 ? { highestVersion: highest } : {}), ...(anchor ? { anchor } : {}) };
 }
 
 /** The `at` of an opaque entry ("" when it has none: then a readable entry wins). */
@@ -164,12 +208,17 @@ function slots(list: SpaceList): Map<string, Slot> {
 /**
  * Per id: the later `at` wins (tie: `dropped`), `highestVersion` is the max of both, and when both
  * are `known` a `personal` kind wins. Opaque entries take part by their `at` (a readable entry wins a
- * tie) and are kept as they are. Commutative in the entries; `version` is max + 1.
+ * tie) and are kept as they are. The anchor is merged on its own time (see `mergeAnchors`), whichever
+ * entry wins the state. Commutative in the entries; `version` is max + 1.
+ *
+ * `conflicts` (not encoded) lists the ids whose anchors disagree: same key version, different hash.
  */
-export function mergeSpaceLists(a: SpaceList, b: SpaceList): SpaceList {
+export function mergeSpaceLists(a: SpaceList, b: SpaceList): SpaceList & { conflicts?: string[] } {
   const merged = slots(a);
+  const conflicts: string[] = [];
   for (const [id, s] of slots(b)) {
     const mine = merged.get(id);
+    if (mine && "entry" in mine && "entry" in s && mergeAnchors(mine.entry.anchor, s.entry.anchor).conflict) conflicts.push(id);
     merged.set(id, mine ? mergeSlot(mine, s) : s);
   }
   const entries: Record<string, SpaceListEntry> = {};
@@ -182,5 +231,6 @@ export function mergeSpaceLists(a: SpaceList, b: SpaceList): SpaceList {
     version: Math.max(a.version, b.version) + 1,
     entries,
     ...(Object.keys(opaque).length > 0 ? { opaque } : {}),
+    ...(conflicts.length > 0 ? { conflicts } : {}),
   };
 }

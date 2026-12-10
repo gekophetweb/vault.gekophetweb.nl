@@ -3,6 +3,7 @@ import vector from "../test-vectors/space-list.json";
 import { encryptWithIv } from "../src/crypto/aead.js";
 import { fromB64url } from "../src/crypto/encoding.js";
 import { encodeSpaceList, spaceListAad } from "../src/space-list.js";
+import { mergeAnchors, type TeamKeyAnchor } from "../src/index";
 import {
   DecryptError,
   decryptSpaceList,
@@ -255,5 +256,147 @@ describe("mergeSpaceLists", () => {
     const a: SpaceList = { version: 1, entries: { x: e("known", "2026-01-01") } };
     const b: SpaceList = { version: 1, entries: { y: e("dropped", "2026-01-01") } };
     expect(Object.keys(mergeSpaceLists(a, b).entries).sort()).toEqual(["x", "y"]);
+  });
+});
+
+const H = "A".repeat(43);
+const H2 = "B".repeat(43);
+const T0 = "2026-01-01T00:00:00.000Z";
+const T1 = "2026-01-02T00:00:00.000Z";
+const T2 = "2026-01-03T00:00:00.000Z";
+const T5 = "2026-01-06T00:00:00.000Z";
+
+describe("space list anchors", () => {
+  const encRaw = (key: Uint8Array, json: unknown) => encrypt(key, utf8(JSON.stringify(json)), utf8("space-list:u1"));
+
+  it("an entry with an anchor round trips, known and dropped", async () => {
+    const l: SpaceList = {
+      version: 1,
+      entries: {
+        a: { state: "known", kind: "team", anchor: { v: 2, h: H, at: T1 }, at: T0 },
+        b: { state: "dropped", kind: "personal", highestVersion: 3, anchor: { reset: true, at: T1 }, at: T0 },
+      },
+    };
+    const key = generateKey();
+    expect(await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", l))).toEqual(l);
+  });
+
+  it("a malformed anchor makes the entry opaque", async () => {
+    const key = generateKey();
+    const bad = [{ v: 0, h: H, at: T1 }, { v: 1, h: "short", at: T1 }, { v: 1, h: H }, { r: 2, at: T1 }, { v: 1, h: H, at: T1, x: 1 }];
+    const entries: Record<string, unknown> = { ok: { state: "k", kind: "t", at: T0 } };
+    bad.forEach((anchor, i) => (entries[`bad${i}`] = { state: "k", kind: "t", anchor, at: T0 }));
+    const l = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
+    expect(Object.keys(l.entries)).toEqual(["ok"]);
+    expect(Object.keys(l.opaque ?? {}).sort()).toEqual(bad.map((_, i) => `bad${i}`));
+  });
+
+  it("anchors are padded like everything else", async () => {
+    const mk = (kind: "team" | "personal"): SpaceList => ({
+      version: 1,
+      entries: Object.fromEntries(
+        ["x", "y", "z"].map((id) => [id, { state: "known" as const, kind, anchor: { v: 1, h: H, at: T1 }, at: T0 }]),
+      ),
+    });
+    expect(encodeSpaceList(mk("team")).length).toBe(encodeSpaceList(mk("personal")).length);
+    const len = async (l: SpaceList) => (await encryptSpaceList(generateKey(), "u1", l)).length;
+    expect(await len(mk("team"))).toBe(await len(mk("personal")));
+  });
+
+  it("the withAnchors vector decrypts and encodes byte-identically", async () => {
+    const v = vector.withAnchors;
+    const hex = (s: string): Uint8Array => new Uint8Array((s.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+    expect(await decryptSpaceList(hex(v.accountKeyHex), v.userId, v.enc)).toEqual(v.list);
+    const plain = encodeSpaceList(v.list as SpaceList);
+    expect(plain.length).toBe(v.plaintextLength);
+    expect(new TextDecoder().decode(plain).trimEnd()).toBe(v.plaintextJson);
+    const iv = fromB64url(v.enc.split(".")[1]!);
+    expect(await encryptWithIv(hex(v.accountKeyHex), iv, plain, spaceListAad(v.userId))).toBe(v.enc);
+  });
+});
+
+describe("mergeAnchors", () => {
+  const real = (v: number, h: string, at: string): TeamKeyAnchor => ({ v, h, at });
+  const reset = (at: string): TeamKeyAnchor => ({ reset: true, at });
+
+  it("only one side has one: it is kept", () => {
+    const a = real(1, H, T1);
+    expect(mergeAnchors(a, undefined)).toEqual({ anchor: a, conflict: false });
+    expect(mergeAnchors(undefined, a)).toEqual({ anchor: a, conflict: false });
+    expect(mergeAnchors(undefined, undefined)).toEqual({ conflict: false });
+  });
+
+  it("the later at wins", () => {
+    expect(mergeAnchors(real(1, H, T1), real(2, H2, T2)).anchor).toEqual(real(2, H2, T2));
+    expect(mergeAnchors(real(2, H2, T2), reset(T1)).anchor).toEqual(real(2, H2, T2));
+    expect(mergeAnchors(reset(T2), real(2, H2, T1)).anchor).toEqual(reset(T2));
+  });
+
+  it("same at: a reset wins, then the larger h", () => {
+    expect(mergeAnchors(real(1, H, T1), reset(T1)).anchor).toEqual(reset(T1));
+    expect(mergeAnchors(reset(T1), real(1, H, T1)).anchor).toEqual(reset(T1));
+    expect(mergeAnchors(real(1, H, T1), real(2, H2, T1)).anchor).toEqual(real(2, H2, T1));
+    expect(mergeAnchors(real(2, H2, T1), real(1, H, T1)).anchor).toEqual(real(2, H2, T1));
+  });
+
+  it("same v, different h is a conflict, whatever the at", () => {
+    expect(mergeAnchors(real(1, H, T1), real(1, H2, T2))).toEqual({ anchor: real(1, H2, T2), conflict: true });
+    expect(mergeAnchors(real(1, H, T1), real(1, H2, T1)).conflict).toBe(true);
+    expect(mergeAnchors(real(1, H, T1), real(1, H, T2)).conflict).toBe(false);
+    expect(mergeAnchors(real(1, H, T1), real(2, H2, T1)).conflict).toBe(false);
+    expect(mergeAnchors(real(1, H, T1), reset(T2)).conflict).toBe(false);
+  });
+});
+
+describe("mergeSpaceLists anchors", () => {
+  const entry = (state: "known" | "dropped", at: string, anchor?: TeamKeyAnchor): SpaceListEntry => ({
+    state,
+    kind: "team",
+    at,
+    ...(anchor ? { anchor } : {}),
+  });
+  const one = (e: SpaceListEntry): SpaceList => ({ version: 1, entries: { x: e } });
+
+  it("an anchor on one side is kept, whichever entry wins on at", () => {
+    const anchored = one(entry("known", T0, { v: 1, h: H, at: T1 }));
+    const plainLater = one(entry("dropped", T2));
+    for (const m of [mergeSpaceLists(anchored, plainLater), mergeSpaceLists(plainLater, anchored)]) {
+      expect(m.entries.x).toEqual(entry("dropped", T2, { v: 1, h: H, at: T1 }));
+    }
+  });
+
+  it("the later anchor wins even when the other entry wins the state", () => {
+    const a = one(entry("known", T2, { v: 1, h: H, at: T0 }));
+    const b = one(entry("dropped", T1, { v: 2, h: H2, at: T5 }));
+    for (const m of [mergeSpaceLists(a, b), mergeSpaceLists(b, a)]) {
+      expect(m.entries.x).toEqual(entry("known", T2, { v: 2, h: H2, at: T5 }));
+    }
+  });
+
+  it("an anchor write never changes the winner of the state", () => {
+    const a = one(entry("known", T1, { v: 1, h: H, at: T5 }));
+    const b = one(entry("dropped", T2));
+    for (const m of [mergeSpaceLists(a, b), mergeSpaceLists(b, a)]) {
+      expect(m.entries.x).toEqual(entry("dropped", T2, { v: 1, h: H, at: T5 }));
+    }
+  });
+
+  it("same v, different h puts the team id in conflicts; otherwise conflicts is absent", () => {
+    const a = one(entry("known", T0, { v: 1, h: H, at: T1 }));
+    const b = one(entry("known", T0, { v: 1, h: H2, at: T2 }));
+    expect(mergeSpaceLists(a, b).conflicts).toEqual(["x"]);
+    expect(mergeSpaceLists(b, a).conflicts).toEqual(["x"]);
+    expect(mergeSpaceLists(a, a)).not.toHaveProperty("conflicts");
+    expect(mergeSpaceLists(a, one(entry("known", T0)))).not.toHaveProperty("conflicts");
+  });
+
+  it("conflicts is never encoded", async () => {
+    const a = one(entry("known", T0, { v: 1, h: H, at: T1 }));
+    const b = one(entry("known", T0, { v: 1, h: H2, at: T2 }));
+    const merged = mergeSpaceLists(a, b);
+    expect(new TextDecoder().decode(encodeSpaceList(merged))).not.toContain("conflicts");
+    const key = generateKey();
+    const again = await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", merged));
+    expect(again).not.toHaveProperty("conflicts");
   });
 });

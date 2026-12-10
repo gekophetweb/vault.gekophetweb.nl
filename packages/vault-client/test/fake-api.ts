@@ -449,6 +449,10 @@ export class FakeServer {
   spaceLists = true;
   /** When > 0, that many putSpaceList calls fail with a network error. */
   failSpaceListPuts = 0;
+  /** When > 0, that many teamKeyLinks calls fail with a network error. */
+  failKeyLinks = 0;
+  /** Awaited inside teamKeyLinks before it answers (to land a lock while the links are fetched). */
+  keyLinksGate: ((teamId: string) => Promise<void>) | null = null;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -737,6 +741,11 @@ export class FakeServer {
       teamKeyLinks: async (teamId, since) => {
         log("teamKeyLinks " + teamId);
         const t = this.access(userId, teamId);
+        if (this.keyLinksGate) await this.keyLinksGate(teamId);
+        if (this.failKeyLinks > 0) {
+          this.failKeyLinks--;
+          throw new ApiError("network", "offline");
+        }
         const links = [...t.keyLinks]
           .filter(([v]) => v > since)
           .sort(([a], [b]) => a - b)
