@@ -181,6 +181,36 @@ anchor adds no trust of its own; it pins the key this device already holds.
   the forged key, every other device checks the anchor against the keys it holds and flags the
   team (and the merge records a conflict), so the user resets the bad device.
 
+### 5.5b Release B hardening (added 2026-12-10, before turning writing on)
+
+Three weak points from the final review only matter once anchors are written. No wire change:
+the entry and anchor shapes stay as in §5.2, so 0.1.18 apps keep reading everything.
+
+1. **The first real anchor wins.** `mergeAnchors` changes from "later `at` wins" to:
+   - two real anchors: the **earlier** `at` wins (ties: larger `h`, then larger `v`, as before);
+   - a reset and a real anchor: the reset wins if its `at` is at or after the anchor's `at`; a real
+     anchor written after the reset wins over it;
+   - two resets: the later wins.
+   So a device that took a forged key without seeing the anchor (withheld or replayed list) and
+   anchors it later can no longer replace the real anchor: its own held-key check then flags
+   *that* device, not the honest ones. Conflict detection is unchanged. 0.1.18 apps still merge
+   "later wins"; the two rules only disagree when two different real anchors meet, which is
+   already the conflict case, so a mixed fleet only re-uploads in that case.
+2. **"Check again on this device".** A team flagged on a device that holds a key not matching a
+   real (non-reset) anchor gets a second, lighter action next to the reset: it wipes this device's
+   keys and cached data for that team (unsynced changes there are discarded, as with a reset) and
+   treats the next offered key as a first key checked against the anchor (§5.3). It writes nothing
+   to the list and needs no master password (it never takes trust; it only drops it). The apps
+   show it first; "Reset this team's trusted key" stays for when the anchor itself is wrong.
+3. **A missing link is "can't tell", not a mismatch.** In the held-key check, a key links answer
+   that lacks a link, or a link that doesn't open, no longer flags the team: the device keeps the
+   key it holds, shows a `team_key_untrusted` error ("This team's key couldn't be checked yet"),
+   writes no anchor, and checks again on the next sync. (The first-key check in §5.3 still refuses:
+   there the device has nothing to fall back to.)
+4. **Clocks (known limit).** With "first anchor wins", a device whose clock runs fast can't win
+   with a later anchor. A device whose clock runs far behind could still back-date one; the server
+   can't change device clocks, so this is accepted.
+
 ### 5.6 Rollout *(my call)*
 
 Older apps treat an entry with `anchor` as opaque. That doesn't remove trust they already cached,
