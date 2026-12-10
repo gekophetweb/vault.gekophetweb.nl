@@ -652,8 +652,9 @@ export class VaultAccount {
       clock: this.clock,
       keyLinks: async (teamId, since) => (await this.api.teamKeyLinks(teamId, since)).links,
       stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
-      // A team reset here waits for its next key to take on trust: no anchor applies until that key is anchored.
-      anchor: (id) => (this.pendingResets.has(id) ? undefined : this.lists.entry(id)?.anchor),
+      // A team reset here waits for its next key to take on trust: the anchor it replaced doesn't apply
+      // until that key is anchored (a different real anchor that arrived since does).
+      anchor: (id) => (this.pendingResetApplies(id) ? undefined : this.lists.entry(id)?.anchor),
       listKnown: () => this.lists.received() || this.listsUnsupported,
       anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
     };
@@ -963,7 +964,8 @@ export class VaultAccount {
       if (!s || !s.anchorMismatch || !s.confirmed || this.canCheckAgain(s)) {
         throw new VaultError("unknown_team", "That team's key is not in question");
       }
-      const replaces = this.lists.entry(teamId)?.anchor;
+      // Reset again while a reset waits (its offered key didn't open): it still replaces the same anchor.
+      const replaces = this.pendingResets.get(teamId) ?? this.lists.entry(teamId)?.anchor;
       if (!replaces) throw new VaultError("unknown_team", "That team's key is not in question");
       if (this.heldKeyMismatch(s)) {
         await this.anchorHeldKey(s);
@@ -1019,8 +1021,26 @@ export class VaultAccount {
         this.pendingResets.delete(id);
         continue;
       }
+      if (!this.pendingResetApplies(id)) {
+        // A different real anchor arrived since the reset (another device's): it is not overwritten. The
+        // key taken (or offered) is judged by it like any other.
+        this.pendingResets.delete(id);
+        await this.activate(s);
+        changed = true;
+        continue;
+      }
+      if (!s.confirmed || s.rejoin) continue;
       const current = s.currentKey();
-      if (!current || !s.confirmed || s.rejoin) continue;
+      if (!current) {
+        if (s.sealed.size > 0 && !s.anchorMismatch) {
+          // The key offered was taken but doesn't open: listed with the reset again (which drops it), so
+          // this is not a dead end. The reset stays pending, for the anchor it replaced.
+          s.anchorMismatch = true;
+          s.lastError = { code: TEAM_KEY_ANCHOR_MISMATCH, message: "The key the server offered for this team can't be opened", at: this.clock().toISOString() };
+          changed = true;
+        }
+        continue;
+      }
       const at = this.anchorTimeReplacing(replaces, s.trustedAt);
       // Checked when the reset was made; a cache edited since gets the reset's own fallback: after now.
       const h = await teamKeyAnchor(current.key, current.ref);
@@ -1029,6 +1049,17 @@ export class VaultAccount {
       changed = true;
     }
     return changed;
+  }
+
+  /**
+   * A reset made here is still pending for `id` and the list's anchor is still the one it replaced (or a
+   * reset, or none): the next key is taken on trust. Another real anchor that arrived since ends it.
+   */
+  private pendingResetApplies(id: string): boolean {
+    const replaces = this.pendingResets.get(id);
+    if (!replaces) return false;
+    const now = this.lists.entry(id)?.anchor;
+    return !now || "reset" in now || JSON.stringify(now) === JSON.stringify(replaces);
   }
 
   /**

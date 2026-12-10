@@ -810,6 +810,46 @@ describe("VaultAccount team key anchors", () => {
     expect(uploaded.some((l) => Object.values(l.entries).some((e) => e.anchor && "reset" in e.anchor))).toBe(false);
   });
 
+  it("a pending reset doesn't overwrite a different real anchor that arrived meanwhile: the key is judged by it", async () => {
+    const { w, teamId, realKey, c } = await forgedAnchor();
+    const member = w.server.team(teamId).members.get(A)!;
+    const real = member.wrappedTeamKey;
+    member.wrappedTeamKey = null;
+    await c.resetTeamAnchor(teamId);
+    // Another device's anchor of the real key, earlier than the forged one, arrives before the key does.
+    const genuine = { v: 1, h: await teamKeyAnchor(realKey, { teamId, keyVersion: 1 }), at: "2000-01-01T00:00:01.000Z" };
+    await putServerAnchor(w, A, teamId, genuine);
+    member.wrappedTeamKey = real;
+    await c.sync();
+    expect(c.team(teamId)?.keyVersion).toBe(1);
+    expect(c.mismatchedTeams()).toEqual([]);
+    expect(spaceListOf(c).entry(teamId)!.anchor).toEqual(genuine);
+    expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(genuine);
+    // The reset is over: a later sync writes nothing over it.
+    await c.sync();
+    expect((await serverList(w, A))!.entries[teamId]!.anchor).toEqual(genuine);
+  });
+
+  it("a pending reset whose offered key doesn't open is not a dead end: the team is listed, and the reset can be made again", async () => {
+    const { w, teamId, forged, c } = await forgedAnchor();
+    const member = w.server.team(teamId).members.get(A)!;
+    const real = member.wrappedTeamKey;
+    // The server offers a sealed key that doesn't open here (tampered).
+    const tail = real!.slice(-8);
+    member.wrappedTeamKey = real!.slice(0, -8) + (tail === "AAAAAAAA" ? "BBBBBBBB" : "AAAAAAAA");
+    const before = puts(w, A);
+    await c.resetTeamAnchor(teamId);
+    expect(puts(w, A)).toBe(before);
+    expect(c.team(teamId)).toBeUndefined();
+    expect(c.mismatchedTeamDetails().map((t) => ({ c: t.canCheckAgain, h: t.heldKeyMismatch }))).toEqual([{ c: false, h: false }]);
+    // Reset again once the server offers a key that opens: it is taken and anchored before the forged anchor.
+    member.wrappedTeamKey = real;
+    await c.resetTeamAnchor(teamId);
+    expect(c.mismatchedTeams()).toEqual([]);
+    expect(c.team(teamId)?.keyVersion).toBe(1);
+    expect(realAnchor((await serverList(w, A))!, teamId).at).toBe(msBefore(forged.at));
+  });
+
   it("mismatchedTeams lists a mismatched team, and not after resetTeamAnchor lets the real key in", async () => {
     const { teamId, c } = await forgedAnchor();
     expect(c.mismatchedTeams()).toEqual([teamId]);
