@@ -221,6 +221,10 @@ entry without the anchor (new apps then backfill it again). To avoid that:
 2. **Release B:** once the extension and Android builds with release A are out, writing,
    backfilling and checking go live.
 
+**Status (2026-12-10): release B is on.** `VaultAccount` writes anchors by default
+(`writeTeamAnchors` defaults to `true`); web, extension and mobile pass no option, so all three
+write and backfill. `writeTeamAnchors: false` remains only for tests of the off state.
+
 ## 6. Testing
 
 - Core: anchor vectors; space-list encode/decode with anchors; merge (one side, both, conflict,

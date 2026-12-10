@@ -572,6 +572,35 @@ describe("VaultAccount team key anchors", () => {
     }
   });
 
+  it("an account opened without options writes anchors for created teams and backfills on unlock", async () => {
+    const w = world();
+    const storage = new MemoryStorage();
+    const off = await open(w, A, storage);
+    await off.sync();
+    const old = await off.createTeam("Old");
+    expect((await serverList(w, A))!.entries[old]?.anchor).toBeUndefined();
+    off.lock();
+    // No writeTeamAnchors at all: release B writes anchors by default.
+    const a = await VaultAccount.open({
+      api: w.server.client(A),
+      storage,
+      userId: A,
+      accountKey: w.keys[A]!,
+      userKeys: w.server.user(A).keys,
+      now: w.now,
+    });
+    a.lock();
+    await a.unlock(w.keys[A]!, null);
+    // The unlock backfilled the team created while writing was off, without a sync.
+    const afterUnlock = (await serverList(w, A))!;
+    expect(await checkTeamKeyAnchor(await serverKey(w, old, A, 1), { teamId: old, keyVersion: 1 }, realAnchor(afterUnlock, old).h)).toBe(true);
+    await a.sync();
+    const created = await a.createTeam("New");
+    const list = (await serverList(w, A))!;
+    expect(realAnchor(list, created).v).toBe(1);
+    expect(await checkTeamKeyAnchor(await serverKey(w, created, A, 1), { teamId: created, keyVersion: 1 }, realAnchor(list, created).h)).toBe(true);
+  });
+
   it("backfill anchors every known team in one upload", async () => {
     const w = world();
     const storage = new MemoryStorage();

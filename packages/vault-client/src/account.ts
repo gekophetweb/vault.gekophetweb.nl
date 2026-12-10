@@ -89,7 +89,8 @@ export type AccountOptions = {
   now?: () => Date;
   /**
    * Write team key anchors into the space list (after a first key is taken, and as a backfill on
-   * unlock and after each sync). Off by default; reading, merging and checking anchors are always on.
+   * unlock and after each sync). On by default (release B); pass `false` only to test the off state.
+   * Reading, merging and checking anchors are always on.
    */
   writeTeamAnchors?: boolean;
 };
@@ -215,7 +216,7 @@ export class VaultAccount {
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
     this.api = o.api;
-    this.writeTeamAnchors = o.writeTeamAnchors ?? false;
+    this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
     this.userId = o.userId;
     this.clock = o.now ?? (() => new Date());
