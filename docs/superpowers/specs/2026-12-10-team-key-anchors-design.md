@@ -81,10 +81,17 @@ anchor(teamKey, teamId, keyVersion) =
 - The schema stays `.strict()`, with `anchor` added. An entry with any other unknown field is still opaque.
 - Padding is unchanged (multiples of 512 bytes). Every entry the new app writes gets an anchor once
   it can, teams and personal vaults alike, so whether an anchor is present doesn't reveal the kind.
-- **Merge** (`mergeEntry`): the anchor is carried over like `highestVersion`, never lost because the
-  other side lacks one. When both sides have one, the higher `v` wins. With the same `v` and a
-  different `h`, the lexicographically larger `h` wins (deterministic), and the device records a
-  sync error (`team_anchor_conflict`), because a correct client can't produce that.
+- **The anchor has its own time.** Wire form `anchor: { v, h, at }`, or after a reset (§5.5)
+  `anchor: { r: 1, at }`. Writing an anchor does **not** change the entry's `at`: the entry's `at`
+  decides known vs dropped, and an automatic anchor write must never beat a leave from another
+  device. *(Amended 2026-12-10 while planning: the first draft merged by "higher `v` wins" and a
+  separate `anchorReset` flag, which let an old forged anchor of the same version come back after
+  a reset.)*
+- **Merge** (`mergeEntry`): the anchor is merged on its own, independent of which entry wins: the
+  later anchor `at` wins, and an anchor is never lost because the other side lacks one. Same `at`:
+  a reset wins, then the larger `h` (deterministic). Two real anchors with the same `v` and a
+  different `h` mean something is wrong (a correct client can't produce that): the device records
+  a sync error (`team_anchor_conflict`).
 - New vectors in `space-list.json` for entries with an anchor (both states) and for the merge rules.
 
 ### 5.3 Taking a key (vault-client)
@@ -126,13 +133,10 @@ anchor adds no trust of its own; it pins the key this device already holds.
 
 - The "I know this team" prompt does **not** override a mismatch.
 - A separate action, **"Reset this team's trusted key"** (web and phone, in the team's settings,
-  behind a warning and re-entering the master password), rewrites the entry with a later `at` and
-  no anchor. The next key is then taken on trust and anchored again. This is the way out when the
-  anchor was itself written from a forged first key.
-- A reset entry carries `anchorReset: true` (added to the strict schema). In a merge, when the
-  `at`-winner has `anchorReset`, the result has no anchor, so the old anchor isn't carried back in
-  from the other side (the one exception to "never lost" in §5.2). The flag is cleared the next
-  time an anchor is written for that entry.
+  behind a warning and re-entering the master password), writes `anchor: { r: 1, at: now }` and
+  forgets the team's keys on this device. The next key is then taken on trust and anchored again
+  (a later `at`, so it replaces the reset). This is the way out when the anchor was itself written
+  from a forged first key.
 
 ### 5.6 Rollout *(my call)*
 
@@ -140,7 +144,7 @@ Older apps treat an entry with `anchor` as opaque. That doesn't remove trust the
 but a fresh install of an old app would prompt, and an "I know this team" on an old app writes an
 entry without the anchor (new apps then backfill it again). To avoid that:
 
-1. **Release A:** core and all clients accept, keep and merge `anchor` / `anchorReset`, but never write them.
+1. **Release A:** core and all clients accept, keep and merge `anchor`, but never write it.
 2. **Release B:** once the extension and Android builds with release A are out, writing,
    backfilling and checking go live.
 
