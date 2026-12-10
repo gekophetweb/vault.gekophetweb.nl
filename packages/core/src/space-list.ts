@@ -49,7 +49,14 @@ const KINDS = { t: "team", p: "personal" } as const;
 /** The plaintext is padded with spaces to a multiple of this many bytes. */
 export const SPACE_LIST_PAD_BYTES = 512;
 
-/** A v1 entry, exactly: anything else (unknown code, extra field) is kept opaque. */
+/**
+ * An anchor's time, exactly as `toISOString` writes it (UTC, milliseconds): anchors are merged by comparing
+ * these as strings, and their time is used in arithmetic, so one that doesn't parse (or sorts out of order)
+ * makes the entry opaque. Every client writes this form, so no valid list changes.
+ */
+const AnchorTime = z.iso.datetime({ precision: 3 });
+
+/** A v1 entry, exactly: anything else (unknown code, extra field, malformed anchor) is kept opaque. */
 const WireEntry = z
   .object({
     state: z.enum(["k", "d"]),
@@ -57,8 +64,8 @@ const WireEntry = z
     highestVersion: z.number().int().positive().optional(),
     anchor: z
       .union([
-        z.object({ v: z.number().int().positive(), h: z.string().regex(/^[A-Za-z0-9_-]{43}$/), at: z.string() }).strict(),
-        z.object({ r: z.literal(1), at: z.string() }).strict(),
+        z.object({ v: z.number().int().positive(), h: z.string().regex(/^[A-Za-z0-9_-]{43}$/), at: AnchorTime }).strict(),
+        z.object({ r: z.literal(1), at: AnchorTime }).strict(),
       ])
       .optional(),
     at: z.string(),

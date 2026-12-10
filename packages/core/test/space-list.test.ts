@@ -283,7 +283,18 @@ describe("space list anchors", () => {
 
   it("a malformed anchor makes the entry opaque", async () => {
     const key = generateKey();
-    const bad = [{ v: 0, h: H, at: T1 }, { v: 1, h: "short", at: T1 }, { v: 1, h: H }, { r: 2, at: T1 }, { v: 1, h: H, at: T1, x: 1 }];
+    const bad = [
+      { v: 0, h: H, at: T1 },
+      { v: 1, h: "short", at: T1 },
+      { v: 1, h: H },
+      { r: 2, at: T1 },
+      { v: 1, h: H, at: T1, x: 1 },
+      // An anchor time must be what toISOString writes: one that doesn't parse, or sorts out of order, is refused.
+      { v: 1, h: H, at: "garbage" },
+      { r: 1, at: "not a date" },
+      { v: 1, h: H, at: "2026-01-02" },
+      { r: 1, at: "2026-01-02T00:00:00Z" },
+    ];
     const entries: Record<string, unknown> = { ok: { state: "k", kind: "t", at: T0 } };
     bad.forEach((anchor, i) => (entries[`bad${i}`] = { state: "k", kind: "t", anchor, at: T0 }));
     const l = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
