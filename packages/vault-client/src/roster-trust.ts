@@ -29,6 +29,9 @@ export const ROSTER_INVALID = "roster_invalid";
 /** `SyncError` code: a signed list was refused (it doesn't follow from the one trusted here); it was not taken. */
 export const ROSTER_UNTRUSTED = "roster_untrusted";
 
+/** `broken` reason: a list (or the key to open it) that the walk needs isn't there now; tried again later. */
+export const UNAVAILABLE = "unavailable";
+
 /** The check a list was rooted on: the same check is the same `a`, `k` and `at` (design §5.5). */
 const sameCheck = (x: TeamTrust, y: TeamTrust): boolean => x.a === y.a && x.k === y.k && x.at === y.at;
 
@@ -40,7 +43,7 @@ const sameCheck = (x: TeamTrust, y: TeamTrust): boolean => x.a === y.a && x.k ==
  *
  * Rooting (`adopt` without a current list, or after the check changed):
  * - `trust.s`/`trust.h`: the list of that `seq` whose hash is `h` (one this account verified before);
- *   another hash, or no such list, is a conflict.
+ *   another hash is a conflict; no such list (or no key to open it) is `broken` "unavailable".
  * - only `trust.a`/`trust.k`: the starting list of §5.4, the newest one that passes `verifyStartingList`
  *   with `mustAddMe` (signed by the checked admin with the key whose hash is `k`, adding this member with
  *   their own keys). None yet: waiting for the check (or for the admin to confirm).
@@ -98,9 +101,11 @@ export class RosterTrust {
   /**
    * Takes what `lists` (oldest first) add, opened with `keyFor` (null: that key isn't available here):
    * roots on `trust` when needed (see the class comment), then walks forward one list at a time. A list
-   * that fails §5.2 stops the walk and is not taken (`broken`); a walk that can't reach the `s` the
-   * account verified elsewhere, or meets it with another hash, is a `conflict`. Without `trust`: waiting
-   * for the check.
+   * that fails §5.2 stops the walk and is not taken (`broken`), unless it lies below the `s` the account
+   * verified elsewhere, or the walk meets that `s` with another hash: those are a `conflict` (the
+   * account's own evidence of two histories). A gap or a missing key just stops the walk; one that stops
+   * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
+   * `trust`: waiting for the check.
    */
   async adopt(
     lists: readonly RosterListDto[],
@@ -111,10 +116,11 @@ export class RosterTrust {
       this.clear();
       return { state: "waiting_check" };
     }
+    const rooted0 = this.rootedOn(trust);
+    if (!rooted0) this.clear();
     const sorted = [...lists].sort((x, y) => x.seq - y.seq);
     if (sorted.some((l, i) => i > 0 && l.seq === sorted[i - 1]!.seq)) return { state: "broken", reason: "duplicate" };
-    if (!this.rootedOn(trust)) {
-      this.clear();
+    if (!rooted0) {
       const rooted = await this.findRoot(sorted, keyFor, trust);
       if (rooted.state !== "trusted") return rooted;
     }
@@ -122,19 +128,21 @@ export class RosterTrust {
     for (const l of sorted) {
       const cur = this.cur!;
       if (l.seq <= cur.body.seq) continue;
-      // A gap: the server left a list out (only the account's own `s` tells whether that matters).
+      // A gap or a missing key: the walk stops here (unavailable, not evidence of another history).
       if (l.seq !== cur.body.seq + 1) break;
       const key = await keyFor(l.keyVersion);
       if (!key) break;
       const next = await this.open(l, key);
       const step = next ? await verifyRosterStep(cur, next, key) : ({ ok: false, reason: "unreadable" } as const);
+      // Below the account's own `s` a failed step means another device verified a different history.
       if (!step.ok || !next) return cur.body.seq < s ? { state: "conflict" } : { state: "broken", reason: step.ok ? "unreadable" : step.reason };
+      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
       this.cur = next;
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
-      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
     }
-    // Another device of this account verified further than this one can walk: two histories.
-    if (this.cur!.body.seq < s) return { state: "conflict" };
+    // Another device of this account verified further than the lists served here reach: they are
+    // unavailable for now (the team stays on what it trusts, and tries again), not a conflict.
+    if (this.cur!.body.seq < s) return { state: "broken", reason: UNAVAILABLE };
     return { state: "trusted", roster: this.cur! };
   }
 
@@ -145,9 +153,9 @@ export class RosterTrust {
   ): Promise<RosterTrustResult> {
     if (trust.s !== undefined && trust.h !== undefined) {
       const l = sorted.find((x) => x.seq === trust.s);
-      if (!l) return { state: "conflict" };
+      if (!l) return { state: "broken", reason: UNAVAILABLE };
       const key = await keyFor(l.keyVersion);
-      if (!key) return { state: "broken", reason: "no_key" };
+      if (!key) return { state: "broken", reason: UNAVAILABLE };
       const list = await this.open(l, key);
       if (!list) return { state: "broken", reason: "unreadable" };
       if ((await rosterHash(list)) !== trust.h) return { state: "conflict" };

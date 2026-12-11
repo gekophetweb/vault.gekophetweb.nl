@@ -433,7 +433,9 @@ type FakeUser = {
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
  * A confirm, role change or rotation with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a
  * `seq` compare-and-swap (instead of the `baseRosterEnc` one); a rotation's `removeUserIds` go in the same
- * request (all or nothing; the caller among them is a 400). Fetching a member's public key records the admin `confirmingAdmin` names to them.
+ * request (all or nothing; members of any status; one who isn't a member is a 409; the caller among them is a
+ * 400). With `requireSignedRosters` (on by default), an admin's DELETE of a confirmed member of a team with a
+ * signed list is a 426, as in apps/server/src/teams/members.ts; other removals stay plain. Fetching a member's public key records the admin `confirmingAdmin` names to them.
  * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
  * on the revision (409 with `current`), as in apps/server/src/account/routes.ts.
  * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
@@ -458,6 +460,10 @@ export class FakeServer {
   rotateResponseKey: string | null = null;
   /** False: an older server, without the space list (not in the sync answer, its PUT is a 404). */
   spaceLists = true;
+  /** REQUIRE_SIGNED_ROSTERS: removing a confirmed member of a signed team must go through a signed rotate. */
+  requireSignedRosters = true;
+  /** When true, every teamRosters call answers 500 (a hostile or broken server). */
+  rostersFail = false;
   /** When > 0, that many putSpaceList calls fail with a network error. */
   failSpaceListPuts = 0;
   /** When > 0, that many teamKeyLinks calls fail with a network error. */
@@ -703,7 +709,7 @@ export class FakeServer {
         // A signed removal (removeUserIds): those members go in this same request, all or nothing.
         const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
         if (removing.has(userId.toLowerCase())) throw this.verdict("validation", "Invalid request", 400);
-        if ([...removing].some((id) => t.members.get(id)?.status !== "confirmed")) this.conflict();
+        if ([...removing].some((id) => !t.members.has(id))) this.conflict();
         const confirmed = [...t.members].filter(([id, m]) => m.status === "confirmed" && !removing.has(id)).map(([id]) => id);
         const same = (got: string[], want: string[]) =>
           got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));
@@ -835,6 +841,7 @@ export class FakeServer {
       teamRosters: async (teamId, since) => {
         log("teamRosters " + teamId);
         const t = this.access(userId, teamId);
+        if (this.rostersFail) throw this.verdict("internal", "Internal error", 500);
         return { rosters: clone(t.rosters.filter((r) => r.seq > since)) };
       },
       confirmMember: async (teamId, target, b) => {
@@ -875,6 +882,9 @@ export class FakeServer {
         if (!t?.members.has(userId)) this.notFound();
         if (target !== userId) this.access(userId, teamId, true);
         if (!t.members.has(target)) this.notFound();
+        if (target !== userId && this.requireSignedRosters && t.rosterSeq !== null && t.members.get(target)!.status === "confirmed") {
+          throw this.verdict("upgrade_required", "This team needs an updated app", 426);
+        }
         this.removeMember(teamId, target);
         return {};
       },

@@ -11,7 +11,7 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, openList, type RosterListDto } from "./roster-trust.js";
+import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, openList, type RosterListDto } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -259,7 +259,7 @@ export class TeamSpace {
     if (!this.confirmed || this.rejoin) return;
     try {
       await this.openKeys(ctx);
-      if (ctx.signed && this.isSigned(ctx.signed)) {
+      if (ctx.signed && this.isSigned(ctx.signed.trust(this.id))) {
         await this.syncRoster(ctx, ctx.signed);
       } else {
         this.trustState = "legacy";
@@ -319,9 +319,10 @@ export class TeamSpace {
   /**
    * A team with signed lists, for this account: the server lists one, or the account checked an admin for it,
    * or a list is trusted here. A server that stops listing one can't turn the team back to the old rules.
+   * (VaultAccount decides signed or not for changes with this too, never from `trustState`.)
    */
-  private isSigned(sc: SignedContext): boolean {
-    return (this.dto.rosterSeq ?? null) !== null || sc.trust(this.id) !== undefined || this.roster?.current() != null;
+  isSigned(trust: TeamTrust | undefined): boolean {
+    return (this.dto.rosterSeq ?? null) !== null || trust !== undefined || this.roster?.current() != null;
   }
 
   /**
@@ -375,7 +376,17 @@ export class TeamSpace {
           return;
         }
         if (result.state === "broken") {
-          this.lastError = { code: ROSTER_UNTRUSTED, message: `A member list for this team was refused (${result.reason}); it was not taken`, at: at() };
+          const message =
+            result.reason === UNAVAILABLE
+              ? `A member list for this team isn't available yet (${UNAVAILABLE}); it is tried again on the next sync`
+              : `A member list for this team was refused (${result.reason}); it was not taken`;
+          this.lastError = { code: ROSTER_UNTRUSTED, message, at: at() };
+          if (!rt.current()) {
+            // Nothing rooted yet (after a reload): as when offline, held keys stay usable; nothing new is taken.
+            this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
+            this.checkAdmin = this.keys.size > 0 ? undefined : trust.a;
+            return;
+          }
         } else if (this.lastError?.code === ROSTER_UNTRUSTED || this.lastError?.code === TEAM_TRUST_CONFLICT) {
           this.lastError = null;
         }

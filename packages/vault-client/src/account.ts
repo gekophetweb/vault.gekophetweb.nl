@@ -545,11 +545,19 @@ export class VaultAccount {
     return out;
   }
 
-  /** The role this device acts on: the trusted list's (signed lists on), else the server's. */
+  /**
+   * The role this device acts on: for a signed team (signed lists on), the trusted list's, and "member" while
+   * it has none; else the server's.
+   */
   private roleOf(s: TeamSpace): TeamRole {
+    if (!this.signedTeam(s)) return s.dto.role;
     const list = s.trustState === "trusted" ? s.roster?.current() : null;
-    if (!list) return s.dto.role;
-    return list.body.members.find((m) => m.userId === this.userId)?.role ?? "member";
+    return list?.body.members.find((m) => m.userId === this.userId)?.role ?? "member";
+  }
+
+  /** Signed lists on and a team with signed lists (`TeamSpace.isSigned`): every change to it is signed. */
+  private signedTeam(s: TeamSpace): boolean {
+    return this.signedRosters && s.isSigned(this.teamTrust(s.id));
   }
 
   /** Ids of teams this user accepted an invite to that no admin confirmed yet (their names are unknown). */
@@ -875,6 +883,9 @@ export class VaultAccount {
     for (let attempt = 1; ; attempt++) {
       const s = this.spaces.get(teamId);
       if (removing) {
+        if (s && this.roleOf(s) !== "admin") {
+          return { code: ROSTER_INVALID, message: "You're not an admin in this team's member list", at: this.clock().toISOString() };
+        }
         if (!this.canRotate(s)) return { code: "not_found", message: "No such team", at: this.clock().toISOString() };
       } else if (!this.owesRotation(s)) return null;
       const removed = removing ?? new Set(this.removedMembers.get(teamId) ?? []);
@@ -1158,7 +1169,7 @@ export class VaultAccount {
    * yet), or belongs to another key version.
    */
   private signedList(s: TeamSpace, ref: TeamRef): SignedRoster | null {
-    if (!this.signedRosters || s.trustState === "legacy") return null;
+    if (!this.signedTeam(s)) return null;
     const list = s.trustState === "trusted" ? s.roster?.current() : null;
     if (!list || list.body.keyVersion !== ref.keyVersion) {
       throw new VaultError(ROSTER_INVALID, "This team's member list can't be checked on this device yet; sync and try again");
@@ -1289,7 +1300,7 @@ export class VaultAccount {
    */
   async setRole(teamId: string, userId: string, role: TeamRole): Promise<void> {
     const s = this.spaces.get(teamId);
-    if (!this.signedRosters || !s || s.trustState === "legacy") {
+    if (!s || !this.signedTeam(s)) {
       await this.api.setMemberRole(teamId, userId, { role });
       return;
     }
@@ -1317,28 +1328,35 @@ export class VaultAccount {
    * depends on the server saying one is pending: the removal is remembered on this device until a
    * rotation that leaves them out succeeds, so a server that hides it can't keep the old key in use.
    *
-   * With signed lists on, removing someone in a signed team's trusted list is one rotation request (design
-   * §5.3): the next signed list without them, the new key, and their removal, all or nothing. Nothing is
-   * remembered: a failed request removed nobody, and throws. Someone not in the list (an accepted member,
-   * who never held the key) is removed with no rotation.
+   * With signed lists on, removing someone from a signed team needs the list this device trusts
+   * (ROSTER_INVALID "sync and try again" without it). Someone in it is removed with one rotation request
+   * (design §5.3): the next signed list without them, the new key, and their removal, all or nothing.
+   * Nothing is remembered: a failed request removed nobody, and throws. Someone not in it who isn't
+   * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
+   * missing from it is refused (ROSTER_INVALID), never removed without a rotation.
    */
   async remove(teamId: string, userId: string): Promise<void> {
     const s = this.spaces.get(teamId);
-    const listed = (s?.roster?.current()?.body.members ?? []).some((m) => m.userId.toLowerCase() === userId.toLowerCase());
-    if (this.signedRosters && s && s.trustState !== "legacy" && (listed || s.trustState !== "trusted")) {
+    if (s && this.signedTeam(s)) {
       this.requireUnlocked();
+      const id = userId.toLowerCase();
+      const list = this.signedList(s, this.currentKey(teamId).ref)!;
+      if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
+        const { members } = await this.api.listMembers(teamId);
+        if (members.find((m) => m.userId?.toLowerCase() === id)?.status === "confirmed") {
+          throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list on this device; sync and try again");
+        }
+        await this.api.removeMember(teamId, userId);
+        await this.refreshTeams();
+        return;
+      }
       const before = this.rotating.get(teamId);
       if (before) await before.catch(() => undefined);
-      const err = await this.track(teamId, this.rotateNow(teamId, new Set([userId.toLowerCase()])));
+      const err = await this.track(teamId, this.rotateNow(teamId, new Set([id])));
       if (err) throw new VaultError(err.code, err.message);
       return;
     }
     await this.api.removeMember(teamId, userId);
-    if (this.signedRosters && s && s.trustState === "trusted") {
-      // Not in the trusted list: they never held a key sealed by a signed change, so nothing to rotate.
-      await this.refreshTeams();
-      return;
-    }
     await this.exclusive(async () => {
       const set = this.removedMembers.get(teamId) ?? new Set<string>();
       set.add(userId.toLowerCase());
