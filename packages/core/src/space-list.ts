@@ -67,6 +67,25 @@ const AnchorTime = z.iso.datetime({ precision: 3 });
 
 const B64url43 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
+/**
+ * The dummy that takes the place of `trust` on a personal entry when trust padding is on (design §5.5:
+ * "personal-vault entries get a same-sized dummy field so presence doesn't reveal the kind"). Its wire form,
+ * `"dummy":"0…0"`, is exactly as long as a team's `"trust":{…}` once it holds a verified list
+ * (`{a, k, s, h, at}` with a one-digit `s`), the steady state of a checked team. It carries nothing: it is
+ * only ever this constant, is dropped when the list is read (never read as trust, never kept in an entry),
+ * and is written again from the entry's kind on every upload. Frozen by the `withTrustPadding` vector.
+ */
+const TRUST_DUMMY = "0".repeat(180);
+
+/** Options for writing a list. */
+export type SpaceListEncodeOptions = {
+  /**
+   * Give every personal entry the trust dummy (release B, `signedRosters` on). Off by default: release A
+   * writes no trust and so pads nothing; it reads, ignores and drops a dummy written by a release-B device.
+   */
+  padTrust?: boolean;
+};
+
 /** A v1 entry, exactly: anything else (unknown code, extra field, malformed anchor) is kept opaque. */
 const WireEntry = z
   .object({
@@ -89,11 +108,16 @@ const WireEntry = z
       })
       .strict()
       .optional(),
+    // Only ever the constant; read and dropped. Accepted on a team entry without trust as well (also
+    // dropped), so a later release may pad those too without older clients keeping them opaque.
+    dummy: z.literal(TRUST_DUMMY).optional(),
     at: z.string(),
   })
   .strict()
   // Trust belongs to teams: a personal entry carrying it is not a v1 entry (kept opaque, never written).
-  .refine((e) => e.trust === undefined || e.kind === "t");
+  .refine((e) => e.trust === undefined || e.kind === "t")
+  // The dummy stands in for trust: an entry never carries both.
+  .refine((e) => e.trust === undefined || e.dummy === undefined);
 
 type WireTrust = NonNullable<z.infer<typeof WireEntry>["trust"]>;
 const trustToWire = (t: TeamTrust): WireTrust => ({
@@ -117,22 +141,27 @@ const WireList = z.object({
 
 export const spaceListAad = (userId: string) => utf8(`space-list:${userId}`);
 
-function toWire(e: SpaceListEntry): Record<string, unknown> {
+function toWire(e: SpaceListEntry, padTrust: boolean): Record<string, unknown> {
   return {
     state: STATE_CODES[e.state],
     kind: KIND_CODES[e.kind],
     ...(e.highestVersion !== undefined ? { highestVersion: e.highestVersion } : {}),
     ...(e.anchor !== undefined ? { anchor: anchorToWire(e.anchor) } : {}),
     ...(e.trust !== undefined ? { trust: trustToWire(e.trust) } : {}),
+    // In the place trust takes on a team entry, so both encode to the same length.
+    ...(padTrust && e.kind === "personal" ? { dummy: TRUST_DUMMY } : {}),
     at: e.at,
   };
 }
 
-/** Internal (and for test vectors): the padded plaintext of a list. */
-export function encodeSpaceList(list: SpaceList): Uint8Array {
+/**
+ * Internal (and for test vectors): the padded plaintext of a list. With `padTrust`, personal entries get the
+ * trust dummy (see `SpaceListEncodeOptions`).
+ */
+export function encodeSpaceList(list: SpaceList, opts: SpaceListEncodeOptions = {}): Uint8Array {
   const entries: Record<string, unknown> = { ...(list.opaque ?? {}) };
   for (const [id, e] of Object.entries(list.entries)) {
-    const wire = toWire(e);
+    const wire = toWire(e, opts.padTrust === true);
     if (!WireEntry.safeParse(wire).success) throw new TypeError(`invalid space list entry ${id}`);
     entries[id] = wire;
   }
@@ -162,6 +191,7 @@ export function decodeSpaceList(plaintext: Uint8Array): SpaceList {
       opaque[id] = raw;
       continue;
     }
+    // `dummy` is dropped here: it is never trust, and the writer adds it again from the kind.
     const { state, kind, highestVersion, anchor, trust, at } = e.data;
     entries[id] = {
       state: STATES[state],
@@ -175,8 +205,13 @@ export function decodeSpaceList(plaintext: Uint8Array): SpaceList {
   return { version: parsed.data.version, entries, ...(Object.keys(opaque).length > 0 ? { opaque } : {}) };
 }
 
-export function encryptSpaceList(accountKey: Uint8Array, userId: string, list: SpaceList): Promise<EncString> {
-  return encrypt(accountKey, encodeSpaceList(list), spaceListAad(userId));
+export function encryptSpaceList(
+  accountKey: Uint8Array,
+  userId: string,
+  list: SpaceList,
+  opts: SpaceListEncodeOptions = {},
+): Promise<EncString> {
+  return encrypt(accountKey, encodeSpaceList(list, opts), spaceListAad(userId));
 }
 
 export async function decryptSpaceList(accountKey: Uint8Array, userId: string, enc: string): Promise<SpaceList> {

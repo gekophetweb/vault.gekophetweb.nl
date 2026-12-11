@@ -120,6 +120,7 @@ export {
   type TeamTrust,
   type SpaceList,
   type SpaceListEntry,
+  type SpaceListEncodeOptions,
 } from "./space-list.js";
 export {
   createSignKeys,

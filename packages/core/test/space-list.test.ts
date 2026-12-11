@@ -585,3 +585,81 @@ describe("space list trust", () => {
     });
   });
 });
+
+describe("space list trust padding (design §5.5)", () => {
+  const encRaw = (key: Uint8Array, json: unknown) => encrypt(key, utf8(JSON.stringify(json)), utf8("space-list:u1"));
+  const A = "123e4567-e89b-42d3-a456-426614174000";
+  const K = "C".repeat(43);
+  const json = (l: SpaceList, padTrust?: boolean) =>
+    new TextDecoder().decode(encodeSpaceList(l, padTrust === undefined ? undefined : { padTrust })).trimEnd();
+  const one = (e: SpaceListEntry): SpaceList => ({ version: 1, entries: { x: e } });
+  const personal: SpaceListEntry = { state: "known", kind: "personal", at: T0 };
+  const checked: SpaceListEntry = { state: "known", kind: "team", trust: { a: A, k: K, s: 1, h: H, at: T1 }, at: T0 };
+
+  it("is off by default (release A): no entry gets a dummy", () => {
+    expect(json(one(personal))).not.toContain("dummy");
+    expect(json(one(personal), false)).not.toContain("dummy");
+  });
+
+  it("gives a personal entry a dummy the size of a team's trust, so its presence doesn't reveal the kind", () => {
+    const padded = json(one(personal), true);
+    expect(padded).toContain('"dummy":');
+    expect(padded.length).toBe(json(one(checked), true).length);
+    // Dropped personal entries too; a team entry never gets one (it holds trust, or none yet).
+    expect(json(one({ ...personal, state: "dropped" }), true)).toContain('"dummy":');
+    expect(json(one(checked), true)).not.toContain("dummy");
+    expect(json(one({ state: "known", kind: "team", at: T0 }), true)).not.toContain("dummy");
+  });
+
+  it("a dummy is never read as trust, nor kept in the entry", async () => {
+    const key = generateKey();
+    const l: SpaceList = { version: 2, entries: { p: personal, t: checked } };
+    const back = await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", l, { padTrust: true }));
+    expect(back).toEqual(l);
+    expect(back.entries.p!.trust).toBeUndefined();
+    expect(back.opaque).toBeUndefined();
+  });
+
+  it("an entry with a dummy that isn't the dummy, or with trust as well, is not a v1 entry (kept opaque)", async () => {
+    const key = generateKey();
+    const dummy = JSON.parse(json(one(personal), true)).entries.x.dummy as string;
+    const entries: Record<string, unknown> = {
+      ok: { state: "k", kind: "p", dummy, at: T0 },
+      // Accepted (and ignored) on a team entry without trust, so a later release may pad those too.
+      team: { state: "k", kind: "t", dummy, at: T0 },
+      short: { state: "k", kind: "p", dummy: dummy.slice(1), at: T0 },
+      other: { state: "k", kind: "p", dummy: "x".repeat(dummy.length), at: T0 },
+      object: { state: "k", kind: "p", dummy: { a: A, k: K, at: T1 }, at: T0 },
+      both: { state: "k", kind: "t", dummy, trust: { a: A, k: K, at: T1 }, at: T0 },
+    };
+    const got = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
+    expect(got.entries).toEqual({ ok: personal, team: { state: "known", kind: "team", at: T0 } });
+    expect(Object.keys(got.opaque ?? {}).sort()).toEqual(["both", "object", "other", "short"]);
+  });
+
+  it("merges keep working: padded and unpadded lists merge, and trust from either side is kept", async () => {
+    const key = generateKey();
+    const fromB = await decryptSpaceList(
+      key,
+      "u1",
+      await encryptSpaceList(key, "u1", { version: 4, entries: { p: personal, t: checked } }, { padTrust: true }),
+    );
+    const fromA: SpaceList = { version: 5, entries: { p: personal, t: { state: "known", kind: "team", at: T0 } } };
+    for (const m of [mergeSpaceLists(fromA, fromB), mergeSpaceLists(fromB, fromA)]) {
+      expect(m.entries).toEqual({ p: personal, t: checked });
+      expect(json(m, true)).toContain('"dummy":');
+      expect(json(m, false)).not.toContain("dummy");
+    }
+  });
+
+  it("the withTrustPadding vector decrypts and encodes byte-identically", async () => {
+    const v = (vector as unknown as { withTrustPadding: typeof vector.withAnchors }).withTrustPadding;
+    const hex = (s: string) => Uint8Array.from(s.match(/../g)!, (x) => parseInt(x, 16));
+    expect(await decryptSpaceList(hex(v.accountKeyHex), v.userId, v.enc)).toEqual(v.list);
+    const plain = encodeSpaceList(v.list as SpaceList, { padTrust: true });
+    expect(plain.length).toBe(v.plaintextLength);
+    expect(new TextDecoder().decode(plain).trimEnd()).toBe(v.plaintextJson);
+    const iv = fromB64url(v.enc.split(".")[1]!);
+    expect(await encryptWithIv(hex(v.accountKeyHex), iv, plain, spaceListAad(v.userId))).toBe(v.enc);
+  });
+});
