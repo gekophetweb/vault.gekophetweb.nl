@@ -94,8 +94,12 @@ Option 1 was picked by Jaap on 2026-12-11. The trust root is a **required, typed
   checks `keySig` against that user's checked or listed signing key. *(Added after review: the safety
   number covers the signing keys only, so without this a server could pair a genuine signing key with
   an X25519 key of its own, and every rotation would seal to it.)* This also makes the existing
-  teams' switch-over safe: an X25519 key the server swapped in earlier, under the optional check,
-  has no valid `keySig` and stops the first signed list (§5.6).
+  teams' switch-over safe **for the X25519 keys**: an X25519 key the server swapped in earlier, under the
+  optional check, has no valid `keySig` and stops the first signed list (§5.6). *(changed after final
+  review:)* It says nothing about the **signing** key: `keySig` only shows that a signing key vouches for
+  the X25519 key, so a server can make an Ed25519 key of its own and sign a `keySig` with it over a
+  member's real X25519 key. A signing key nobody checked therefore never goes into a list as an admin's
+  (§5.6.2).
 - **Server:** two new columns on `user_keys`: `sign_public_key` (plain) and `sign_private_key_enc`.
   A third, `key_sig`. All are returned to the owner at login, like the encryption keys. The admin
   members view (`TeamMemberDto`) and `GET …/members/:id/public-key` also return `signPublicKey` and
@@ -175,7 +179,9 @@ Every change to members or roles is a new signed list, made on an admin's device
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
   QR code, which compares the whole number. A device that computed a different number (the server
-  swapped a key on either side) never matches; a wrong entry starts a new check with new groups.
+  swapped a key on either side) never matches; a wrong entry starts a new check with new groups, asking
+  more of them after each miss (2, then 4, then all 12; a pass resets it). The level is stored on the
+  device, so restarting the app doesn't reset it *(changed after final review)*.
 - **One conversation, both sides at once.** *(my call, after review: a second call per member would
   be the friction B already costs, twice.)* The check happens while the member is still `accepted`,
   before the admin confirms:
@@ -204,6 +210,21 @@ Every change to members or roles is a new signed list, made on an admin's device
   server pick which list counts as the root.)* If the member was confirmed without a check
   (only during the switch-over, §5.6), they see "Waiting for your check with <admin>" and do the same
   check with the admin who signed the first signed list; that list is their starting list.
+  *(changed after final review)* The admin is named by email: a confirmed member may call
+  `GET /api/teams/:id/admins` (404 for anyone else), which only lists the team's confirmed admins (user id
+  and email); which signing key counts is still decided on the device. On the admin's side, "Check with
+  <member>" is offered only for the confirmed members whose check is with this admin: the ones whose first
+  list holding them this admin signed. A member who starts the check before any admin opened their
+  confirmation is told "Your admin hasn't opened your confirmation yet — ask them to start it, then try
+  again.", not the server's 404.
+- **The account's own lists** *(changed after final review)*: with no check stored, or a stored check with
+  the account itself (`trust.a` is this user) that doesn't root on this device, a device roots on the
+  earliest list holding this user that verifies under this device's own signing key (only this account can
+  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward. So a
+  reply lost after creating a team or signing `seq 1` doesn't lock the admin out of their own team. When
+  nothing roots and the one to check with would be the user themselves (say a third device after the server
+  forged the sealed key), the team is closed as **"This team's key or member list can't be verified on this
+  device."**, with nothing to do there; never "Waiting for your check" with oneself.
 - **If the chain breaks** (the device can't connect its stored starting point or trust to the newest
   list, or finds a conflict, §5.5), the team goes back to "Waiting for your check" with the admin who
   signed the newest list. After the check, that list is the new starting list if it is signed by them
@@ -243,20 +264,37 @@ Every change to members or roles is a new signed list, made on an admin's device
    valid `keySig` (it was swapped earlier, or they haven't updated and unlocked yet) is shown and blocks
    signing until resolved. *(after review: this is what stops a key swapped under the old optional
    check from being carried into the signed chain.)* *(my call: an
-   admin, not the client automatically, because the roles come from the server and the admin is the
+   admin, not the client automatically, because the members come from the server and the admin is the
    one vouching for them.)*
+   **Only the signing admin is an admin in `seq 1`** *(changed after final review; supersedes ruling R28)*:
+   every other member, admins on the server included, goes in as a `member`, and the banner marks those
+   "admin on the server — check with them, then make them admin". Their signing key comes from the server's
+   members view and nobody has checked it yet: a key the server made itself passes `keySig` (above, §5.1),
+   and as an admin it could sign the next list, with a team key of the server's choosing, that every
+   checked member would take. Making someone an admin of a signed team (`seq+1` with the role changed)
+   needs a passed admin-side check between that admin and that member, against the signing key in the
+   list the admin's device trusts, on that device in that app run; without one it is refused before
+   anything is sent. *(R28 accepted a member whose X25519 and signing keys were both swapped, relying on
+   the human check to mismatch; that holds for members, but an unchecked admin key would never be checked
+   by anyone, so it must not be an admin's.)*
+   The admin signs the draft they reviewed: if the members, roles or keys worked out again just before
+   signing differ from it, nothing is sent and the admin reviews it again *(changed after final review)*.
 3. **Everyone checks once.** Every member, including other admins, sees "Waiting for your check with
    <admin>" for that team, once per account, with the admin who signed `seq 1`. That list is their
    starting list (§5.4); the admin's device shows the safety number from the member's keys **in the
-   signed `seq 1`**, not the server's members view.
+   signed `seq 1`**, not the server's members view. Once checked, the admin makes the other admins admin
+   again (above).
 4. **Access during the switch-over:** a member who hasn't checked yet **keeps using the team key they
    already hold** (reading and writing) under today's rules, but **takes no new key and no new list**
    until they've checked. A rotation in the meantime closes the team for them until they check.
    *(my call: no one loses data they already have, and the attack needs a new key, which is exactly
-   what waits for the check.)*
+   what waits for the check.)* A device that has seen the team with a signed list remembers it (stored on
+   the device): a server that later stops naming a list can't put the member back on today's rules, where
+   a key linked from the one they hold would be taken *(changed after final review)*.
 5. **Server enforcement for compatibility (not security):** once a team has a signed list, the server
    refuses confirm, role change and rotate requests without one (`426 upgrade_required`), so an old app
-   can't break the chain.
+   can't break the chain. Creating a team without a list is never refused *(changed after final review)*:
+   that team has no signed list yet, like any team before an admin signs one.
 
 ### 5.7 Rollout *(my call, mirrors the anchors rollout)*
 
