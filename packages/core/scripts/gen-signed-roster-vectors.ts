@@ -34,6 +34,18 @@ const unsigned = {
 };
 const signed = await signRoster(unsigned, teamKey, { publicKey: ed25519.getPublicKey(signSeed), privateKey: signSeed });
 
+// Second vector: non-ASCII, quote, backslash and a non-BMP character in the strings.
+const odd = member('ü-ñ-"/\\-😀', 0x61, 0x71, "member");
+const unicodeUnsigned = {
+  teamId: "t-ü-😀",
+  seq: 2,
+  keyVersion: 1,
+  prevHash: toB64url(seq(32, 0x90)),
+  members: [odd, member("user-1", 0x11, 0x21, "admin")],
+  signer: "user-1",
+};
+const unicodeSigned = await signRoster(unicodeUnsigned, teamKey, { publicKey: ed25519.getPublicKey(signSeed), privateKey: signSeed });
+
 const out = {
   teamKeyHex: toHex(teamKey),
   signSeedHex: toHex(signSeed),
@@ -41,5 +53,12 @@ const out = {
   signed,
   canonicalBody: new TextDecoder().decode(canonicalJson(signed.body)),
   rosterHash: await rosterHash(signed),
+  unicode: {
+    signSeedHex: toHex(signSeed),
+    unsigned: unicodeUnsigned,
+    signed: unicodeSigned,
+    canonicalBody: new TextDecoder().decode(canonicalJson(unicodeSigned.body)),
+    rosterHash: await rosterHash(unicodeSigned),
+  },
 };
 writeFileSync(new URL("../test-vectors/signed-roster.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");

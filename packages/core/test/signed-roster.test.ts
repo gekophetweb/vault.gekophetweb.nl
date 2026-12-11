@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { encrypt } from "../src/crypto/aead.js";
+import { teamRosterAad } from "../src/team.js";
+import { utf8 } from "../src/crypto/encoding.js";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import vectors from "../test-vectors/signed-roster.json";
 import teamVectors from "../test-vectors/team.json";
 import {
+  DecryptError,
   canonicalJson,
   decryptAnyRoster,
   encryptSignedRoster,
@@ -47,6 +51,28 @@ async function first(): Promise<SignedRoster> {
   return signRoster(
     { teamId: TEAM, seq: 1, keyVersion: 1, prevHash: null, members: [member(alice, "admin"), member(bob, "member")], signer: "alice" },
     teamKey,
+    alice.sign,
+  );
+}
+/** Signs a body exactly as given (no sorting), to build lists signRoster would never produce. */
+function rawSigned(body: SignedRoster["body"], sign: SignKeys): SignedRoster {
+  const head = utf8("vault/team-roster/v1\n");
+  const json = canonicalJson(body);
+  const msg = new Uint8Array(head.length + json.length);
+  msg.set(head, 0);
+  msg.set(json, head.length);
+  return { body, sig: toB64url(ed25519.sign(msg, sign.privateKey)) };
+}
+async function rawNext(prev: SignedRoster, members: RosterMember[]): Promise<SignedRoster> {
+  return rawSigned(
+    {
+      ...prev.body,
+      seq: prev.body.seq + 1,
+      prevHash: await rosterHash(prev),
+      members,
+      keyCommit: await teamKeyAnchor(teamKey, { teamId: TEAM, keyVersion: prev.body.keyVersion }),
+      signer: "alice",
+    },
     alice.sign,
   );
 }
@@ -158,6 +184,18 @@ describe("verifyRosterStep", () => {
     expect(await verifyRosterStep(prev, next, teamKey)).toEqual({ ok: false, reason: "key_sig" });
   });
 
+  it("refuses a next list naming one userId twice", async () => {
+    const prev = await first();
+    const next = await rawNext(prev, [member(alice, "admin"), member(bob, "member"), member(bob, "admin")]);
+    expect(await verifyRosterStep(prev, next, teamKey)).toEqual({ ok: false, reason: "members" });
+  });
+
+  it("refuses a next list whose members are not sorted by userId", async () => {
+    const prev = await first();
+    const next = await rawNext(prev, [member(bob, "member"), member(alice, "admin")]);
+    expect(await verifyRosterStep(prev, next, teamKey)).toEqual({ ok: false, reason: "members" });
+  });
+
   it("refuses another team", async () => {
     const prev = await first();
     expect(await verifyRosterStep(prev, await nextOf(prev, { teamId: "team-2" }), teamKey)).toEqual({ ok: false, reason: "team" });
@@ -199,13 +237,29 @@ describe("verifyStartingList", () => {
   });
 
   it("refuses when I am already in prev and must be added", async () => {
-    const prev = await first();
-    const list = await nextOf(prev, { members: [...prev.body.members, member(carol, "member")] });
-    const withCarol = await nextOf(list);
-    expect(await verifyStartingList(withCarol, list, teamKey, { checkedAdmin, me: me(carol), mustAddMe: true })).toEqual({
+    const prev = await nextOf(await first()); // already lists carol
+    const list = await nextOf(prev, { members: prev.body.members });
+    expect(await verifyStartingList(list, prev, teamKey, { checkedAdmin, me: me(carol), mustAddMe: true })).toEqual({
       ok: false,
       reason: "not_added",
     });
+  });
+
+  it("fails closed when I must be added but there is no previous list", async () => {
+    const list = await first();
+    expect(await verifyStartingList(list, null, teamKey, { checkedAdmin, me: me(bob), mustAddMe: true })).toEqual({
+      ok: false,
+      reason: "not_added",
+    });
+  });
+
+  it("refuses a list or previous list with duplicate or unsorted members", async () => {
+    const prev = await first();
+    const dup = await rawNext(prev, [member(alice, "admin"), member(bob, "member"), member(bob, "admin")]);
+    expect(await verifyStartingList(dup, null, teamKey, { checkedAdmin, me: me(bob), mustAddMe: false })).toEqual({ ok: false, reason: "members" });
+    const badPrev = rawSigned({ ...prev.body, members: [member(bob, "member"), member(alice, "admin")] }, alice.sign);
+    const list = await nextOf(badPrev);
+    expect(await verifyStartingList(list, badPrev, teamKey, { checkedAdmin, me: me(carol), mustAddMe: true })).toEqual({ ok: false, reason: "members" });
   });
 
   it("still runs the step checks against prev", async () => {
@@ -226,6 +280,17 @@ describe("encryptSignedRoster / decryptAnyRoster", () => {
   it("round-trips a signed roster", async () => {
     const r = await first();
     expect(await decryptAnyRoster(teamKey, ref, await encryptSignedRoster(teamKey, ref, r))).toEqual(r);
+  });
+
+  it("refuses seq above 2^53 and zero values", async () => {
+    const r = await first();
+    const ref = { teamId: TEAM, keyVersion: 1 };
+    for (const body of [{ ...r.body, seq: 2 ** 53 + 2 }, { ...r.body, seq: 0 }, { ...r.body, keyVersion: 0 }]) {
+      const bad = { ...r, body };
+      await expect(encryptSignedRoster(teamKey, ref, bad)).rejects.toThrow();
+      const enc = await encrypt(teamKey, utf8(JSON.stringify(bad)), teamRosterAad(ref));
+      await expect(decryptAnyRoster(teamKey, ref, enc)).rejects.toBeInstanceOf(DecryptError);
+    }
   });
 
   it("still opens an old v1 roster from the team vectors", async () => {
@@ -250,5 +315,20 @@ describe("frozen vectors", () => {
     expect(await rosterHash(v.signed as SignedRoster)).toBe(v.rosterHash);
     expect(r.body.keyCommit).toBe(await teamKeyAnchor(tk, { teamId: v.unsigned.teamId, keyVersion: v.unsigned.keyVersion }));
     expect(fromB64url(r.sig).length).toBe(64);
+  });
+
+  it("reproduces the unicode vector (pins another platform's serializer)", async () => {
+    const v = vectors.unicode;
+    const sign = { publicKey: ed25519.getPublicKey(hex(v.signSeedHex)), privateKey: hex(v.signSeedHex) };
+    const r = await signRoster(v.unsigned as Parameters<typeof signRoster>[0], hex(vectors.teamKeyHex), sign);
+    expect(r).toEqual(v.signed);
+    expect(new TextDecoder().decode(canonicalJson(v.signed.body))).toBe(v.canonicalBody);
+    expect(await rosterHash(v.signed as SignedRoster)).toBe(v.rosterHash);
+  });
+
+  it("canonicalJson refuses values outside the documented form", () => {
+    for (const bad of [1.5, NaN, Infinity, undefined, { a: undefined }, 2 ** 53 + 2]) {
+      expect(() => canonicalJson(bad)).toThrow();
+    }
   });
 });

@@ -22,8 +22,8 @@ export type RosterMember = z.infer<typeof RosterMemberSchema>;
 export const SignedRosterBodySchema = z.object({
   v: z.literal(2),
   teamId: z.string(),
-  seq: z.number().int().nonnegative(),
-  keyVersion: z.number().int().nonnegative(),
+  seq: z.number().int().positive().safe(),
+  keyVersion: z.number().int().positive().safe(),
   keyCommit: z.string(),
   prevHash: z.string().nullable(),
   members: z.array(RosterMemberSchema),
@@ -38,7 +38,7 @@ export type RosterCheck =
   | { ok: true }
   | {
       ok: false;
-      reason: "signature" | "not_admin" | "seq" | "prev_hash" | "key_commit" | "key_version" | "key_sig" | "team";
+      reason: "signature" | "members" | "not_admin" | "seq" | "prev_hash" | "key_commit" | "key_version" | "key_sig" | "team";
     };
 
 function signedMessage(body: SignedRosterBody): Uint8Array {
@@ -82,6 +82,11 @@ function verifySig(r: SignedRoster, signPublicKeyB64: string): boolean {
   }
 }
 
+/** True when members are strictly ascending by userId: sorted canonical form, and no userId twice. */
+function membersCanonical(members: RosterMember[]): boolean {
+  return members.every((m, i) => i === 0 || members[i - 1]!.userId < m.userId);
+}
+
 function keySigsValid(members: RosterMember[]): boolean {
   return members.every((m) => {
     try {
@@ -95,6 +100,7 @@ function keySigsValid(members: RosterMember[]): boolean {
 /** Checks of §5.2 for `next` as the successor of the trusted `prev`. */
 export async function verifyRosterStep(prev: SignedRoster, next: SignedRoster, nextTeamKey: Uint8Array): Promise<RosterCheck> {
   if (next.body.teamId !== prev.body.teamId) return { ok: false, reason: "team" };
+  if (!membersCanonical(next.body.members)) return { ok: false, reason: "members" };
   if (next.body.seq !== prev.body.seq + 1) return { ok: false, reason: "seq" };
   if (next.body.prevHash !== (await rosterHash(prev))) return { ok: false, reason: "prev_hash" };
   const signer = prev.body.members.find((m) => m.userId === next.body.signer);
@@ -115,7 +121,12 @@ export type StartingListOpts = {
   mustAddMe: boolean;
 };
 
-/** §5.4: the list a device starts trusting from, signed by the admin whose safety number was checked. */
+/**
+ * §5.4: the list a device starts trusting from, signed by the admin whose safety number was checked.
+ * Both lists must have members strictly ascending by userId (no duplicates). When `mustAddMe` is true
+ * the list must add me: a missing `prev` fails as `not_added` (fail closed), as does me already being in `prev`.
+ * `mustAddMe` is false for a re-check and for seq 1.
+ */
 export async function verifyStartingList(
   list: SignedRoster,
   prev: SignedRoster | null,
@@ -125,6 +136,10 @@ export async function verifyStartingList(
   const { checkedAdmin, me, mustAddMe } = opts;
   const checkedB64 = toB64url(checkedAdmin.signPublicKey);
   if (list.body.signer !== checkedAdmin.userId) return { ok: false, reason: "not_checked_admin" };
+
+  if (!membersCanonical(list.body.members) || (prev && !membersCanonical(prev.body.members))) {
+    return { ok: false, reason: "members" };
+  }
 
   if (prev) {
     const prevSigner = prev.body.members.find((m) => m.userId === checkedAdmin.userId);
@@ -146,13 +161,14 @@ export async function verifyStartingList(
   if (!mine || mine.publicKey !== me.publicKey || mine.signPublicKey !== me.signPublicKey) {
     return { ok: false, reason: "not_me" };
   }
-  if (mustAddMe && prev && prev.body.members.some((m) => m.userId === me.userId)) {
+  // Fail closed: with nothing to compare against, "I was added" cannot be shown.
+  if (mustAddMe && (!prev || prev.body.members.some((m) => m.userId === me.userId))) {
     return { ok: false, reason: "not_added" };
   }
   return { ok: true };
 }
 
-export function encryptSignedRoster(teamKey: Uint8Array, ref: TeamRef, r: SignedRoster): Promise<EncString> {
+export async function encryptSignedRoster(teamKey: Uint8Array, ref: TeamRef, r: SignedRoster): Promise<EncString> {
   return encrypt(teamKey, utf8(JSON.stringify(SignedRosterSchema.parse(r))), teamRosterAad(ref));
 }
 
