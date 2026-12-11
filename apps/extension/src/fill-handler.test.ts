@@ -62,6 +62,22 @@ describe("fillTab", () => {
     expect(await fillTab(v6, req())).toEqual({ filled: true });
   });
 
+  it("allows http without asking only on loopback, private and link-local addresses", async () => {
+    for (const host of ["127.0.0.1", "10.0.0.2", "172.16.0.1", "172.31.255.254", "192.168.0.1", "169.254.1.1", "[::1]", "[fd12::1]", "[fe80::1]"]) {
+      const p = newItemPayload({ name: host, password: "pw", urls: [{ url: `http://${host}/`, match: "host" }] });
+      tab(`http://${host}/`);
+      expect(await fillTab(p, req()), host).toEqual({ filled: true });
+    }
+  });
+
+  it("asks for confirmation on http to a public IP address", async () => {
+    for (const host of ["203.0.113.5", "8.8.8.8", "172.32.0.1", "11.0.0.1", "[2001:db8::1]", "[::ffff:8.8.8.8]"]) {
+      const p = newItemPayload({ name: host, password: "pw", urls: [{ url: `https://${host}/`, match: "host" }] });
+      tab(`http://${host}/`);
+      expect(await fillTab(p, req()), host).toMatchObject({ filled: false, reason: "needs_confirm" });
+    }
+  });
+
   it("does not treat look-alike hosts as local", async () => {
     const p = newItemPayload({ name: "x", password: "pw", urls: [{ url: "http://localhost.evil.com/", match: "host" }] });
     tab("http://localhost.evil.com/");

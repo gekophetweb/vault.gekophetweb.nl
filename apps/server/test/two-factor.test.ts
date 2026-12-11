@@ -184,6 +184,34 @@ describe("2fa disable", () => {
   });
 });
 
+describe("2fa toggling signs out other sessions", () => {
+  const refresh = (s: Setup, token: string) => s.post("/api/auth/refresh", { refreshToken: token });
+
+  it("enable revokes every other session and keeps the current one", async () => {
+    const { s, authKey } = await withAccount();
+    const current = await loginOk(s, authKey);
+    const other = await loginOk(s, authKey);
+    await enabled(s, bearer(current.accessToken), authKey);
+    expect((await refresh(s, other.refreshToken)).status).toBe(401);
+    expect((await refresh(s, current.refreshToken)).status).toBe(200);
+  });
+
+  it("disable revokes every other session and keeps the current one", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    const current = await loginOk(s, authKey, await codeAt(secret, s.now.t));
+    s.now.t += 30_000;
+    const other = await loginOk(s, authKey, await codeAt(secret, s.now.t));
+    s.now.t += 30_000;
+    const code = await codeAt(secret, s.now.t);
+    const res = await s.post("/api/account/2fa/disable", { authKey, code }, bearer(current.accessToken));
+    expect(res.status).toBe(204);
+    expect((await refresh(s, other.refreshToken)).status).toBe(401);
+    expect((await refresh(s, current.refreshToken)).status).toBe(200);
+  });
+});
+
 describe("account info", () => {
   it("GET /api/account shows twoFactorEnabled once 2FA is confirmed, not while pending", async () => {
     const { s, auth, authKey } = await withAccount();

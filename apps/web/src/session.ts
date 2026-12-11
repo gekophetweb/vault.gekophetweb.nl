@@ -274,6 +274,20 @@ export class Session {
     }
   }
 
+  /**
+   * Confirms the email of a new account. The link alone is not enough: the login key of the sign-up
+   * (one Argon2 run, as for sign-in) goes with it, so a sign-up someone else put over this one can't be
+   * confirmed by its owner clicking the newest mail.
+   */
+  async verifyEmail(token: string, email: string, password: string): Promise<void> {
+    const a = await this.prepareLogin(email, password);
+    try {
+      await this.api.verifyEmail({ token, authKey: a.authKey });
+    } finally {
+      a.wrapKey.fill(0);
+    }
+  }
+
   // ---- login / unlock ----
 
   /** prelogin, refuse weak KDF params (a hostile server could downgrade them), one Argon2 run. */

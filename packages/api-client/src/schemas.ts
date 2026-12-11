@@ -184,7 +184,11 @@ export const RegisterRequest = z.object({
 });
 export const RegisterResponse = Empty;
 
-export const VerifyEmailRequest = z.object({ token: z.string().min(1) });
+/**
+ * The link alone is not enough: the login key of the sign-up must come with it, so whoever replaced a
+ * pending sign-up can't have its owner confirm theirs by clicking the newest mail.
+ */
+export const VerifyEmailRequest = z.object({ token: z.string().min(1), authKey: AuthKey });
 export const VerifyEmailResponse = Empty;
 
 export const LoginRequest = z.object({

@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { and, eq, isNull, lt, ne, or } from "drizzle-orm";
 import { Hono } from "hono";
 import * as S from "@vault/api-client";
 import {
@@ -17,12 +17,22 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { verifySecret } from "../auth/password.js";
-import { users } from "../db/schema.js";
+import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
+
+type Tx = Parameters<Parameters<AppDeps["db"]["orm"]["transaction"]>[0]>[0];
+
+/** Signs out every session of the user except the one making the change, as a password change does. */
+async function revokeOtherSessions(tx: Tx, userId: string, keep: string, now: Date): Promise<void> {
+  await tx
+    .update(sessions)
+    .set({ revokedAt: now })
+    .where(and(eq(sessions.userId, userId), ne(sessions.id, keep), isNull(sessions.revokedAt)));
+}
 
 const aad = (userId: string) => utf8("login-totp:" + userId);
 const encKey = (deps: AppDeps) => fromB64url(deps.config.serverEncKey);
@@ -145,11 +155,16 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       const step = await matchTotpStep(secret, code, deps.clock().getTime(), u.totpLoginLastStep);
       if (step === null) return { res: badCode(c), failed: true };
       // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
-      const rows = await db.orm
-        .update(users)
-        .set({ totpLoginSecretEnc: pending, totpLoginPendingEnc: null, totpLoginLastStep: step })
-        .where(and(eq(users.id, u.id), eq(users.totpLoginPendingEnc, pending), isNull(users.totpLoginSecretEnc)))
-        .returning({ id: users.id });
+      // A session stolen before 2FA went on must not outlive it: every other session is signed out.
+      const rows = await db.orm.transaction(async (tx) => {
+        const updated = await tx
+          .update(users)
+          .set({ totpLoginSecretEnc: pending, totpLoginPendingEnc: null, totpLoginLastStep: step })
+          .where(and(eq(users.id, u.id), eq(users.totpLoginPendingEnc, pending), isNull(users.totpLoginSecretEnc)))
+          .returning({ id: users.id });
+        if (updated.length > 0) await revokeOtherSessions(tx, u.id, c.get("sessionId"), deps.clock());
+        return updated;
+      });
       if (rows.length === 0) {
         return { res: fail(c, 409, "conflict", "Setup changed, start again"), failed: false };
       }
@@ -172,10 +187,13 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.code))) {
         return { res: badCode(c), failed: true };
       }
-      await db.orm
-        .update(users)
-        .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })
-        .where(eq(users.id, u.id));
+      await db.orm.transaction(async (tx) => {
+        await tx
+          .update(users)
+          .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })
+          .where(eq(users.id, u.id));
+        await revokeOtherSessions(tx, u.id, c.get("sessionId"), deps.clock());
+      });
       await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
       return { res: c.body(null, 204), failed: false };
     });

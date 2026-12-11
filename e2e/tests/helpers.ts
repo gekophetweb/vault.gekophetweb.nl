@@ -36,6 +36,15 @@ export async function verificationLink(request: APIRequestContext, to: string): 
   return link;
 }
 
+/** Opens the confirmation link and confirms it with the sign-up's email and master password. */
+export async function confirmEmail(page: Page, link: string, email: string) {
+  await page.goto(link);
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByLabel("Master password", { exact: true }).fill(MASTER);
+  await page.getByRole("button", { name: "Confirm email" }).click();
+  await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
+}
+
 export async function login(page: Page, email: string) {
   await page.goto("/login");
   await page.getByLabel("Email", { exact: true }).fill(email);
@@ -55,8 +64,7 @@ export async function registerVerifyLogin(page: Page, request: APIRequestContext
   await page.getByLabel("I saved my recovery key").check();
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
-  await page.goto(await verificationLink(request, email));
-  await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
+  await confirmEmail(page, await verificationLink(request, email), email);
   await login(page, email);
 }
 

@@ -144,9 +144,29 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   // An unknown, expired, used or already-verified-account token all give 400: tokens are single-use
   // and a verified account never needs another one.
-  app.post("/verify-email", async (c) => {
-    const { token } = await parseBody(c, S.VerifyEmailRequest);
+  // The login key of the sign-up must come with the link: someone who re-registered a pending email
+  // can't have its owner confirm their account. A wrong key leaves the link usable (typos).
+  app.post("/verify-email", ipRateLimit("verify-email", limits.login, deps.clock), async (c) => {
+    const { token, authKey } = await parseBody(c, S.VerifyEmailRequest);
     const now = deps.clock();
+    const [pending] = await db.orm
+      .select({ authHash: users.authHash })
+      .from(emailTokens)
+      .innerJoin(users, eq(users.id, emailTokens.userId))
+      .where(
+        and(
+          eq(emailTokens.tokenHash, hashToken(token)),
+          eq(emailTokens.purpose, "verify"),
+          isNull(emailTokens.usedAt),
+          gt(emailTokens.expiresAt, now),
+          isNull(users.emailVerifiedAt),
+        ),
+      )
+      .limit(1);
+    if (!pending) return fail(c, 400, "validation", "Invalid or expired verification link");
+    if (!(await verifySecret(pending.authHash, authKey))) {
+      return fail(c, 401, "invalid_credentials", "This password doesn't belong to this sign-up");
+    }
     const ok = await db.orm.transaction(async (tx) => {
       const [row] = await tx
         .update(emailTokens)
