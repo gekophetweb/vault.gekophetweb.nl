@@ -64,7 +64,7 @@ export function SettingsPage() {
           </select>
         </div>
       </Block>
-      <PasswordSection />
+      <PasswordSection twoFactorEnabled={info?.twoFactorEnabled ?? false} />
       <TwoFactorSection info={info} loadError={loadError} onChanged={load} />
       <SecuritySection />
       <DevicesSection />

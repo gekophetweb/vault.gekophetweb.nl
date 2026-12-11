@@ -42,5 +42,5 @@ export {
   type TeamView,
 } from "./account.js";
 export { SPACE_LIST_ROLLBACK } from "./space-list-sync.js";
-export { MEMBER_KEY_MISMATCH, ROSTER_MISSING, SELF_NOT_IN_ROTATION } from "./rotation.js";
+export { MEMBER_KEY_MISMATCH, REMOVED_MEMBER_LISTED, ROSTER_MISSING, SELF_NOT_IN_ROTATION } from "./rotation.js";
 export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED } from "./team-space.js";

@@ -144,6 +144,9 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
+      // A stolen session plus the password must not be enough to lock the owner out.
+      const gate = await totpGate(deps, c, u, b.totpCode);
+      if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       await db.orm.transaction(async (tx) => {
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));

@@ -343,6 +343,22 @@ describe("2FA accounts", () => {
     expect((await del(s, "/api/account", { authKey, totpCode: await code(x) }, auth)).status).toBe(204);
     expect(await db.sql`select 1 from users`).toHaveLength(0);
   });
+
+  it("password change needs totpCode: missing -> totp_required, wrong -> totp_invalid, right -> 204", async () => {
+    const x = await withTotp();
+    const { s, acct, authKey, auth } = x;
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
+    const body = { currentAuthKey: authKey, ...next };
+    const none = await s.post("/api/account/password", body, auth);
+    expect(none.status).toBe(401);
+    expect(((await none.json()) as { code: string }).code).toBe("totp_required");
+    const wrong = await s.post("/api/account/password", { ...body, totpCode: "000000" }, auth);
+    expect(((await wrong.json()) as { code: string }).code).toBe("totp_invalid");
+    // Nothing changed yet: the old password still logs in (with a code).
+    expect(await db.sql`select 1 from audit_log where event = 'password_changed'`).toHaveLength(0);
+    expect((await s.post("/api/account/password", { ...body, totpCode: await code(x) }, auth)).status).toBe(204);
+    expect(await db.sql`select 1 from audit_log where event = 'password_changed'`).toHaveLength(1);
+  });
 });
 
 describe("notifications and cleanup", () => {

@@ -73,29 +73,31 @@ describe("rate limiter internals", () => {
 describe("atomic lockout", () => {
   const hashOf = (email: string) =>
     createHmac("sha256", testConfig().preloginSecret).update(email).digest("hex");
+  // The counter for an email from this network (tests send no cf-connecting-ip: "unknown").
+  const pairOf = (email: string) => hashOf(`${email}\nunknown`);
 
   it("10 concurrent wrong logins after a lock expires: at most one reaches password verification", async () => {
     const s = setup(db);
     await registerAndVerify(s);
-    const h = hashOf(EMAIL.toLowerCase());
+    const h = pairOf(EMAIL.toLowerCase());
     const past = new Date(s.now.t - 1000).toISOString();
     await db.sql`insert into login_attempts (email_hash, failed, locked_until, last_failed_at) values (${h}, 5, ${past}::timestamptz, ${past}::timestamptz)`;
     const rs = await Promise.all(Array.from({ length: 10 }, () => s.post("/api/auth/login", loginBody(WRONG))));
     const statuses = rs.map((r) => r.status);
     expect(statuses.filter((x) => x === 401)).toHaveLength(1);
     expect(statuses.filter((x) => x === 423)).toHaveLength(9);
-    const [row] = await db.sql`select failed from login_attempts`;
+    const [row] = await db.sql`select failed from login_attempts where email_hash = ${h}`;
     expect(row!.failed).toBe(6);
   });
 
   it("the counter restarts when the last attempt is over 24 h old", async () => {
     const s = setup(db);
     await registerAndVerify(s);
-    const h = hashOf(EMAIL.toLowerCase());
+    const h = pairOf(EMAIL.toLowerCase());
     const old = new Date(s.now.t - 25 * 3600_000).toISOString();
     await db.sql`insert into login_attempts (email_hash, failed, locked_until, last_failed_at) values (${h}, 4, null, ${old}::timestamptz)`;
     expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(401);
-    const [row] = await db.sql`select failed from login_attempts`;
+    const [row] = await db.sql`select failed from login_attempts where email_hash = ${h}`;
     expect(row!.failed).toBe(1);
   });
 

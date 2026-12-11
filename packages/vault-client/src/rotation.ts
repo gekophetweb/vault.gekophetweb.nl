@@ -18,6 +18,8 @@ export type RotateOutcome = "done" | "conflict";
 export const MEMBER_KEY_MISMATCH = "member_key_mismatch";
 /** VaultError code: the rotating admin is not a confirmed member in the roster with their own key. */
 export const SELF_NOT_IN_ROTATION = "self_not_in_rotation";
+/** VaultError code: the server still lists as confirmed a member this device removed. */
+export const REMOVED_MEMBER_LISTED = "removed_member_listed";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 
@@ -42,6 +44,11 @@ export type RotateInput = {
   dto: TeamDto;
   /** The team key of `dto.keyVersion`. */
   teamKey: Uint8Array | undefined;
+  /**
+   * Members this device removed (user ids): never sealed to. A server that still lists one as
+   * confirmed stops the rotation (REMOVED_MEMBER_LISTED) instead of getting them the new key.
+   */
+  removed?: ReadonlySet<string>;
   /** Called with the server's answer and the new key once the rotation is accepted. */
   apply(r: { dto: TeamDto; teamKey: Uint8Array; sealed: string }): Promise<void>;
 };
@@ -85,8 +92,12 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
 
   const members = await api.listMembers(teamId);
   const recipients: { userId: string; publicKey: Uint8Array }[] = [];
+  const removed = new Set([...(i.removed ?? [])].map((u) => u.toLowerCase()));
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
+    if (m.userId && removed.has(m.userId.toLowerCase())) {
+      throw new VaultError(REMOVED_MEMBER_LISTED, "Someone you removed is still listed as a member of this team — key rotation stopped");
+    }
     const confirmedKey = m.userId ? verified.get(m.userId.toLowerCase()) : undefined;
     if (!m.userId || !m.publicKey || confirmedKey === undefined || !sameKey(confirmedKey, m.publicKey)) {
       throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");

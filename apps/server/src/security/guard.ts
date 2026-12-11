@@ -1,8 +1,8 @@
 import type { Context } from "hono";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditReq, clientIp } from "../audit.js";
 import { lockedResponse } from "../http.js";
-import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "./lockout.js";
+import { clearAttempts, lockKeys, releaseAttempts, reserveAttempts } from "./lockout.js";
 
 export type GuardOutcome = {
   res: Response;
@@ -13,9 +13,10 @@ export type GuardOutcome = {
 };
 
 /**
- * Re-auth and recovery checks are guessing oracles, so they share the login lockout (same row, per
- * email): locked -> 423 before any Argon2 work; the attempt is counted up front, a bad answer
- * stays counted and is audited as login_failed, anything else is given back.
+ * Re-auth and recovery checks are guessing oracles, so they share the login lockout (same counters:
+ * per email and network, and per email): locked -> 423 before any Argon2 work; the attempt is
+ * counted up front, a bad answer stays counted and is audited as login_failed, anything else is
+ * given back.
  */
 export async function guardedByEmail(
   deps: AppDeps,
@@ -25,19 +26,19 @@ export async function guardedByEmail(
   run: () => Promise<GuardOutcome>,
 ): Promise<Response> {
   const { db, config } = deps;
-  const hash = emailHash(config.preloginSecret, email.trim().toLowerCase());
-  const reserved = await reserveAttempt(db, hash, deps.clock());
-  if (!reserved) return lockedResponse(c, (await lockedFor(db, hash, deps.clock())) ?? 1);
+  const keys = lockKeys(config.preloginSecret, email.trim().toLowerCase(), clientIp(c));
+  const r = await reserveAttempts(db, keys, deps.clock());
+  if ("locked" in r) return lockedResponse(c, r.locked);
   let out: GuardOutcome;
   try {
     out = await run();
   } catch (e) {
-    await releaseAttempt(db, hash, reserved.tookLock);
+    await releaseAttempts(db, r.held);
     throw e;
   }
   if (out.failed) {
     if (userId) await audit(db, userId, "login_failed", auditReq(c, config.preloginSecret));
-  } else if (out.clear) await clearFailures(db, hash);
-  else await releaseAttempt(db, hash, reserved.tookLock);
+  } else if (out.clear) await clearAttempts(db, keys);
+  else await releaseAttempts(db, r.held);
   return out.res;
 }

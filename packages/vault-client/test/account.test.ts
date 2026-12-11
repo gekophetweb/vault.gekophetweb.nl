@@ -296,7 +296,8 @@ describe("VaultAccount", () => {
     /** A (admin) with B and C confirmed, and items "One" (live) and "Two" (trashed) and a folder. */
     async function team3() {
       const w = world();
-      const a = await open(w, A);
+      const storageA = new MemoryStorage();
+      const a = await open(w, A, storageA);
       const b = await open(w, B);
       const storageC = new MemoryStorage();
       const c = await open(w, C, storageC);
@@ -310,7 +311,7 @@ describe("VaultAccount", () => {
       await v.deleteItem(two);
       await a.sync();
       await c.sync();
-      return { w, a, b, c, storageC, teamId, one, two };
+      return { w, a, b, c, storageA, storageC, teamId, one, two };
     }
 
     it("an admin's sync with rotationPending rotates: new key for the rest, notes list the live items", async () => {
@@ -547,6 +548,61 @@ describe("VaultAccount", () => {
       expect(names(a.team(teamId)!.vault.items())).toEqual(["One"]);
     });
 
+    /** The server drops the member but never marks the team rotation pending. */
+    const hidePending = (w: World) => {
+      w.server.removeMember = (teamId: string, userId: string) => {
+        const t = w.server.team(teamId);
+        t.members.delete(userId);
+        t.space.revision++;
+      };
+    };
+
+    it("removing a member rotates without them even when the server says no rotation is pending", async () => {
+      const { w, a, teamId } = await team3();
+      hidePending(w);
+      await a.remove(teamId, B);
+      expect(w.server.team(teamId).rotationPending).toBe(false);
+      expect(rotateCalls(w, A)).toBe(1);
+      expect(a.team(teamId)!.lastError).toBeNull();
+      const key2 = await serverKey(w, teamId, C, 2);
+      const roster = await decryptTeamRoster(key2, { teamId, keyVersion: 2 }, w.server.team(teamId).rosterEnc!);
+      expect(roster.members.map((m) => m.userId).sort()).toEqual([A, C].sort());
+      // Done: a later sync does not rotate again.
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(1);
+    });
+
+    it("a server that keeps a removed member listed stops the rotation: they never get the new key", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.removeMember = () => undefined;
+      await a.remove(teamId, B);
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError?.code).toBe("removed_member_listed");
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      // Still owed: every later sync stops the same way.
+      await a.sync();
+      expect(rotateCalls(w, A)).toBe(0);
+      expect(a.team(teamId)!.lastError?.code).toBe("removed_member_listed");
+    });
+
+    it("a removal whose rotation failed is remembered across a reload and rotated on the next sync", async () => {
+      const { w, a, teamId, storageA } = await team3();
+      hidePending(w);
+      w.server.rotateGate = async () => {
+        throw new Error("offline");
+      };
+      await a.remove(teamId, B);
+      expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      w.server.rotateGate = null;
+      a.lock();
+      const a2 = await open(w, A, storageA);
+      await a2.sync();
+      expect(w.server.team(teamId).space.keyVersion).toBe(2);
+      const key2 = await serverKey(w, teamId, C, 2);
+      const roster = await decryptTeamRoster(key2, { teamId, keyVersion: 2 }, w.server.team(teamId).rosterEnc!);
+      expect(roster.members.map((m) => m.userId).sort()).toEqual([A, C].sort());
+    });
+
     it("the honest rotation seals to the roster's keys and its new roster drops the removed member", async () => {
       const { w, a, teamId } = await team3();
       w.server.removeMember(teamId, B);
@@ -765,6 +821,35 @@ describe("VaultAccount", () => {
       c.lock();
       const c2 = await open(w, C, storageC);
       expect(c2.team(teamId)?.unverified).toBe(false);
+    });
+
+    it("a team the server first lists as accepted (no invite accepted here) is still unverified once confirmed", async () => {
+      const w = world();
+      const c = await open(w, C);
+      const teamId = "0190a0a0-0000-7000-8000-00000000eeef";
+      const ref = { teamId, keyVersion: 1 };
+      const key = createTeamKey();
+      const space = new FakeApi();
+      space.teamId = teamId;
+      w.server.teams.set(teamId, {
+        id: teamId,
+        nameEnc: await encryptTeamName(key, ref, "Family"),
+        rotationPending: false,
+        notesEnc: null,
+        rosterEnc: null,
+        keyLinks: new Map(),
+        pendingRemovals: [],
+        members: new Map([[C, { role: "member", status: "accepted", wrappedTeamKey: null }]]),
+        space,
+      });
+      await c.sync();
+      expect(c.waitingTeams()).toEqual([teamId]);
+      const sealed = await sealTeamKey(key, fromB64url(w.server.user(C).keys!.publicKey), ref, C);
+      w.server.team(teamId).members.set(C, { role: "member", status: "confirmed", wrappedTeamKey: sealed });
+      await c.sync();
+      expect(c.team(teamId)?.unverified).toBe(true);
+      const item = await c.personal.saveItem(null, login("Mine"), null);
+      await expect(c.moveToTeam(item, teamId, null)).rejects.toMatchObject({ code: "team_unverified" });
     });
 
     it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not (without the synced space list)", async () => {

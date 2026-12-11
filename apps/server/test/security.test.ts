@@ -93,7 +93,8 @@ describe("lockout", () => {
   it("the lock is capped at 1 hour", async () => {
     const s = setup(db);
     const { authKey } = await registerAndVerify(s);
-    const hash = createHmac("sha256", testConfig().preloginSecret).update(EMAIL.toLowerCase()).digest("hex");
+    // The counter for this email from this network (no cf-connecting-ip in tests: "unknown").
+    const hash = createHmac("sha256", testConfig().preloginSecret).update(`${EMAIL.toLowerCase()}\nunknown`).digest("hex");
     await db.sql`insert into login_attempts (email_hash, failed, locked_until) values (${hash}, 30, ${new Date(s.now.t - 1000).toISOString()}::timestamptz)`;
     expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(401);
     const res = await s.post("/api/auth/login", loginBody(authKey));
@@ -119,6 +120,29 @@ describe("lockout", () => {
     expect(known.at(-1)).toMatchObject({ status: 423, code: "locked", retry: "60" });
   });
 
+  it("a lock caused from one network does not lock the owner out on another", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    const attacker = { "cf-connecting-ip": "2001:db8::1" };
+    const owner = { "cf-connecting-ip": "203.0.113.9" };
+    for (let i = 0; i < 5; i++) expect((await s.post("/api/auth/login", loginBody(WRONG), attacker)).status).toBe(401);
+    expect((await s.post("/api/auth/login", loginBody(authKey), attacker)).status).toBe(423);
+    // Another address in the attacker's IPv6 /64 counts as the same network.
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "2001:db8::ffff" })).status).toBe(423);
+    expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(200);
+  });
+
+  it("many failures for one email from many networks lock it everywhere", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 } } });
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 50; i++) {
+      const ip = { "cf-connecting-ip": `198.51.100.${i + 1}` };
+      expect((await s.post("/api/auth/login", loginBody(WRONG), ip)).status).toBe(401);
+    }
+    const res = await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" });
+    expect(res.status).toBe(423);
+  });
+
   it("email case does not matter for the lock", async () => {
     const s = setup(db);
     const { authKey } = await registerAndVerify(s);
@@ -129,12 +153,11 @@ describe("lockout", () => {
   it("stores only an HMAC of the email and drops the old users columns", async () => {
     const s = setup(db);
     await s.post("/api/auth/login", loginBody(WRONG, "nobody@example.com"));
-    const [row] = await db.sql`select * from login_attempts`;
-    expect(row!.email_hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(row!.email_hash).toBe(
-      createHmac("sha256", s.config.preloginSecret).update("nobody@example.com").digest("hex"),
-    );
-    expect(row!.failed).toBe(1);
+    const rows = await db.sql`select * from login_attempts order by email_hash`;
+    const hmac = (v: string) => createHmac("sha256", s.config.preloginSecret).update(v).digest("hex");
+    // One counter for the email from this network, one for the email from anywhere; both only HMACs.
+    expect(rows.map((r) => r.email_hash).sort()).toEqual([hmac("nobody@example.com"), hmac("nobody@example.com\nunknown")].sort());
+    for (const r of rows) expect(r.failed).toBe(1);
     const cols = await db.sql`select column_name from information_schema.columns where table_name = 'users'`;
     const names = cols.map((c) => c.column_name);
     expect(names).not.toContain("failed_logins");
