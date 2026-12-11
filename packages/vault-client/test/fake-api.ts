@@ -452,7 +452,7 @@ export class FakeServer {
   failRotations = 0;
   /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
   readonly memberKeyOverride = new Map<string, string>();
-  /** A hostile server: the signing key (and keySig) served for a user, instead of theirs (public-key and confirming-admin routes). */
+  /** A hostile server: the signing key (and keySig) served for a user, instead of theirs (public-key, confirming-admin and admin members view). */
   readonly signKeyOverride = new Map<string, { signPublicKey: string; keySig?: string }>();
   /** A hostile server: users left out of the admin members view. */
   readonly hideFromMembers = new Set<string>();
@@ -505,6 +505,12 @@ export class FakeServer {
       t.rotationPending = true;
       t.pendingRemovals.push({ email: this.user(userId).email, at: new Date(Date.UTC(2026, 10, 27)).toISOString() });
     }
+  }
+
+  /** A confirmed member's signing key and keySig in the admin members view (`signKeyOverride` applied), when they have them. */
+  private viewSignKeys(userId: string, keys: UserKeysDto | null): { signPublicKey?: string; keySig?: string } {
+    const real = keys?.signPublicKey && keys.keySig ? { signPublicKey: keys.signPublicKey, keySig: keys.keySig } : {};
+    return { ...real, ...this.signKeyOverride.get(userId) };
   }
 
   private verdict(code: ApiError["code"], message: string, status: number, extra: object = {}): ApiError {
@@ -779,6 +785,8 @@ export class FakeServer {
             role: r.m.role,
             status: r.m.status,
             publicKey: r.m.status === "confirmed" ? (this.memberKeyOverride.get(r.id) ?? r.user.keys?.publicKey ?? null) : null,
+            // As apps/server/src/teams/members.ts: a confirmed member's signing key and keySig, when they have them.
+            ...(r.m.status === "confirmed" ? this.viewSignKeys(r.id, r.user.keys) : {}),
           })),
           invites: this.invites
             .filter((i) => i.teamId === teamId)

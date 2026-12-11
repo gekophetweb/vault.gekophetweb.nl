@@ -45,6 +45,7 @@ export {
   type TeamView,
 } from "./account.js";
 export { SPACE_LIST_ROLLBACK } from "./space-list-sync.js";
+export { FIRST_LIST_BLOCKED, type BlockedMember, type FirstListDraft } from "./first-list.js";
 export { MEMBER_KEY_MISMATCH, REMOVED_MEMBER_LISTED, ROSTER_MISSING, SELF_NOT_IN_ROTATION } from "./rotation.js";
 export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, type TrustState } from "./team-space.js";
 export { ROSTER_UNTRUSTED, RosterTrust, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";

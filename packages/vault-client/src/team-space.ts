@@ -160,6 +160,8 @@ export class TeamSpace {
   trustState: TrustState = "legacy";
   /** The admin to check with (waiting_check, conflict), when known. */
   checkAdmin: string | undefined;
+  /** Who signed the first list holding this user (memory only; see `startingSigner`). */
+  private firstSigner: string | undefined;
 
   constructor(dto: TeamDto, sealed: Map<number, string> = new Map()) {
     this.dto = dto;
@@ -269,7 +271,7 @@ export class TeamSpace {
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
-      if (this.anchorMismatch || this.trustState === "conflict") {
+      if (this.anchorMismatch || this.trustState === "conflict" || this.closedForCheck()) {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
         this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
@@ -317,6 +319,14 @@ export class TeamSpace {
   }
 
   /**
+   * Waiting for the user's check while the team moved on to a newer key (design §5.6.4): the key held here
+   * is no longer the team's, and the new one waits for the check, so the team is closed until then.
+   */
+  private closedForCheck(): boolean {
+    return this.trustState === "waiting_check" && !!this.pending?.wrappedTeamKey && this.sealed.size > 0;
+  }
+
+  /**
    * A team with signed lists, for this account: the server lists one, or the account checked an admin for it,
    * or a list is trusted here. A server that stops listing one can't turn the team back to the old rules.
    * (VaultAccount decides signed or not for changes with this too, never from `trustState`.)
@@ -339,9 +349,13 @@ export class TeamSpace {
     const trust = sc.trust(this.id);
     if (sc.conflict(this.id)) return this.trustConflict(trust, at());
     if (!trust) {
+      // Not checked yet (a member of a team switched over, design §5.6.3–§5.6.4): a key held here stays
+      // usable, nothing new is taken. The admin to check with signed the first list that holds this user
+      // (`seq 1` for the team's members at the switch-over); named here only to be shown, the check itself
+      // verifies that list.
       rt.clear();
       this.trustState = "waiting_check";
-      this.checkAdmin = undefined;
+      this.checkAdmin = await this.startingSigner(ctx, sc);
       return;
     }
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
@@ -507,22 +521,48 @@ export class TeamSpace {
   }
 
   /**
-   * The newest list of `lists` this device can open (with a key held, or the offered one), and that key
-   * (a copy: the caller wipes it). Null when none opens.
+   * A list of `lists` this device can open (with a key held, or one derived from the offered one), and that
+   * key (a copy: the caller wipes it): the newest one, or with `"first_with_me"` the oldest one that lists this
+   * user. Null when there is none. Nothing about it is verified here.
    */
-  async newestList(ctx: ActivateContext, lists: readonly RosterListDto[]): Promise<{ list: SignedRoster; key: Uint8Array } | null> {
+  async openListOf(
+    ctx: ActivateContext,
+    lists: readonly RosterListDto[],
+    pick: "newest" | "first_with_me",
+  ): Promise<{ list: SignedRoster; key: Uint8Array } | null> {
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const derived = new Map<number, Uint8Array>();
+    const order = pick === "newest" ? (x: RosterListDto, y: RosterListDto) => y.seq - x.seq : (x: RosterListDto, y: RosterListDto) => x.seq - y.seq;
     try {
-      for (const l of [...lists].sort((x, y) => y.seq - x.seq)) {
+      for (const l of [...lists].sort(order)) {
         const key = await this.keyFor(ctx, l.keyVersion, d, derived).catch(() => null);
         if (!key) continue;
         const list = await openList(this.id, l, key);
-        if (list) return { list, key: new Uint8Array(key) };
+        if (!list || (pick === "first_with_me" && !list.body.members.some((m) => m.userId === ctx.userId))) continue;
+        return { list, key: new Uint8Array(key) };
       }
       return null;
     } finally {
       for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
+   * Who signed the first list holding this user (`openListOf` "first_with_me"), to show while the user hasn't
+   * checked; kept once found. Undefined when it can't be told (yet).
+   */
+  private async startingSigner(ctx: ActivateContext, sc: SignedContext): Promise<string | undefined> {
+    if (this.firstSigner !== undefined) return this.firstSigner;
+    try {
+      const lists = await sc.rosters(this.id, 0);
+      if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      const found = await this.openListOf(ctx, lists, "first_with_me");
+      if (!found) return undefined;
+      found.key.fill(0);
+      return (this.firstSigner = found.list.body.signer);
+    } catch (err) {
+      if (err instanceof VaultLockedError) throw err;
+      return undefined; // Offline or refused: tried again on the next activation.
     }
   }
 
@@ -856,6 +896,8 @@ export class TeamSpace {
     this.checkedAnchor = null;
     this.roster = null;
     this.trustState = "legacy";
+    this.checkAdmin = undefined;
+    this.firstSigner = undefined;
     if (vault) {
       // A save already in flight may have recreated the slot.
       await vault.idle();
