@@ -115,7 +115,9 @@ export {
   decryptSpaceList,
   mergeSpaceLists,
   mergeAnchors,
+  mergeTrust,
   type TeamKeyAnchor,
+  type TeamTrust,
   type SpaceList,
   type SpaceListEntry,
 } from "./space-list.js";
@@ -141,3 +143,4 @@ export {
   type RosterCheck,
   type StartingListOpts,
 } from "./signed-roster.js";
+export { safetyNumber, pickGroups, checkGroups, cryptoRandom, safetyQrPayload, checkQrPayload } from "./safety-number.js";
