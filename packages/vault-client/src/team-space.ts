@@ -371,8 +371,11 @@ export class TeamSpace {
    * Self-root (R37): with no check stored, or the account's own check (`trust.a` is this user) that doesn't root
    * here, the earliest list holding this user that verifies under this device's own signing key roots the team
    * (only this account can make one), and without a check stored it is recorded as `{ a: me, k, s, h, at }`. So
-   * a reply lost after `createTeam` or `signFirstList` doesn't lock the admin out. When nothing roots and the
-   * one to check with would be this user, the team is "unverifiable", never waiting for a check with oneself.
+   * a reply lost after `createTeam` or `signFirstList` doesn't lock the admin out. Under a stored check with an
+   * `s`, the self-root is kept only when the walk from it ends trusted at or past `s`, through the list of that
+   * `seq` with hash `h` (R41, `selfRootReaches`); otherwise no list is trusted here (signed changes refused) and
+   * nothing is recorded as a conflict. When nothing roots and the one to check with would be this user, the
+   * team is "unverifiable", never waiting for a check with oneself.
    */
   private async syncRoster(ctx: ActivateContext, sc: SignedContext): Promise<void> {
     const at = () => ctx.clock().toISOString();
@@ -739,6 +742,8 @@ export class TeamSpace {
     try {
       const lists = fetched ?? (await sc.rosters(this.id, 0));
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      // Every fetch whose lists open under a held key marks the team signed (R42, R43).
+      if (!fetched && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
       const found = await this.openListOf(ctx, lists, "first_with_me");
       if (!found) return undefined;
       found.key.fill(0);

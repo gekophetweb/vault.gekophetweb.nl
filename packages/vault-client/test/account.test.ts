@@ -1794,6 +1794,39 @@ describe("VaultAccount", () => {
         expect(again.teamsAwaitingCheck().map((x) => x.trustState)).toEqual(["waiting_check"]);
       });
 
+      it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {
+        const { w, a, b, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        const api = (b as unknown as { api: AccountApi }).api;
+        const real = api.teamRosters.bind(api);
+        let calls = 0;
+        api.teamRosters = async (id, since) => {
+          if (id === teamId && calls++ === 0) throw new ApiError("internal", "Internal error", 500);
+          return real(id, since);
+        };
+        await b.sync();
+        expect(calls).toBeGreaterThanOrEqual(2);
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        expect(sB.teamsSnapshot(B)!.signedTeams).toContain(teamId);
+        // The server then drops the list and offers a key of its own linked down to K1.
+        const t = w.server.team(teamId);
+        t.rosterSeq = null;
+        t.rosters = [];
+        await b.sync();
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        const k1 = await serverKey(w, teamId, A, 1);
+        const forged = await forgeKey(w, teamId, 2);
+        t.keyLinks.set(2, await wrapTeamKeyLink(forged, k1, { teamId, keyVersion: 2 }));
+        await b.sync();
+        expect(b.team(teamId)).toBeUndefined();
+        expect(sealedVersions(sB, B, teamId)).toEqual([1]);
+        b.lock();
+        const again = await openSigned(w, B, sB);
+        await again.sync();
+        expect(again.team(teamId)).toBeUndefined();
+        expect(sealedVersions(sB, B, teamId)).toEqual([1]);
+      });
+
       it("after a reload too, a server dropping the signed list doesn't put the team back on the old rules (R39)", async () => {
         const { w, a, b, sB, teamId } = await legacyTeam();
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
