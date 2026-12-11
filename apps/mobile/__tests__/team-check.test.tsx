@@ -1,0 +1,154 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+
+import VaultScreen from "../app/(vault)/index";
+import TeamCheckScreen from "../app/team-check";
+import { deliverScan } from "../src/scan-channel";
+import { FakeSession, coded, fakeGuard } from "../src/test/fake-session";
+import { ClipboardProvider } from "../src/ui/clipboard-context";
+import { SessionProvider } from "../src/ui/session-context";
+
+const mockPush = jest.fn();
+const mockBack = jest.fn();
+let mockParams: { team?: string } = { team: "t1" };
+jest.mock("expo-router", () => ({
+  useRouter: () => ({ push: mockPush, back: mockBack }),
+  useLocalSearchParams: () => mockParams,
+}));
+
+const WRONG = "Those digits don't match. Ask again — you'll be asked for more groups.";
+const CONFLICT = "This team's member list doesn't match on your devices — check again with an admin";
+
+function check(fake: FakeSession, over: Partial<FakeSession["teamCheck"]> = {}) {
+  const ask = { current: [2, 7] as readonly number[] };
+  const c = {
+    ...fake.teamCheck,
+    submit: jest.fn(async (typed: readonly string[]) => {
+      if (typed.join(",") === "30002,30007") return true;
+      ask.current = [0, 1, 2, 3];
+      return false;
+    }),
+    submitQr: jest.fn(async (p: string) => p === "qr-theirs"),
+    ...over,
+  };
+  // `ask` follows the session, as the real one does after a miss.
+  Object.defineProperty(c, "ask", { get: () => ask.current, enumerable: true });
+  fake.teamCheck = c;
+  return c;
+}
+
+async function setup(over: Partial<FakeSession["teamCheck"]> = {}) {
+  mockParams = { team: "t1" };
+  const fake = new FakeSession({ phase: "unlocked" });
+  const c = check(fake, over);
+  await render(
+    <SessionProvider session={fake.asSession()}>
+      <TeamCheckScreen />
+    </SessionProvider>,
+  );
+  await screen.findByText("Check with an admin of Crew");
+  return { fake, c };
+}
+
+beforeEach(() => jest.clearAllMocks());
+
+describe("team-check screen", () => {
+  it("shows this device's number and asks for as many groups as the session says", async () => {
+    const { fake } = await setup();
+    expect(fake.startTeamCheck).toHaveBeenCalledWith("t1");
+    expect(screen.getByText("10000")).toBeTruthy();
+    expect(screen.getByText("10011")).toBeTruthy();
+    expect(screen.getByLabelText("Group 3")).toBeTruthy();
+    expect(screen.getByLabelText("Group 8")).toBeTruthy();
+    expect(screen.queryByLabelText("Group 1")).toBeNull();
+    // No way through but the digits or the other device's QR.
+    expect(screen.queryByRole("button", { name: /match/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Check" }).props.accessibilityState.disabled).toBe(true);
+  });
+
+  it("passes on the right digits (whitespace ignored)", async () => {
+    const { c } = await setup();
+    await fireEvent.changeText(screen.getByLabelText("Group 3"), " 30002 ");
+    await fireEvent.changeText(screen.getByLabelText("Group 8"), "30 007");
+    await fireEvent.press(screen.getByRole("button", { name: "Check" }));
+    await waitFor(() => expect(c.submit).toHaveBeenCalledWith(["30002", "30007"]));
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+    await fireEvent.press(screen.getByRole("button", { name: "Done" }));
+    expect(mockBack).toHaveBeenCalled();
+  });
+
+  it("a miss says so and asks for more groups, with empty fields", async () => {
+    await setup();
+    await fireEvent.changeText(screen.getByLabelText("Group 3"), "11111");
+    await fireEvent.changeText(screen.getByLabelText("Group 8"), "22222");
+    await fireEvent.press(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText(WRONG)).toBeTruthy();
+    for (const n of [1, 2, 3, 4]) expect(screen.getByLabelText(`Group ${n}`).props.value).toBe("");
+    expect(screen.queryByLabelText("Group 8")).toBeNull();
+  });
+
+  it("scans the other device's QR through the existing camera screen and passes on a match", async () => {
+    const { c } = await setup();
+    await fireEvent.press(screen.getByRole("button", { name: "Scan their QR code" }));
+    expect(mockPush).toHaveBeenCalledWith({ pathname: "/scan", params: { purpose: "check" } });
+    let answer: ReturnType<typeof deliverScan> = null;
+    await act(async () => {
+      answer = deliverScan("qr-theirs");
+    });
+    expect(answer).toEqual({ ok: true });
+    await waitFor(() => expect(c.submitQr).toHaveBeenCalledWith("qr-theirs"));
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+  });
+
+  it("a scanned QR that doesn't match is a miss", async () => {
+    await setup();
+    await act(async () => {
+      deliverScan("qr-other");
+    });
+    expect(await screen.findByText(WRONG)).toBeTruthy();
+  });
+
+  it("shows why a check can't start", async () => {
+    mockParams = { team: "t1" };
+    const fake = new FakeSession({ phase: "unlocked" });
+    fake.startTeamCheck.mockRejectedValue(coded("signed_rosters_off", "Checking with an admin isn't on yet"));
+    await render(
+      <SessionProvider session={fake.asSession()}>
+        <TeamCheckScreen />
+      </SessionProvider>,
+    );
+    expect(await screen.findByText(/Checking with an admin isn't on yet/)).toBeTruthy();
+  });
+});
+
+describe("vault list: teams waiting for a check", () => {
+  async function list(awaiting: FakeSession["awaiting"]) {
+    const fake = new FakeSession({ phase: "unlocked" });
+    fake.awaiting = awaiting;
+    await render(
+      <SessionProvider session={fake.asSession()}>
+        <ClipboardProvider guard={fakeGuard() as never}>
+          <VaultScreen />
+        </ClipboardProvider>
+      </SessionProvider>,
+    );
+    return fake;
+  }
+
+  it("lists waiting and conflict teams, each with Check now opening team-check", async () => {
+    await list([
+      { id: "t1", name: "Crew", trustState: "waiting_check", admin: "an admin of Crew" },
+      { id: "t2", name: "A team", trustState: "conflict", admin: "an admin of this team" },
+    ]);
+    expect(screen.getByText("Waiting for your check with an admin of Crew")).toBeTruthy();
+    expect(screen.getByText(CONFLICT)).toBeTruthy();
+    const buttons = screen.getAllByRole("button", { name: "Check now" });
+    expect(buttons).toHaveLength(2);
+    await fireEvent.press(buttons[1]!);
+    expect(mockPush).toHaveBeenCalledWith({ pathname: "/team-check", params: { team: "t2" } });
+  });
+
+  it("shows nothing when no team waits", async () => {
+    await list([]);
+    expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
+  });
+});

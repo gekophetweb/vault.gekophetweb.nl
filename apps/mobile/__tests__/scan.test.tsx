@@ -6,7 +6,8 @@ import { FakeSession } from "../src/test/fake-session";
 import { SessionProvider } from "../src/ui/session-context";
 
 const mockBack = jest.fn();
-jest.mock("expo-router", () => ({ useRouter: () => ({ back: mockBack, push: jest.fn() }) }));
+let mockParams: { purpose?: string } = {};
+jest.mock("expo-router", () => ({ useRouter: () => ({ back: mockBack, push: jest.fn() }), useLocalSearchParams: () => mockParams }));
 const mockPermission = jest.fn();
 const mockCamera: { props: { onBarcodeScanned: (r: { data: string }) => void; barcodeScannerSettings: unknown } | null } = { props: null };
 jest.mock("expo-camera", () => ({
@@ -34,6 +35,7 @@ let stopListening: () => void = () => {};
 beforeEach(() => {
   jest.clearAllMocks();
   mockCamera.props = null;
+  mockParams = {};
 });
 afterEach(() => stopListening());
 
@@ -95,5 +97,21 @@ describe("scanning", () => {
     expect(screen.getByText("This QR code is not a 2FA setup code")).toBeTruthy();
     expect(got).toHaveBeenCalledTimes(1);
     expect(mockBack).not.toHaveBeenCalled();
+  });
+});
+
+describe("scanning the other device's safety-number QR code", () => {
+  it("says what the camera is for before asking", async () => {
+    mockParams = { purpose: "check" };
+    mockPermission.mockReturnValue([{ granted: false, status: "undetermined", canAskAgain: true }, jest.fn()]);
+    await setup();
+    expect(screen.getByText("To scan the QR code the other device shows you.")).toBeTruthy();
+  });
+
+  it("tells what to point the camera at", async () => {
+    mockParams = { purpose: "check" };
+    mockPermission.mockReturnValue([{ granted: true }, jest.fn()]);
+    await setup();
+    expect(screen.getByText("Point the camera at the QR code on the other device.")).toBeTruthy();
   });
 });

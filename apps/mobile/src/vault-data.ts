@@ -1,7 +1,7 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
-import { PERSONAL, type EditStart, type FolderRow, type ItemRow } from "./views";
+import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck } from "./views";
 
 /** A team's error about the key this phone holds (vault-client's TEAM_KEY_UNTRUSTED). */
 const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
@@ -44,13 +44,29 @@ type SpaceView = {
   vault: VaultLike;
   /** The team's own error (TeamView.lastError): a key refused, a key that couldn't be checked, a warning. */
   lastError?: { code: string; message: string } | null;
+  /** How this phone trusts the team's member list (signed lists on). */
+  trustState?: string;
 };
+
+/** What VaultData reads of a safety-number check (vault-client's CheckSession). */
+export type CheckSessionLike = {
+  readonly groups: readonly string[];
+  readonly ask: readonly number[];
+  readonly qr: string;
+  submit(typed: readonly string[]): Promise<boolean>;
+  submitQr(payload: string): Promise<boolean>;
+};
+/** A member's check with an admin, with who that admin is. `ask` follows the session (a miss asks for more groups). */
+export type TeamCheck = CheckSessionLike & { readonly adminLabel: string };
 export type AccountLike = {
   personal: VaultLike;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
   personalVaults(): readonly SpaceView[];
   realTeams(): readonly SpaceView[];
+  signedRosters: boolean;
+  teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" }[];
+  checkWithAdmin(teamId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
   createVault(name: string): Promise<string>;
   createTeam(name: string): Promise<string>;
   rename(teamId: string, name: string): Promise<void>;
@@ -205,6 +221,36 @@ export class VaultData {
     const offered = new Set([...account.teams().filter((t) => t.unverified).map((t) => t.id), ...account.rejoinedTeams()]);
     if (!offered.has(teamId)) throw new VaultError("unknown_team", "That team is not waiting for confirmation");
     await account.acknowledgeTeam(teamId);
+  }
+
+  /**
+   * Teams waiting for the user's check with an admin, or in conflict (signed member lists on, design §5.4–§5.5):
+   * closed ones first, then open ones that keep their old key until the check. Empty while signed lists are off.
+   */
+  teamsToCheck(): TeamToCheck[] {
+    const account = this.account();
+    if (!account?.signedRosters) return [];
+    const teams = account.teams();
+    const open = teams.filter((t) => t.trustState === "waiting_check").map((t) => ({ id: t.id, trustState: "waiting_check" as const }));
+    return awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+  }
+
+  /** Starts the member's safety-number check with an admin of a team that `teamsToCheck` lists. */
+  async startTeamCheck(teamId: string): Promise<TeamCheck> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!this.teamsToCheck().some((t) => t.id === teamId)) throw new VaultError("unknown_team", "That team is not waiting for a check");
+    const s = await account.checkWithAdmin(teamId);
+    return {
+      adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),
+      groups: s.groups,
+      get ask() {
+        return s.ask;
+      },
+      qr: s.qr,
+      submit: (typed) => s.submit(typed),
+      submitQr: (payload) => s.submitQr(payload),
+    };
   }
 
   /**

@@ -1,0 +1,128 @@
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useEffect, useRef, useState } from "react";
+import { Text } from "react-native";
+import { listenForScan } from "../src/scan-channel";
+import type { TeamCheck } from "../src/vault-data";
+import { WRONG_ENTRY } from "../src/views";
+import { Button, ErrorText, Field, Heading, Hint, Screen } from "../src/ui/components";
+import { describeError } from "../src/ui/errors";
+import { useSession } from "../src/ui/session-context";
+import { SIZES, useTheme } from "../src/ui/theme";
+
+/**
+ * The member's safety-number check with an admin of a team (design §5.4). Shows this device's 12 groups (for the
+ * admin to compare) and asks for the few groups the admin reads out, or takes a scan of the QR code on the admin's
+ * device. Passing is only by the right digits or a matching QR code: there is no "they match" button. A miss asks
+ * for more groups.
+ */
+export default function TeamCheckScreen() {
+  const { session } = useSession();
+  const router = useRouter();
+  const t = useTheme();
+  const { team } = useLocalSearchParams<{ team?: string }>();
+  const [check, setCheck] = useState<TeamCheck | null>(null);
+  const [ask, setAsk] = useState<readonly number[]>([]);
+  const [typed, setTyped] = useState<string[]>([]);
+  const [missed, setMissed] = useState(false);
+  const [passed, setPassed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const working = useRef(false);
+
+  useEffect(() => {
+    let live = true;
+    session.startTeamCheck(team ?? "").then(
+      (c) => {
+        if (!live) return;
+        setCheck(c);
+        setAsk([...c.ask]);
+        setTyped(c.ask.map(() => ""));
+      },
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session, team]);
+
+  /** Runs one attempt (typed digits or a scan); a miss shows the groups the session now asks for. */
+  const attempt = async (run: (c: TeamCheck) => Promise<boolean>) => {
+    if (!check || working.current || passed) return;
+    working.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      if (await run(check)) {
+        setPassed(true);
+        setMissed(false);
+      } else {
+        setMissed(true);
+        setAsk([...check.ask]);
+        setTyped(check.ask.map(() => ""));
+      }
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  };
+
+  // A QR code scanned by the camera screen on top of this one.
+  const scanRef = useRef((text: string) => void attempt((c) => c.submitQr(text)));
+  scanRef.current = (text: string) => void attempt((c) => c.submitQr(text));
+  useEffect(() => listenForScan((text) => (scanRef.current(text), { ok: true })), []);
+
+  const ready = check !== null && typed.length > 0 && typed.every((v) => v.trim() !== "");
+
+  return (
+    <Screen>
+      <Heading>{check ? `Check with ${check.adminLabel}` : "Check with an admin"}</Heading>
+      {error && <ErrorText>{error}</ErrorText>}
+      {check && (
+        <>
+          <Hint>Checking the number makes sure nobody sits between the two of you. Do it over a call or in person.</Hint>
+          <Hint>Read them your number:</Hint>
+          {check.groups.map((g, i) => (
+            <Text key={i} accessibilityLabel={`Your group ${i + 1}`} style={{ color: t.ink, fontSize: SIZES.h2, fontFamily: "monospace" }}>
+              {g}
+            </Text>
+          ))}
+          {passed ? (
+            <>
+              <Text accessibilityRole="alert" style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>
+                Checked: the number matches.
+              </Text>
+              <Button title="Done" primary onPress={() => router.back()} />
+            </>
+          ) : (
+            <>
+              <Hint>Then ask them to read you these groups of their number, and type them:</Hint>
+              {ask.map((g, i) => (
+                <Field
+                  key={g}
+                  label={`Group ${g + 1}`}
+                  mono
+                  value={typed[i] ?? ""}
+                  onChangeText={(v) => setTyped((cur) => cur.map((x, j) => (j === i ? v : x)))}
+                  keyboardType="number-pad"
+                  maxLength={9}
+                />
+              ))}
+              {missed && <ErrorText>{WRONG_ENTRY}</ErrorText>}
+              <Button
+                title="Check"
+                primary
+                busy={busy}
+                disabled={!ready}
+                onPress={() => void attempt((c) => c.submit(typed.map((v) => v.replace(/\s/g, ""))))}
+              />
+              <Button title="Scan their QR code" disabled={busy} onPress={() => router.push({ pathname: "/scan", params: { purpose: "check" } })} />
+            </>
+          )}
+        </>
+      )}
+      {!passed && <Button title="Cancel" onPress={() => router.back()} />}
+    </Screen>
+  );
+}

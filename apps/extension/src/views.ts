@@ -26,3 +26,26 @@ export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: 
     .sort((a, b) => MATCH_RANK[b.match!] - MATCH_RANK[a.match!] || byFavouriteThenName(a, b));
   return { suggested, items: [...shown].sort(byFavouriteThenName) };
 }
+
+/** A confirmed team that waits for the user's check with an admin, as the popup lists it. */
+export type AwaitingCheckRow = { id: string; name: string | null; trustState: "waiting_check" | "conflict"; admin: string };
+
+/**
+ * The teams waiting for a check (design §5.4–§5.5) with who to check with. A team is listed once. `names`
+ * maps the teams this browser has opened; a closed team has no name here. A member's check is with any
+ * admin, so the admin is named by the team ("an admin of <team>").
+ */
+export function awaitingCheckRows(
+  awaiting: readonly { id: string; trustState: "waiting_check" | "conflict" }[],
+  names: ReadonlyMap<string, string>,
+): AwaitingCheckRow[] {
+  const seen = new Set<string>();
+  const out: AwaitingCheckRow[] = [];
+  for (const t of awaiting) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    const name = names.get(t.id) ?? null;
+    out.push({ id: t.id, name, trustState: t.trustState, admin: `an admin of ${name ?? "this team"}` });
+  }
+  return out;
+}

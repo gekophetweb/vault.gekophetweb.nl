@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { newItemPayload } from "@vault/core";
-import { buildItemsView } from "./views";
+import { awaitingCheckRows, buildItemsView } from "./views";
 import type { ItemRow } from "./messages";
 
 let n = 0;
@@ -61,5 +61,21 @@ describe("buildItemsView", () => {
     const view = buildItemsView([git, gitEx, other], "git", TAB);
     expect(names(view.suggested)).toEqual(["Git mirror"]);
     expect(names(view.items)).toEqual(["Git mirror", "GitHub"]);
+  });
+});
+
+describe("awaitingCheckRows", () => {
+  const names = new Map([["t1", "Team Blue"]]);
+
+  it("names the admin to check with: an admin of the team, by its name when known", () => {
+    expect(awaitingCheckRows([{ id: "t1", trustState: "waiting_check" }, { id: "t2", trustState: "conflict" }], names)).toEqual([
+      { id: "t1", name: "Team Blue", trustState: "waiting_check", admin: "an admin of Team Blue" },
+      { id: "t2", name: null, trustState: "conflict", admin: "an admin of this team" },
+    ]);
+  });
+
+  it("lists a team once, the first entry winning", () => {
+    const rows = awaitingCheckRows([{ id: "t1", trustState: "conflict" }, { id: "t1", trustState: "waiting_check" }], names);
+    expect(rows.map((r) => [r.id, r.trustState])).toEqual([["t1", "conflict"]]);
   });
 });

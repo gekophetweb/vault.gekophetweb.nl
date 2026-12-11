@@ -17,8 +17,8 @@ import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSe
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
-import { VaultData, totpNow, type MismatchedTeamRow, type SyncStatus, type TeamToConfirm, type VaultOption } from "./vault-data";
-import type { EditStart, FolderRow, ItemRow } from "./views";
+import { VaultData, totpNow, type MismatchedTeamRow, type SyncStatus, type TeamCheck, type TeamToConfirm, type VaultOption } from "./vault-data";
+import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "./views";
 
 const SYNC_SOON_MS = 1000;
 const SYNC_LOOP_MS = 60_000;
@@ -588,6 +588,20 @@ export class MobileSession {
 
   acknowledgeTeam(teamId: string): Promise<void> {
     return this.data.acknowledgeTeam(teamId);
+  }
+
+  /** Teams waiting for the user's check with an admin, or in conflict; empty while signed member lists are off. */
+  teamsToCheck(): TeamToCheck[] {
+    return this.data.teamsToCheck();
+  }
+
+  /** Starts the member's safety-number check with an admin of a team `teamsToCheck` lists. */
+  async startTeamCheck(teamId: string): Promise<TeamCheck> {
+    try {
+      return await this.data.startTeamCheck(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
   }
 
   mismatchedTeams(): MismatchedTeamRow[] {

@@ -1427,3 +1427,29 @@ describe("MobileSession: feedback", () => {
     await expect(s.sendFeedback({ type: "feature", title: "t", body: "b" })).rejects.toBeInstanceOf(NetworkError);
   });
 });
+
+describe("MobileSession: team check", () => {
+  it("lists teams waiting for a check only with signed lists on, and starts the check on the account", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const account = s.account()!;
+    vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "t9", trustState: "conflict" }]);
+    expect(s.teamsToCheck()).toEqual([]);
+    Object.defineProperty(account, "signedRosters", { value: true });
+    expect(s.teamsToCheck()).toEqual([{ id: "t9", name: "A team", trustState: "conflict", admin: "an admin of this team" }]);
+    const session = { groups: [], ask: [0, 1], qr: "q", submit: vi.fn(), submitQr: vi.fn(), admin: { userId: "u", email: "" } };
+    const start = vi.spyOn(account, "checkWithAdmin").mockResolvedValue(session as never);
+    const check = await s.startTeamCheck("t9");
+    expect(start).toHaveBeenCalledWith("t9");
+    expect(check.adminLabel).toBe("an admin of this team");
+    await account.personal.idle();
+  });
+
+  it("has nothing while locked", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    expect(s.teamsToCheck()).toEqual([]);
+    await expect(s.startTeamCheck("t9")).rejects.toMatchObject({ code: "locked" });
+  });
+});

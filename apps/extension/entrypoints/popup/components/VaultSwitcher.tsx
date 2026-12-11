@@ -73,6 +73,29 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
           </button>
         </p>
       )}
+      {state.teamsAwaitingCheck.length > 0 && (
+        <section className="teams-confirm" aria-labelledby="teams-awaiting-h">
+          <h2 id="teams-awaiting-h" className="section-title">
+            Teams waiting for your check
+          </h2>
+          <ul className="plain-list">
+            {state.teamsAwaitingCheck.map((t) => (
+              <li key={t.id} className="team-row">
+                <span>{t.name ?? "A team"}</span>
+                {t.trustState === "conflict" ? (
+                  <span className="hint">This team&apos;s member list doesn&apos;t match on your devices — check again with an admin</span>
+                ) : (
+                  <span className="hint">Waiting for your check with {t.admin}</span>
+                )}
+                {/* The check itself is in the web app (and on the phone): the extension only points there. */}
+                <a href={`${state.server}/teams`} target="_blank" rel="noreferrer">
+                  Open the web app to check with {t.admin}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {state.teamsToConfirm.length > 0 && reviewing && (
         <section className="teams-confirm" aria-labelledby="teams-confirm-h">
           <h2 id="teams-confirm-h" className="section-title">

@@ -126,3 +126,32 @@ export function folderOutline(folders: readonly FolderRow[]): FolderOption[] {
   }
   return out;
 }
+
+/** What a member sees after typing digits that don't match (the web app's wording). */
+export const WRONG_ENTRY = "Those digits don't match. Ask again — you'll be asked for more groups.";
+/** A team whose member list differs between the user's devices (design §5.5). */
+export const CONFLICT_COPY = "This team's member list doesn't match on your devices — check again with an admin";
+
+/** Who to check with: the admin's email, or (when the server gave none) an admin of the team. */
+export function checkAdminLabel(email: string, teamName: string | null): string {
+  return email !== "" ? email : `an admin of ${teamName ?? "this team"}`;
+}
+
+/** A confirmed team that waits for the user's check with an admin, as the vault list shows it. */
+export type TeamToCheck = { id: string; name: string; trustState: "waiting_check" | "conflict"; admin: string };
+
+/** The teams to list (each once, the first entry winning); `names` holds the teams this phone has opened. */
+export function awaitingCheckRows(
+  awaiting: readonly { id: string; trustState: "waiting_check" | "conflict" }[],
+  names: ReadonlyMap<string, string>,
+): TeamToCheck[] {
+  const seen = new Set<string>();
+  const out: TeamToCheck[] = [];
+  for (const t of awaiting) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    const name = names.get(t.id) ?? null;
+    out.push({ id: t.id, name: name ?? "A team", trustState: t.trustState, admin: checkAdminLabel("", name) });
+  }
+  return out;
+}

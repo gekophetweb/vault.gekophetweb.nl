@@ -8,6 +8,7 @@ import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
 import { useVaultData } from "../../src/ui/use-vault-data";
 import { ConfirmTeamsBanner } from "../../src/ui/ConfirmTeamsBanner";
+import { TeamsToCheck } from "../../src/ui/TeamsToCheck";
 import { VaultSwitcher } from "../../src/ui/VaultSwitcher";
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -51,6 +52,7 @@ export default function VaultScreen() {
   const header = (
     <View style={{ gap: 12, padding: 16 }}>
       <ConfirmTeamsBanner />
+      <TeamsToCheck />
       <VaultSwitcher />
       <Button title="Add item" primary onPress={() => router.push("/item/edit")} />
       <Field label="Search" value={query} onChangeText={setQuery} placeholder="Search" returnKeyType="search" />

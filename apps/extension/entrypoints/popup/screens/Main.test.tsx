@@ -178,6 +178,38 @@ describe("Main", () => {
     expect(sendMock).toHaveBeenCalledWith({ type: "checkTeamAgain", teamId: "t9" });
   });
 
+  it("lists teams waiting for a check or in conflict, pointing to the web app (no check here)", async () => {
+    answer({ suggested: [], items: [] });
+    render(
+      <Main
+        state={unlocked({
+          teamsAwaitingCheck: [
+            { id: "t1", name: "Team Blue", trustState: "waiting_check", admin: "an admin of Team Blue" },
+            { id: "t2", name: null, trustState: "conflict", admin: "an admin of this team" },
+          ],
+        })}
+        onSettings={() => undefined}
+      />,
+    );
+    const group = screen.getByRole("region", { name: "Teams waiting for your check" });
+    expect(within(group).getByText("Team Blue")).toBeTruthy();
+    expect(within(group).getByText("Waiting for your check with an admin of Team Blue")).toBeTruthy();
+    expect(within(group).getByText("This team's member list doesn't match on your devices — check again with an admin")).toBeTruthy();
+    const links = within(group).getAllByRole("link");
+    expect(links.map((l) => l.textContent)).toEqual([
+      "Open the web app to check with an admin of Team Blue",
+      "Open the web app to check with an admin of this team",
+    ]);
+    expect(links[0]!.getAttribute("href")).toBe("https://vault.gekophetweb.nl/teams");
+    expect(within(group).queryByRole("button")).toBeNull();
+  });
+
+  it("shows nothing about checks when no team waits", () => {
+    answer({ suggested: [], items: [] });
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(screen.queryByRole("region", { name: "Teams waiting for your check" })).toBeNull();
+  });
+
   it("says '1 team needs your OK' in the singular and shows no banner when nothing waits", async () => {
     answer({ suggested: [], items: [] });
     const { unmount } = render(<Main state={unlocked({ teamsToConfirm: [{ id: "t9", name: "Team Red" }] })} onSettings={() => undefined} />);
