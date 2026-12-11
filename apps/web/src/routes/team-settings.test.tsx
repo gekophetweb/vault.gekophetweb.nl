@@ -81,17 +81,32 @@ describe("team settings as an admin", () => {
     await w.session.account!.team(teamId)!.vault.saveItem(null, newItemPayload({ name: "Router" }), null);
     await w.session.syncAndWait();
     vi.spyOn(window, "confirm").mockReturnValue(true);
+    // The rotation is held until the notice while it runs has been seen.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    w.world.rotateGate = () => held;
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     const members = region("Members");
     await user.click(await members.findByRole("button", { name: `Remove ${B_EMAIL}` }));
     await waitFor(() => expect(w.world.team(teamId).members.has(B_ID)).toBe(false));
-    await waitFor(() => expect(w.session.account!.team(teamId)!.rotationPending).toBe(false));
     const notice = `${B_EMAIL} no longer has access. They may have seen or copied these passwords before. Change them to be safe.`;
-    const list = within(await screen.findByRole("region", { name: "Passwords to change" }));
-    expect(await list.findByText(notice)).toBeTruthy();
-    expect(await list.findByText("Router")).toBeTruthy();
-    await user.click(list.getByRole("button", { name: "Mark Router as changed" }));
+    // The block is unmounted and mounted again as the members and notes reload after the rotation,
+    // so it is looked up afresh each time, never held on to.
+    const passwords = () => within(screen.getByRole("region", { name: "Passwords to change" }));
+    // While the key is being changed: the notice, without the items (the notes don't list them yet).
+    await waitFor(() => expect(w.session.account!.team(teamId)!.rotationPending).toBe(true));
+    await waitFor(() => expect(passwords().getByText(notice)).toBeTruthy());
+    expect(passwords().queryByText("Router")).toBeNull();
+    release();
+    await waitFor(() => expect(w.session.account!.team(teamId)!.keyVersion).toBe(2));
+    expect(w.session.account!.team(teamId)!.rotationPending).toBe(false);
+    // Once it is changed: the same notice, with the items to change.
+    await waitFor(() => {
+      expect(passwords().getByText(notice)).toBeTruthy();
+      expect(passwords().getByText("Router")).toBeTruthy();
+    });
+    await user.click(passwords().getByRole("button", { name: "Mark Router as changed" }));
     await waitFor(() => expect(screen.queryByText("Router")).toBeNull());
     const notes = await w.session.account!.notes(teamId);
     expect(notes.removals[0]!.done).toHaveLength(1);

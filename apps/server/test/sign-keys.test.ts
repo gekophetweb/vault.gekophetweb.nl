@@ -44,7 +44,7 @@ describe("signing keys", () => {
     const rest = { ...acct.registration, keys: undefined };
     expect((await s.post("/api/auth/register", { email: "nokeys@example.com", ...rest, recoveryAuth })).status).toBe(201);
     const m = /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text);
-    expect((await s.post("/api/auth/verify-email", { token: m![1]! })).status).toBe(204);
+    expect((await s.post("/api/auth/verify-email", { token: m![1]!, authKey: rest.authKey })).status).toBe(204);
     const l = (await (await s.post("/api/auth/login", loginBody(rest.authKey, "nokeys@example.com"))).json()) as { accessToken: string; userId: string };
     const u = { auth: bearer(l.accessToken), userId: l.userId, keys: acct.secrets.userKeys, accountKey: acct.secrets.accountKey } as U;
     const res = await putSign(s, u, await signBody(u));
