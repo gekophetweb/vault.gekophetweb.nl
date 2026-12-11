@@ -1,0 +1,57 @@
+{
+  "teamKeyHex": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+  "signSeedHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+  "unsigned": {
+    "teamId": "team-1",
+    "seq": 1,
+    "keyVersion": 1,
+    "prevHash": null,
+    "members": [
+      {
+        "userId": "user-2",
+        "publicKey": "ZLEBsdC-WocEvQePmJUAH8A-jp-VIvGI3RKNmEbUhGY",
+        "signPublicKey": "bCj9BYwYyIxszir5gdLRHIUbEj7Vtpt4dnc-0JnqP4M",
+        "keySig": "R8XxVguliMeSPsxvXHQ6LZOLE0078mihpWn5NfsjaDKSZ1xm7u46tyvFK95ZuU9xjbtR5c4nUFpEUU7o3TU4Aw",
+        "role": "member"
+      },
+      {
+        "userId": "user-1",
+        "publicKey": "TSe87jE1xJRLKNJ92Amwe-EMNRYNIBMcqn6FV1SY0Hw",
+        "signPublicKey": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
+        "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ",
+        "role": "admin"
+      }
+    ],
+    "signer": "user-1"
+  },
+  "signed": {
+    "body": {
+      "v": 2,
+      "teamId": "team-1",
+      "seq": 1,
+      "keyVersion": 1,
+      "keyCommit": "vPLbwFxmH5-X3v1_YVV8McBE6Fv5p8M6fYg2TvH1qPY",
+      "prevHash": null,
+      "members": [
+        {
+          "userId": "user-1",
+          "publicKey": "TSe87jE1xJRLKNJ92Amwe-EMNRYNIBMcqn6FV1SY0Hw",
+          "signPublicKey": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
+          "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ",
+          "role": "admin"
+        },
+        {
+          "userId": "user-2",
+          "publicKey": "ZLEBsdC-WocEvQePmJUAH8A-jp-VIvGI3RKNmEbUhGY",
+          "signPublicKey": "bCj9BYwYyIxszir5gdLRHIUbEj7Vtpt4dnc-0JnqP4M",
+          "keySig": "R8XxVguliMeSPsxvXHQ6LZOLE0078mihpWn5NfsjaDKSZ1xm7u46tyvFK95ZuU9xjbtR5c4nUFpEUU7o3TU4Aw",
+          "role": "member"
+        }
+      ],
+      "signer": "user-1"
+    },
+    "sig": "FSgpGkAocsaG-gjQUKKCGjhFMvmTZNacxMIIwgs6NnniTlRyS0Li7OyM-vPXTUyHBe_STQHc6zPlHnYp4b1ECQ"
+  },
+  "canonicalBody": "{\"keyCommit\":\"vPLbwFxmH5-X3v1_YVV8McBE6Fv5p8M6fYg2TvH1qPY\",\"keyVersion\":1,\"members\":[{\"keySig\":\"PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ\",\"publicKey\":\"TSe87jE1xJRLKNJ92Amwe-EMNRYNIBMcqn6FV1SY0Hw\",\"role\":\"admin\",\"signPublicKey\":\"5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA\",\"userId\":\"user-1\"},{\"keySig\":\"R8XxVguliMeSPsxvXHQ6LZOLE0078mihpWn5NfsjaDKSZ1xm7u46tyvFK95ZuU9xjbtR5c4nUFpEUU7o3TU4Aw\",\"publicKey\":\"ZLEBsdC-WocEvQePmJUAH8A-jp-VIvGI3RKNmEbUhGY\",\"role\":\"member\",\"signPublicKey\":\"bCj9BYwYyIxszir5gdLRHIUbEj7Vtpt4dnc-0JnqP4M\",\"userId\":\"user-2\"}],\"prevHash\":null,\"seq\":1,\"signer\":\"user-1\",\"teamId\":\"team-1\",\"v\":2}",
+  "rosterHash": "FwEMog2pO2sLVewoBQFqUlL20leZiFERun6ifn969LA"
+}

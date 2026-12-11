@@ -127,3 +127,17 @@ export {
   type SignKeys,
   type SignKeysUpload,
 } from "./sign-keys.js";
+export { canonicalJson } from "./canonical-json.js";
+export {
+  signRoster,
+  rosterHash,
+  verifyRosterStep,
+  verifyStartingList,
+  encryptSignedRoster,
+  decryptAnyRoster,
+  type RosterMember,
+  type SignedRosterBody,
+  type SignedRoster,
+  type RosterCheck,
+  type StartingListOpts,
+} from "./signed-roster.js";
