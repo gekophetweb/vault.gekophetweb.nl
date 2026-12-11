@@ -179,7 +179,8 @@ team has a signed list. So every app must be able to read the new data before an
    ```
 
    From then on the server answers `426 upgrade_required` to a confirm, role change or key rotation without a
-   signed list for a team that has one (teams without a signed list are unaffected until an admin signs one).
+   signed list for a team that has one (teams without a signed list are unaffected until an admin signs one, and
+   making a new team is never refused: an older app makes it without a list, and its admin signs one later).
    Taking it out again (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
    and checks made so far stay.
 

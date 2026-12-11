@@ -17,7 +17,7 @@ import { syncQuery, syncSpace } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { teamAccess } from "./access.js";
 import { Stop, UUID, mountMemberRoutes, sendMail } from "./members.js";
-import { appendRoster, requireSigned } from "./rosters.js";
+import { appendRoster } from "./rosters.js";
 import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -212,8 +212,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
         const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
-        // With signing required, a new team starts its chain: the first list must carry rosterSeq 1.
-        requireSigned(deps.config.requireSignedRosters, { rosterSeq: 0 }, b.rosterSeq);
+        // Never refused for being unsigned, even with signing required (R40a): a team made without a list has no
+        // signed list yet, like any team before an admin signs one, so there is nothing to downgrade.
         await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });
         if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc);
         await t.insert(teamMembers).values({

@@ -265,7 +265,7 @@ describe("signed member list chain", () => {
     expect(rows.find((r) => r.user_id === bob.userId)?.status).toBe("confirmed");
   });
 
-  it("426 only when the flag is on, the team has a signed list and the request is unsigned", async () => {
+  it("426 only when the flag is on, the team has a signed list and the request is unsigned; create never", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
     const bob = await accepted(s, admin, t, "bob@example.com");
@@ -290,7 +290,8 @@ describe("signed member list chain", () => {
     void teamKey;
     const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
     expect((await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, { ...body, baseRevision: base })).status).toBe(426);
-    // Create must be signed.
+    // An unsigned create is allowed (R40a): the new team has no signed list, like any team before an admin signs
+    // one (an app of the release before signing can still make a team; it never had a list to downgrade).
     const id = crypto.randomUUID();
     const ref = { teamId: id, keyVersion: 1 };
     const noSeq = await call(s, "POST", "/api/teams", admin.auth, {
@@ -298,7 +299,8 @@ describe("signed member list chain", () => {
       wrappedTeamKey: await sealTeamKey(t.key, admin.keys.publicKey, ref, admin.userId),
       rosterEnc: await roster({ id, key: t.key, ref }, 1),
     });
-    expect(noSeq.status).toBe(426);
+    expect(noSeq.status).toBe(201);
+    expect((await json<Rosters>(await rosters(s, admin, { ...t, id }, 0))).rosters).toEqual([]);
     // An unsigned team is never refused.
     expect((await call(s, "POST", `/api/teams/${plain.id}/members/${dan.userId}/confirm`, admin.auth, await confirmBody(s, admin, plain, dan.userId, dan.keys.publicKey))).status).toBe(204);
   });
