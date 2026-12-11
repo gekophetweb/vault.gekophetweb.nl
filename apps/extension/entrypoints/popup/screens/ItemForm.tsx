@@ -324,7 +324,7 @@ export function ItemForm({
           <textarea id={`${uid}-notes`} rows={3} value={draft.notes} onChange={(e) => set({ notes: e.target.value })} />
         </div>
 
-        <label className="check">
+        <label className="check form-check">
           <input type="checkbox" checked={draft.favorite} onChange={(e) => set({ favorite: e.target.checked })} />
           Favourite
         </label>

@@ -520,6 +520,9 @@ select {
   align-items: center;
   font-size: var(--step--1);
 }
+.form-check {
+  margin-bottom: 1rem;
+}
 .check-row {
   display: flex;
   flex-wrap: wrap;
