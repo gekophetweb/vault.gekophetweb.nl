@@ -83,6 +83,11 @@ export type CachedTeams = {
    * taken on trust until the user acknowledges it. Absent in caches written before it.
    */
   dropped?: { teamId: string; highestVersion: number }[];
+  /**
+   * Members this device removed from a team (user ids) whose removal no key rotation has covered yet:
+   * the team is rotated without them, whatever the server says. Absent in caches written before it.
+   */
+  removedMembers?: { teamId: string; userIds: string[] }[];
   /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */
   personal?: string[];
   /**

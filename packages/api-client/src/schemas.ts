@@ -235,6 +235,8 @@ export const ChangePasswordRequest = z.object({
   salt: Salt,
   authKey: AuthKey,
   wrappedAccountKey: EncStringIn,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
 });
 export const ChangePasswordResponse = Empty;
 

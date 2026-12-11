@@ -5,11 +5,11 @@ import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
 import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditReq, clientIp } from "../audit.js";
 import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
-import { clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { clearAttempts, lockKeys, releaseAttempts, reserveAttempts } from "../security/lockout.js";
 import { checkNewMaterial, normEmail } from "../account/routes.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
@@ -188,13 +188,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/login", ipRateLimit("login", limits.login, deps.clock), async (c) => {
     const b = await parseBody(c, S.LoginRequest);
     const email = normEmail(b.email);
-    const hash = emailHash(config.preloginSecret, email);
+    const keys = lockKeys(config.preloginSecret, email, clientIp(c));
 
-    // One atomic statement before any Argon2 work: refuses while locked, otherwise counts this
-    // attempt up front. Keyed by email (known or not) so a lock reveals nothing.
-    const reserved = await reserveAttempt(db, hash, deps.clock());
-    if (!reserved) return lockedResponse(c, (await lockedFor(db, hash, deps.clock())) ?? 1);
-    const release = () => releaseAttempt(db, hash, reserved.tookLock);
+    // Before any Argon2 work: refuses while locked, otherwise counts this attempt up front, per
+    // email and network and per email. Keyed by email (known or not) so a lock reveals nothing.
+    const reserved = await reserveAttempts(db, keys, deps.clock());
+    if ("locked" in reserved) return lockedResponse(c, reserved.locked);
+    const release = () => releaseAttempts(db, reserved.held);
 
     const [u] = await db.orm
       .select()
@@ -225,7 +225,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         return fail(c, 401, "totp_invalid", "Invalid two-factor code");
       }
     }
-    await clearFailures(db, hash);
+    await clearAttempts(db, keys);
 
     const now = deps.clock();
     const sessionId = uuidv7();

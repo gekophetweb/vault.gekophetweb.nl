@@ -2,9 +2,19 @@ import { createHmac } from "node:crypto";
 import { and, eq, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { loginAttempts } from "../db/schema.js";
+import { ipBucket } from "./rate-limit.js";
 
-/** Attempts before the first lock; the lock then starts at 60 s and doubles up to 1 h. */
+/**
+ * Attempts for one email from one network (IPv4 address or IPv6 /64) before the first lock; the
+ * lock then starts at 60 s and doubles up to 1 h.
+ */
 export const LOCK_AFTER = 5;
+/**
+ * Attempts for one email from all networks together before that email is locked everywhere. Much
+ * higher than LOCK_AFTER, so someone who only knows the address can't keep the owner locked out
+ * from one network: they are stopped by their own lock long before they reach this one.
+ */
+export const LOCK_AFTER_EMAIL = 50;
 export const BASE_LOCK_S = 60;
 export const MAX_LOCK_S = 3600;
 /** The counter restarts when the last counted attempt is older than this. */
@@ -37,7 +47,7 @@ export type Reservation = { failed: number; tookLock: boolean };
  * 1 h) at once, so of many concurrent attempts at most one gets through. A success deletes the row
  * (`clearFailures`); an attempt that is not a failure is given back with `releaseAttempt`.
  */
-export async function reserveAttempt(db: Db, hash: string, now: Date): Promise<Reservation | null> {
+export async function reserveAttempt(db: Db, hash: string, now: Date, lockAfter = LOCK_AFTER): Promise<Reservation | null> {
   const nowTs = sql`${now.toISOString()}::timestamptz`;
   const next = sql`(case when ${loginAttempts.lastFailedAt} < ${nowTs} - interval '${sql.raw(String(DECAY_HOURS))} hours' then 1 else ${loginAttempts.failed} + 1 end)`;
   const rows = await db.orm
@@ -48,8 +58,8 @@ export async function reserveAttempt(db: Db, hash: string, now: Date): Promise<R
       set: {
         failed: next,
         lastFailedAt: nowTs,
-        lockedUntil: sql`case when ${next} >= ${LOCK_AFTER}
-          then ${nowTs} + least(${MAX_LOCK_S}, ${BASE_LOCK_S} * power(2, least(${next} - ${LOCK_AFTER}, 10))) * interval '1 second'
+        lockedUntil: sql`case when ${next} >= ${lockAfter}
+          then ${nowTs} + least(${MAX_LOCK_S}, ${BASE_LOCK_S} * power(2, least(${next} - ${lockAfter}, 10))) * interval '1 second'
           else ${loginAttempts.lockedUntil} end`,
       },
       setWhere: sql`${loginAttempts.lockedUntil} is null or ${loginAttempts.lockedUntil} <= ${nowTs}`,
@@ -87,4 +97,48 @@ export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
     )
     .returning({ h: loginAttempts.emailHash });
   return rows.length;
+}
+
+/** The two counters one attempt goes against: this email from this network, and this email from anywhere. */
+export type LockKeys = { pair: string; email: string };
+
+export function lockKeys(secret: string, normalizedEmail: string, ip: string | undefined): LockKeys {
+  return {
+    email: emailHash(secret, normalizedEmail),
+    // A newline can't be part of an email address, so no email/network pair collides with another.
+    pair: emailHash(secret, `${normalizedEmail}\n${ip ? ipBucket(ip) : "unknown"}`),
+  };
+}
+
+export type HeldAttempt = { keys: LockKeys; pair: Reservation; email: Reservation };
+
+/**
+ * Counts one attempt against both counters, before any password work. `locked` (seconds) when
+ * either refuses; then nothing stays counted.
+ */
+export async function reserveAttempts(
+  db: Db,
+  keys: LockKeys,
+  now: Date,
+): Promise<{ held: HeldAttempt } | { locked: number }> {
+  const pair = await reserveAttempt(db, keys.pair, now, LOCK_AFTER);
+  if (!pair) return { locked: (await lockedFor(db, keys.pair, now)) ?? 1 };
+  const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
+  if (!email) {
+    await releaseAttempt(db, keys.pair, pair.tookLock);
+    return { locked: (await lockedFor(db, keys.email, now)) ?? 1 };
+  }
+  return { held: { keys, pair, email } };
+}
+
+/** Gives back an attempt that was not a failure, on both counters. */
+export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
+  await releaseAttempt(db, h.keys.pair, h.pair.tookLock);
+  await releaseAttempt(db, h.keys.email, h.email.tookLock);
+}
+
+/** A success: both counters start over. */
+export async function clearAttempts(db: Db, keys: LockKeys): Promise<void> {
+  await clearFailures(db, keys.pair);
+  await clearFailures(db, keys.email);
 }

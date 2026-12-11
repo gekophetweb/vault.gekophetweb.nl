@@ -61,9 +61,12 @@ async function committed(session: ReturnType<typeof useSession>, email: string, 
   }
 }
 
-export function PasswordSection() {
+export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled?: boolean }) {
   const session = useSession();
   const { email } = useSessionState();
+  const [code, setCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const showCode = twoFactorEnabled || needCode;
   const [cur, setCur] = useState("");
   const [next, setNext] = useState("");
   const [next2, setNext2] = useState("");
@@ -71,7 +74,7 @@ export function PasswordSection() {
   const { busy, error, run } = useAction();
   const id = useId();
   const mismatch = next2 !== "" && next !== next2;
-  const ok = cur !== "" && strengthOk(next) && next === next2;
+  const ok = cur !== "" && strengthOk(next) && next === next2 && (!showCode || code !== "");
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -83,8 +86,9 @@ export function PasswordSection() {
       try {
         const material = await rewrapForNewPassword(accountKey, next);
         try {
-          await session.api.changePassword({ currentAuthKey, ...material });
+          await session.api.changePassword({ currentAuthKey, ...material, ...(showCode ? { totpCode: code.trim() } : {}) });
         } catch (err) {
+          if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
           // The answer may have been lost after the server committed: its salt tells which.
           if (!email || !(await committed(session, email, material.salt))) throw err;
         }
@@ -98,6 +102,7 @@ export function PasswordSection() {
       setCur("");
       setNext("");
       setNext2("");
+      setCode("");
       setDone(true);
     }
   };
@@ -119,6 +124,20 @@ export function PasswordSection() {
           <SecretInput id={`${id}-new2`} value={next2} onChange={setNext2} autoComplete="new-password" />
           {mismatch && <p className="field-error">The passwords don&apos;t match.</p>}
         </div>
+        {showCode && (
+          <div className="field">
+            <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+            <input
+              id={`${id}-code`}
+              className="mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={10}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+            />
+          </div>
+        )}
         <Alert error={error} />
         {done && (
           <p className="notice" role="status">

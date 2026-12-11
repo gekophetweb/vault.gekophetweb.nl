@@ -202,11 +202,17 @@ export class VaultAccount {
   private closed = false;
   /** Bumped by lock(): work that started before a lock must not hand out keys after it. */
   private lockGen = 0;
+  /**
+   * Members this device removed, per team, until a rotation without them succeeds (persisted in
+   * CachedTeams.removedMembers). They make the team owe a rotation even when the server says none is
+   * pending, and are never sealed the new key.
+   */
+  private readonly removedMembers = new Map<string, Set<string>>();
   /** The rotation running per team: a second trigger joins it instead of rotating twice. */
   private readonly rotating = new Map<string, Promise<void>>();
   /**
-   * Teams this device created, saw as an invite or an accepted membership, or the user acknowledged
-   * (persisted in CachedTeams.known). Any other team is `unverified`.
+   * Teams this user created or accepted an invite to (here, or on another device through the synced
+   * space list), or acknowledged (persisted in CachedTeams.known). Any other team is `unverified`.
    */
   private readonly known = new Set<string>();
   /**
@@ -451,7 +457,7 @@ export class VaultAccount {
     await this.uploadSpaceList();
     if (this.userKeys) {
       for (const s of [...this.spaces.values()]) {
-        if (isRotator(s)) await this.rotate(s.id);
+        if (this.owesRotation(s)) await this.rotate(s.id);
       }
     }
     await this.backfillAnchors();
@@ -609,9 +615,9 @@ export class VaultAccount {
         this.spaces.set(d.id, (s = new TeamSpace(d)));
         s.rejoin = this.tombstones.has(d.id);
       }
-      // Seen waiting for an admin: this user did accept an invite to it (a dropped team excepted:
-      // only the user's acknowledgement brings that one back).
-      if (d.status === "accepted" && !this.tombstones.has(d.id)) this.known.add(d.id);
+      // A status the server lists ("accepted", or an invite) never makes a team known: the server
+      // could list a team it made itself. Only this user's own actions do (accepting here, the synced
+      // space list, creating, acknowledging).
       s.offer(d, at);
     }
     await this.saveCache();
@@ -627,6 +633,7 @@ export class VaultAccount {
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
+    this.removedMembers.delete(teamId);
     this.tombstones.set(teamId, Math.max(this.tombstones.get(teamId) ?? 0, s?.highestVersion() ?? 0));
     this.view = null;
     await this.saveCache();
@@ -682,7 +689,8 @@ export class VaultAccount {
   private async rotateNow(teamId: string): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       const s = this.spaces.get(teamId);
-      if (!isRotator(s)) return;
+      if (!this.owesRotation(s)) return;
+      const removed = new Set(this.removedMembers.get(teamId) ?? []);
       let outcome: RotateOutcome;
       try {
         outcome = await rotateOnce({
@@ -693,7 +701,8 @@ export class VaultAccount {
           vault: s.vault,
           dto: s.dto,
           teamKey: s.currentKey()?.key,
-          apply: (r) => this.exclusive(() => this.applyRotation(s, r)),
+          removed,
+          apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "unauthorized") throw err;
@@ -722,10 +731,17 @@ export class VaultAccount {
   private async applyRotation(
     s: TeamSpace,
     r: { dto: TeamDto; teamKey: Uint8Array; sealed: string },
+    covered: ReadonlySet<string> = new Set(),
   ): Promise<void> {
     if (this.spaces.get(r.dto.id) !== s) {
       r.teamKey.fill(0);
       return;
+    }
+    // The removals this rotation left out are done; one made meanwhile still owes its own.
+    const left = this.removedMembers.get(s.id);
+    if (left) {
+      for (const u of covered) left.delete(u);
+      if (left.size === 0) this.removedMembers.delete(s.id);
     }
     const v = r.dto.keyVersion ?? 0;
     // Locked meanwhile: the key is wiped, but its sealed copy is kept for the next unlock.
@@ -852,11 +868,26 @@ export class VaultAccount {
     await this.api.setMemberRole(teamId, userId, { role });
   }
 
-  /** Removes a member (admin); the team is then rotation pending, and this client rotates it at once. */
+  /**
+   * Removes a member (admin) and rotates the team key at once, without them. The rotation never
+   * depends on the server saying one is pending: the removal is remembered on this device until a
+   * rotation that leaves them out succeeds, so a server that hides it can't keep the old key in use.
+   */
   async remove(teamId: string, userId: string): Promise<void> {
     await this.api.removeMember(teamId, userId);
+    await this.exclusive(async () => {
+      const set = this.removedMembers.get(teamId) ?? new Set<string>();
+      set.add(userId.toLowerCase());
+      this.removedMembers.set(teamId, set);
+      await this.saveCache();
+    });
     await this.refreshTeams();
-    if (this.userKeys && isRotator(this.spaces.get(teamId))) await this.rotate(teamId);
+    if (this.userKeys && this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  /** A team this user administers, with an open vault, that the server or a removal made here says needs a new key. */
+  private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
+    return canRotate(s) && (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0);
   }
 
   /** Leaves a team; it is wiped from this device at once, and dropped on the user's other devices. */
@@ -890,18 +921,13 @@ export class VaultAccount {
     await this.forget(teamId);
   }
 
-  /** My open invites (also refreshes the team list). Their teams count as known on this device. */
+  /**
+   * My open invites (also refreshes the team list). An invite alone does not make its team known:
+   * the server lists invites, so only accepting one does (`acceptInvite`).
+   */
   async invites(): Promise<InviteForMeDto[]> {
     const res = await this.refreshTeams();
     for (const i of res.invites) this.inviteTeams.set(i.id, i.teamId);
-    const fresh = res.invites.filter((i) => !this.known.has(i.teamId) && !this.tombstones.has(i.teamId));
-    if (fresh.length > 0) {
-      await this.exclusive(async () => {
-        for (const i of fresh) this.known.add(i.teamId);
-        await this.saveCache();
-        this.emit();
-      });
-    }
     return res.invites;
   }
 
@@ -1174,8 +1200,10 @@ export class VaultAccount {
     if (teamId === undefined) return;
     await this.exclusive(async () => {
       if (this.tombstones.has(teamId)) return;
+      this.known.add(teamId);
       this.lists.set(teamId, { state: "known", kind: "team" });
       await this.saveCache();
+      this.emit();
     });
     await this.uploadSpaceList();
   }
@@ -1352,6 +1380,7 @@ export class VaultAccount {
     if (cached && cached.userId === this.userId) {
       for (const id of cached.known ?? []) this.known.add(id);
       for (const id of cached.personal ?? []) this.personalIds.add(id);
+      for (const r of cached.removedMembers ?? []) this.removedMembers.set(r.teamId, new Set(r.userIds));
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
       for (const r of cached.pendingResets ?? []) this.pendingResets.set(r.teamId, r.replaces);
@@ -1389,6 +1418,7 @@ export class VaultAccount {
       known: [...this.known],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
       personal: [...this.personalIds],
+      removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
@@ -1447,7 +1477,7 @@ const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const unreadableAnchorTime = () =>
   new VaultError("team_key", "This team's trusted key can't be reset on this device: the time of the key your account trusts can't be read");
 
-/** A team this user administers that waits for a key rotation, with an open vault. */
-function isRotator(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
-  return !!s && !!s.vault && s.confirmed && s.dto.role === "admin" && s.dto.rotationPending === true;
+/** A team this user administers, with an open vault: it can rotate the team's key. */
+function canRotate(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
+  return !!s && !!s.vault && s.confirmed && s.dto.role === "admin";
 }
