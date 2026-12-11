@@ -266,6 +266,15 @@ Every change to members or roles is a new signed list, made on an admin's device
    and the switch-over banners go live; the server starts refusing unsigned changes for teams that have
    a signed list.
 
+**Status (2026-12-11): release A is implemented on this branch; release B is behind the flag.**
+`VaultAccount` takes `signedRosters` (default `false`); web, extension and phone pass nothing, so all three
+upload signing keys and read, keep and merge `trust` and the signed lists, but sign, check and gate nothing
+and write no `trust`. With `signedRosters: true` (release B) everything is on, including the trust dummy on
+personal entries (§5.5: `"dummy"`, 180 characters, the length of a `trust` with a one-digit `s`; dropped when
+read). The web app turns it on only in a build with `VITE_SIGNED_ROSTERS=true`, which only the e2e stack makes;
+the server's refusal is `REQUIRE_SIGNED_ROSTERS=true` (off by default; on in e2e). Release B flips the client
+default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in production (docs/deploy.md).
+
 ## 6. Testing
 
 - **Core:** frozen vectors for signing keys, the canonical message, signatures, safety numbers, and the

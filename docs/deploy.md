@@ -153,6 +153,40 @@ last lines give the command that removes it. On any failure it removes the half-
 old data as it was, so you can fix the cause and run it again. The same command upgrades a dev volume
 (`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
 
+## Signed member lists (release A, then release B)
+
+Team member lists signed by their admins, with a safety-number check between admin and member
+(design: `docs/superpowers/specs/2026-12-11-signed-team-rosters-design.md`, §5.7), go out in two releases, the
+same way the team key anchors did. Apps older than release A keep a space list entry they can't read (one with
+`trust`) as it is and don't use it for trust, and they can't make the signed changes the server asks for once a
+team has a signed list. So every app must be able to read the new data before any app writes it.
+
+1. **Release A** (now): ship the server, the web app, the browser extension and the Android app as usual. Every
+   app uploads its signing key and reads, keeps and merges the `trust` in the space list and the signed lists,
+   but signs nothing, asks for no check and takes team keys by the old rules (`signedRosters` is off in
+   `VaultAccount`; the apps pass nothing). Leave `REQUIRE_SIGNED_ROSTERS` unset (or `false`) in `.env`.
+2. **Wait** until the release-A builds of the extension (Chrome Web Store and Firefox Add-ons) and the Android app
+   (Google Play, or the APK you hand out) are published and have reached users. The web app updates on the next
+   page load; installed apps only when their store (or the user) updates them.
+3. **Release B**: in a separate commit, flip the client default (`signedRosters ?? true` in
+   `packages/vault-client/src/account.ts`, as `b52999b` did for `writeTeamAnchors`), tag and ship it to the web
+   app, the extension and the Android app. Then turn on the server's check, so an app that missed the update can't
+   change a signed team's members without a signed list:
+
+   ```sh
+   echo 'REQUIRE_SIGNED_ROSTERS=true' >> .env
+   docker compose up -d          # recreates app with the new setting
+   ```
+
+   From then on the server answers `426 upgrade_required` to a confirm, role change or key rotation without a
+   signed list for a team that has one (teams without a signed list are unaffected until an admin signs one).
+   Taking it out again (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
+   and checks made so far stay.
+
+The e2e stack (`docker/e2e.sh`) already runs release B: it builds the web app with `VITE_SIGNED_ROSTERS=true` and
+starts the server with `REQUIRE_SIGNED_ROSTERS=true` (`docker/compose.e2e.yml`). Production builds leave the web
+switch unset.
+
 ## Granting an operator
 
 Operators read and answer feedback in the Admin inbox. No API route can make someone an operator; you grant it
