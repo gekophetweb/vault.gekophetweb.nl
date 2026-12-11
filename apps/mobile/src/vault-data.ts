@@ -65,7 +65,7 @@ export type AccountLike = {
   personalVaults(): readonly SpaceView[];
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
-  teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" }[];
+  teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable" }[];
   checkWithAdmin(teamId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
   createVault(name: string): Promise<string>;
   createTeam(name: string): Promise<string>;
@@ -231,7 +231,9 @@ export class VaultData {
     const account = this.account();
     if (!account?.signedRosters) return [];
     const teams = account.teams();
-    const open = teams.filter((t) => t.trustState === "waiting_check").map((t) => ({ id: t.id, trustState: "waiting_check" as const }));
+    const open = teams.flatMap((t) =>
+      t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable" }] : [],
+    );
     return awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
   }
 
@@ -239,7 +241,10 @@ export class VaultData {
   async startTeamCheck(teamId: string): Promise<TeamCheck> {
     const account = this.account();
     if (!account) throw new VaultError("locked", "The vault is locked");
-    if (!this.teamsToCheck().some((t) => t.id === teamId)) throw new VaultError("unknown_team", "That team is not waiting for a check");
+    // An unverifiable team has nobody to check with (R37).
+    if (!this.teamsToCheck().some((t) => t.id === teamId && t.trustState !== "unverifiable")) {
+      throw new VaultError("unknown_team", "That team is not waiting for a check");
+    }
     const s = await account.checkWithAdmin(teamId);
     return {
       adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),

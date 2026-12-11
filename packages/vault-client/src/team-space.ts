@@ -3,8 +3,12 @@ import {
   VaultError,
   checkTeamKeyAnchor,
   decryptTeamName,
+  fromB64url,
   openTeamKey,
+  rosterHash,
+  signKeyHash,
   unwrapTeamKeyLink,
+  verifyStartingList,
   type SignedRoster,
   type TeamKeyAnchor,
   type TeamRef,
@@ -58,10 +62,20 @@ export type SignedContext = {
   noteConflict(teamId: string): void;
   /** The newest list now trusted here, to record in the space list (`trust.s`/`h`). */
   verified(teamId: string, roster: SignedRoster): Promise<void>;
+  /**
+   * The account had no check for the team and this device rooted it on a list the account signed itself
+   * (`selfRoot`): records `trust` in the space list. False when it can't (the list doesn't hold the team as a
+   * known team yet); the device then stays rooted on that list in memory only, and tries again next time.
+   */
+  selfRooted(teamId: string, trust: TeamTrust): boolean;
 };
 
-/** How this device trusts a team (TeamView.trustState). */
-export type TrustState = "trusted" | "waiting_check" | "conflict" | "legacy";
+/**
+ * How this device trusts a team (TeamView.trustState). "unverifiable": the account's own check (or lists this
+ * account signed) can't be connected to anything this device can open, and there is nobody else to check
+ * with: a key held here stays usable, nothing new is taken (R37).
+ */
+export type TrustState = "trusted" | "waiting_check" | "conflict" | "unverifiable" | "legacy";
 
 /** SyncError code: the server offered a team key this device can't trust; it was not taken. */
 export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
@@ -319,11 +333,12 @@ export class TeamSpace {
   }
 
   /**
-   * Waiting for the user's check while the team moved on to a newer key (design §5.6.4): the key held here
-   * is no longer the team's, and the new one waits for the check, so the team is closed until then.
+   * Waiting for the user's check (or unverifiable) while the team moved on to a newer key (design §5.6.4): the
+   * key held here is no longer the team's, and the new one waits, so the team is closed until then.
    */
   private closedForCheck(): boolean {
-    return this.trustState === "waiting_check" && !!this.pending?.wrappedTeamKey && this.sealed.size > 0;
+    const waiting = this.trustState === "waiting_check" || this.trustState === "unverifiable";
+    return waiting && !!this.pending?.wrappedTeamKey && this.sealed.size > 0;
   }
 
   /**
@@ -342,83 +357,192 @@ export class TeamSpace {
    * A list that fails §5.2 is not taken (ROSTER_UNTRUSTED) and the team stays on the list it trusts; a
    * conflict closes it (TEAM_TRUST_CONFLICT); without a check (or a starting list yet) it waits, keeping any
    * key it holds. Fetch failures leave everything as it is (reported when a key waits).
+   *
+   * Self-root (R37): with no check stored, or the account's own check (`trust.a` is this user) that doesn't root
+   * here, the earliest list holding this user that verifies under this device's own signing key roots the team
+   * (only this account can make one), and without a check stored it is recorded as `{ a: me, k, s, h, at }`. So
+   * a reply lost after `createTeam` or `signFirstList` doesn't lock the admin out. When nothing roots and the
+   * one to check with would be this user, the team is "unverifiable", never waiting for a check with oneself.
    */
   private async syncRoster(ctx: ActivateContext, sc: SignedContext): Promise<void> {
     const at = () => ctx.clock().toISOString();
-    const rt = (this.roster ??= new RosterTrust(this.id, sc.me));
-    const trust = sc.trust(this.id);
+    this.roster ??= new RosterTrust(this.id, sc.me);
+    let trust = sc.trust(this.id);
     if (sc.conflict(this.id)) return this.trustConflict(trust, at());
-    if (!trust) {
-      // Not checked yet (a member of a team switched over, design §5.6.3–§5.6.4): a key held here stays
-      // usable, nothing new is taken. The admin to check with signed the first list that holds this user
-      // (`seq 1` for the team's members at the switch-over); named here only to be shown, the check itself
-      // verifies that list.
-      rt.clear();
-      this.trustState = "waiting_check";
-      this.checkAdmin = await this.startingSigner(ctx, sc);
-      return;
-    }
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
-    const cur = rt.rootedOn(trust) ? rt.current() : null;
-    const need = !cur || d !== null || (this.dto.rosterSeq ?? 0) > cur.body.seq || (trust.s ?? 0) > cur.body.seq;
     const derived = new Map<number, Uint8Array>();
+    const keyFor = (v: number) => this.keyFor(ctx, v, d, derived);
+    // The account's own check, or none: a list this account signed itself can root the team (R37).
+    const mine = !trust || trust.a === ctx.userId;
     try {
-      if (need) {
-        let result;
-        try {
-          const lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
-          if (!ctx.stillUnlocked()) throw new VaultLockedError();
-          result = await rt.adopt(lists, (v) => this.keyFor(ctx, v, d, derived), trust);
-        } catch (err) {
-          if (err instanceof VaultLockedError) throw err;
-          // Offline or refused: the team stays as it is, and the next activation tries again.
-          if (!rt.current()) this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
-          if (d) {
-            const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
-            this.lastError = { code, message: err instanceof Error ? err.message : String(err), at: at() };
-          }
-          return;
-        }
-        if (!ctx.stillUnlocked()) throw new VaultLockedError();
-        if (result.state === "conflict") {
-          sc.noteConflict(this.id);
-          return this.trustConflict(trust, at());
-        }
-        if (result.state === "waiting_check") {
-          this.trustState = "waiting_check";
-          this.checkAdmin = result.admin;
-          return;
-        }
-        if (result.state === "broken") {
-          const message =
-            result.reason === UNAVAILABLE
-              ? `A member list for this team isn't available yet (${UNAVAILABLE}); it is tried again on the next sync`
-              : `A member list for this team was refused (${result.reason}); it was not taken`;
-          this.lastError = { code: ROSTER_UNTRUSTED, message, at: at() };
-          if (!rt.current()) {
-            // Nothing rooted yet (after a reload): as when offline, held keys stay usable; nothing new is taken.
-            this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
-            this.checkAdmin = this.keys.size > 0 ? undefined : trust.a;
-            return;
-          }
-        } else if (this.lastError?.code === ROSTER_UNTRUSTED || this.lastError?.code === TEAM_TRUST_CONFLICT) {
-          this.lastError = null;
-        }
+      if (!trust) {
+        const rooted = await this.rootWithoutCheck(ctx, sc, keyFor);
+        if (!rooted) return;
+        trust = rooted;
       }
-      const now = rt.current();
-      if (!now) {
-        this.trustState = "waiting_check";
-        this.checkAdmin = trust.a;
-        return;
-      }
-      this.trustState = "trusted";
-      this.checkAdmin = undefined;
-      if (this.lastError?.code === TEAM_TRUST_CONFLICT) this.lastError = null;
-      await sc.verified(this.id, now);
-      if (d) await this.takeCovered(ctx, d, derived);
+      await this.walkRoster(ctx, sc, trust, d, derived, keyFor, mine);
     } finally {
       for (const k of derived.values()) k.fill(0);
     }
+  }
+
+  /**
+   * No check for the team yet. A list this account signed itself roots it (`selfRoot`): the trust it gives is
+   * recorded (`selfRooted`) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
+   * held here stays usable, nothing new is taken, and the admin to check with signed the first list that holds
+   * this user (named here only to be shown; the check itself verifies that list). When that admin would be this
+   * user, there is nobody to check with: "unverifiable". Returns undefined when the team isn't rooted.
+   */
+  private async rootWithoutCheck(
+    ctx: ActivateContext,
+    sc: SignedContext,
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+  ): Promise<TeamTrust | undefined> {
+    const rt = this.roster!;
+    let lists: RosterListDto[] | null = null;
+    // Once the first list holding this user is known to be someone else's, no list of its own comes before it.
+    if (this.firstSigner === undefined || this.firstSigner === ctx.userId) {
+      try {
+        lists = await sc.rosters(this.id, 0);
+      } catch {
+        lists = null; // Offline or refused: tried again on the next activation.
+      }
+      if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
+      if (self) {
+        const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: ctx.clock().toISOString() };
+        sc.selfRooted(this.id, trust);
+        rt.rootAt(self.list, trust);
+        return trust;
+      }
+    }
+    rt.clear();
+    const signer = await this.startingSigner(ctx, sc, lists);
+    this.setWaiting(signer, ctx.userId);
+    return undefined;
+  }
+
+  /** "waiting_check" with `admin`, or "unverifiable" when that is this user (never a check with oneself). */
+  private setWaiting(admin: string | undefined, me: string): void {
+    if (admin !== undefined && admin === me) {
+      this.trustState = "unverifiable";
+      this.checkAdmin = undefined;
+    } else {
+      this.trustState = "waiting_check";
+      this.checkAdmin = admin;
+    }
+  }
+
+  /**
+   * The earliest of `lists` that holds this user and verifies as signed by this user's own signing key (the one
+   * this device opened; only this account can make such a list), as `verifyStartingList` with this user as the
+   * checked admin: listed as an admin with that key, the signature, `keyCommit`, everyone's `keySig`, and this
+   * user's own keys. Null when there is none (or no signing key here).
+   */
+  private async selfRoot(
+    ctx: ActivateContext,
+    sc: SignedContext,
+    lists: readonly RosterListDto[],
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+  ): Promise<{ list: SignedRoster; k: string } | null> {
+    let mine: Uint8Array;
+    try {
+      mine = fromB64url(sc.me.signPublicKey);
+    } catch {
+      return null;
+    }
+    if (mine.length === 0) return null;
+    for (const l of [...lists].sort((x, y) => x.seq - y.seq)) {
+      const key = await keyFor(l.keyVersion).catch(() => null);
+      if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      if (!key) continue;
+      const list = await openList(this.id, l, key);
+      if (!list || list.body.signer !== ctx.userId || !list.body.members.some((m) => m.userId === ctx.userId)) continue;
+      const ok = await verifyStartingList(list, null, key, { checkedAdmin: { userId: ctx.userId, signPublicKey: mine }, me: sc.me, mustAddMe: false });
+      if (ok.ok) return { list, k: await signKeyHash(mine) };
+    }
+    return null;
+  }
+
+  /** `syncRoster` once the team has a check (or rooted on a list of its own): see there. */
+  private async walkRoster(
+    ctx: ActivateContext,
+    sc: SignedContext,
+    trust: TeamTrust,
+    d: TeamDto | null,
+    derived: Map<number, Uint8Array>,
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+    mine: boolean,
+  ): Promise<void> {
+    const at = () => ctx.clock().toISOString();
+    const rt = this.roster!;
+    const cur = rt.rootedOn(trust) ? rt.current() : null;
+    const need = !cur || d !== null || (this.dto.rosterSeq ?? 0) > cur.body.seq || (trust.s ?? 0) > cur.body.seq;
+    if (need) {
+      let result;
+      try {
+        const lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
+        if (!ctx.stillUnlocked()) throw new VaultLockedError();
+        result = await rt.adopt(lists, keyFor, trust);
+        if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
+          // The account's own check doesn't root here: a list it signed itself still can (R37).
+          const self = await this.selfRoot(ctx, sc, lists, keyFor);
+          if (self) {
+            rt.rootAt(self.list, trust);
+            result = await rt.adopt(lists, keyFor, trust);
+          }
+        }
+      } catch (err) {
+        if (err instanceof VaultLockedError) throw err;
+        // Offline or refused: the team stays as it is, and the next activation tries again.
+        if (!rt.current()) {
+          this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
+          if (this.checkAdmin === ctx.userId) this.checkAdmin = undefined;
+        }
+        if (d) {
+          const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
+          this.lastError = { code, message: err instanceof Error ? err.message : String(err), at: at() };
+        }
+        return;
+      }
+      if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      if (result.state === "conflict") {
+        sc.noteConflict(this.id);
+        return this.trustConflict(trust, at());
+      }
+      if (result.state === "waiting_check") {
+        this.setWaiting(mine ? ctx.userId : result.admin, ctx.userId);
+        return;
+      }
+      if (result.state === "broken") {
+        const message =
+          result.reason === UNAVAILABLE
+            ? `A member list for this team isn't available yet (${UNAVAILABLE}); it is tried again on the next sync`
+            : `A member list for this team was refused (${result.reason}); it was not taken`;
+        this.lastError = { code: ROSTER_UNTRUSTED, message, at: at() };
+        if (!rt.current()) {
+          // Nothing rooted yet (after a reload): as when offline, held keys stay usable; nothing new is taken.
+          // With nothing held, the account's own check can't be connected to anything here: unverifiable.
+          if (this.keys.size > 0) {
+            this.trustState = "trusted";
+            this.checkAdmin = undefined;
+          } else this.setWaiting(trust.a, ctx.userId);
+          return;
+        }
+      } else if (this.lastError?.code === ROSTER_UNTRUSTED || this.lastError?.code === TEAM_TRUST_CONFLICT) {
+        this.lastError = null;
+      }
+    }
+    const now = rt.current();
+    if (!now) {
+      this.setWaiting(trust.a, ctx.userId);
+      return;
+    }
+    this.trustState = "trusted";
+    this.checkAdmin = undefined;
+    if (this.lastError?.code === TEAM_TRUST_CONFLICT) this.lastError = null;
+    await sc.verified(this.id, now);
+    if (d) await this.takeCovered(ctx, d, derived);
   }
 
   private trustConflict(trust: TeamTrust | undefined, at: string): void {
@@ -551,10 +675,10 @@ export class TeamSpace {
    * Who signed the first list holding this user (`openListOf` "first_with_me"), to show while the user hasn't
    * checked; kept once found. Undefined when it can't be told (yet).
    */
-  private async startingSigner(ctx: ActivateContext, sc: SignedContext): Promise<string | undefined> {
+  private async startingSigner(ctx: ActivateContext, sc: SignedContext, fetched: RosterListDto[] | null = null): Promise<string | undefined> {
     if (this.firstSigner !== undefined) return this.firstSigner;
     try {
-      const lists = await sc.rosters(this.id, 0);
+      const lists = fetched ?? (await sc.rosters(this.id, 0));
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       const found = await this.openListOf(ctx, lists, "first_with_me");
       if (!found) return undefined;

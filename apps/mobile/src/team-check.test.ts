@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { VaultData, type AccountLike } from "./vault-data";
-import { CONFLICT_COPY, WRONG_ENTRY, awaitingCheckRows, checkAdminLabel } from "./views";
+import { CONFLICT_COPY, UNVERIFIABLE_COPY, WRONG_ENTRY, awaitingCheckRows, checkAdminLabel } from "./views";
 
 describe("team check copy", () => {
   it("uses the web app's wording", () => {
     expect(WRONG_ENTRY).toBe("Those digits don't match. Ask again — you'll be asked for more groups.");
     expect(CONFLICT_COPY).toBe("This team's member list doesn't match on your devices — check again with an admin");
+    expect(UNVERIFIABLE_COPY).toBe("This team's key or member list can't be verified on this device.");
   });
 
   it("names the admin: their email, or an admin of the team when the email is empty", () => {
@@ -45,7 +46,7 @@ function session(over: { onPass?: () => void } = {}) {
   return s;
 }
 
-function data(opts: { signed: boolean; open?: { id: string; name: string; trustState: string }[]; closed?: { id: string; trustState: "waiting_check" | "conflict" }[]; email?: string }) {
+function data(opts: { signed: boolean; open?: { id: string; name: string; trustState: string }[]; closed?: { id: string; trustState: "waiting_check" | "conflict" | "unverifiable" }[]; email?: string }) {
   const checkSession = session();
   const checkWithAdmin = vi.fn(async () => Object.assign(checkSession, { admin: { userId: "u1", email: opts.email ?? "" } }));
   const account = {
@@ -74,6 +75,20 @@ describe("VaultData team check", () => {
       { id: "t2", name: "A team", trustState: "conflict", admin: "an admin of this team" },
       { id: "t1", name: "Crew", trustState: "waiting_check", admin: "an admin of Crew" },
     ]);
+  });
+
+  it("lists unverifiable teams, closed or open, with nobody to check with; no check starts for them (R37)", async () => {
+    const { d, checkWithAdmin } = data({
+      signed: true,
+      open: [{ id: "t1", name: "Crew", trustState: "unverifiable" }],
+      closed: [{ id: "t2", trustState: "unverifiable" }],
+    });
+    expect(d.teamsToCheck()).toEqual([
+      { id: "t2", name: "A team", trustState: "unverifiable", admin: "" },
+      { id: "t1", name: "Crew", trustState: "unverifiable", admin: "" },
+    ]);
+    await expect(d.startTeamCheck("t2")).rejects.toMatchObject({ code: "unknown_team" });
+    expect(checkWithAdmin).not.toHaveBeenCalled();
   });
 
   it("has nothing while locked", () => {

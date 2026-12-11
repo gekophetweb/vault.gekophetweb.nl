@@ -82,15 +82,20 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
             {state.teamsAwaitingCheck.map((t) => (
               <li key={t.id} className="team-row">
                 <span>{t.name ?? "A team"}</span>
-                {t.trustState === "conflict" ? (
+                {t.trustState === "unverifiable" ? (
+                  // Nobody to check with (R37): nothing to do here.
+                  <span className="hint">This team&apos;s key or member list can&apos;t be verified on this device.</span>
+                ) : t.trustState === "conflict" ? (
                   <span className="hint">This team&apos;s member list doesn&apos;t match on your devices — check again with an admin</span>
                 ) : (
                   <span className="hint">Waiting for your check with {t.admin}</span>
                 )}
                 {/* The check itself is in the web app (and on the phone): the extension only points there. */}
-                <a href={`${state.server}/teams`} target="_blank" rel="noreferrer">
-                  Open the web app to check with {t.admin}
-                </a>
+                {t.trustState !== "unverifiable" && (
+                  <a href={`${state.server}/teams`} target="_blank" rel="noreferrer">
+                    Open the web app to check with {t.admin}
+                  </a>
+                )}
               </li>
             ))}
           </ul>

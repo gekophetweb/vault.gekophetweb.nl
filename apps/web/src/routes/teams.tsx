@@ -171,13 +171,20 @@ export function TeamsPage() {
   // Signed member lists (release B): teams closed for a check with an admin, and those that keep their old key
   // until the check. Nothing of this shows while signed lists are off.
   const signed = account.signedRosters;
+  const closed = signed ? account.teamsAwaitingCheck() : [];
   const awaiting = signed
     ? [
-        ...account.teamsAwaitingCheck(),
+        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState }])),
         ...teams
           .filter((t) => t.trustState === "waiting_check")
           .map((t) => ({ id: t.id, trustState: "waiting_check" as const })),
       ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
+    : [];
+  // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
+  const unverifiable = signed
+    ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
+        (id, i, all) => all.indexOf(id) === i,
+      )
     : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
 
@@ -267,6 +274,21 @@ export function TeamsPage() {
                 </li>
               );
             })}
+          </ul>
+        </Block>
+      )}
+
+      {signed && unverifiable.length > 0 && (
+        <Block title="Teams that can't be verified here">
+          <ul className="device-list">
+            {unverifiable.map((id) => (
+              <li key={id}>
+                <div>
+                  <strong>{nameOf(id) ?? "A team"}</strong>
+                  <p className="notice notice-warn">This team&apos;s key or member list can&apos;t be verified on this device.</p>
+                </div>
+              </li>
+            ))}
           </ul>
         </Block>
       )}

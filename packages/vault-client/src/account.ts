@@ -209,8 +209,11 @@ export type TeamView = {
   checkAdmin?: string;
 };
 
-/** A confirmed team closed until the user checks with an admin (`teamsAwaitingCheck`). */
-export type TeamAwaitingCheck = { id: string; trustState: "waiting_check" | "conflict"; admin?: string };
+/**
+ * A confirmed team closed until the user checks with an admin (`teamsAwaitingCheck`), or that can't be verified on
+ * this device at all ("unverifiable": there is nobody to check with; nothing to do here).
+ */
+export type TeamAwaitingCheck = { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; admin?: string };
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
 type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
@@ -547,14 +550,16 @@ export class VaultAccount {
    * Confirmed teams that are closed until the user checks with an admin (signed lists on, design §5.4–§5.5):
    * "waiting_check" (no key taken yet: no check, or no list that starts from it) and "conflict" (the
    * account's devices saw two histories), with the admin to check with when known. `checkWithAdmin` starts
-   * the check.
+   * the check. Also closed "unverifiable" teams (R37): the account's own check, or the lists it signed itself,
+   * can't be connected to anything this device can open, and there is nobody to check with (never a check with
+   * oneself); nothing to start.
    */
   teamsAwaitingCheck(): TeamAwaitingCheck[] {
     const out: TeamAwaitingCheck[] = [];
     for (const s of this.spaces.values()) {
       if (!s.confirmed || s.rejoin) continue;
       const state = s.trustState;
-      if (state === "conflict" || (state === "waiting_check" && !s.vault)) {
+      if (state === "conflict" || ((state === "waiting_check" || state === "unverifiable") && !s.vault)) {
         out.push({ id: s.id, trustState: state, ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin } : {}) });
       }
     }
@@ -850,6 +855,8 @@ export class VaultAccount {
               conflict: (id: string) => this.lists.trustConflicts().includes(id),
               noteConflict: (id: string) => this.lists.noteTrustConflict(id),
               verified: (id: string, roster: SignedRoster) => this.recordVerified(id, roster),
+              // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
+              selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
             },
           }
         : {}),

@@ -79,16 +79,21 @@ test("team key anchors: a device refuses a team key that isn't the one the accou
     const third = await newDevice(browser);
     await login(third, emailA);
     // Release B (signed member lists, on in e2e): the team's signed list is sealed under the real key and
-    // the account trusts that list, so the forged key opens no list the device trusts. The team stays closed,
-    // waiting for a check, before the anchor comparison is reached: refused all the same, with its name hidden.
-    const waiting = third.getByRole("region", { name: "Teams waiting for your check" });
+    // the account trusts that list (A's own check), so the forged key opens no list the device trusts, and no
+    // list A signed either. The team stays closed before the anchor comparison is reached: refused all the
+    // same, with its name hidden. There is nobody to check with (A is the only admin): "can't be verified",
+    // never "waiting for your check" with A itself (R37).
+    const unverifiable = third.getByRole("region", { name: "Teams that can't be verified here" });
     await expect(async () => {
       await sync(third);
       await topNav(third, "Teams").click();
-      await expect(waiting).toBeVisible({ timeout: 2_000 });
+      await expect(unverifiable).toBeVisible({ timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
-    await expect(waiting.getByText("A team", { exact: true })).toBeVisible();
-    await expect(waiting.getByText("Acme")).toHaveCount(0);
+    await expect(unverifiable.getByText("A team", { exact: true })).toBeVisible();
+    await expect(unverifiable.getByText("This team's key or member list can't be verified on this device.")).toBeVisible();
+    await expect(unverifiable.getByRole("button")).toHaveCount(0);
+    await expect(unverifiable.getByText("Acme")).toHaveCount(0);
+    await expect(third.getByRole("region", { name: "Teams waiting for your check" })).toHaveCount(0);
     await expect(third.getByRole("region", { name: "Your teams" }).getByText("You are not in a team yet.")).toBeVisible();
     await expect(third.getByRole("link", { name: "Settings for Acme" })).toHaveCount(0);
 

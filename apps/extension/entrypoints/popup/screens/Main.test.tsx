@@ -204,6 +204,23 @@ describe("Main", () => {
     expect(within(group).queryByRole("button")).toBeNull();
   });
 
+  it("lists a team that can't be verified here with its line and no link (R37)", async () => {
+    answer({ suggested: [], items: [] });
+    render(
+      <Main
+        state={unlocked({
+          teamsAwaitingCheck: [{ id: "t3", name: null, trustState: "unverifiable", admin: "" }],
+        })}
+        onSettings={() => undefined}
+      />,
+    );
+    const group = screen.getByRole("region", { name: "Teams waiting for your check" });
+    expect(within(group).getByText("A team")).toBeTruthy();
+    expect(within(group).getByText("This team's key or member list can't be verified on this device.")).toBeTruthy();
+    expect(within(group).queryByRole("link")).toBeNull();
+    expect(within(group).queryByText(/Waiting for your check/)).toBeNull();
+  });
+
   it("shows nothing about checks when no team waits", () => {
     answer({ suggested: [], items: [] });
     render(<Main state={unlocked()} onSettings={() => undefined} />);

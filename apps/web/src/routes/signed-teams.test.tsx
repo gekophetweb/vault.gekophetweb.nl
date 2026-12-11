@@ -27,7 +27,7 @@ function check(): CheckSession & { passes: boolean } {
 
 const signed = (account: VaultAccount, on = true) => Object.defineProperty(account, "signedRosters", { value: on });
 /** `account.teams()` with every team in `state` (a stable array, as the app's store needs). */
-function trustAs(account: VaultAccount, state: "trusted" | "legacy" | "waiting_check") {
+function trustAs(account: VaultAccount, state: "trusted" | "legacy" | "waiting_check" | "unverifiable") {
   const orig = account.teams.bind(account);
   let source: unknown = null;
   let mapped: ReturnType<typeof orig> = [];
@@ -120,6 +120,24 @@ describe("Teams page (member) with signed lists", () => {
     expect(await screen.findByText("Waiting for your check with an admin of Ops")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Check with an admin" }));
     expect(await screen.findByText("Check with an admin of Ops")).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("a team that can't be verified here is listed with its line, and no check (R37)", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await sharedTeam(w, "Ops");
+    vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "closed-team", trustState: "unverifiable" }]);
+    trustAs(account, "unverifiable");
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams that can't be verified here" }));
+    expect(block.getAllByText("This team's key or member list can't be verified on this device.")).toHaveLength(2);
+    expect(block.getByText("A team")).toBeTruthy();
+    expect(block.getByText("Ops")).toBeTruthy();
+    expect(block.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Teams waiting for your check" })).toBeNull();
+    void teamId;
     w.session.dispose();
   });
 

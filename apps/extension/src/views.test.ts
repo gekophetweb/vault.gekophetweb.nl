@@ -74,6 +74,12 @@ describe("awaitingCheckRows", () => {
     ]);
   });
 
+  it("lists an unverifiable team with nobody to check with (R37)", () => {
+    expect(awaitingCheckRows([{ id: "t1", trustState: "unverifiable" }], names)).toEqual([
+      { id: "t1", name: "Team Blue", trustState: "unverifiable", admin: "" },
+    ]);
+  });
+
   it("lists a team once, the first entry winning", () => {
     const rows = awaitingCheckRows([{ id: "t1", trustState: "conflict" }, { id: "t1", trustState: "waiting_check" }], names);
     expect(rows.map((r) => [r.id, r.trustState])).toEqual([["t1", "conflict"]]);

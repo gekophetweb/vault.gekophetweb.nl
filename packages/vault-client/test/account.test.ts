@@ -33,7 +33,7 @@ import {
   type ItemPayload,
   type SignedRoster,
 } from "@vault/core";
-import type { UserKeysDto } from "@vault/api-client";
+import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
   CHECK_REQUIRED,
   CONFLICT_FIELD,
@@ -50,6 +50,7 @@ import {
   USER_KEYS_CHANGED,
   VaultAccount,
   VaultLockedError,
+  type AccountApi,
   type CheckSession,
 } from "../src/index.js";
 import type { TeamSpace } from "../src/team-space.js";
@@ -1666,6 +1667,38 @@ describe("VaultAccount", () => {
         expect(w.server.team(teamId).rosterSeq).toBe(1);
       });
 
+      it("seq 1 committed but its reply lost: the next sync roots on the list this account signed, and the admin keeps its role (R37)", async () => {
+        const { w, a, teamId } = await legacyTeam();
+        const api = (a as unknown as { api: AccountApi }).api;
+        const setMemberRole = api.setMemberRole;
+        api.setMemberRole = async (...args) => {
+          await setMemberRole(...args);
+          throw new ApiError("network", "offline");
+        };
+        await expect(a.signFirstList(teamId, await a.firstListDraft(teamId))).rejects.toMatchObject({ code: "network" });
+        api.setMemberRole = setMemberRole;
+        expect(w.server.team(teamId).rosterSeq).toBe(1);
+        expect(await serverTrust(w, A, teamId)).toBeUndefined();
+
+        await a.sync();
+        expect(a.team(teamId)!.trustState).toBe("trusted");
+        expect(a.team(teamId)!.checkAdmin).toBeUndefined();
+        expect(a.team(teamId)!.role).toBe("admin");
+        expect(a.teamsAwaitingCheck()).toEqual([]);
+        const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 1));
+        expect(await serverTrust(w, A, teamId)).toMatchObject({ a: A, k: await signKeyHash(signPub(w, A)), s: 1, h: await rosterHash(first) });
+        // It can confirm someone (a signed seq 2).
+        const d = await openSigned(w, D);
+        await joinSigned(a, d, D, teamId);
+        expect(w.server.team(teamId).rosterSeq).toBe(2);
+        expect(d.team(teamId)!.trustState).toBe("trusted");
+        // The account's other devices open it without a prompt.
+        const again = await openSigned(w, A);
+        await again.sync();
+        expect(again.team(teamId)!.trustState).toBe("trusted");
+        expect(again.team(teamId)!.role).toBe("admin");
+      });
+
       it("seq 1 names only the signing admin as admin: another admin on the server goes in as a member, marked (R35)", async () => {
         const { w, a, b, teamId } = await legacyTeam({ bAdmin: true });
         expect(w.server.team(teamId).members.get(B)!.role).toBe("admin");
@@ -1943,6 +1976,56 @@ describe("VaultAccount", () => {
         await c.sync();
         expect(t.space.writeSpaces.slice(writes).filter((x) => x.keyVersion === 2)).toEqual([]);
         expect(c.team(teamId)!.keyVersion).toBe(1);
+      });
+
+      it("createTeam committed but its reply lost: the team roots on the list this account signed, and opens once acknowledged (R37)", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        await a.sync();
+        const api = (a as unknown as { api: AccountApi }).api;
+        const createTeam = api.createTeam;
+        let teamId = "";
+        api.createTeam = async (b) => {
+          teamId = (await createTeam(b)).id;
+          throw new ApiError("network", "offline");
+        };
+        await expect(a.createTeam("Ops")).rejects.toMatchObject({ code: "network" });
+        api.createTeam = createTeam;
+        expect(w.server.team(teamId).rosterSeq).toBe(1);
+        await a.sync();
+        // Signed by this account's own key: not waiting for a check with itself. Shown as a team this device
+        // didn't see made, until the user says they know it.
+        expect(a.teamsAwaitingCheck()).toEqual([]);
+        const view = a.team(teamId)!;
+        expect(view.trustState).toBe("trusted");
+        expect(view.role).toBe("admin");
+        expect(view.unverified).toBe(true);
+        await a.acknowledgeTeam(teamId);
+        await a.sync();
+        expect(await serverTrust(w, A, teamId)).toMatchObject({ a: A, s: 1 });
+        const b = await openSigned(w, B);
+        await joinSigned(a, b, B, teamId);
+        expect(b.team(teamId)!.trustState).toBe("trusted");
+      });
+
+      it("a third device of the creator after the server forged its sealed key: unverifiable, never waiting for a check with itself (R37)", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        const teamId = await a.createTeam("Ops");
+        await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+        await a.sync();
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(names(a2.team(teamId)!.vault.items())).toEqual(["One"]);
+        // The server seals a key of its own to A for the current version.
+        await forgeKey(w, teamId, 1);
+        const a3 = await openSigned(w, A);
+        await a3.sync();
+        expect(a3.team(teamId)).toBeUndefined();
+        expect(a3.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "unverifiable" }]);
+        expect(a3.teams()).toEqual([]);
+        await a3.sync();
+        expect(a3.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "unverifiable" }]);
       });
 
       it("a server promoting someone to admin without a list is ignored; that person's signed list is refused (not_admin)", async () => {

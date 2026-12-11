@@ -27,8 +27,11 @@ export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: 
   return { suggested, items: [...shown].sort(byFavouriteThenName) };
 }
 
-/** A confirmed team that waits for the user's check with an admin, as the popup lists it. */
-export type AwaitingCheckRow = { id: string; name: string | null; trustState: "waiting_check" | "conflict"; admin: string };
+/**
+ * A confirmed team that waits for the user's check with an admin, as the popup lists it; or one that can't be
+ * verified on this device ("unverifiable": nobody to check with, `admin` is "").
+ */
+export type AwaitingCheckRow = { id: string; name: string | null; trustState: "waiting_check" | "conflict" | "unverifiable"; admin: string };
 
 /**
  * The teams waiting for a check (design §5.4–§5.5) with who to check with. A team is listed once. `names`
@@ -36,7 +39,7 @@ export type AwaitingCheckRow = { id: string; name: string | null; trustState: "w
  * admin, so the admin is named by the team ("an admin of <team>").
  */
 export function awaitingCheckRows(
-  awaiting: readonly { id: string; trustState: "waiting_check" | "conflict" }[],
+  awaiting: readonly { id: string; trustState: AwaitingCheckRow["trustState"] }[],
   names: ReadonlyMap<string, string>,
 ): AwaitingCheckRow[] {
   const seen = new Set<string>();
@@ -45,7 +48,8 @@ export function awaitingCheckRows(
     if (seen.has(t.id)) continue;
     seen.add(t.id);
     const name = names.get(t.id) ?? null;
-    out.push({ id: t.id, name, trustState: t.trustState, admin: `an admin of ${name ?? "this team"}` });
+    const admin = t.trustState === "unverifiable" ? "" : `an admin of ${name ?? "this team"}`;
+    out.push({ id: t.id, name, trustState: t.trustState, admin });
   }
   return out;
 }

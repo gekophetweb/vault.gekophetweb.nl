@@ -147,6 +147,13 @@ describe("vault list: teams waiting for a check", () => {
     expect(mockPush).toHaveBeenCalledWith({ pathname: "/team-check", params: { team: "t2" } });
   });
 
+  it("lists a team that can't be verified here with its line and no Check now (R37)", async () => {
+    await list([{ id: "t3", name: "A team", trustState: "unverifiable", admin: "" }]);
+    expect(screen.getByText("This team's key or member list can't be verified on this device.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
+    expect(screen.queryByText(/Waiting for your check/)).toBeNull();
+  });
+
   it("shows nothing when no team waits", async () => {
     await list([]);
     expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();

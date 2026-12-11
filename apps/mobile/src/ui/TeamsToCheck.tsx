@@ -1,6 +1,6 @@
 import { useRouter } from "expo-router";
 import { Text, View } from "react-native";
-import { CONFLICT_COPY } from "../views";
+import { CONFLICT_COPY, UNVERIFIABLE_COPY } from "../views";
 import { Button, Hint } from "./components";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
@@ -24,12 +24,17 @@ export function TeamsToCheck() {
       {teams.map((team) => (
         <View key={team.id} style={{ gap: 6, padding: 12, borderRadius: SIZES.r, backgroundColor: t.bg, borderWidth: 1, borderColor: t.accent }}>
           <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{team.name}</Text>
-          {team.trustState === "conflict" ? (
+          {team.trustState === "unverifiable" ? (
+            // Nobody to check with (R37): nothing to do here.
+            <Hint>{UNVERIFIABLE_COPY}</Hint>
+          ) : team.trustState === "conflict" ? (
             <Text style={{ color: t.danger, fontSize: SIZES.text }}>{CONFLICT_COPY}</Text>
           ) : (
             <Hint>{`Waiting for your check with ${team.admin}`}</Hint>
           )}
-          <Button title="Check now" primary onPress={() => router.push({ pathname: "/team-check", params: { team: team.id } })} />
+          {team.trustState !== "unverifiable" && (
+            <Button title="Check now" primary onPress={() => router.push({ pathname: "/team-check", params: { team: team.id } })} />
+          )}
         </View>
       ))}
     </View>

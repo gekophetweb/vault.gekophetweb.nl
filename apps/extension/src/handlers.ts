@@ -104,7 +104,9 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   if (account?.signedRosters) {
     // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
     const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
-    const open = account.teams().filter((t) => t.trustState === "waiting_check").map((t) => ({ id: t.id, trustState: "waiting_check" as const }));
+    const open = account
+      .teams()
+      .flatMap((t) => (t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState }] : []));
     teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
   }
   return {
