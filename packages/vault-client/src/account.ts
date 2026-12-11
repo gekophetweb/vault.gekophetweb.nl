@@ -1384,7 +1384,9 @@ export class VaultAccount {
 
   /**
    * Signs an existing team's first member list (`seq 1`, at the current key version; design §5.6.2) from a draft
-   * worked out here and now (`firstListDraft`), never one passed in: FIRST_LIST_BLOCKED while it blocks anyone.
+   * worked out here and now (`firstListDraft`), never one passed in: FIRST_LIST_BLOCKED while it blocks anyone, and
+   * ROSTER_INVALID "The member list changed — review it again." unless it equals `reviewed`, the draft the admin
+   * was shown (members, roles, keys, and who is an admin on the server), with nothing sent (R36).
    * It goes up as a signed role change keeping this admin an admin, naming the key version it is under (the
    * server takes the list with it, as the next `seq`, only at the team's current key version). A 409 (a rotation
    * landed since the draft, or another admin signed first) stores nothing here or there: ROSTER_INVALID, "sync
@@ -1392,7 +1394,7 @@ export class VaultAccount {
    * (`trust` with this user as the checked admin), so its other devices open the team without a check; every
    * other member checks once with this admin (`checkWithAdmin`, `checkMember`).
    */
-  async signFirstList(teamId: string): Promise<void> {
+  async signFirstList(teamId: string, reviewed: FirstListDraft): Promise<void> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Signed member lists aren't on yet");
     this.requireUnlocked();
     // The newest old list and key: what the draft is worked out from.
@@ -1401,6 +1403,7 @@ export class VaultAccount {
     if (draft.blocked.length > 0) {
       throw new VaultError(FIRST_LIST_BLOCKED, "Some members' keys can't be vouched for yet; the member list can't be signed");
     }
+    if (!sameDraft(draft, reviewed)) throw new VaultError(ROSTER_INVALID, "The member list changed — review it again.");
     const sign = this.signKeys();
     const list = await signRoster({ teamId, seq: 1, keyVersion: ref.keyVersion, prevHash: null, members: draft.members, signer: this.userId }, key, sign);
     const me = { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign.publicKey) };
@@ -2153,6 +2156,14 @@ const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 const unreadableAnchorTime = () =>
   new VaultError("team_key", "This team's trusted key can't be reset on this device: the time of the key your account trusts can't be read");
+
+/** The same members, in the same order, with the same keys and roles, and the same admins on the server. */
+function sameDraft(x: FirstListDraft, y: FirstListDraft): boolean {
+  const members = (d: FirstListDraft) =>
+    JSON.stringify(d.members.map((m) => [m.userId, m.publicKey, m.signPublicKey, m.keySig, m.role]));
+  const listed = (d: FirstListDraft) => JSON.stringify((d.listed ?? []).map((m) => [m.userId, m.role, m.adminOnServer]));
+  return members(x) === members(y) && listed(x) === listed(y);
+}
 
 /** The bytes of a b64url string, or null when it isn't one. */
 function safeB64url(s: string): Uint8Array | null {

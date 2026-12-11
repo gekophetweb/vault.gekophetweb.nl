@@ -289,28 +289,45 @@ function SignFirstListBlock({
   }, [account, team.id, team.keyVersion, team.memberCount]);
   const emailOf = (userId: string) => members?.members.find((m) => m.userId === userId)?.email;
   const sign = async () => {
-    if (busy) return;
+    if (busy || !draft) return;
     setBusy(true);
     setError(null);
     try {
-      await account.signFirstList(team.id);
+      // The draft shown is the one signed: if the team changed since, it is refused and shown again (R36).
+      await account.signFirstList(team.id, draft);
       await onSigned();
     } catch (e) {
       setError(describeError(e));
+      // Show what would be signed now (the list may have changed).
+      account.firstListDraft(team.id).then(setDraft, () => undefined);
     } finally {
       setBusy(false);
     }
   };
+  const listId = useId();
   return (
     <Block title="Sign this team's member list">
       <p>
         Sign the list of who is in this team and their roles, so every device can tell a genuine member list from one the
         server made up. Afterwards each member checks a number with you once.
       </p>
-      {draft && draft.members.length > 0 && (
-        <p className="hint">
-          {draft.members.length} {draft.members.length === 1 ? "member" : "members"} will be on the list, with the roles they have now.
-        </p>
+      {draft && draft.listed.length > 0 && (
+        <>
+          <p className="hint" id={listId}>
+            Members on the signed list
+          </p>
+          <ul className="device-list" aria-labelledby={listId}>
+            {draft.listed.map((m) => (
+              <li key={m.userId}>
+                <div>
+                  <strong>{m.email || emailOf(m.userId) || "A member"}</strong>
+                  <span className="hint">{roleLabel(m.role)}</span>
+                  {m.adminOnServer && <span className="hint">Admin on the server — check with them, then make them admin.</span>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       {draft && draft.blocked.length > 0 && (
         <>

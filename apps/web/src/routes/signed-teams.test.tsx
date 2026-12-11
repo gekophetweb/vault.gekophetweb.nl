@@ -165,15 +165,37 @@ describe("Team settings with signed lists", () => {
     signed(account);
     const teamId = await account.createTeam("Ops");
     trustAs(account, "legacy");
-    vi.spyOn(account, "firstListDraft").mockResolvedValue({ members: [], blocked: [], listed: [] });
+    const draft = {
+      members: [],
+      blocked: [],
+      listed: [
+        { userId: "me", email: "a@example.com", role: "admin" as const, adminOnServer: false },
+        { userId: B_ID, email: B_EMAIL, role: "member" as const, adminOnServer: true },
+        { userId: "c", email: "c@example.com", role: "member" as const, adminOnServer: false },
+      ],
+    };
+    vi.spyOn(account, "firstListDraft").mockResolvedValue(draft);
     const sign = vi.spyOn(account, "signFirstList").mockResolvedValue();
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     const banner = within(await screen.findByRole("region", { name: "Sign this team's member list" }));
+    // Each member with the role the list gives them (R36), and the server's other admins marked (R35).
+    const list = within(await banner.findByRole("list", { name: "Members on the signed list" }));
+    const rows = list.getAllByRole("listitem");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      expect.stringContaining("a@example.com"),
+      expect.stringContaining(B_EMAIL),
+      expect.stringContaining("c@example.com"),
+    ]);
+    expect(within(rows[0]!).getByText("Admin")).toBeTruthy();
+    expect(within(rows[1]!).getByText("Member")).toBeTruthy();
+    expect(within(rows[1]!).getByText("Admin on the server — check with them, then make them admin.")).toBeTruthy();
+    expect(within(rows[2]!).queryByText(/Admin on the server/)).toBeNull();
     const btn = banner.getByRole("button", { name: "Sign member list" }) as HTMLButtonElement;
     await waitFor(() => expect(btn.disabled).toBe(false));
     await user.click(btn);
-    await waitFor(() => expect(sign).toHaveBeenCalledWith(teamId));
+    // The draft shown is the one signed.
+    await waitFor(() => expect(sign).toHaveBeenCalledWith(teamId, draft));
     w.session.dispose();
   });
 

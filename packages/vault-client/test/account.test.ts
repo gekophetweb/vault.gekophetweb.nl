@@ -1600,7 +1600,7 @@ describe("VaultAccount", () => {
         };
         expect(draft.members).toEqual([entry(A, "admin"), entry(B, "member"), entry(C, "member")]);
 
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, draft);
         const t = w.server.team(teamId);
         expect(t.rosterSeq).toBe(1);
         const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 1));
@@ -1609,7 +1609,7 @@ describe("VaultAccount", () => {
         expect(a.team(teamId)!.role).toBe("admin");
         expect(await serverTrust(w, A, teamId)).toMatchObject({ a: A, k: await signKeyHash(signPub(w, A)), s: 1, h: await rosterHash(first) });
         // Signed once: a second time (or a draft) is refused.
-        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
+        await expect(a.signFirstList(teamId, draft)).rejects.toMatchObject({ code: ROSTER_INVALID });
         await expect(a.firstListDraft(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
         // The admin's other devices open the team without a prompt.
         const again = await openSigned(w, A);
@@ -1632,15 +1632,38 @@ describe("VaultAccount", () => {
         ]);
         expect(draft.members.map((m) => m.userId)).toEqual([A]);
         const from = w.server.calls.length;
-        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: FIRST_LIST_BLOCKED });
+        await expect(a.signFirstList(teamId, draft)).rejects.toMatchObject({ code: FIRST_LIST_BLOCKED });
         expect(callsSince(w, A, from).filter((x) => /setMemberRole|confirmMember|rotateTeam/.test(x))).toEqual([]);
         expect(w.server.team(teamId).rosterSeq).toBeNull();
         expect(a.team(teamId)!.trustState).toBe("legacy");
         // Once C has a signing key, B's swapped key still blocks it (signFirstList works out the draft itself).
         w.server.user(C).keys = { ...noSign, signPublicKey: _s, keySig: _k, signPrivateKeyEnc: _e };
         expect((await a.firstListDraft(teamId)).blocked).toEqual([{ userId: B, email: EMAIL[B], reason: "key_unsigned" }]);
-        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: FIRST_LIST_BLOCKED });
+        await expect(a.signFirstList(teamId, await a.firstListDraft(teamId))).rejects.toMatchObject({ code: FIRST_LIST_BLOCKED });
         expect(w.server.team(teamId).rosterSeq).toBeNull();
+      });
+
+      it("signFirstList signs only the draft the admin reviewed: a change on the server since is refused, nothing sent (R36)", async () => {
+        const { w, a, teamId } = await legacyTeam();
+        const draft = await a.firstListDraft(teamId);
+        const refused = { code: ROSTER_INVALID, message: "The member list changed — review it again." };
+        // The server makes C an admin between the review and the signing.
+        w.server.team(teamId).members.get(C)!.role = "admin";
+        const from = w.server.calls.length;
+        await expect(a.signFirstList(teamId, draft)).rejects.toMatchObject(refused);
+        expect(callsSince(w, A, from).filter((x) => x.includes("setMemberRole"))).toEqual([]);
+        expect(w.server.team(teamId).rosterSeq).toBeNull();
+        expect(a.team(teamId)!.trustState).toBe("legacy");
+        // A reviewed draft missing a member (or with another key) is refused the same way.
+        const again = await a.firstListDraft(teamId);
+        expect(again.listed.find((m) => m.userId === C)!.adminOnServer).toBe(true);
+        await expect(a.signFirstList(teamId, { ...again, members: again.members.filter((m) => m.userId !== C) })).rejects.toMatchObject(refused);
+        const otherKey = again.members.map((m) => (m.userId === B ? { ...m, keySig: again.members[0]!.keySig } : m));
+        await expect(a.signFirstList(teamId, { ...again, members: otherKey })).rejects.toMatchObject(refused);
+        expect(w.server.team(teamId).rosterSeq).toBeNull();
+        // Reviewed again as it is now, it signs.
+        await a.signFirstList(teamId, again);
+        expect(w.server.team(teamId).rosterSeq).toBe(1);
       });
 
       it("seq 1 names only the signing admin as admin: another admin on the server goes in as a member, marked (R35)", async () => {
@@ -1658,7 +1681,7 @@ describe("VaultAccount", () => {
           { userId: B, email: EMAIL[B], role: "member", adminOnServer: true },
           { userId: C, email: EMAIL[C], role: "member", adminOnServer: false },
         ]);
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 1));
         expect(first.body.members.find((m) => m.userId === B)!.role).toBe("member");
         // B checks with A: B's own device acts as a member (the list says so), whatever the server says.
@@ -1671,7 +1694,7 @@ describe("VaultAccount", () => {
 
       it("making someone an admin of a signed team needs a passed check with them in this app run (R35)", async () => {
         const { w, a, b, teamId } = await legacyTeam({ bAdmin: true });
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         const from = w.server.calls.length;
         await expect(a.setRole(teamId, B, "admin")).rejects.toMatchObject({ code: CHECK_REQUIRED });
@@ -1711,7 +1734,7 @@ describe("VaultAccount", () => {
         // The keySig vouches for B's real key, so B isn't blocked; but B goes in as a member.
         expect(draft.blocked).toEqual([]);
         expect(draft.members.find((m) => m.userId === B)).toMatchObject({ role: "member", signPublicKey: forged.upload.signPublicKey });
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         const t = w.server.team(teamId);
         const k1 = await serverKey(w, teamId, A, 1);
         const first = await serverList(w, teamId, 1, k1);
@@ -1756,7 +1779,7 @@ describe("VaultAccount", () => {
 
       it("an unchecked member reads and writes with the held key after seq 1, and takes no new list", async () => {
         const { a, b, teamId } = await legacyTeam();
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         const view = b.team(teamId)!;
         expect(view.trustState).toBe("waiting_check");
@@ -1779,7 +1802,7 @@ describe("VaultAccount", () => {
 
       it("a rotation before their check closes the team for them until they check; after the check they take the new key", async () => {
         const { w, a, b, sB, teamId } = await legacyTeam();
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 1));
         await b.sync();
         await a.remove(teamId, C);
@@ -1818,7 +1841,7 @@ describe("VaultAccount", () => {
 
       it("the admin's check of a confirmed member shows the number from the member's keys in the signed list, not the members view", async () => {
         const { w, a, b, teamId } = await legacyTeam();
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         // The server swaps B's signing key in the members view (and anywhere else it serves it).
         const forged = await createSignKeys(generateKey());
@@ -1852,7 +1875,7 @@ describe("VaultAccount", () => {
         // This device can't check the new key yet (its links don't come), so it still drafts at version 1.
         w.server.failKeyLinks = 1000;
         const from = w.server.calls.length;
-        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID, message: expect.stringContaining("sync and try again") });
+        await expect(a.signFirstList(teamId, await a.firstListDraft(teamId))).rejects.toMatchObject({ code: ROSTER_INVALID, message: expect.stringContaining("sync and try again") });
         expect(callsSince(w, A, from).filter((x) => x.includes("setMemberRole"))).toHaveLength(1);
         const t = w.server.team(teamId);
         expect(t.rosterSeq).toBeNull();
@@ -1864,7 +1887,7 @@ describe("VaultAccount", () => {
         w.server.failKeyLinks = 0;
         await a.sync();
         expect(a.team(teamId)!.keyVersion).toBe(2);
-        await a.signFirstList(teamId);
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
         expect(t.rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[1, 2]]);
         const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 2));
         expect(first.body).toMatchObject({ seq: 1, keyVersion: 2, signer: A });
@@ -1879,7 +1902,7 @@ describe("VaultAccount", () => {
         const a = await open(w, A);
         const teamId = await a.createTeam("Ops");
         await expect(a.firstListDraft(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
-        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
+        await expect(a.signFirstList(teamId, { members: [], blocked: [], listed: [] })).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
         await expect(a.checkMember(teamId, A)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
         expect(w.server.team(teamId).rosterSeq).toBeNull();
       });
