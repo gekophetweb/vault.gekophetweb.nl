@@ -4,7 +4,6 @@ import {
   createSignKeys,
   decryptAnyRoster,
   decryptSpaceList,
-  encryptSignedRoster,
   fromB64url,
   generateKey,
   openTeamKey,
@@ -12,7 +11,6 @@ import {
   safetyNumber,
   signEncryptionKey,
   signKeyHash,
-  signRoster,
   toB64url,
   verifyRosterStep,
   type SignKeys,
@@ -81,36 +79,10 @@ async function serverKey(
   );
 }
 
-/** What an admin's device will sign as `seq 1` (Task 10): the admin alone. Put on the fake server as the newest list. */
-async function signFirstList(w: World, admin: VaultAccount, teamId: string): Promise<SignedRoster> {
-  const key = await serverKey(w, teamId, A, 1);
-  const k = w.server.user(A).keys!;
-  const list = await signRoster(
-    {
-      teamId,
-      seq: 1,
-      keyVersion: 1,
-      prevHash: null,
-      members: [
-        {
-          userId: A,
-          publicKey: k.publicKey,
-          signPublicKey: k.signPublicKey!,
-          keySig: k.keySig!,
-          role: "admin",
-        },
-      ],
-      signer: A,
-    },
-    key,
-    admin.signKeys(),
-  );
-  const rosterEnc = await encryptSignedRoster(key, { teamId, keyVersion: 1 }, list);
-  const t = w.server.team(teamId);
-  t.rosters.push({ seq: 1, keyVersion: 1, rosterEnc });
-  t.rosterSeq = 1;
-  t.rosterEnc = rosterEnc;
-  return list;
+/** The signed `seq 1` the admin's `createTeam` sent (the admin alone), as the server holds it. */
+async function firstList(w: World, teamId: string): Promise<SignedRoster> {
+  const r = w.server.team(teamId).rosters.find((x) => x.seq === 1)!;
+  return (await decryptAnyRoster(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }, r.rosterEnc)) as SignedRoster;
 }
 
 type Setup = {
@@ -122,14 +94,14 @@ type Setup = {
   first: SignedRoster;
 };
 
-/** A creates a team with a signed `seq 1`; B accepts an invite to it (still `accepted`). `apiB` wraps B's api. */
+/** A creates a team (it signs `seq 1`); B accepts an invite to it (still `accepted`). `apiB` wraps B's api. */
 async function setup(apiB: (api: AccountApi) => AccountApi = (api) => api): Promise<Setup> {
   const w = world();
   const a = await open(w, A);
   const storageB = new MemoryStorage();
   const b = await open(w, B, storageB, true, apiB(w.server.client(B)));
   const teamId = await a.createTeam("Ops");
-  const first = await signFirstList(w, a, teamId);
+  const first = await firstList(w, teamId);
   await a.invite(teamId, EMAIL[B]!);
   const [invite] = await b.invites();
   await b.acceptInvite(invite!.id);
@@ -483,9 +455,14 @@ describe("the safety-number check", () => {
 
   it("confirm on a team without a signed list: team_not_signed before any check (the member's key isn't even fetched)", async () => {
     const w = world();
-    const a = await open(w, A);
+    // A team made before signed lists (by an account with them off) has none.
+    const storageA = new MemoryStorage();
+    const before = await open(w, A, storageA, false);
+    const teamId = await before.createTeam("Ops");
+    before.lock();
+    const a = await open(w, A, storageA);
+    await a.sync();
     const b = await open(w, B);
-    const teamId = await a.createTeam("Ops");
     await a.invite(teamId, EMAIL[B]!);
     await b.acceptInvite((await b.invites())[0]!.id);
     await expect(a.confirm(teamId, B)).rejects.toMatchObject({ code: TEAM_NOT_SIGNED });
@@ -493,14 +470,19 @@ describe("the safety-number check", () => {
     expect(w.server.team(teamId).members.get(B)!.status).toBe("accepted");
   });
 
-  it("commit reads the list again: one that stops being there in between still refuses (team_not_signed)", async () => {
-    const { w, a, b, teamId } = await setup();
+  it("commit builds on the list this device trusts, not on what the server lists at commit time", async () => {
+    const { w, a, b, teamId, first } = await setup();
     const check = await a.confirm(teamId, B);
     const member = await b.checkWithAdmin(teamId);
     expect(await check.submit(readOut(check, member))).toBe(true);
     w.server.team(teamId).rosters.length = 0;
-    await expect(check.commit()).rejects.toMatchObject({ code: TEAM_NOT_SIGNED });
-    expect(w.server.team(teamId).members.get(B)!.status).toBe("accepted");
+    await check.commit();
+    const t = w.server.team(teamId);
+    expect(t.members.get(B)!.status).toBe("confirmed");
+    const key = await serverKey(w, teamId, A, 1);
+    const next = (await decryptAnyRoster(key, { teamId, keyVersion: 1 }, t.rosters[0]!.rosterEnc)) as SignedRoster;
+    expect(next.body.seq).toBe(2);
+    expect(await verifyRosterStep(first, next, key)).toEqual({ ok: true });
   });
 
   it("a miss asks 4 groups, another all 12; a new session for the same pair keeps the level; a pass resets it", async () => {

@@ -1,19 +1,16 @@
 import {
-  VaultError,
   checkGroups,
   checkQrPayload,
   cryptoRandom,
   pickGroups,
-  rosterHash,
   safetyNumber,
   safetyQrPayload,
-  signRoster,
-  verifyRosterStep,
   type RosterMember,
   type SignKeys,
   type SignedRoster,
   type TeamRef,
 } from "@vault/core";
+import { nextRoster } from "./roster-trust.js";
 
 /**
  * The safety-number check of one pair (design §5.4), on one device. `groups` is the pair's number, which
@@ -39,8 +36,7 @@ export const MEMBER_KEY_UNSIGNED = "member_key_unsigned";
 export const SIGNED_ROSTERS_OFF = "signed_rosters_off";
 /** `VaultError` code: the team has no signed member list yet (an admin signs the first one). */
 export const TEAM_NOT_SIGNED = "team_not_signed";
-/** `VaultError` code: the team's newest member list can't be read, or the next one wouldn't follow from it. */
-export const ROSTER_INVALID = "roster_invalid";
+export { ROSTER_INVALID } from "./roster-trust.js";
 
 /**
  * How many groups a check asks for, by the number of misses for the pair: 2, then 4, then all 12. A server
@@ -175,36 +171,15 @@ const NOTHING: readonly never[] = Object.freeze([]);
 
 /**
  * The list after `current` with `member` added as a `member` (design §5.3, confirm), signed by `signer`
- * under the team key `key` it is sealed with. Throws ROSTER_INVALID unless it passes `verifyRosterStep`
- * against `current` (e.g. the signer isn't an admin there, with this signing key).
+ * under the team key `key` it is sealed with (`nextRoster`: ROSTER_INVALID unless it follows from `current`).
  */
-export async function rosterAdding(
+export function rosterAdding(
   current: SignedRoster,
   member: Omit<RosterMember, "role">,
   signer: { userId: string; keys: SignKeys },
   key: Uint8Array,
   ref: TeamRef,
 ): Promise<SignedRoster> {
-  const next = await signRoster(
-    {
-      teamId: ref.teamId,
-      seq: current.body.seq + 1,
-      keyVersion: ref.keyVersion,
-      prevHash: await rosterHash(current),
-      members: [
-        ...current.body.members.filter((m) => m.userId !== member.userId),
-        { ...member, role: "member" },
-      ],
-      signer: signer.userId,
-    },
-    key,
-    signer.keys,
-  );
-  const step = await verifyRosterStep(current, next, key);
-  if (!step.ok)
-    throw new VaultError(
-      ROSTER_INVALID,
-      `The team's member list can't be extended here (${step.reason})`,
-    );
-  return next;
+  const members: RosterMember[] = [...current.body.members.filter((m) => m.userId !== member.userId), { ...member, role: "member" }];
+  return nextRoster(current, members, signer, key, ref);
 }

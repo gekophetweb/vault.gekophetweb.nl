@@ -41,9 +41,11 @@ export {
   type AccountApi,
   type AccountOptions,
   type MismatchedTeam,
+  type TeamAwaitingCheck,
   type TeamView,
 } from "./account.js";
 export { SPACE_LIST_ROLLBACK } from "./space-list-sync.js";
 export { MEMBER_KEY_MISMATCH, REMOVED_MEMBER_LISTED, ROSTER_MISSING, SELF_NOT_IN_ROTATION } from "./rotation.js";
-export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED } from "./team-space.js";
+export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, type TrustState } from "./team-space.js";
+export { ROSTER_UNTRUSTED, RosterTrust, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 export { CHECK_REQUIRED, MEMBER_KEY_UNSIGNED, ROSTER_INVALID, SIGNED_ROSTERS_OFF, TEAM_NOT_SIGNED, type CheckSession } from "./team-check.js";

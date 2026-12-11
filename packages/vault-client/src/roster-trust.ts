@@ -1,0 +1,223 @@
+import {
+  VaultError,
+  checkTeamKeyAnchor,
+  decryptAnyRoster,
+  fromB64url,
+  rosterHash,
+  signKeyHash,
+  signRoster,
+  verifyRosterStep,
+  verifyStartingList,
+  type RosterMember,
+  type SignKeys,
+  type SignedRoster,
+  type TeamRef,
+  type TeamTrust,
+} from "@vault/core";
+
+/** One signed list as the server keeps it (`GET …/rosters`). */
+export type RosterListDto = { seq: number; keyVersion: number; rosterEnc: string };
+
+export type RosterTrustResult =
+  | { state: "trusted"; roster: SignedRoster }
+  | { state: "waiting_check"; admin?: string }
+  | { state: "conflict" }
+  | { state: "broken"; reason: string };
+
+/** `VaultError` code: the team's member list can't be read or trusted here, or the next one wouldn't follow from it. */
+export const ROSTER_INVALID = "roster_invalid";
+/** `SyncError` code: a signed list was refused (it doesn't follow from the one trusted here); it was not taken. */
+export const ROSTER_UNTRUSTED = "roster_untrusted";
+
+/** The check a list was rooted on: the same check is the same `a`, `k` and `at` (design §5.5). */
+const sameCheck = (x: TeamTrust, y: TeamTrust): boolean => x.a === y.a && x.k === y.k && x.at === y.at;
+
+/**
+ * The signed member list one team's device trusts (design §5.2–§5.5), in memory: rooted on the account's
+ * check (`trust` in the space list) and moved forward one list at a time, each checked against the one
+ * before it (`verifyRosterStep`). It decides nothing about keys itself: `commitFor` gives the `keyCommit` a
+ * verified list holds for a key version, and a team key is only taken when it matches one.
+ *
+ * Rooting (`adopt` without a current list, or after the check changed):
+ * - `trust.s`/`trust.h`: the list of that `seq` whose hash is `h` (one this account verified before);
+ *   another hash, or no such list, is a conflict.
+ * - only `trust.a`/`trust.k`: the starting list of §5.4, the newest one that passes `verifyStartingList`
+ *   with `mustAddMe` (signed by the checked admin with the key whose hash is `k`, adding this member with
+ *   their own keys). None yet: waiting for the check (or for the admin to confirm).
+ */
+export class RosterTrust {
+  private cur: SignedRoster | null = null;
+  private root: TeamTrust | null = null;
+  /** `keyCommit` per key version, of every list verified since the root. */
+  private readonly commits = new Map<number, string>();
+
+  constructor(
+    readonly teamId: string,
+    private readonly me: { userId: string; publicKey: string; signPublicKey: string },
+  ) {}
+
+  /** The newest list trusted here (null: none yet). */
+  current(): SignedRoster | null {
+    return this.cur;
+  }
+
+  /** True when the current list was rooted on this check (same `a`, `k` and `at`). */
+  rootedOn(trust: TeamTrust | undefined): boolean {
+    return !!trust && !!this.root && !!this.cur && sameCheck(this.root, trust);
+  }
+
+  /** The `keyCommit` a verified list holds for key version `v` (undefined: none). */
+  commitFor(v: number): string | undefined {
+    return this.commits.get(v);
+  }
+
+  /** True when `key` is the team key a verified list commits to for version `v`. */
+  async covers(v: number, key: Uint8Array): Promise<boolean> {
+    const commit = this.commits.get(v);
+    return commit !== undefined && (await checkTeamKeyAnchor(key, { teamId: this.teamId, keyVersion: v }, commit));
+  }
+
+  /**
+   * Roots trust at `list`, already verified by the caller (the creator's own `seq 1`, or a re-check's
+   * starting list) under the check `trust`.
+   */
+  rootAt(list: SignedRoster, trust: TeamTrust): void {
+    this.clear();
+    this.cur = list;
+    this.root = trust;
+    this.commits.set(list.body.keyVersion, list.body.keyCommit);
+  }
+
+  /** Forgets the trusted list (the team was dropped, or the check changed). */
+  clear(): void {
+    this.cur = null;
+    this.root = null;
+    this.commits.clear();
+  }
+
+  /**
+   * Takes what `lists` (oldest first) add, opened with `keyFor` (null: that key isn't available here):
+   * roots on `trust` when needed (see the class comment), then walks forward one list at a time. A list
+   * that fails §5.2 stops the walk and is not taken (`broken`); a walk that can't reach the `s` the
+   * account verified elsewhere, or meets it with another hash, is a `conflict`. Without `trust`: waiting
+   * for the check.
+   */
+  async adopt(
+    lists: readonly RosterListDto[],
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+    trust: TeamTrust | undefined,
+  ): Promise<RosterTrustResult> {
+    if (!trust) {
+      this.clear();
+      return { state: "waiting_check" };
+    }
+    const sorted = [...lists].sort((x, y) => x.seq - y.seq);
+    if (sorted.some((l, i) => i > 0 && l.seq === sorted[i - 1]!.seq)) return { state: "broken", reason: "duplicate" };
+    if (!this.rootedOn(trust)) {
+      this.clear();
+      const rooted = await this.findRoot(sorted, keyFor, trust);
+      if (rooted.state !== "trusted") return rooted;
+    }
+    const s = trust.s ?? 0;
+    for (const l of sorted) {
+      const cur = this.cur!;
+      if (l.seq <= cur.body.seq) continue;
+      // A gap: the server left a list out (only the account's own `s` tells whether that matters).
+      if (l.seq !== cur.body.seq + 1) break;
+      const key = await keyFor(l.keyVersion);
+      if (!key) break;
+      const next = await this.open(l, key);
+      const step = next ? await verifyRosterStep(cur, next, key) : ({ ok: false, reason: "unreadable" } as const);
+      if (!step.ok || !next) return cur.body.seq < s ? { state: "conflict" } : { state: "broken", reason: step.ok ? "unreadable" : step.reason };
+      this.cur = next;
+      this.commits.set(next.body.keyVersion, next.body.keyCommit);
+      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
+    }
+    // Another device of this account verified further than this one can walk: two histories.
+    if (this.cur!.body.seq < s) return { state: "conflict" };
+    return { state: "trusted", roster: this.cur! };
+  }
+
+  private async findRoot(
+    sorted: readonly RosterListDto[],
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+    trust: TeamTrust,
+  ): Promise<RosterTrustResult> {
+    if (trust.s !== undefined && trust.h !== undefined) {
+      const l = sorted.find((x) => x.seq === trust.s);
+      if (!l) return { state: "conflict" };
+      const key = await keyFor(l.keyVersion);
+      if (!key) return { state: "broken", reason: "no_key" };
+      const list = await this.open(l, key);
+      if (!list) return { state: "broken", reason: "unreadable" };
+      if ((await rosterHash(list)) !== trust.h) return { state: "conflict" };
+      this.rootAt(list, trust);
+      return { state: "trusted", roster: list };
+    }
+    // The starting list (§5.4): the newest one that adds me, signed by the checked admin.
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const l = sorted[i]!;
+      const key = await keyFor(l.keyVersion);
+      if (!key) continue;
+      const list = await this.open(l, key);
+      if (!list || list.body.signer !== trust.a || !list.body.members.some((m) => m.userId === this.me.userId)) continue;
+      const p = sorted.find((x) => x.seq === l.seq - 1);
+      const pKey = p ? await keyFor(p.keyVersion) : null;
+      const prev = p && pKey ? await this.open(p, pKey) : null;
+      const admin = (prev ?? list).body.members.find((m) => m.userId === trust.a);
+      if (!admin || !(await keyHashIs(admin.signPublicKey, trust.k))) continue;
+      const ok = await verifyStartingList(list, prev, key, {
+        checkedAdmin: { userId: trust.a, signPublicKey: fromB64url(admin.signPublicKey) },
+        me: this.me,
+        mustAddMe: true,
+      });
+      if (!ok.ok) continue;
+      this.rootAt(list, trust);
+      return { state: "trusted", roster: list };
+    }
+    return { state: "waiting_check", admin: trust.a };
+  }
+
+  private open(l: RosterListDto, key: Uint8Array): Promise<SignedRoster | null> {
+    return openList(this.teamId, l, key);
+  }
+}
+
+/** The signed list `l` holds, opened with `key` (null: it doesn't open, isn't signed, or doesn't match `l`). */
+export async function openList(teamId: string, l: RosterListDto, key: Uint8Array): Promise<SignedRoster | null> {
+  const ref: TeamRef = { teamId, keyVersion: l.keyVersion };
+  const list = await decryptAnyRoster(key, ref, l.rosterEnc).catch(() => null);
+  if (!list || !("body" in list)) return null;
+  const b = list.body;
+  return b.seq === l.seq && b.keyVersion === l.keyVersion && b.teamId === teamId ? list : null;
+}
+
+async function keyHashIs(signPublicKey: string, k: string): Promise<boolean> {
+  try {
+    return (await signKeyHash(fromB64url(signPublicKey))) === k;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The list after `current` with `members` (design §5.3), signed by `signer` under the team key `key` of
+ * `ref` (the current one, or the next one for a rotation). Throws ROSTER_INVALID unless it passes
+ * `verifyRosterStep` against `current` (e.g. the signer isn't an admin there, with this signing key).
+ */
+export async function nextRoster(
+  current: SignedRoster,
+  members: RosterMember[],
+  signer: { userId: string; keys: SignKeys },
+  key: Uint8Array,
+  ref: TeamRef,
+): Promise<SignedRoster> {
+  const next = await signRoster(
+    { teamId: ref.teamId, seq: current.body.seq + 1, keyVersion: ref.keyVersion, prevHash: await rosterHash(current), members, signer: signer.userId },
+    key,
+    signer.keys,
+  );
+  const step = await verifyRosterStep(current, next, key);
+  if (!step.ok) throw new VaultError(ROSTER_INVALID, `The team's member list can't be changed here (${step.reason})`);
+  return next;
+}

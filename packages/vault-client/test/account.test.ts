@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   createSignKeys,
   createTeamKey,
+  decryptAnyRoster,
   decryptSpaceList,
   decryptTeamItem,
   decryptTeamRoster,
+  encryptSignedRoster,
   encryptSpaceList,
   encryptTeamName,
   fingerprint,
@@ -14,21 +16,30 @@ import {
   newItemPayload,
   openTeamKey,
   openUserKeys,
+  rosterHash,
   sealTeamKey,
   signEncryptionKey,
+  signKeyHash,
+  signRoster,
   teamKeyAnchor,
   toB64url,
   verifyEncryptionKey,
+  verifyRosterStep,
   wrapTeamKeyLink,
   type ItemPayload,
+  type SignedRoster,
 } from "@vault/core";
 import type { UserKeysDto } from "@vault/api-client";
 import {
   CONFLICT_FIELD,
   MemoryStorage,
+  ROSTER_INVALID,
+  ROSTER_UNTRUSTED,
   SIGN_KEY_MISMATCH,
   SIGN_KEYS_UNAVAILABLE,
   TEAM_KEY_ANCHOR_MISMATCH,
+  TEAM_KEY_UNTRUSTED,
+  TEAM_TRUST_CONFLICT,
   USER_KEYS_CHANGED,
   VaultAccount,
   VaultLockedError,
@@ -1392,6 +1403,401 @@ describe("VaultAccount", () => {
       expect(() => a.personal.items()).toThrow(VaultLockedError);
       expect(() => a.team(teamId)!.vault.items()).toThrow(VaultLockedError);
       await expect(a.createTeam("Other")).rejects.toThrow(VaultLockedError);
+    });
+  });
+  describe("signed member lists (signedRosters on)", () => {
+    const openSigned = (w: World, userId: string, storage = new MemoryStorage()): Promise<VaultAccount> =>
+      VaultAccount.open({
+        signedRosters: true,
+        api: w.server.client(userId),
+        storage,
+        userId,
+        accountKey: w.keys[userId]!,
+        userKeys: w.server.user(userId).keys,
+      });
+
+    /** `member` accepts an invite; both sides pass the safety-number check; `admin` confirms; both sync. */
+    async function joinSigned(admin: VaultAccount, member: VaultAccount, memberId: string, teamId: string): Promise<void> {
+      await admin.invite(teamId, EMAIL[memberId]!);
+      const invite = (await member.invites()).find((i) => i.teamId === teamId)!;
+      await member.acceptInvite(invite.id);
+      const check = await admin.confirm(teamId, memberId);
+      const mine = await member.checkWithAdmin(teamId);
+      expect(await mine.submit(mine.ask.map((i) => check.groups[i]!))).toBe(true);
+      expect(await check.submit(check.ask.map((i) => mine.groups[i]!))).toBe(true);
+      await check.commit();
+      await admin.sync();
+      await member.sync();
+    }
+
+    const spaceOf = (acct: VaultAccount, teamId: string): TeamSpace =>
+      (acct as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(teamId)!;
+    /** The list `acct` trusts for the team (null: none). */
+    const trusted = (acct: VaultAccount, teamId: string): SignedRoster | null => spaceOf(acct, teamId)?.roster?.current() ?? null;
+
+    /** The list of `seq` on the server, opened with `key`. */
+    async function serverList(w: World, teamId: string, seq: number, key: Uint8Array): Promise<SignedRoster> {
+      const r = w.server.team(teamId).rosters.find((x) => x.seq === seq)!;
+      return (await decryptAnyRoster(key, { teamId, keyVersion: r.keyVersion }, r.rosterEnc)) as SignedRoster;
+    }
+
+    /** The team trust `userId`'s account holds on the server. */
+    async function serverTrust(w: World, userId: string, teamId: string) {
+      const enc = w.server.user(userId).spaceList!.enc;
+      return (await decryptSpaceList(w.keys[userId]!, userId, enc)).entries[teamId]?.trust;
+    }
+
+    /** A admin; B and C members, joined through the check; one item; everyone synced at key version 1. */
+    async function team3() {
+      const w = world();
+      const a = await openSigned(w, A);
+      const b = await openSigned(w, B);
+      const storageC = new MemoryStorage();
+      const c = await openSigned(w, C, storageC);
+      const teamId = await a.createTeam("Ops");
+      await joinSigned(a, b, B, teamId);
+      await joinSigned(a, c, C, teamId);
+      await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+      await a.sync();
+      await b.sync();
+      await c.sync();
+      return { w, a, b, c, storageC, teamId };
+    }
+
+    it("create signs seq 1 with the creator as admin, and the creator's account trusts it", async () => {
+      const w = world();
+      const a = await openSigned(w, A);
+      const teamId = await a.createTeam("Ops");
+      await a.sync();
+      const t = w.server.team(teamId);
+      expect(t.rosterSeq).toBe(1);
+      const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 1));
+      expect(first.body).toMatchObject({ seq: 1, keyVersion: 1, prevHash: null, signer: A });
+      expect(first.body.members).toEqual([
+        {
+          userId: A,
+          publicKey: w.server.user(A).keys!.publicKey,
+          signPublicKey: w.server.user(A).keys!.signPublicKey,
+          keySig: w.server.user(A).keys!.keySig,
+          role: "admin",
+        },
+      ]);
+      expect(a.team(teamId)!.trustState).toBe("trusted");
+      expect(await serverTrust(w, A, teamId)).toMatchObject({
+        a: A,
+        k: await signKeyHash(fromB64url(w.server.user(A).keys!.signPublicKey!)),
+        s: 1,
+        h: await rosterHash(first),
+      });
+    });
+
+    it("the member takes the key only from the list that adds them, signed by the checked admin", async () => {
+      const { w, b, teamId } = await team3();
+      expect(b.team(teamId)!.trustState).toBe("trusted");
+      expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
+      expect(trusted(b, teamId)!.body.seq).toBe(3);
+      const t = await serverTrust(w, B, teamId);
+      expect(t).toMatchObject({ a: A, s: 3, h: await rosterHash(await serverList(w, teamId, 3, await serverKey(w, teamId, B, 1))) });
+    });
+
+    it("a confirmed member without a check waits: no key, no space", async () => {
+      const w = world();
+      const a = await openSigned(w, A);
+      const b = await openSigned(w, B);
+      const teamId = await a.createTeam("Ops");
+      await a.invite(teamId, EMAIL[B]!);
+      await b.acceptInvite((await b.invites())[0]!.id);
+      // The admin checks and confirms; the member's device never did its side.
+      const check = await a.confirm(teamId, B);
+      const groups = check.groups;
+      expect(await check.submit(check.ask.map((i) => groups[i]!))).toBe(true);
+      await check.commit();
+      await b.sync();
+      expect(b.team(teamId)).toBeUndefined();
+      expect(b.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check" }]);
+    });
+
+    describe("hostile server", () => {
+      it("the H1 forgery is refused: a removed member and the server forge v+1 with a list the removed member signed", async () => {
+        const { w, a, b, c, storageC, teamId } = await team3();
+        const t = w.server.team(teamId);
+        const k1 = await serverKey(w, teamId, B, 1);
+        const before = await serverList(w, teamId, t.rosterSeq!, k1);
+        const bSign = b.signKeys();
+        await a.remove(teamId, B);
+        expect(t.space.keyVersion).toBe(2);
+        const seq = t.rosterSeq!;
+        // The server hides A's rotation from C and, with B (who still holds K1), forges version 2.
+        const forged = createTeamKey();
+        const ref2 = { teamId, keyVersion: 2 };
+        t.members.get(C)!.wrappedTeamKey = await sealTeamKey(forged, fromB64url(w.server.user(C).keys!.publicKey), ref2, C);
+        t.keyLinks.set(2, await wrapTeamKeyLink(forged, k1, ref2));
+        const list = await signRoster(
+          { teamId, seq, keyVersion: 2, prevHash: await rosterHash(before), members: before.body.members.filter((m) => m.userId !== B), signer: B },
+          forged,
+          bSign,
+        );
+        const rosterEnc = await encryptSignedRoster(forged, ref2, list);
+        t.rosters[t.rosters.length - 1] = { seq, keyVersion: 2, rosterEnc };
+        t.rosterEnc = rosterEnc;
+        const writes = t.space.writeSpaces.length;
+
+        await c.sync();
+        expect(c.team(teamId)!.keyVersion).toBe(1);
+        expect(c.team(teamId)!.lastError?.code).toBe(TEAM_KEY_UNTRUSTED);
+        expect(sealedVersions(storageC, C, teamId)).toEqual([1]);
+        expect(trusted(c, teamId)!.body.seq).toBe(seq - 1);
+        // Nothing is ever written under K′.
+        await c.team(teamId)!.vault.saveItem(null, login("Two"), null);
+        await c.sync();
+        expect(t.space.writeSpaces.slice(writes).filter((x) => x.keyVersion === 2)).toEqual([]);
+        expect(c.team(teamId)!.keyVersion).toBe(1);
+      });
+
+      it("a server promoting someone to admin without a list is ignored; that person's signed list is refused (not_admin)", async () => {
+        const { w, b, c, teamId } = await team3();
+        const t = w.server.team(teamId);
+        t.members.get(B)!.role = "admin";
+        await b.sync();
+        await c.sync();
+        expect(b.team(teamId)!.role).toBe("member");
+        // B's own device doesn't act as an admin: no rotation, no signed role change.
+        t.rotationPending = true;
+        await b.sync();
+        expect(rotateCalls(w, B)).toBe(0);
+        await expect(b.setRole(teamId, C, "admin")).rejects.toMatchObject({ code: ROSTER_INVALID });
+        expect(w.server.calls).not.toContain(`${B} setMemberRole ${teamId}`);
+        t.rotationPending = false;
+
+        // A list B signs anyway (the server appends it) is refused by C.
+        const k1 = await serverKey(w, teamId, C, 1);
+        const cur = await serverList(w, teamId, t.rosterSeq!, k1);
+        const list = await signRoster(
+          {
+            teamId,
+            seq: cur.body.seq + 1,
+            keyVersion: 1,
+            prevHash: await rosterHash(cur),
+            members: cur.body.members.map((m) => (m.userId === B ? { ...m, role: "admin" as const } : m)),
+            signer: B,
+          },
+          k1,
+          b.signKeys(),
+        );
+        const rosterEnc = await encryptSignedRoster(k1, { teamId, keyVersion: 1 }, list);
+        t.rosters.push({ seq: list.body.seq, keyVersion: 1, rosterEnc });
+        t.rosterSeq = list.body.seq;
+        t.rosterEnc = rosterEnc;
+        await c.sync();
+        expect(c.team(teamId)!.lastError).toMatchObject({ code: ROSTER_UNTRUSTED, message: expect.stringContaining("not_admin") });
+        expect(trusted(c, teamId)!.body.seq).toBe(cur.body.seq);
+        expect((await serverTrust(w, C, teamId))!.s).toBe(cur.body.seq);
+        // The team stays open on the list it trusts.
+        expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+      });
+
+      it("walks five lists forward after being away (Review Focus 1)", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        const b = await openSigned(w, B);
+        const storageC = new MemoryStorage();
+        const c = await openSigned(w, C, storageC);
+        const d = await openSigned(w, D);
+        const teamId = await a.createTeam("Ops");
+        await joinSigned(a, c, C, teamId);
+        await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+        await a.sync();
+        await c.sync();
+        expect(trusted(c, teamId)!.body.seq).toBe(2);
+        c.lock();
+
+        await joinSigned(a, b, B, teamId); // seq 3
+        await a.setRole(teamId, B, "admin"); // seq 4
+        await b.sync();
+        await joinSigned(b, d, D, teamId); // seq 5, signed by B
+        await b.remove(teamId, D); // seq 6, key version 2, signed by B
+        await a.sync();
+        await a.setRole(teamId, B, "member"); // seq 7, signed by A
+        expect(w.server.team(teamId).rosterSeq).toBe(7);
+
+        await c.unlock(w.keys[C]!, w.server.user(C).keys);
+        await c.sync();
+        const list = trusted(c, teamId)!;
+        expect(list.body.seq).toBe(7);
+        expect(list.body.keyVersion).toBe(2);
+        expect(c.team(teamId)!.keyVersion).toBe(2);
+        expect(c.team(teamId)!.lastError).toBeNull();
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(sealedVersions(storageC, C, teamId)).toEqual([1, 2]);
+        expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+        expect(await serverTrust(w, C, teamId)).toMatchObject({ s: 7, h: await rosterHash(list) });
+      });
+
+      it("a new device of a checked account opens the team without a prompt", async () => {
+        const { w, a, teamId } = await team3();
+        const b2 = await openSigned(w, B);
+        await b2.sync();
+        expect(b2.team(teamId)!.trustState).toBe("trusted");
+        expect(b2.team(teamId)!.unverified).toBe(false);
+        expect(names(b2.team(teamId)!.vault.items())).toEqual(["One"]);
+        expect(b2.teamsAwaitingCheck()).toEqual([]);
+        // The creator's new device too, and it can sign the next change at once.
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("trusted");
+        await a2.setRole(teamId, C, "admin");
+        await a.sync();
+        expect(trusted(a, teamId)!.body.seq).toBe(w.server.team(teamId).rosterSeq);
+      });
+
+      it("a new device opens the team from the check alone (no list verified yet), through the list that adds the member", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        const b = await openSigned(w, B);
+        const teamId = await a.createTeam("Ops");
+        await a.invite(teamId, EMAIL[B]!);
+        await b.acceptInvite((await b.invites())[0]!.id);
+        await b.sync(); // the space list is on the server, so the check goes up
+        const check = await a.confirm(teamId, B);
+        const mine = await b.checkWithAdmin(teamId);
+        expect(await mine.submit(mine.ask.map((i) => check.groups[i]!))).toBe(true);
+        expect(await check.submit(check.ask.map((i) => mine.groups[i]!))).toBe(true);
+        await check.commit();
+        expect((await serverTrust(w, B, teamId))!.s).toBeUndefined();
+        const b2 = await openSigned(w, B);
+        await b2.sync();
+        expect(b2.team(teamId)!.trustState).toBe("trusted");
+        expect(trusted(b2, teamId)!.body.seq).toBe(2);
+      });
+
+      it("a list from another device with a higher s that doesn't chain is a conflict; a new check clears it", async () => {
+        const { w, a, c, teamId } = await team3();
+        const seq = trusted(c, teamId)!.body.seq;
+        await a.setRole(teamId, B, "admin"); // seq + 1, not seen by C yet
+        // Another of C's devices claims it verified seq + 1 with some other hash (same check).
+        const u = w.server.user(C);
+        const list = await decryptSpaceList(w.keys[C]!, C, u.spaceList!.enc);
+        const entry = list.entries[teamId]!;
+        entry.trust = { ...entry.trust!, s: seq + 1, h: "X".repeat(43) };
+        list.version++;
+        u.spaceList = { enc: await encryptSpaceList(w.keys[C]!, C, list), revision: u.spaceList!.revision + 1 };
+
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A }]);
+        expect(spaceOf(c, teamId).lastError?.code).toBe(TEAM_TRUST_CONFLICT);
+        // Still closed on the next sync.
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+
+        // A new check with the admin who signed the newest list clears it.
+        const recheck = await c.checkWithAdmin(teamId);
+        expect(recheck.admin.userId).toBe(A);
+        expect(await recheck.submit(recheck.ask.map((i) => recheck.groups[i]!))).toBe(true);
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(c.teamsAwaitingCheck()).toEqual([]);
+        await c.sync();
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+        const newest = await serverList(w, teamId, seq + 1, await serverKey(w, teamId, C, 1));
+        expect(await serverTrust(w, C, teamId)).toMatchObject({ a: A, s: seq + 1, h: await rosterHash(newest) });
+      });
+
+      it("two devices of the account with the same s and different h is a conflict", async () => {
+        const { w, c, teamId } = await team3();
+        const u = w.server.user(C);
+        const list = await decryptSpaceList(w.keys[C]!, C, u.spaceList!.enc);
+        const entry = list.entries[teamId]!;
+        entry.trust = { ...entry.trust!, h: "X".repeat(43) };
+        list.version++;
+        u.spaceList = { enc: await encryptSpaceList(w.keys[C]!, C, list), revision: u.spaceList!.revision + 1 };
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A }]);
+      });
+    });
+
+    describe("admin changes", () => {
+      it("remove signs and rotates in one request; a failed request removes nobody", async () => {
+        const { w, a, b, c, teamId } = await team3();
+        const t = w.server.team(teamId);
+        const seq = t.rosterSeq!;
+        const k1 = await serverKey(w, teamId, C, 1);
+        // A crash (or a refused request) between removing and rotating can't happen: it is one request.
+        w.server.rotateGate = async () => {
+          throw new Error("offline");
+        };
+        await expect(a.remove(teamId, B)).rejects.toThrow();
+        expect(t.members.has(B)).toBe(true);
+        expect(t.rosterSeq).toBe(seq);
+        expect(t.space.keyVersion).toBe(1);
+        w.server.rotateGate = null;
+
+        const from = w.server.calls.length;
+        await a.remove(teamId, B);
+        const calls = w.server.calls.slice(from).filter((x) => x.startsWith(A));
+        expect(calls.filter((x) => x.includes("removeMember"))).toEqual([]);
+        expect(calls.filter((x) => x.includes("rotateTeam"))).toHaveLength(1);
+        expect(t.members.has(B)).toBe(false);
+        expect(t.space.keyVersion).toBe(2);
+        expect(t.rosterSeq).toBe(seq + 1);
+        const key2 = await serverKey(w, teamId, C, 2);
+        const prev = await serverList(w, teamId, seq, k1);
+        const next = await serverList(w, teamId, seq + 1, key2);
+        expect(await verifyRosterStep(prev, next, key2)).toEqual({ ok: true });
+        expect(next.body.members.map((m) => m.userId)).toEqual([A, C].sort());
+        expect(next.body.signer).toBe(A);
+        expect((await a.notes(teamId)).removals).toEqual([{ email: EMAIL[B], at: expect.any(String), itemIds: expect.any(Array), done: [] }]);
+        expect(a.team(teamId)!.lastError).toBeNull();
+        await c.sync();
+        expect(c.team(teamId)!.keyVersion).toBe(2);
+        expect(names(c.team(teamId)!.vault.items())).toEqual(["One"]);
+        await b.sync();
+        expect(b.teams()).toEqual([]);
+      });
+
+      it("removing an accepted member (never in the list) rotates nothing and signs nothing", async () => {
+        const { w, a, teamId } = await team3();
+        const d = await openSigned(w, D);
+        await a.invite(teamId, EMAIL[D]!);
+        await d.acceptInvite((await d.invites())[0]!.id);
+        const seq = w.server.team(teamId).rosterSeq;
+        await a.remove(teamId, D);
+        expect(w.server.team(teamId).members.has(D)).toBe(false);
+        expect(rotateCalls(w, A)).toBe(0);
+        expect(w.server.team(teamId).rosterSeq).toBe(seq);
+        expect(w.server.team(teamId).space.keyVersion).toBe(1);
+        await a.sync();
+        expect(rotateCalls(w, A)).toBe(0);
+      });
+
+      it("a member who left is left out of the next rotation's signed list", async () => {
+        const { w, a, c, teamId } = await team3();
+        const seq = w.server.team(teamId).rosterSeq!;
+        await c.leave(teamId);
+        await a.sync();
+        const t = w.server.team(teamId);
+        expect(t.space.keyVersion).toBe(2);
+        expect(t.rosterSeq).toBe(seq + 1);
+        const next = await serverList(w, teamId, seq + 1, await serverKey(w, teamId, B, 2));
+        expect(next.body.members.map((m) => m.userId)).toEqual([A, B].sort());
+        expect(trusted(a, teamId)!.body.seq).toBe(seq + 1);
+      });
+
+      it("setRole signs seq+1 with the role changed and sends its seq", async () => {
+        const { w, a, c, teamId } = await team3();
+        const seq = w.server.team(teamId).rosterSeq!;
+        await a.setRole(teamId, C, "admin");
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBe(seq + 1);
+        expect(t.members.get(C)!.role).toBe("admin");
+        const k = await serverKey(w, teamId, C, 1);
+        const next = await serverList(w, teamId, seq + 1, k);
+        expect(await verifyRosterStep(await serverList(w, teamId, seq, k), next, k)).toEqual({ ok: true });
+        expect(next.body.members.find((m) => m.userId === C)!.role).toBe("admin");
+        await c.sync();
+        expect(c.team(teamId)!.role).toBe("admin");
+      });
     });
   });
 });

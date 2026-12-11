@@ -43,10 +43,17 @@ function sameAnchor(a?: TeamKeyAnchor, b?: TeamKeyAnchor): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
-/** `mergeSpaceLists` without its `conflicts` (they never belong in the list we keep), and those ids. */
-function mergeLists(a: SpaceList, b: SpaceList): { list: SpaceList; conflicts: string[] } {
-  const { conflicts, ...list } = mergeSpaceLists(a, b);
-  return { list, conflicts: conflicts ?? [] };
+/**
+ * `mergeSpaceLists` without its flags (they never belong in the list we keep), with the anchor conflicts and
+ * the trust conflicts (only ids that merged to a team entry holding trust: the flags are computed before the
+ * merge). A trust record that now rests on a higher `s` needs no list of its own: the team walks the chain to
+ * it before using it (TeamSpace), and a walk that doesn't connect is a conflict there.
+ */
+function mergeLists(a: SpaceList, b: SpaceList): { list: SpaceList; conflicts: string[]; trustConflicts: string[] } {
+  const { conflicts, trustConflicts, ...list } = mergeSpaceLists(a, b);
+  delete list.needsChainCheck;
+  const team = (id: string) => list.entries[id]?.kind === "team" && list.entries[id]?.trust !== undefined;
+  return { list, conflicts: conflicts ?? [], trustConflicts: (trustConflicts ?? []).filter(team) };
 }
 
 /** True when both lists hold the same entries, opaque ones included (versions aside). */
@@ -105,6 +112,11 @@ export class SpaceListSync {
    * kept (and cached) until that team's anchor changes (a reset or a new anchor).
    */
   private conflicts = new Map<string, string>();
+  /**
+   * Ids whose trust showed two histories on this device (design §5.5), with the check `at` they had then:
+   * kept (and cached) until that team's check changes (a new check).
+   */
+  private trustConflictIds = new Map<string, string>();
   /** A server that has the list answered with one this device accepted, or with none yet (cached). */
   private got = false;
 
@@ -124,12 +136,19 @@ export class SpaceListSync {
     this.pending = cached.pendingSpaceList ?? false;
     this.got = cached.spaceListReceived ?? cached.spaceListRevision !== undefined;
     this.conflicts = new Map((cached.anchorConflicts ?? []).map((c) => [c.teamId, c.at]));
+    this.trustConflictIds = new Map((cached.trustConflicts ?? []).map((c) => [c.teamId, c.at]));
   }
 
   /** The cache fields of the list (see CachedTeams). */
   cacheFields(): Pick<
     CachedTeams,
-    "spaceList" | "spaceListVersion" | "spaceListRevision" | "pendingSpaceList" | "spaceListReceived" | "anchorConflicts"
+    | "spaceList"
+    | "spaceListVersion"
+    | "spaceListRevision"
+    | "pendingSpaceList"
+    | "spaceListReceived"
+    | "anchorConflicts"
+    | "trustConflicts"
   > {
     return {
       spaceList: this.list,
@@ -138,6 +157,7 @@ export class SpaceListSync {
       pendingSpaceList: this.pending,
       spaceListReceived: this.got,
       anchorConflicts: this.anchorConflicts().map((teamId) => ({ teamId, at: this.conflicts.get(teamId)! })),
+      trustConflicts: this.trustConflicts().map((teamId) => ({ teamId, at: this.trustConflictIds.get(teamId)! })),
     };
   }
 
@@ -169,6 +189,18 @@ export class SpaceListSync {
    */
   clearConflict(id: string): void {
     this.conflicts.delete(id);
+  }
+
+  /** Team ids whose trust showed two histories here, as long as their check is still the one it had then. */
+  trustConflicts(): string[] {
+    for (const [id, at] of this.trustConflictIds) if (this.list.entries[id]?.trust?.at !== at) this.trustConflictIds.delete(id);
+    return [...this.trustConflictIds.keys()];
+  }
+
+  /** Records a trust conflict for `id`, against the check its entry holds now (nothing without one). */
+  noteTrustConflict(id: string): void {
+    const e = this.list.entries[id];
+    if (e?.kind === "team" && e.trust) this.trustConflictIds.set(id, e.trust.at);
   }
 
   /** Records the conflicts of a merge, against the anchor the merged list holds. */
@@ -290,9 +322,11 @@ export class SpaceListSync {
     const prev = this.list;
     let next = prev;
     let conflicts: string[] = [];
+    let trustConflicts: string[] = [];
     if (remote) {
       const merged = mergeLists(prev, remote);
       conflicts = merged.conflicts;
+      trustConflicts = merged.trustConflicts;
       next = sameEntries(merged.list, remote) ? remote : merged.list;
     }
     if (remote) this.accepted = Math.max(this.accepted, remote.version);
@@ -301,6 +335,7 @@ export class SpaceListSync {
     if (next !== remote && Object.keys(next.entries).length > 0) this.pending = true;
     this.list = next;
     this.noteConflicts(conflicts);
+    for (const id of trustConflicts) this.noteTrustConflict(id);
     this.got = true;
     this.receiveError = null;
     await this.apply(prev, next);
@@ -351,9 +386,10 @@ export class SpaceListSync {
         const remote = await crypto.decrypt(current.enc).catch(() => null);
         if (remote && remote.version >= this.accepted) {
           const prev = this.list;
-          const { list, conflicts } = mergeLists(prev, remote);
+          const { list, conflicts, trustConflicts } = mergeLists(prev, remote);
           this.list = list;
           this.noteConflicts(conflicts);
+          for (const id of trustConflicts) this.noteTrustConflict(id);
           this.accepted = remote.version;
           await this.apply(prev, this.list);
         }

@@ -5,10 +5,13 @@ import {
   decryptTeamName,
   openTeamKey,
   unwrapTeamKeyLink,
+  type SignedRoster,
   type TeamKeyAnchor,
   type TeamRef,
+  type TeamTrust,
   type UserKeys,
 } from "@vault/core";
+import { ROSTER_UNTRUSTED, RosterTrust, openList, type RosterListDto } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -37,7 +40,28 @@ export type ActivateContext = {
   listKnown(): boolean;
   /** True while the team's anchors disagreed in a merge on this device (TEAM_ANCHOR_CONFLICT). */
   anchorConflict(teamId: string): boolean;
+  /** Set while signed member lists are on (`signedRosters`): a team key is only taken from a trusted list. */
+  signed?: SignedContext;
 };
+
+/** What a team needs to trust its signed member lists (design §5.2–§5.5). */
+export type SignedContext = {
+  /** This user's own keys, as a list must hold them. */
+  me: { userId: string; publicKey: string; signPublicKey: string };
+  /** The team's signed lists above `since`, oldest first. */
+  rosters(teamId: string, since: number): Promise<RosterListDto[]>;
+  /** The account's check for the team (the space list's `trust`; undefined: none). */
+  trust(teamId: string): TeamTrust | undefined;
+  /** True while a trust conflict is recorded for the team (TEAM_TRUST_CONFLICT). */
+  conflict(teamId: string): boolean;
+  /** Records a trust conflict for the team (against the check the space list holds now). */
+  noteConflict(teamId: string): void;
+  /** The newest list now trusted here, to record in the space list (`trust.s`/`h`). */
+  verified(teamId: string, roster: SignedRoster): Promise<void>;
+};
+
+/** How this device trusts a team (TeamView.trustState). */
+export type TrustState = "trusted" | "waiting_check" | "conflict" | "legacy";
 
 /** SyncError code: the server offered a team key this device can't trust; it was not taken. */
 export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
@@ -58,6 +82,12 @@ const UNCHECKABLE_KEY = "This team's key couldn't be checked against the one you
  * (another anchor, a reset after it was taken, or anchors that disagree). The team stays closed.
  */
 export const TEAM_KEY_ANCHOR_MISMATCH = "team_key_anchor_mismatch";
+/**
+ * SyncError code: the account's devices saw two histories of this team's member list (design §5.5): the
+ * team is closed until a new check with an admin.
+ */
+export const TEAM_TRUST_CONFLICT = "team_trust_conflict";
+const TRUST_CONFLICT_MESSAGE = "This team's member list doesn't match on your devices — check again with an admin";
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -120,6 +150,16 @@ export class TeamSpace {
    * so a key verified against the anchor through links that are withheld later stays trusted.
    */
   checkedAnchor: string | null = null;
+  /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
+  roster: RosterTrust | null = null;
+  /**
+   * How this device trusts the team: "legacy" while it has no signed list (or signed lists are off),
+   * "trusted" on a list it verified, "waiting_check" until the user's check with an admin roots one, and
+   * "conflict" (closed) while the account's devices saw two histories.
+   */
+  trustState: TrustState = "legacy";
+  /** The admin to check with (waiting_check, conflict), when known. */
+  checkAdmin: string | undefined;
 
   constructor(dto: TeamDto, sealed: Map<number, string> = new Map()) {
     this.dto = dto;
@@ -219,12 +259,17 @@ export class TeamSpace {
     if (!this.confirmed || this.rejoin) return;
     try {
       await this.openKeys(ctx);
-      await this.verifyPending(ctx);
+      if (ctx.signed && this.isSigned(ctx.signed)) {
+        await this.syncRoster(ctx, ctx.signed);
+      } else {
+        this.trustState = "legacy";
+        await this.verifyPending(ctx);
+      }
       await this.checkHeld(ctx);
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
-      if (this.anchorMismatch) {
+      if (this.anchorMismatch || this.trustState === "conflict") {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
         this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
@@ -268,6 +313,205 @@ export class TeamSpace {
         err instanceof VaultError
           ? { code: err.code, message: err.message, at }
           : { code: "client_error", message: err instanceof Error ? err.message : String(err), at };
+    }
+  }
+
+  /**
+   * A team with signed lists, for this account: the server lists one, or the account checked an admin for it,
+   * or a list is trusted here. A server that stops listing one can't turn the team back to the old rules.
+   */
+  private isSigned(sc: SignedContext): boolean {
+    return (this.dto.rosterSeq ?? null) !== null || sc.trust(this.id) !== undefined || this.roster?.current() != null;
+  }
+
+  /**
+   * Signed lists on (design §5.2–§5.5): brings the trusted list up to date when something may have changed
+   * (no list yet, a newer key offered, the server's or the account's `seq` ahead of it), then takes a pending
+   * key only when a trusted list commits to it (`keyCommit`); the key links only open the versions between.
+   * A list that fails §5.2 is not taken (ROSTER_UNTRUSTED) and the team stays on the list it trusts; a
+   * conflict closes it (TEAM_TRUST_CONFLICT); without a check (or a starting list yet) it waits, keeping any
+   * key it holds. Fetch failures leave everything as it is (reported when a key waits).
+   */
+  private async syncRoster(ctx: ActivateContext, sc: SignedContext): Promise<void> {
+    const at = () => ctx.clock().toISOString();
+    const rt = (this.roster ??= new RosterTrust(this.id, sc.me));
+    const trust = sc.trust(this.id);
+    if (sc.conflict(this.id)) return this.trustConflict(trust, at());
+    if (!trust) {
+      rt.clear();
+      this.trustState = "waiting_check";
+      this.checkAdmin = undefined;
+      return;
+    }
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const cur = rt.rootedOn(trust) ? rt.current() : null;
+    const need = !cur || d !== null || (this.dto.rosterSeq ?? 0) > cur.body.seq || (trust.s ?? 0) > cur.body.seq;
+    const derived = new Map<number, Uint8Array>();
+    try {
+      if (need) {
+        let result;
+        try {
+          const lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
+          if (!ctx.stillUnlocked()) throw new VaultLockedError();
+          result = await rt.adopt(lists, (v) => this.keyFor(ctx, v, d, derived), trust);
+        } catch (err) {
+          if (err instanceof VaultLockedError) throw err;
+          // Offline or refused: the team stays as it is, and the next activation tries again.
+          if (!rt.current()) this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
+          if (d) {
+            const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
+            this.lastError = { code, message: err instanceof Error ? err.message : String(err), at: at() };
+          }
+          return;
+        }
+        if (!ctx.stillUnlocked()) throw new VaultLockedError();
+        if (result.state === "conflict") {
+          sc.noteConflict(this.id);
+          return this.trustConflict(trust, at());
+        }
+        if (result.state === "waiting_check") {
+          this.trustState = "waiting_check";
+          this.checkAdmin = result.admin;
+          return;
+        }
+        if (result.state === "broken") {
+          this.lastError = { code: ROSTER_UNTRUSTED, message: `A member list for this team was refused (${result.reason}); it was not taken`, at: at() };
+        } else if (this.lastError?.code === ROSTER_UNTRUSTED || this.lastError?.code === TEAM_TRUST_CONFLICT) {
+          this.lastError = null;
+        }
+      }
+      const now = rt.current();
+      if (!now) {
+        this.trustState = "waiting_check";
+        this.checkAdmin = trust.a;
+        return;
+      }
+      this.trustState = "trusted";
+      this.checkAdmin = undefined;
+      if (this.lastError?.code === TEAM_TRUST_CONFLICT) this.lastError = null;
+      await sc.verified(this.id, now);
+      if (d) await this.takeCovered(ctx, d, derived);
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  private trustConflict(trust: TeamTrust | undefined, at: string): void {
+    this.trustState = "conflict";
+    this.checkAdmin = trust?.a;
+    if (this.lastError?.code !== TEAM_TRUST_CONFLICT) this.lastError = { code: TEAM_TRUST_CONFLICT, message: TRUST_CONFLICT_MESSAGE, at };
+  }
+
+  /**
+   * The team key of version `v` to open a list with: one held, or one derived from the offered key `d`
+   * (opened, then walked down the key links); kept in `derived`, not trusted until a list commits to it.
+   * Null when there is none.
+   */
+  private async keyFor(ctx: ActivateContext, v: number, d: TeamDto | null, derived: Map<number, Uint8Array>): Promise<Uint8Array | null> {
+    const held = this.keys.get(v) ?? derived.get(v);
+    if (held) return held;
+    const target = d?.keyVersion ?? 0;
+    if (!d?.wrappedTeamKey || v > target) return null;
+    let top = derived.get(target);
+    if (!top) {
+      try {
+        top = await openTeamKey(ctx.me, d.wrappedTeamKey, { teamId: this.id, keyVersion: target }, ctx.userId);
+      } catch {
+        return null;
+      }
+      if (!ctx.stillUnlocked()) {
+        top.fill(0);
+        throw new VaultLockedError();
+      }
+      derived.set(target, top);
+    }
+    if (v === target) return top;
+    const links = new Map((await ctx.keyLinks(this.id, v)).map((l) => [l.keyVersion, l.linkEnc]));
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    let k = top;
+    for (let u = target; u > v; u--) {
+      const below = derived.get(u - 1);
+      if (below) {
+        k = below;
+        continue;
+      }
+      const link = links.get(u);
+      if (!link) return null;
+      try {
+        k = await unwrapTeamKeyLink(k, link, { teamId: this.id, keyVersion: u });
+      } catch {
+        return null;
+      }
+      derived.set(u - 1, k);
+    }
+    return derived.get(v) ?? null;
+  }
+
+  /**
+   * The pending key `d`, taken only when the trusted list (or one verified on the way to it) commits to it;
+   * the versions between that were opened on the way are kept too when a list commits to them. The team's
+   * first key on this device still goes through the anchor rules (`verifyFirst`, `trustFirst`).
+   */
+  private async takeCovered(ctx: ActivateContext, d: TeamDto, derived: Map<number, Uint8Array>): Promise<void> {
+    if (this.pending !== d) return;
+    const rt = this.roster!;
+    const target = d.keyVersion ?? 0;
+    const at = () => ctx.clock().toISOString();
+    let offered = derived.get(target) ?? null;
+    if (!offered) {
+      try {
+        offered = await openTeamKey(ctx.me, d.wrappedTeamKey!, { teamId: this.id, keyVersion: target }, ctx.userId);
+        derived.set(target, offered);
+      } catch {
+        offered = null;
+      }
+    }
+    if (!offered || !(await rt.covers(target, offered))) {
+      if (offered === null && this.sealed.size === 0) return; // `activate` reports a first key that won't open
+      this.pending = null;
+      this.untrusted(
+        offered === null
+          ? "The team's new key could not be opened"
+          : `The team's new key (version ${target}) isn't in a member list signed by an admin; it was not taken`,
+        at(),
+      );
+      return;
+    }
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    if (this.sealed.size === 0) {
+      const anchor = ctx.anchor(this.id);
+      if (anchor && !("reset" in anchor)) return this.verifyFirst(ctx, d, anchor);
+      if (!ctx.listKnown()) return;
+      return this.trustFirst(ctx, d);
+    }
+    this.pending = null;
+    this.sealed.set(target, d.wrappedTeamKey!);
+    for (const [v, k] of [...derived]) {
+      if (v !== target && (this.keys.has(v) || !(await rt.covers(v, k)))) continue;
+      derived.delete(v);
+      this.addKey(v, k);
+    }
+    this.dto = d;
+    if (this.lastError?.code === TEAM_KEY_UNTRUSTED) this.lastError = null;
+  }
+
+  /**
+   * The newest list of `lists` this device can open (with a key held, or the offered one), and that key
+   * (a copy: the caller wipes it). Null when none opens.
+   */
+  async newestList(ctx: ActivateContext, lists: readonly RosterListDto[]): Promise<{ list: SignedRoster; key: Uint8Array } | null> {
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const derived = new Map<number, Uint8Array>();
+    try {
+      for (const l of [...lists].sort((x, y) => y.seq - x.seq)) {
+        const key = await this.keyFor(ctx, l.keyVersion, d, derived).catch(() => null);
+        if (!key) continue;
+        const list = await openList(this.id, l, key);
+        if (list) return { list, key: new Uint8Array(key) };
+      }
+      return null;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
     }
   }
 
@@ -599,6 +843,8 @@ export class TeamSpace {
     this.pending = null;
     this.trustedAt = null;
     this.checkedAnchor = null;
+    this.roster = null;
+    this.trustState = "legacy";
     if (vault) {
       // A save already in flight may have recreated the slot.
       await vault.idle();

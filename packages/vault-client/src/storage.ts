@@ -112,6 +112,11 @@ export type CachedTeams = {
    * (TEAM_ANCHOR_CONFLICT) until that team's anchor changes (a reset or a new anchor).
    */
   anchorConflicts?: { teamId: string; at: string }[];
+  /**
+   * Teams whose member list showed two histories on this device (design §5.5), with the check `at` they had
+   * then: closed (TEAM_TRUST_CONFLICT) until a new check.
+   */
+  trustConflicts?: { teamId: string; at: string }[];
   /** Teams whose key failed the anchor check on this device (TeamSpace.anchorMismatch). */
   anchorMismatch?: string[];
   /**

@@ -431,8 +431,9 @@ type FakeUser = {
  * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
  * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
- * A confirm with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a `seq` compare-and-swap
- * instead; fetching a member's public key records the admin `confirmingAdmin` names to them.
+ * A confirm, role change or rotation with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a
+ * `seq` compare-and-swap (instead of the `baseRosterEnc` one); a rotation's `removeUserIds` go in the same
+ * request (all or nothing; the caller among them is a 400). Fetching a member's public key records the admin `confirmingAdmin` names to them.
  * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
  * on the revision (409 with `current`), as in apps/server/src/account/routes.ts.
  * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
@@ -656,8 +657,8 @@ export class FakeServer {
           rotationPending: false,
           notesEnc: null,
           rosterEnc: b.rosterEnc,
-          rosterSeq: null,
-          rosters: [],
+          rosterSeq: b.rosterSeq ?? null,
+          rosters: b.rosterSeq !== undefined ? [{ seq: b.rosterSeq, keyVersion: 1, rosterEnc: b.rosterEnc }] : [],
           confirmingAdmins: new Map(),
           keyLinks: new Map(),
           pendingRemovals: [],
@@ -699,7 +700,11 @@ export class FakeServer {
           this.failRotations--;
           this.conflict();
         }
-        const confirmed = [...t.members].filter(([, m]) => m.status === "confirmed").map(([id]) => id);
+        // A signed removal (removeUserIds): those members go in this same request, all or nothing.
+        const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
+        if (removing.has(userId.toLowerCase())) throw this.verdict("validation", "Invalid request", 400);
+        if ([...removing].some((id) => t.members.get(id)?.status !== "confirmed")) this.conflict();
+        const confirmed = [...t.members].filter(([id, m]) => m.status === "confirmed" && !removing.has(id)).map(([id]) => id);
         const same = (got: string[], want: string[]) =>
           got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));
         const covers =
@@ -716,6 +721,12 @@ export class FakeServer {
             [...t.space.folderRows.keys()],
           );
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
+        if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        for (const id of removing) t.members.delete(id);
+        if (b.rosterSeq !== undefined) {
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+        }
         t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
         for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
         t.nameEnc = b.nameEnc;
@@ -848,6 +859,13 @@ export class FakeServer {
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "confirmed") this.notFound();
+        if (b.rosterSeq !== undefined && b.rosterEnc !== undefined) {
+          // A signed role change: applied only together with the next list (the seq compare-and-swap).
+          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: t.space.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+          t.rosterEnc = b.rosterEnc;
+        }
         m.role = b.role;
         return {};
       },
