@@ -104,7 +104,9 @@ export class RosterTrust {
    * that fails §5.2 stops the walk and is not taken (`broken`), unless it opens and lies below the `s` the
    * account verified elsewhere, or the walk meets that `s` with another hash: those are a `conflict` (the
    * account's own evidence of two histories). A list that doesn't open is `broken` "unreadable", never a
-   * conflict. A gap or a missing key just stops the walk; one that stops
+   * conflict. Only a list opened under a key `held` here, or one a list already trusted commits to, is such
+   * evidence: one that opens only under a key the server offered (it can seal any key to this user) is
+   * `broken` "unavailable" (R44). A gap or a missing key just stops the walk; one that stops
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
    * `trust`: waiting for the check.
    */
@@ -112,7 +114,12 @@ export class RosterTrust {
     lists: readonly RosterListDto[],
     keyFor: (v: number) => Promise<Uint8Array | null>,
     trust: TeamTrust | undefined,
+    held: (v: number, key: Uint8Array) => boolean,
   ): Promise<RosterTrustResult> {
+    // Evidence of two histories needs a key the server can't have made up (R44).
+    const vouched = async (v: number, key: Uint8Array) => held(v, key) || (await this.covers(v, key));
+    const conflictIf = async (v: number, key: Uint8Array): Promise<RosterTrustResult> =>
+      (await vouched(v, key)) ? { state: "conflict" } : { state: "broken", reason: UNAVAILABLE };
     if (!trust) {
       this.clear();
       return { state: "waiting_check" };
@@ -122,7 +129,7 @@ export class RosterTrust {
     const sorted = [...lists].sort((x, y) => x.seq - y.seq);
     if (sorted.some((l, i) => i > 0 && l.seq === sorted[i - 1]!.seq)) return { state: "broken", reason: "duplicate" };
     if (!rooted0) {
-      const rooted = await this.findRoot(sorted, keyFor, trust);
+      const rooted = await this.findRoot(sorted, keyFor, trust, conflictIf);
       if (rooted.state !== "trusted") return rooted;
     }
     const s = trust.s ?? 0;
@@ -140,8 +147,8 @@ export class RosterTrust {
       const step = await verifyRosterStep(cur, next, key);
       // Below the account's own `s`, a list that opens but fails the step means another device verified a
       // different history.
-      if (!step.ok) return cur.body.seq < s ? { state: "conflict" } : { state: "broken", reason: step.reason };
-      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
+      if (!step.ok) return cur.body.seq < s ? conflictIf(l.keyVersion, key) : { state: "broken", reason: step.reason };
+      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return conflictIf(l.keyVersion, key);
       this.cur = next;
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
     }
@@ -155,6 +162,7 @@ export class RosterTrust {
     sorted: readonly RosterListDto[],
     keyFor: (v: number) => Promise<Uint8Array | null>,
     trust: TeamTrust,
+    conflictIf: (v: number, key: Uint8Array) => Promise<RosterTrustResult>,
   ): Promise<RosterTrustResult> {
     if (trust.s !== undefined && trust.h !== undefined) {
       const l = sorted.find((x) => x.seq === trust.s);
@@ -163,7 +171,7 @@ export class RosterTrust {
       if (!key) return { state: "broken", reason: UNAVAILABLE };
       const list = await this.open(l, key);
       if (!list) return { state: "broken", reason: "unreadable" };
-      if ((await rosterHash(list)) !== trust.h) return { state: "conflict" };
+      if ((await rosterHash(list)) !== trust.h) return conflictIf(l.keyVersion, key);
       this.rootAt(list, trust);
       return { state: "trusted", roster: list };
     }

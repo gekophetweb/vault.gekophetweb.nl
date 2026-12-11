@@ -60,6 +60,8 @@ export type SignedContext = {
   conflict(teamId: string): boolean;
   /** Records a trust conflict for the team (against the check the space list holds now). */
   noteConflict(teamId: string): void;
+  /** Drops the team's recorded trust conflict: a list this account signed reached its `s` here (R44). */
+  clearConflict(teamId: string): void;
   /** The newest list now trusted here, to record in the space list (`trust.s`/`h`). */
   verified(teamId: string, roster: SignedRoster): Promise<void>;
   /**
@@ -170,6 +172,8 @@ export class TeamSpace {
    * Persisted (CachedTeams.signedTeams).
    */
   seenSigned = false;
+  /** In a trust conflict against the account's own check: shown as "unverifiable", closed all the same (R44). */
+  private selfConflict = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
   roster: RosterTrust | null = null;
   /**
@@ -295,7 +299,7 @@ export class TeamSpace {
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
-      if (this.anchorMismatch || this.trustState === "conflict" || this.closedForCheck()) {
+      if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.closedForCheck()) {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
         this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
@@ -380,14 +384,19 @@ export class TeamSpace {
   private async syncRoster(ctx: ActivateContext, sc: SignedContext): Promise<void> {
     const at = () => ctx.clock().toISOString();
     this.roster ??= new RosterTrust(this.id, sc.me);
+    this.selfConflict = false;
     let trust = sc.trust(this.id);
-    if (sc.conflict(this.id)) return this.trustConflict(trust, at());
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const derived = new Map<number, Uint8Array>();
     const keyFor = (v: number) => this.keyFor(ctx, v, d, derived);
     // The account's own check, or none: a list this account signed itself can root the team (R37).
     const mine = !trust || trust.a === ctx.userId;
     try {
+      if (sc.conflict(this.id)) {
+        // Against the account's own check, a list it signed itself that reaches `s` clears it (R44).
+        if (!(trust && mine && (await this.selfRootClears(ctx, sc, trust, keyFor)))) return this.trustConflict(trust, at(), ctx.userId);
+        sc.clearConflict(this.id);
+      }
       if (!trust) {
         const rooted = await this.rootWithoutCheck(ctx, sc, keyFor);
         if (!rooted) return;
@@ -444,6 +453,35 @@ export class TeamSpace {
     }
     return false;
   }
+
+  /**
+   * A recorded conflict against the account's own check: true (rooted here) when a list this account signed
+   * itself roots the team and the walk from it reaches the check's `s` (`selfRootReaches`).
+   */
+  private async selfRootClears(
+    ctx: ActivateContext,
+    sc: SignedContext,
+    trust: TeamTrust,
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+  ): Promise<boolean> {
+    const rt = this.roster!;
+    let lists: RosterListDto[];
+    try {
+      lists = await sc.rosters(this.id, 0);
+    } catch {
+      return false; // Offline or refused: tried again on the next activation.
+    }
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    const self = await this.selfRoot(ctx, sc, lists, keyFor);
+    if (!self) return false;
+    rt.rootAt(self.list, trust);
+    if (await this.selfRootReaches(self.list, await rt.adopt(lists, keyFor, trust, this.held), trust)) return true;
+    rt.clear();
+    return false;
+  }
+
+  /** True when `key` is the team key of version `v` held here (not one only offered or derived from it). */
+  private readonly held = (v: number, key: Uint8Array): boolean => this.keys.get(v) === key;
 
   /** "waiting_check" with `admin`, or "unverifiable" when that is this user (never a check with oneself). */
   private setWaiting(admin: string | undefined, me: string): void {
@@ -520,14 +558,14 @@ export class TeamSpace {
       try {
         const lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
-        result = await rt.adopt(lists, keyFor, trust);
+        result = await rt.adopt(lists, keyFor, trust, this.held);
         if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
           // The account's own check doesn't root here: a list it signed itself still can (R37), but only when
           // the walk from it reaches what the account verified (R41).
           const self = await this.selfRoot(ctx, sc, lists, keyFor);
           if (self) {
             rt.rootAt(self.list, trust);
-            const walked = await rt.adopt(lists, keyFor, trust);
+            const walked = await rt.adopt(lists, keyFor, trust, this.held);
             if (await this.selfRootReaches(self.list, walked, trust)) result = walked;
             else rt.clear();
           }
@@ -548,7 +586,7 @@ export class TeamSpace {
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (result.state === "conflict") {
         sc.noteConflict(this.id);
-        return this.trustConflict(trust, at());
+        return this.trustConflict(trust, at(), ctx.userId);
       }
       if (result.state === "waiting_check") {
         this.setWaiting(mine ? ctx.userId : result.admin, ctx.userId);
@@ -585,9 +623,19 @@ export class TeamSpace {
     if (d) await this.takeCovered(ctx, d, derived);
   }
 
-  private trustConflict(trust: TeamTrust | undefined, at: string): void {
-    this.trustState = "conflict";
-    this.checkAdmin = trust?.a;
+  /**
+   * Closes the team for a trust conflict. Against the account's own check (`trust.a` is this user) it is shown
+   * as "unverifiable": nobody to check with, never a check with oneself (R44); closed all the same.
+   */
+  private trustConflict(trust: TeamTrust | undefined, at: string, me: string): void {
+    if (trust?.a === me) {
+      this.trustState = "unverifiable";
+      this.checkAdmin = undefined;
+      this.selfConflict = true;
+    } else {
+      this.trustState = "conflict";
+      this.checkAdmin = trust?.a;
+    }
     if (this.lastError?.code !== TEAM_TRUST_CONFLICT) this.lastError = { code: TEAM_TRUST_CONFLICT, message: TRUST_CONFLICT_MESSAGE, at };
   }
 
@@ -1083,6 +1131,7 @@ export class TeamSpace {
     this.trustedAt = null;
     this.checkedAnchor = null;
     this.seenSigned = false;
+    this.selfConflict = false;
     this.roster = null;
     this.trustState = "legacy";
     this.checkAdmin = undefined;

@@ -1489,6 +1489,20 @@ describe("VaultAccount", () => {
       return { seq: list.body.seq, keyVersion: 1, rosterEnc: await encryptSignedRoster(key, { teamId, keyVersion: 1 }, list) };
     }
 
+    /**
+     * A list the server makes under a key of its own (`forgeKey`): it opens under that offered key, but the
+     * signature is its own. `prev` gives the members and `prevHash`.
+     */
+    async function forgedUnder(teamId: string, prev: SignedRoster, seq: number, keyVersion: number, key: Uint8Array) {
+      const keys = await createSignKeys(generateKey());
+      const list = await signRoster(
+        { teamId, seq, keyVersion, prevHash: await rosterHash(prev), members: prev.body.members, signer: A },
+        key,
+        keys.keys,
+      );
+      return { seq, keyVersion, rosterEnc: await encryptSignedRoster(key, { teamId, keyVersion }, list) };
+    }
+
     it("create signs seq 1 with the creator as admin, and the creator's account trusts it", async () => {
       const w = world();
       const a = await openSigned(w, A);
@@ -1895,6 +1909,67 @@ describe("VaultAccount", () => {
         await a2.sync();
         expect(a2.team(teamId)!.trustState).toBe("trusted");
         expect(a2.listedRoles(teamId)?.get(B)).toBe("member");
+      });
+
+      it("a list under a key the server offered is no conflict evidence at s after a reload (R44)", async () => {
+        const { w, sA, teamId, t } = await demotedB();
+        const k1 = await serverKey(w, teamId, A, 1);
+        const two = await serverList(w, teamId, 2, k1);
+        // The server seals a key of its own as the next version and puts a list under it at s.
+        const forged = await forgeKey(w, teamId, 2);
+        t.rosters = [...t.rosters.filter((r) => r.seq !== 3), await forgedUnder(teamId, two, 3, 2, forged)];
+        const a2 = await openSigned(w, A, sA);
+        await a2.sync();
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).not.toBe("conflict");
+        expect(a2.team(teamId)!.lastError?.code).toBe(ROSTER_UNTRUSTED);
+        expect(a2.teamsAwaitingCheck()).toEqual([]);
+        expect(a2.listedRoles(teamId)).toBeNull();
+        expect(sA.teamsSnapshot(A)!.trustConflicts ?? []).toEqual([]);
+      });
+
+      it("a fork at s under a key held here is a conflict, shown as unverifiable for a sole admin; a self-root that reaches s clears it (R44)", async () => {
+        const { w, b, sA, teamId, t } = await demotedB();
+        const all = [...t.rosters];
+        const k1 = await serverKey(w, teamId, A, 1);
+        const two = await serverList(w, teamId, 2, k1);
+        // Another seq 3 under the real key, signed by B (an admin in seq 2): opens here, another hash than s.
+        t.rosters = [...all.filter((r) => r.seq !== 3), await forgedByB(w, b, teamId, two, k1)];
+        const a2 = await openSigned(w, A, sA);
+        await a2.sync();
+        expect(a2.team(teamId)).toBeUndefined();
+        expect(a2.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "unverifiable" }]);
+        expect(sA.teamsSnapshot(A)!.trustConflicts!.map((x) => x.teamId)).toEqual([teamId]);
+        // The real seq 3 again: a list this account signed roots and reaches s, which clears the conflict.
+        t.rosters = all;
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("trusted");
+        expect(a2.listedRoles(teamId)?.get(B)).toBe("member");
+        expect(a2.teamsAwaitingCheck()).toEqual([]);
+        expect(sA.teamsSnapshot(A)!.trustConflicts ?? []).toEqual([]);
+      });
+
+      it("a device left on a list below the account's s signs nothing from it (R44)", async () => {
+        const { w, a, b, c, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(a2.listedRoles(teamId)?.get(A)).toBe("admin");
+        await b.sync();
+        await checkBoth(a, b, teamId, B);
+        await a.setRole(teamId, B, "admin");
+        await a.setRole(teamId, B, "member");
+        await a.sync();
+        void c;
+        // To a2 the server serves garbage at seq 2: a2 stays on seq 1 while the account verified seq 3.
+        const t = w.server.team(teamId);
+        const all = [...t.rosters];
+        t.rosters = all.map((r) => (r.seq === 2 ? { ...r, rosterEnc: all[0]!.rosterEnc } : r));
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("trusted");
+        await expect(a2.remove(teamId, C)).rejects.toMatchObject({ code: ROSTER_INVALID });
+        expect(rotateCalls(w, A)).toBe(0);
+        expect(w.server.calls.filter((x) => x.startsWith(`${A} removeMember`))).toEqual([]);
       });
 
       it("a fake rosterSeq with no list this device can open doesn't mark the team signed (R42)", async () => {
@@ -2517,6 +2592,30 @@ describe("VaultAccount", () => {
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.team(teamId)!.lastError).toBeNull();
         expect(spaceOf(c, teamId).roster!.current()!.body.seq).toBe(seq + 2);
+      });
+
+      it("a list under a key the server offered is no conflict evidence below s in memory (R44)", async () => {
+        const { w, a, c, storageC, teamId } = await team3();
+        const t = w.server.team(teamId);
+        const seq = t.rosterSeq!;
+        await a.setRole(teamId, B, "admin");
+        await a.setRole(teamId, B, "member");
+        const c2 = await openSigned(w, C);
+        await c2.sync();
+        expect((await serverTrust(w, C, teamId))!.s).toBe(seq + 2);
+        const k1 = await serverKey(w, teamId, C, 1);
+        const cur = await serverList(w, teamId, seq, k1);
+        const all = [...t.rosters];
+        const forged = await forgeKey(w, teamId, 2);
+        t.rosters = [...all.filter((r) => r.seq <= seq), await forgedUnder(teamId, cur, seq + 1, 2, forged)];
+        await c.sync();
+        await c.sync();
+        // Not a conflict: the team stays open on its list and key; the offered key isn't taken.
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(c.team(teamId)!.keyVersion).toBe(1);
+        expect(c.team(teamId)!.lastError?.code).not.toBe(TEAM_TRUST_CONFLICT);
+        expect(c.teamsAwaitingCheck()).toEqual([]);
+        expect(storageC.teamsSnapshot(C)!.trustConflicts ?? []).toEqual([]);
       });
 
       it("two devices of the account with the same s and different h is a conflict", async () => {

@@ -250,8 +250,12 @@ Every change to members or roles is a new signed list, made on an admin's device
     and the team stays on its own `s`.
   - If that chain doesn't connect (a list that opens but fails §5.2 below `s`), or the same `s` has a
     different `h`, it is a **conflict**: direct evidence the server showed this account two histories. A
-    list that doesn't open (garbage needs no team key) is no such evidence: the device stays on the list it
-    trusts and tries again *(changed after final review)*. The device records `team_trust_conflict`,
+    list that doesn't open (garbage needs no team key) is no such evidence, nor is one that opens only under
+    a key the server offered (it can seal any key to the user): only a key held here, or one a list already
+    trusted commits to, counts. The device stays on the list it trusts and tries again, and signs nothing
+    from a list older than `s` *(changed after final review)*. A conflict against the account's own check
+    (`a` is the user) is shown as "can't be verified on this device", never a check with oneself, and a list
+    the account signed itself that reaches `s` clears it. The device records `team_trust_conflict`,
     closes the team and shows "This team's member list doesn't match on your devices — check again
     with an admin". **Resolution is a new check** (§5.4, "If the chain breaks"): it writes a new
     `trust` with a later `at`, which wins over both sides; no other reset path.
@@ -366,8 +370,10 @@ default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in pr
   for the confirming admin's signing key (§5.4).
 - The starting list must be signed by the checked admin, add this member, and hold their own keys;
   only the confirming admin does the check (§5.4).
-- Trust merge: another device's higher `s` only after verifying the chain; any break or fork is a
-  conflict whose only fix is a new check (§5.5).
+- Trust merge: another device's higher `s` only after verifying the chain; a fork (a list that opens under
+  a key held here, or one a trusted list commits to, and fails the step below `s`, or another hash at `s`)
+  is a conflict whose only fix is a new check, or for the account's own check a list it signed reaching `s`;
+  a list that doesn't open, or opens only under a key the server offered, is not (§5.5).
 - An admin, not the client automatically, signs an existing team's first list (§5.6.2).
 - Unchecked members of existing teams keep the key they hold but take no new key (§5.6.4).
 - Two-release rollout and `426` refusals for old apps (§5.6.5, §5.7).

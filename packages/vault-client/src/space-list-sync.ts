@@ -207,6 +207,11 @@ export class SpaceListSync {
     if (e?.kind === "team" && e.trust) this.trustConflictIds.set(id, e.trust.at);
   }
 
+  /** Drops a recorded trust conflict for `id` (a list the account signed reached its `s`; R44). */
+  clearTrustConflict(id: string): void {
+    this.trustConflictIds.delete(id);
+  }
+
   /** Records the conflicts of a merge, against the anchor the merged list holds. */
   private noteConflicts(ids: string[]): void {
     for (const id of ids) {

@@ -920,6 +920,7 @@ export class VaultAccount {
               trust: (id: string) => this.teamTrust(id),
               conflict: (id: string) => this.lists.trustConflicts().includes(id),
               noteConflict: (id: string) => this.lists.noteTrustConflict(id),
+              clearConflict: (id: string) => this.lists.clearTrustConflict(id),
               verified: (id: string, roster: SignedRoster) => this.recordVerified(id, roster),
               // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
               selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
@@ -1268,13 +1269,17 @@ export class VaultAccount {
    * With signed lists on, the list this device trusts for a signed team at key version `ref` (the one every
    * signed change builds on); null for a team that has none yet (legacy) or with signed lists off.
    * ROSTER_INVALID while the team's list isn't trusted here (waiting for a check, a conflict, or not fetched
-   * yet), or belongs to another key version.
+   * yet), belongs to another key version, or is older than the one the account verified (`trust.s`).
    */
   private signedList(s: TeamSpace, ref: TeamRef): SignedRoster | null {
     if (!this.signedTeam(s)) return null;
     const list = s.trustState === "trusted" ? s.roster?.current() : null;
     if (!list || list.body.keyVersion !== ref.keyVersion) {
       throw new VaultError(ROSTER_INVALID, "This team's member list can't be checked on this device yet; sync and try again");
+    }
+    // Another device of the account verified a newer list: nothing is signed from an older one (R44).
+    if ((this.teamTrust(s.id)?.s ?? 0) > list.body.seq) {
+      throw new VaultError(ROSTER_INVALID, "This device is behind on this team's member list; sync and try again");
     }
     return list;
   }
