@@ -30,6 +30,8 @@ export type CheckSession = {
 
 /** `VaultError` code: confirming a member before the safety-number check with them passed. */
 export const CHECK_REQUIRED = "check_required";
+/** `VaultError` code: a member's check with an admin before any admin opened their confirmation (R40b). */
+export const CONFIRM_NOT_STARTED = "confirm_not_started";
 /** `VaultError` code: the member has no signing key, or their encryption key isn't signed by it (`keySig`). */
 export const MEMBER_KEY_UNSIGNED = "member_key_unsigned";
 /** `VaultError` code: a check with an admin while signed member lists are off (release A writes no trust). */

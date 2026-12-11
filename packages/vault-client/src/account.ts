@@ -50,6 +50,7 @@ import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
   CHECK_REQUIRED,
+  CONFIRM_NOT_STARTED,
   CheckLevels,
   MEMBER_KEY_UNSIGNED,
   ROSTER_INVALID,
@@ -1317,7 +1318,13 @@ export class VaultAccount {
     const s = this.spaces.get(teamId);
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
-    const admin = await this.api.confirmingAdmin(teamId);
+    // The server names the admin only once one opened this member's confirmation (404 before).
+    const admin = await this.api.confirmingAdmin(teamId).catch((err: unknown) => {
+      if (err instanceof ApiError && err.status === 404) {
+        throw new VaultError(CONFIRM_NOT_STARTED, "Your admin hasn't opened your confirmation yet — ask them to start it, then try again.");
+      }
+      throw err;
+    });
     const adminKey = fromB64url(admin.signPublicKey);
     const k = await signKeyHash(adminKey);
     const check = await startCheck(

@@ -13,6 +13,11 @@ describe("describeError", () => {
     expect(describeError(api("invalid_credentials", "x", 401))).toBe("Wrong master password");
   });
 
+  it("passes on the account's own wording for a check before the admin opened the confirmation (R40b)", () => {
+    const msg = "Your admin hasn't opened your confirmation yet — ask them to start it, then try again.";
+    expect(describeError(new VaultError("confirm_not_started", msg))).toBe(msg);
+  });
+
   it("says the server cannot be reached", () => {
     expect(describeError(new NetworkError())).toBe("Can't reach the server");
     expect(describeError(api("network", "Failed", 0))).toBe("Can't reach the server");

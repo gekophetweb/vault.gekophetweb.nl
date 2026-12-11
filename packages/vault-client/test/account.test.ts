@@ -36,6 +36,7 @@ import {
 import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
   CHECK_REQUIRED,
+  CONFIRM_NOT_STARTED,
   CONFLICT_FIELD,
   FIRST_LIST_BLOCKED,
   MemoryStorage,
@@ -1697,6 +1698,21 @@ describe("VaultAccount", () => {
         await again.sync();
         expect(again.team(teamId)!.trustState).toBe("trusted");
         expect(again.team(teamId)!.role).toBe("admin");
+      });
+
+      it("a member's check before the admin opened the confirmation says so (R40b)", async () => {
+        const { w, a, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        const d = await openSigned(w, D);
+        await a.invite(teamId, EMAIL[D]!);
+        await d.acceptInvite((await d.invites()).find((i) => i.teamId === teamId)!.id);
+        await expect(d.checkWithAdmin(teamId)).rejects.toMatchObject({
+          code: CONFIRM_NOT_STARTED,
+          message: "Your admin hasn't opened your confirmation yet — ask them to start it, then try again.",
+        });
+        // Once the admin opened it, the check starts.
+        await a.confirm(teamId, D);
+        expect((await d.checkWithAdmin(teamId)).admin.userId).toBe(A);
       });
 
       it("a waiting member sees the admin to check with by email, open or closed (R38)", async () => {

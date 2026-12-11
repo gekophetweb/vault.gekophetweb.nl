@@ -108,6 +108,21 @@ describe("Teams page (member) with signed lists", () => {
     w.session.dispose();
   });
 
+  it("a check before the admin opened the confirmation says so, not \"Not found\" (R40b)", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await w.b.createTeam("Ops");
+    await w.b.invite(teamId, "a@example.com");
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await user.click(await screen.findByRole("button", { name: "Check with an admin" }));
+    expect(await screen.findByText("Your admin hasn't opened your confirmation yet — ask them to start it, then try again.")).toBeTruthy();
+    expect(screen.queryByText("Not found")).toBeNull();
+    w.session.dispose();
+  });
+
   it("names the admin to check with by email (R38), closed or open", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
