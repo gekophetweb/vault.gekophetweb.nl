@@ -52,6 +52,24 @@ describe("sign keys", () => {
     expect(verifyEncryptionKey(keys.publicKey, "user-1", enc, "not a sig!")).toBe(false);
   });
 
+  it("rejects an encryption key that is not 32 bytes", async () => {
+    const { keys } = await createSignKeys(generateKey());
+    const enc = generateKeyPair().publicKey;
+    const sig = signEncryptionKey(keys, "user-1", enc);
+    for (const bad of [enc.slice(0, 31), new Uint8Array(33), new Uint8Array(0)]) {
+      expect(() => signEncryptionKey(keys, "user-1", bad)).toThrow();
+      expect(verifyEncryptionKey(keys.publicKey, "user-1", bad, sig)).toBe(false);
+    }
+  });
+
+  it("rejects a userId containing a NUL byte", async () => {
+    const { keys } = await createSignKeys(generateKey());
+    const enc = generateKeyPair().publicKey;
+    const sig = signEncryptionKey(keys, "user-1", enc);
+    expect(() => signEncryptionKey(keys, "user-1\0x", enc)).toThrow();
+    expect(verifyEncryptionKey(keys.publicKey, "user-1\0x", enc, sig)).toBe(false);
+  });
+
   it("frozen vectors verify and reproduce", async () => {
     const seed = fromHex(vectors.seedHex);
     const pub = ed25519.getPublicKey(seed);

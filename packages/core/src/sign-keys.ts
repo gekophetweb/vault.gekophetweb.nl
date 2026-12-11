@@ -44,7 +44,10 @@ export async function openSignKeys(
   return { publicKey, privateKey };
 }
 
+/** Throws on an encryption key that is not 32 bytes or a userId with a NUL byte (it is the separator). */
 function keySigMessage(userId: string, encPublicKey: Uint8Array): Uint8Array {
+  if (encPublicKey.length !== 32) throw new Error("encryption public key must be 32 bytes");
+  if (userId.includes("\0")) throw new Error("userId must not contain a NUL byte");
   const head = utf8(KEY_SIG_PREFIX + userId);
   const msg = new Uint8Array(head.length + 1 + encPublicKey.length);
   msg.set(head, 0);
