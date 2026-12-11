@@ -58,8 +58,22 @@ function sameEntries(a: SpaceList, b: SpaceList): boolean {
   return ids.every((id) => {
     const x = a.entries[id]!;
     const y = b.entries[id];
-    return !!y && x.state === y.state && x.kind === y.kind && x.at === y.at && x.highestVersion === y.highestVersion && sameAnchor(x.anchor, y.anchor);
+    return (
+      !!y &&
+      x.state === y.state &&
+      x.kind === y.kind &&
+      x.at === y.at &&
+      x.highestVersion === y.highestVersion &&
+      sameAnchor(x.anchor, y.anchor) &&
+      sameTrust(x.trust, y.trust)
+    );
   });
+}
+
+/** True when both trust records are absent, or hold the same values. */
+function sameTrust(a: TeamTrust | undefined, b: TeamTrust | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.a === b.a && a.k === b.k && a.s === b.s && a.h === b.h && a.at === b.at;
 }
 
 /** What an upload attempt came to: done (or nothing to do), retry after a 409, or stopped on an error. */

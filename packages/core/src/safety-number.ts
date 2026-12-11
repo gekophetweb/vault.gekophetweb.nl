@@ -42,12 +42,20 @@ export function cryptoRandom(): number {
   return ((w[0]! >>> 5) * 67108864 + (w[1]! >>> 6)) / 9007199254740992;
 }
 
-/** Two distinct group indexes (0–11) to ask the user for. `random` returns a float in [0, 1). */
-export function pickGroups(random: () => number): [number, number] {
-  const idx = (n: number) => Math.min(n - 1, Math.max(0, Math.floor(random() * n)));
-  const first = idx(GROUPS);
-  const rest = idx(GROUPS - 1);
-  return [first, rest >= first ? rest + 1 : rest];
+/**
+ * `n` distinct group indexes (0–11) to ask the user for, two by default, in the order picked. `random`
+ * returns a float in [0, 1). Throws RangeError unless `n` is an integer from 1 to 12.
+ */
+export function pickGroups(random: () => number, n = 2): number[] {
+  if (!Number.isInteger(n) || n < 1 || n > GROUPS) throw new RangeError("pickGroups: n must be 1..12");
+  const idx = (m: number) => Math.min(m - 1, Math.max(0, Math.floor(random() * m)));
+  // A partial Fisher-Yates shuffle: each pick is uniform over the indexes not picked yet.
+  const pool = Array.from({ length: GROUPS }, (_, i) => i);
+  for (let i = 0; i < n; i++) {
+    const j = i + idx(GROUPS - i);
+    [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+  }
+  return pool.slice(0, n);
 }
 
 function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -59,10 +67,14 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 const strip = (s: string): Uint8Array => utf8(s.replace(/\s+/g, ""));
 
-/** Whether the two typed groups match the picked groups of the number (whitespace ignored). */
-export function checkGroups(number: string[], picked: [number, number], typed: [string, string]): boolean {
+/**
+ * Whether the typed groups match the picked groups of the number, in order (whitespace ignored). False for
+ * no picks, a repeated pick, or a different number of typed groups than picks.
+ */
+export function checkGroups(number: readonly string[], picked: readonly number[], typed: readonly string[]): boolean {
+  if (picked.length === 0 || picked.length !== typed.length || new Set(picked).size !== picked.length) return false;
   let ok = true;
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < picked.length; i++) {
     const expected = number[picked[i]!];
     if (expected === undefined) return false;
     ok = constantTimeEqual(strip(expected), strip(typed[i]!)) && ok;

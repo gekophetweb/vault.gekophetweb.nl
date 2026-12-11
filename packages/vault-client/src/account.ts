@@ -45,6 +45,7 @@ import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
   CHECK_REQUIRED,
+  CheckLevels,
   MEMBER_KEY_UNSIGNED,
   ROSTER_INVALID,
   SIGNED_ROSTERS_OFF,
@@ -324,6 +325,8 @@ export class VaultAccount {
    * bare reset never goes up. Persisted (CachedTeams.pendingResets).
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
+  /** Missed safety-number checks per (team, other user), in memory: a restarted check asks as many groups. */
+  private readonly checkLevels = new CheckLevels();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
@@ -923,20 +926,29 @@ export class VaultAccount {
    * adds it to the team's member list, in the same request. When the list or the key changed meanwhile
    * (409), it reloads the team list and tries once more.
    *
-   * With `signedRosters` on (design §5.4) the member's `keySig` must verify with their signing key
-   * (MEMBER_KEY_UNSIGNED otherwise, before anything is shown), and the result is the safety-number check of
-   * this admin and that signing key: `commit()` throws CHECK_REQUIRED until a submit returned true in this
-   * unlock (a lock ends the session: VaultLockedError), then sends the signed `seq+1` list with the member
-   * added (TEAM_NOT_SIGNED for a team without a signed list). With it off the check is inert (`noCheck`) and
-   * `commit()` sends the unsigned list, as before.
+   * With `signedRosters` on (design §5.4) the team must have a signed list (TEAM_NOT_SIGNED otherwise) and
+   * the member's `keySig` must verify with their signing key (MEMBER_KEY_UNSIGNED otherwise), both before
+   * anything is shown. The result is the safety-number check of this admin and that signing key, asking more
+   * groups after each miss for this member (`ASK_SIZES`, kept across sessions until a pass). `commit()`
+   * throws CHECK_REQUIRED until a submit returned true in this unlock (a lock ends the session:
+   * VaultLockedError), then reads the newest list again and sends the signed `seq+1` list with the member
+   * added. With it off the check is inert (`noCheck`) and `commit()` sends the unsigned list, as before.
    */
   async confirm(teamId: string, userId: string): Promise<CheckSession & { fingerprint: string; commit(): Promise<void> }> {
+    if (!this.signedRosters) {
+      const { publicKey } = await this.api.memberPublicKey(teamId, userId);
+      const pub = fromB64url(publicKey);
+      return Object.assign(noCheck(), {
+        fingerprint: await fingerprint(pub),
+        commit: () => this.confirmUnsigned(teamId, userId, pub),
+      });
+    }
+    // A team without a signed list can't take the member: say so before the check, not after it.
+    const held = this.currentKey(teamId);
+    await this.newestRoster(teamId, held.key, held.ref);
     const member = await this.api.memberPublicKey(teamId, userId);
     const pub = fromB64url(member.publicKey);
     const fp = await fingerprint(pub);
-    if (!this.signedRosters) {
-      return Object.assign(noCheck(), { fingerprint: fp, commit: () => this.confirmUnsigned(teamId, userId, pub) });
-    }
     const { signPublicKey, keySig } = member;
     const theirs = signPublicKey ? safeB64url(signPublicKey) : null;
     if (!theirs || !keySig || !verifyEncryptionKey(theirs, userId, pub, keySig)) {
@@ -944,10 +956,15 @@ export class VaultAccount {
     }
     const gen = this.lockGen;
     let passed = false;
-    const check = await startCheck(new Uint8Array(this.signKeys().publicKey), theirs, async () => {
-      if (this.lockGen !== gen) throw new VaultLockedError();
-      passed = true;
-    });
+    const check = await startCheck(
+      new Uint8Array(this.signKeys().publicKey),
+      theirs,
+      async () => {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+        passed = true;
+      },
+      this.checkLevels.for(teamId, userId),
+    );
     const entry = { userId, publicKey: toB64url(pub), signPublicKey: toB64url(theirs), keySig };
     return Object.assign(check, {
       fingerprint: fp,
@@ -1024,13 +1041,15 @@ export class VaultAccount {
 
   /**
    * The member's side of the check (design §5.4), for a team this user accepted an invite to: the safety
-   * number of this user and the admin who is confirming them (`confirmingAdmin`). A passed submit keeps that
-   * admin in the space list, `trust: { a, k, at }` (synced to the user's other devices), only if this device
-   * stayed unlocked since the check started (VaultLockedError otherwise: nothing is kept, start a new one).
-   * SIGNED_ROSTERS_OFF while signed lists are off; `unknown_team` for a team the space list doesn't hold as
-   * a known team.
+   * number of this user and the admin who is confirming them (`confirmingAdmin`, named in `admin`), asking
+   * more groups after each miss with that admin (`ASK_SIZES`, kept across sessions until a pass). A passed
+   * submit keeps that admin in the space list, `trust: { a, k, at }`, only if this device stayed unlocked
+   * since the check started (VaultLockedError otherwise: nothing is kept, start a new one). Once kept here,
+   * the submit answers true whatever the upload does: a failed upload is recorded (`spaceListError`) and
+   * retried by the next `sync()`, which also rethrows `unauthorized`. SIGNED_ROSTERS_OFF while signed lists
+   * are off; `unknown_team` for a team the space list doesn't hold as a known team.
    */
-  async checkWithAdmin(teamId: string): Promise<CheckSession> {
+  async checkWithAdmin(teamId: string): Promise<CheckSession & { admin: { userId: string; email: string } }> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with an admin isn't on yet");
     const mine = new Uint8Array(this.signKeys().publicKey);
     const gen = this.lockGen;
@@ -1040,18 +1059,26 @@ export class VaultAccount {
     const admin = await this.api.confirmingAdmin(teamId);
     const adminKey = fromB64url(admin.signPublicKey);
     const k = await signKeyHash(adminKey);
-    return startCheck(mine, adminKey, async () => {
-      await this.exclusive(async () => {
-        if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
-        const before = this.lists.entry(teamId)?.trust;
-        // A new check replaces the stored one: written strictly after it, even when this clock is behind.
-        const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
-        if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
-        await this.saveCache();
-        this.emit();
-      });
-      await this.uploadSpaceList();
-    });
+    const check = await startCheck(
+      mine,
+      adminKey,
+      async () => {
+        await this.exclusive(async () => {
+          if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
+          const before = this.lists.entry(teamId)?.trust;
+          // A new check replaces the stored one: written strictly after it, even when this clock is behind.
+          const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
+          if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
+          await this.saveCache();
+          this.emit();
+        });
+        // The check stands once kept here: other failures are recorded by the upload, and the list stays
+        // pending; `unauthorized` resurfaces on the next sync.
+        await this.uploadSpaceList().catch(() => undefined);
+      },
+      this.checkLevels.for(teamId, admin.userId),
+    );
+    return Object.assign(check, { admin: { userId: admin.userId, email: admin.email } });
   }
 
   async setRole(teamId: string, userId: string, role: TeamRole): Promise<void> {

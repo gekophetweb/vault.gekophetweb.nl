@@ -17,16 +17,17 @@ import {
 
 /**
  * The safety-number check of one pair (design §5.4), on one device. `groups` is the pair's number, which
- * this device shows the other person; `ask` the two groups (indexes 0–11) it asks its own user to type as
- * the other person reads them out. A submit that doesn't match answers false and picks new groups; one
- * that matches answers true once what it unlocks is done (if that throws, so does the submit, and the
- * check has not passed). `submitQr` takes the other device's `qr` and compares the whole number.
+ * this device shows the other person; `ask` the groups (indexes 0–11, ascending) it asks its own user to
+ * type, in that order, as the other person reads them out. A submit that doesn't match answers false and
+ * asks again, for more groups (see `ASK_SIZES`); one that matches answers true once what it unlocks is done
+ * (if that throws, so does the submit, and the check has neither passed nor missed). `submitQr` takes the
+ * other device's `qr` and compares the whole number, at any level.
  */
 export type CheckSession = {
-  groups: string[];
-  ask: [number, number];
-  qr: string;
-  submit(typed: [string, string]): Promise<boolean>;
+  readonly groups: readonly string[];
+  readonly ask: readonly number[];
+  readonly qr: string;
+  submit(typed: readonly string[]): Promise<boolean>;
   submitQr(payload: string): Promise<boolean>;
 };
 
@@ -42,43 +43,123 @@ export const TEAM_NOT_SIGNED = "team_not_signed";
 export const ROSTER_INVALID = "roster_invalid";
 
 /**
+ * How many groups a check asks for, by the number of misses for the pair: 2, then 4, then all 12. A server
+ * can search for a key whose number matches the real one in a couple of groups; with retries at two groups
+ * such a key would pass by chance, with four or more it can't.
+ */
+export const ASK_SIZES = [2, 4, 12] as const;
+
+/** One pair's level: how many groups to ask, and what a miss or a pass does to it. */
+export type CheckLevel = { size(): number; miss(): void; pass(): void };
+
+/**
+ * The misses per (team, other user), in memory only: a new session for the pair starts at the level the
+ * last one left, so restarting the check doesn't go back to two groups. A pass resets it.
+ */
+export class CheckLevels {
+  private readonly misses = new Map<string, number>();
+
+  for(teamId: string, otherUserId: string): CheckLevel {
+    const key = `${teamId}\n${otherUserId}`;
+    const top = ASK_SIZES.length - 1;
+    return {
+      size: () => ASK_SIZES[Math.min(this.misses.get(key) ?? 0, top)]!,
+      miss: () => void this.misses.set(key, Math.min((this.misses.get(key) ?? 0) + 1, top)),
+      pass: () => void this.misses.delete(key),
+    };
+  }
+}
+
+/**
  * Starts the check between this device's signing key (`mine`) and the other person's (`theirs`, as this
- * device got it). The groups to ask are picked only now, after both keys are fixed. `onPass` runs on a
- * matching submit; `random` is for tests.
+ * device got it), at the pair's `level`. The groups to ask are picked only now, after both keys are fixed.
+ * `onPass` runs on a matching submit; `random` is for tests.
  */
 export async function startCheck(
   mine: Uint8Array,
   theirs: Uint8Array,
   onPass: () => Promise<void>,
+  level: CheckLevel,
   random: () => number = cryptoRandom,
 ): Promise<CheckSession> {
-  const number = await safetyNumber(mine, theirs);
-  const settle = async (ok: boolean): Promise<boolean> => {
-    if (!ok) {
-      session.ask = pickGroups(random);
+  return checkSession(await safetyNumber(mine, theirs), onPass, level, random);
+}
+
+/** The session over a computed number (`startCheck`; exported for tests). */
+export function checkSession(
+  number: readonly string[],
+  onPass: () => Promise<void>,
+  level: CheckLevel,
+  random: () => number = cryptoRandom,
+): CheckSession {
+  return new Check(number, onPass, level, random);
+}
+
+class Check implements CheckSession {
+  readonly groups: readonly string[];
+  readonly qr: string;
+  #ask: readonly number[];
+
+  constructor(
+    private readonly number: readonly string[],
+    private readonly onPass: () => Promise<void>,
+    private readonly level: CheckLevel,
+    private readonly random: () => number,
+  ) {
+    this.groups = Object.freeze([...number]);
+    this.qr = safetyQrPayload([...number]);
+    this.#ask = this.pick();
+  }
+
+  get ask(): readonly number[] {
+    return this.#ask;
+  }
+
+  async submit(typed: readonly string[]): Promise<boolean> {
+    // Another session for the pair missed since these groups were picked: ask again, at the new level.
+    if (this.#ask.length < this.level.size()) {
+      this.#ask = this.pick();
       return false;
     }
-    await onPass();
+    return this.settle(checkGroups(this.number, this.#ask, typed));
+  }
+
+  submitQr(payload: string): Promise<boolean> {
+    return this.settle(checkQrPayload([...this.number], payload));
+  }
+
+  private async settle(ok: boolean): Promise<boolean> {
+    if (!ok) {
+      this.level.miss();
+      this.#ask = this.pick();
+      return false;
+    }
+    await this.onPass();
+    this.level.pass();
     return true;
-  };
-  const session: CheckSession = {
-    groups: [...number],
-    ask: pickGroups(random),
-    qr: safetyQrPayload(number),
-    submit: (typed) => settle(checkGroups(number, session.ask, typed)),
-    submitQr: (payload) => settle(checkQrPayload(number, payload)),
-  };
-  return session;
+  }
+
+  private pick(): readonly number[] {
+    return Object.freeze(pickGroups(this.random, this.level.size()).sort((a, b) => a - b));
+  }
 }
 
 /** With signed member lists off (release A) there is nothing to check: no groups, and nothing passes. */
 export const noCheck = (): CheckSession => ({
-  groups: [],
-  ask: [0, 1],
-  qr: "",
+  get groups(): readonly string[] {
+    return NOTHING;
+  },
+  get ask(): readonly number[] {
+    return NOTHING;
+  },
+  get qr(): string {
+    return "";
+  },
   submit: async () => false,
   submitQr: async () => false,
 });
+
+const NOTHING: readonly never[] = Object.freeze([]);
 
 /**
  * The list after `current` with `member` added as a `member` (design §5.3, confirm), signed by `signer`

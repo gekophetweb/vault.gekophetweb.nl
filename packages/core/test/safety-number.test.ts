@@ -31,6 +31,24 @@ describe("checkGroups", () => {
     expect(checkGroups(number, picked, [number[2]! + "0", number[9]!])).toBe(false);
     expect(checkGroups(number, picked, [number[9]!, number[2]!])).toBe(false);
   });
+  it("takes any number of distinct picks: 4, or all 12", () => {
+    const four = [0, 3, 7, 11];
+    expect(checkGroups(number, four, four.map((i) => number[i]!))).toBe(true);
+    expect(checkGroups(number, four, [number[0]!, number[3]!, number[7]!, number[10]!])).toBe(false);
+    const all = number.map((_, i) => i);
+    expect(checkGroups(number, all, [...number])).toBe(true);
+    const oneOff = [...number];
+    oneOff[5] = oneOff[5]!.slice(0, 4) + ((Number(oneOff[5]![4]) + 1) % 10);
+    expect(checkGroups(number, all, oneOff)).toBe(false);
+  });
+  it("refuses a length mismatch, no picks, a repeated pick, or an index out of range", () => {
+    expect(checkGroups(number, [2, 9], [number[2]!])).toBe(false);
+    expect(checkGroups(number, [2, 9], [number[2]!, number[9]!, number[0]!])).toBe(false);
+    expect(checkGroups(number, [], [])).toBe(false);
+    expect(checkGroups(number, [2, 2], [number[2]!, number[2]!])).toBe(false);
+    expect(checkGroups(number, [2, 12], [number[2]!, "00000"])).toBe(false);
+    expect(checkGroups(number, [2, -1], [number[2]!, "00000"])).toBe(false);
+  });
 });
 
 describe("pickGroups", () => {
@@ -50,7 +68,28 @@ describe("pickGroups", () => {
     expect(a).not.toBe(b);
     const [c, d] = pickGroups(() => 0.9999999999);
     expect(c).not.toBe(d);
-    expect(Math.max(c, d)).toBeLessThanOrEqual(11);
+    expect(Math.max(c!, d!)).toBeLessThanOrEqual(11);
+  });
+  it("picks n distinct groups: two by default, 4, or all 12", () => {
+    expect(pickGroups(Math.random)).toHaveLength(2);
+    for (let i = 0; i < 300; i++) {
+      const four = pickGroups(Math.random, 4);
+      expect(four).toHaveLength(4);
+      expect(new Set(four).size).toBe(4);
+      for (const n of four) expect(n >= 0 && n <= 11 && Number.isInteger(n)).toBe(true);
+    }
+    expect([...pickGroups(Math.random, 12)].sort((x, y) => x - y)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(pickGroups(() => 0, 4)).toEqual([0, 1, 2, 3]);
+    const high = pickGroups(() => 0.9999999999, 12);
+    expect(new Set(high).size).toBe(12);
+  });
+  it("every group can be picked", () => {
+    const seen = new Set<number>();
+    for (let i = 0; i < 500; i++) for (const n of pickGroups(Math.random, 2)) seen.add(n);
+    expect(seen.size).toBe(12);
+  });
+  it("refuses a count outside 1..12", () => {
+    for (const n of [0, 13, 2.5, -1]) expect(() => pickGroups(Math.random, n)).toThrow(RangeError);
   });
   it("cryptoRandom is in [0,1)", () => {
     for (let i = 0; i < 100; i++) {
