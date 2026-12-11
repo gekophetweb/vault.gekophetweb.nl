@@ -330,6 +330,8 @@ export function createApiClient(opts: ApiClientOptions) {
       call("GET", `/api/teams/${enc(id)}/rosters?since=${since}`, undefined, S.TeamRostersResponse, true),
     confirmingAdmin: (id: string): Promise<Out<typeof S.ConfirmingAdminResponse>> =>
       call("GET", `/api/teams/${enc(id)}/confirming-admin`, undefined, S.ConfirmingAdminResponse, true),
+    teamAdmins: (id: string): Promise<Out<typeof S.TeamAdminsResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/admins`, undefined, S.TeamAdminsResponse, true),
     confirmMember: (
       id: string,
       userId: string,

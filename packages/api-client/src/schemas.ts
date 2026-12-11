@@ -545,6 +545,13 @@ export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto) })
 export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32 });
 export type ConfirmingAdminResponse = z.infer<typeof ConfirmingAdminResponse>;
 
+/**
+ * `GET /api/teams/:id/admins` (confirmed members): the team's confirmed admins, to name the one a member checks
+ * with. The server only lists them: which admin's key a device trusts is decided on the device.
+ */
+export const TeamAdminsResponse = z.object({ admins: z.array(z.object({ userId: Uuid, email: z.string() })) });
+export type TeamAdminsResponse = z.infer<typeof TeamAdminsResponse>;
+
 export const ConfirmMemberRequest = z.object({
   wrappedTeamKey: SealedIn,
   keyVersion: z.number().int().positive(),

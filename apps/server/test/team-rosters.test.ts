@@ -347,6 +347,31 @@ describe("signed member list chain", () => {
     expect((await ca(bob)).status).toBe(404); // now confirmed
   });
 
+  it("admins: a confirmed member gets the team's admins (user id and email); anyone else gets 404 (R38)", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    const carol = await accepted(s, admin, t, "carol@example.com");
+    const admins = (u: U, id = t.id) => call(s, "GET", `/api/teams/${id}/admins`, u.auth);
+    expect((await admins(bob)).status).toBe(404); // accepted, not confirmed
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    const r = await admins(bob);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ admins: [{ userId: admin.userId, email: "admin@example.com" }] });
+    // Every confirmed admin, the caller included; accepted members and plain members never.
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect(await (await admins(admin)).json()).toEqual({
+      admins: [
+        { userId: admin.userId, email: "admin@example.com" },
+        { userId: bob.userId, email: "bob@example.com" },
+      ],
+    });
+    expect((await admins(carol)).status).toBe(404);
+    expect((await admins(await user(s, "out@example.com"))).status).toBe(404);
+    expect((await admins(bob, crypto.randomUUID())).status).toBe(404);
+    expect((await admins(bob, "not-a-uuid")).status).toBe(404);
+  });
+
   it("confirming-admin is 404 when that admin has no sign key", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);

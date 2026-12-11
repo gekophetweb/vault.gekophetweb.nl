@@ -670,6 +670,14 @@ describe("signed team rosters", () => {
     expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/confirming-admin`);
   });
 
+  it("teamAdmins GETs /admins", async () => {
+    const body = { admins: [{ userId: USER, email: "a@b.c" }] };
+    const { client, fetchMock } = setup(() => json(200, body));
+    expect(await client.teamAdmins(TEAM)).toEqual(body);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/admins`);
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe("GET");
+  });
+
   it("maps HTTP 426 upgrade_required to an ApiError", async () => {
     const { client } = setup(() => json(426, { code: "upgrade_required", message: "Update the app" }));
     const err = await client.listTeams().catch((e: unknown) => e);

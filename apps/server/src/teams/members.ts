@@ -496,6 +496,31 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.json({ userId: a.userId, email: a.email, signPublicKey: a.signPublicKey });
   });
 
+  /**
+   * The team's confirmed admins (user id and email), for its confirmed members (404 for anyone else): a member
+   * waiting for a check names the admin to check with by email. Only a list: which admin's signing key a device
+   * trusts is decided on the device (design §5.4).
+   */
+  app.get("/:id/admins", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const userId = c.get("userId");
+    const out = await db.orm.transaction(
+      async (t) => {
+        if (!(await teamAccess(t, userId, teamId))) return null;
+        return t
+          .select({ userId: teamMembers.userId, email: users.email })
+          .from(teamMembers)
+          .innerJoin(users, eq(users.id, teamMembers.userId))
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.role, "admin"), eq(teamMembers.status, "confirmed")))
+          .orderBy(teamMembers.createdAt, teamMembers.userId);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return nf(c);
+    return c.json({ admins: out });
+  });
+
   app.get("/:id/audit", async (c) => {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
