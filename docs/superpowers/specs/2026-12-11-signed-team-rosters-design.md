@@ -216,11 +216,15 @@ Every change to members or roles is a new signed list, made on an admin's device
   <member>" is offered only for the confirmed members whose check is with this admin: the ones whose first
   list holding them this admin signed. A member who starts the check before any admin opened their
   confirmation is told "Your admin hasn't opened your confirmation yet — ask them to start it, then try
-  again.", not the server's 404.
+  again.", not the server's 404; when the confirming admin has no signing key yet the server answers 409
+  `no_keys` and the member is told their admin's app can't run the check yet.
 - **The account's own lists** *(changed after final review)*: with no check stored, or a stored check with
   the account itself (`trust.a` is this user) that doesn't root on this device, a device roots on the
   earliest list holding this user that verifies under this device's own signing key (only this account can
-  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward. So a
+  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward. With a
+  stored check that has an `s`, the self-root counts only when the walk from it ends trusted at or past `s`,
+  through the list of that `seq` with hash `h`; otherwise the device trusts no list (signed changes are
+  refused, the lists shown as unavailable), and such a walk never records a conflict. So a
   reply lost after creating a team or signing `seq 1` doesn't lock the admin out of their own team. When
   nothing roots and the one to check with would be the user themselves (say a third device after the server
   forged the sealed key), the team is closed as **"This team's key or member list can't be verified on this
@@ -290,7 +294,9 @@ Every change to members or roles is a new signed list, made on an admin's device
    *(my call: no one loses data they already have, and the attack needs a new key, which is exactly
    what waits for the check.)* A device that has seen the team with a signed list remembers it (stored on
    the device): a server that later stops naming a list can't put the member back on today's rules, where
-   a key linked from the one they hold would be taken *(changed after final review)*.
+   a key linked from the one they hold would be taken *(changed after final review)*. It is remembered only
+   on evidence a server without the team key can't fake: a check, a verified list, or a served list that
+   opens under a team key the device holds (a bare `rosterSeq` is not enough).
 5. **Server enforcement for compatibility (not security):** once a team has a signed list, the server
    refuses confirm, role change and rotate requests without one (`426 upgrade_required`), so an old app
    can't break the chain. Creating a team without a list is never refused *(changed after final review)*:
