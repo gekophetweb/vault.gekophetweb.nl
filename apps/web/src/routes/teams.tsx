@@ -174,10 +174,10 @@ export function TeamsPage() {
   const closed = signed ? account.teamsAwaitingCheck() : [];
   const awaiting = signed
     ? [
-        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState }])),
+        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail }])),
         ...teams
           .filter((t) => t.trustState === "waiting_check")
-          .map((t) => ({ id: t.id, trustState: "waiting_check" as const })),
+          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail })),
       ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
@@ -250,7 +250,8 @@ export function TeamsPage() {
           <ul className="device-list">
             {awaiting.map((t) => {
               const name = nameOf(t.id);
-              const admin = `an admin of ${name ?? "this team"}`;
+              // By email once the account fetched the team's admins (R38).
+              const admin = t.adminEmail ?? `an admin of ${name ?? "this team"}`;
               return (
                 <li key={t.id}>
                   <div>

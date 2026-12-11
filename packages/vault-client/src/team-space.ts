@@ -672,6 +672,28 @@ export class TeamSpace {
   }
 
   /**
+   * Who signed the first of `lists` holding each member (user id -> signer), opened with the keys held here (older
+   * versions through the key links from the current one). Nothing is verified: it is shown only (R38).
+   */
+  async firstSigners(ctx: ActivateContext, lists: readonly RosterListDto[]): Promise<Map<string, string>> {
+    const d = this.dto.wrappedTeamKey ? this.dto : null;
+    const derived = new Map<number, Uint8Array>();
+    const out = new Map<string, string>();
+    try {
+      for (const l of [...lists].sort((x, y) => x.seq - y.seq)) {
+        const key = await this.keyFor(ctx, l.keyVersion, d, derived).catch(() => null);
+        if (!key) continue;
+        const list = await openList(this.id, l, key);
+        if (!list) continue;
+        for (const m of list.body.members) if (!out.has(m.userId)) out.set(m.userId, list.body.signer);
+      }
+      return out;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
    * Who signed the first list holding this user (`openListOf` "first_with_me"), to show while the user hasn't
    * checked; kept once found. Undefined when it can't be told (yet).
    */

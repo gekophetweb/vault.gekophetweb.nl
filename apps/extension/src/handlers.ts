@@ -106,7 +106,9 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
     const open = account
       .teams()
-      .flatMap((t) => (t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState }] : []));
+      .flatMap((t) =>
+        t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState, adminEmail: t.checkAdminEmail }] : [],
+      );
     teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
   }
   return {

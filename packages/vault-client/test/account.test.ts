@@ -1538,7 +1538,7 @@ describe("VaultAccount", () => {
       await b.sync();
       expect(b.team(teamId)).toBeUndefined();
       // The admin to check with: who signed the list that adds them (design §5.4).
-      expect(b.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A }]);
+      expect(b.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A, adminEmail: EMAIL[A] }]);
     });
 
     describe("switching an existing team over (design §5.6)", () => {
@@ -1699,6 +1699,47 @@ describe("VaultAccount", () => {
         expect(again.team(teamId)!.role).toBe("admin");
       });
 
+      it("a waiting member sees the admin to check with by email, open or closed (R38)", async () => {
+        const { a, b, c, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        expect(b.team(teamId)).toMatchObject({ trustState: "waiting_check", checkAdmin: A, checkAdminEmail: EMAIL[A] });
+        // A rotation closes the team for C (who hasn't checked): still named by email.
+        await c.sync();
+        await a.remove(teamId, B);
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A, adminEmail: EMAIL[A] }]);
+        expect((await c.checkWithAdmin(teamId)).admin).toEqual({ userId: A, email: EMAIL[A] });
+      });
+
+      it("the admin is offered the check only with members whose first list it signed (R38)", async () => {
+        const { w, a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        expect(await a.membersAwaitingMyCheck(teamId)).toEqual([B, C]);
+        // D joins through A's check: the list that adds D is A's.
+        const d = await openSigned(w, D);
+        await joinSigned(a, d, D, teamId);
+        expect(await a.membersAwaitingMyCheck(teamId)).toEqual([B, C, D]);
+        // B, checked and made an admin, confirms nobody yet; a plain member is offered nothing.
+        await b.sync();
+        await checkBoth(a, b, teamId, B);
+        await a.setRole(teamId, B, "admin");
+        await b.sync();
+        expect(await b.membersAwaitingMyCheck(teamId)).toEqual([]);
+        expect(await d.membersAwaitingMyCheck(teamId)).toEqual([]);
+        // A member B confirms is B's to check with, not A's.
+        const E = "0190a0a0-0000-7000-8000-0000000000e5";
+        EMAIL[E] = "e@example.com";
+        w.server.addUser(E, EMAIL[E]);
+        w.keys[E] = generateKey();
+        const e = await openSigned(w, E);
+        await joinSigned(b, e, E, teamId);
+        await a.sync();
+        expect(await b.membersAwaitingMyCheck(teamId)).toEqual([E]);
+        expect(await a.membersAwaitingMyCheck(teamId)).toEqual([B, C, D]);
+      });
+
       it("seq 1 names only the signing admin as admin: another admin on the server goes in as a member, marked (R35)", async () => {
         const { w, a, b, teamId } = await legacyTeam({ bAdmin: true });
         expect(w.server.team(teamId).members.get(B)!.role).toBe("admin");
@@ -1842,12 +1883,12 @@ describe("VaultAccount", () => {
         expect(w.server.team(teamId).space.keyVersion).toBe(2);
         await b.sync();
         expect(b.team(teamId)).toBeUndefined();
-        expect(b.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A }]);
+        expect(b.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A, adminEmail: EMAIL[A] }]);
         expect(sealedVersions(sB, B, teamId)).toEqual([1]);
 
         // The check: B with the admin who signed seq 1; A with B's keys in the signed list.
         const mine = await b.checkWithAdmin(teamId);
-        expect(mine.admin).toEqual({ userId: A, email: "" });
+        expect(mine.admin).toEqual({ userId: A, email: EMAIL[A] });
         const theirs = await a.checkMember(teamId, B);
         expect(theirs.groups).toEqual(mine.groups);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
@@ -2160,7 +2201,7 @@ describe("VaultAccount", () => {
 
         await c.sync();
         expect(c.team(teamId)).toBeUndefined();
-        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A }]);
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A, adminEmail: EMAIL[A] }]);
         expect(spaceOf(c, teamId).lastError?.code).toBe(TEAM_TRUST_CONFLICT);
         // Still closed on the next sync.
         await c.sync();
@@ -2242,7 +2283,7 @@ describe("VaultAccount", () => {
         t.rosters[i] = await forgedByB(w, b, teamId, prev, k1);
         await c.sync();
         expect(c.team(teamId)).toBeUndefined();
-        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A }]);
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A, adminEmail: EMAIL[A] }]);
       });
 
       it("two devices of the account with the same s and different h is a conflict", async () => {
@@ -2255,7 +2296,7 @@ describe("VaultAccount", () => {
         u.spaceList = { enc: await encryptSpaceList(w.keys[C]!, C, list), revision: u.spaceList!.revision + 1 };
         await c.sync();
         expect(c.team(teamId)).toBeUndefined();
-        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A }]);
+        expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A, adminEmail: EMAIL[A] }]);
       });
     });
 
@@ -2510,7 +2551,7 @@ describe("VaultAccount", () => {
         const b1 = await openSigned(w, B);
         await b1.sync();
         expect(b1.team(teamId)).toBeUndefined();
-        expect(b1.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A }]);
+        expect(b1.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A, adminEmail: EMAIL[A] }]);
         const mine = await b1.checkWithAdmin(teamId);
         const admin = await a.checkMember(teamId, B);
         expect(await mine.submit(mine.ask.map((i) => admin.groups[i]!))).toBe(true);

@@ -108,6 +108,29 @@ describe("Teams page (member) with signed lists", () => {
     w.session.dispose();
   });
 
+  it("names the admin to check with by email (R38), closed or open", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await sharedTeam(w, "Ops");
+    vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "closed-team", trustState: "waiting_check", admin: B_ID, adminEmail: B_EMAIL }]);
+    const orig = account.teams.bind(account);
+    let mapped: ReturnType<typeof orig> = [];
+    let source: unknown = null;
+    vi.spyOn(account, "teams").mockImplementation(() => {
+      const t = orig();
+      if (t !== source) {
+        source = t;
+        mapped = t.map((x) => (x.id === teamId ? { ...x, trustState: "waiting_check" as const, checkAdmin: B_ID, checkAdminEmail: "c@example.com" } : x));
+      }
+      return mapped;
+    });
+    renderAt(w.session, "/teams");
+    expect(await screen.findByText(`Waiting for your check with ${B_EMAIL}`)).toBeTruthy();
+    expect(await screen.findByText("Waiting for your check with c@example.com")).toBeTruthy();
+    w.session.dispose();
+  });
+
   it("an admin with no email shows 'an admin of <team name>'", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
@@ -240,16 +263,32 @@ describe("Team settings with signed lists", () => {
     w.session.dispose();
   });
 
+  it("offers the check only with members whose check admin is this admin (R38)", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await screen.findByLabelText(`Role of ${B_EMAIL}`);
+    await waitFor(() => expect(account.membersAwaitingMyCheck).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: `Check with ${B_EMAIL}` })).toBeNull();
+    w.session.dispose();
+  });
+
   it("an admin can check with a confirmed member of a signed team", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
     signed(account);
     const teamId = await sharedTeam(w, "Ops", "admin");
     trustAs(account, "trusted");
+    const awaiting = vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([B_ID]);
     const checkMember = vi.spyOn(account, "checkMember").mockResolvedValue(check());
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await screen.findByRole("button", { name: `Check with ${B_EMAIL}` }));
+    expect(awaiting).toHaveBeenCalledWith(teamId);
     expect(await screen.findByLabelText("Group 1")).toBeTruthy();
     expect(checkMember).toHaveBeenCalledWith(teamId, B_ID);
     w.session.dispose();

@@ -147,7 +147,7 @@ export type TeamToCheck = { id: string; name: string; trustState: "waiting_check
 
 /** The teams to list (each once, the first entry winning); `names` holds the teams this phone has opened. */
 export function awaitingCheckRows(
-  awaiting: readonly { id: string; trustState: TeamToCheck["trustState"] }[],
+  awaiting: readonly { id: string; trustState: TeamToCheck["trustState"]; adminEmail?: string }[],
   names: ReadonlyMap<string, string>,
 ): TeamToCheck[] {
   const seen = new Set<string>();
@@ -156,7 +156,7 @@ export function awaitingCheckRows(
     if (seen.has(t.id)) continue;
     seen.add(t.id);
     const name = names.get(t.id) ?? null;
-    const admin = t.trustState === "unverifiable" ? "" : checkAdminLabel("", name);
+    const admin = t.trustState === "unverifiable" ? "" : checkAdminLabel(t.adminEmail ?? "", name);
     out.push({ id: t.id, name: name ?? "A team", trustState: t.trustState, admin });
   }
   return out;

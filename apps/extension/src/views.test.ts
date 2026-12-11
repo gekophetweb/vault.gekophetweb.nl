@@ -74,6 +74,12 @@ describe("awaitingCheckRows", () => {
     ]);
   });
 
+  it("names the admin by email when the account knows it (R38)", () => {
+    expect(awaitingCheckRows([{ id: "t1", trustState: "waiting_check", adminEmail: "ann@example.com" }], names)).toEqual([
+      { id: "t1", name: "Team Blue", trustState: "waiting_check", admin: "ann@example.com" },
+    ]);
+  });
+
   it("lists an unverifiable team with nobody to check with (R37)", () => {
     expect(awaitingCheckRows([{ id: "t1", trustState: "unverifiable" }], names)).toEqual([
       { id: "t1", name: "Team Blue", trustState: "unverifiable", admin: "" },

@@ -91,6 +91,7 @@ export type AccountApi = Pick<
   | "declineInvite"
   | "memberPublicKey"
   | "confirmingAdmin"
+  | "teamAdmins"
   | "teamRosters"
   | "confirmMember"
   | "setMemberRole"
@@ -207,13 +208,22 @@ export type TeamView = {
    * over to signed lists (design §5.6.3), the admin who signed its first list. Shown only; the check verifies it.
    */
   checkAdmin?: string;
+  /** `checkAdmin`'s email, once the team's admins were fetched (`GET …/admins`, on `sync`). Shown only. */
+  checkAdminEmail?: string;
 };
 
 /**
  * A confirmed team closed until the user checks with an admin (`teamsAwaitingCheck`), or that can't be verified on
  * this device at all ("unverifiable": there is nobody to check with; nothing to do here).
  */
-export type TeamAwaitingCheck = { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; admin?: string };
+export type TeamAwaitingCheck = {
+  id: string;
+  trustState: "waiting_check" | "conflict" | "unverifiable";
+  /** The admin to check with (user id), when known. */
+  admin?: string;
+  /** `admin`'s email, once the team's admins were fetched (on `sync`). Shown only. */
+  adminEmail?: string;
+};
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
 type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
@@ -362,6 +372,8 @@ export class VaultAccount {
    * key checked. Making someone an admin of a signed team needs one for the key the trusted list holds (R35).
    */
   private readonly checkedMembers = new Map<string, string>();
+  /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
+  private readonly adminEmails = new Map<string, ReadonlyMap<string, string>>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
@@ -461,7 +473,7 @@ export class VaultAccount {
             unverified: !this.known.has(s.id),
             kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
             trustState: s.trustState,
-            ...(s.trustState === "waiting_check" && s.checkAdmin !== undefined ? { checkAdmin: s.checkAdmin } : {}),
+            ...(s.trustState === "waiting_check" && s.checkAdmin !== undefined ? { checkAdmin: s.checkAdmin, ...this.emailOf(s.id, s.checkAdmin, "checkAdminEmail") } : {}),
           }),
         );
       }
@@ -560,7 +572,7 @@ export class VaultAccount {
       if (!s.confirmed || s.rejoin) continue;
       const state = s.trustState;
       if (state === "conflict" || ((state === "waiting_check" || state === "unverifiable") && !s.vault)) {
-        out.push({ id: s.id, trustState: state, ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin } : {}) });
+        out.push({ id: s.id, trustState: state, ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin, ...this.emailOf(s.id, s.checkAdmin, "adminEmail") } : {}) });
       }
     }
     return out;
@@ -574,6 +586,53 @@ export class VaultAccount {
     if (!this.signedTeam(s)) return s.dto.role;
     const list = s.trustState === "trusted" ? s.roster?.current() : null;
     return list?.body.members.find((m) => m.userId === this.userId)?.role ?? "member";
+  }
+
+  /** `{ [field]: email }` of admin `userId` of the team, when fetched; else nothing. */
+  private emailOf<K extends string>(teamId: string, userId: string, field: K): { [P in K]?: string } {
+    const email = this.adminEmails.get(teamId)?.get(userId);
+    return (email !== undefined ? { [field]: email } : {}) as { [P in K]?: string };
+  }
+
+  /**
+   * Fetches the admins of teams waiting for a check (or in conflict) whose check admin's email isn't known yet,
+   * so the apps can name them (R38). Failures are ignored (tried again on the next sync).
+   */
+  private async fetchAdminEmails(): Promise<void> {
+    if (!this.signedRosters) return;
+    let changed = false;
+    for (const s of [...this.spaces.values()]) {
+      if (!s.confirmed || s.checkAdmin === undefined || this.adminEmails.get(s.id)?.has(s.checkAdmin)) continue;
+      if (s.trustState !== "waiting_check" && s.trustState !== "conflict") continue;
+      try {
+        const { admins } = await this.api.teamAdmins(s.id);
+        this.adminEmails.set(s.id, new Map(admins.map((a) => [a.userId, a.email] as const)));
+        changed = true;
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "unauthorized") throw err;
+      }
+    }
+    if (changed) this.emit();
+  }
+
+  /**
+   * Members of a signed team's trusted list (not this user) whose check admin is this user (R38): the one who
+   * signed the first list holding them, as their own device works it out (`seq 1` for the members of a team
+   * switched over, else the admin who confirmed them). The admin offers "Check with" only to them. Empty for a
+   * team without a trusted list here, or when this user isn't an admin in it; shown only (the check itself is
+   * `checkMember`). Sorted by user id.
+   */
+  async membersAwaitingMyCheck(teamId: string): Promise<string[]> {
+    const s = this.spaces.get(teamId);
+    const ctx = this.activateContext();
+    if (!s || !ctx || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+    const list = s.roster?.current();
+    if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+    const firsts = await s.firstSigners(ctx, (await this.api.teamRosters(teamId, 0)).rosters);
+    return list.body.members
+      .map((m) => m.userId)
+      .filter((u) => u !== this.userId && firsts.get(u) === this.userId)
+      .sort();
   }
 
   /**
@@ -637,6 +696,7 @@ export class VaultAccount {
     }
     // A space list that could not go up before (or was refused from the server) goes up now.
     await this.uploadSpaceList();
+    await this.fetchAdminEmails();
     if (this.userKeys) {
       for (const s of [...this.spaces.values()]) {
         if (this.owesRotation(s)) await this.rotate(s.id);
@@ -1321,8 +1381,10 @@ export class VaultAccount {
     const admin = list.body.signer;
     const k = await signKeyHash(adminKey);
     const h = await rosterHash(list);
-    // Only the admin members view names emails with user ids; a plain member's shows neither.
-    const email = (await this.api.listMembers(teamId).catch(() => null))?.members.find((m) => m.userId === admin)?.email ?? "";
+    // The team's admins by email (R38); "" when they can't be fetched now.
+    const admins = await this.api.teamAdmins(teamId).catch(() => null);
+    if (admins) this.adminEmails.set(teamId, new Map(admins.admins.map((x) => [x.userId, x.email] as const)));
+    const email = admins?.admins.find((m) => m.userId === admin)?.email ?? "";
     const check = await startCheck(
       mine,
       adminKey,

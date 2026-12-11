@@ -62,6 +62,7 @@ function TeamSettings({ team }: { team: TeamView }) {
   const navigate = useNavigate();
   const admin = team.role === "admin";
   const [members, setMembers] = useState<Members | null>(null);
+  const [mine, setMine] = useState<readonly string[]>([]);
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +74,8 @@ function TeamSettings({ team }: { team: TeamView }) {
     } catch (e) {
       setError(describeError(e));
     }
+    // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
+    if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
   }, [account, team.id]);
   useEffect(() => {
     void load();
@@ -98,8 +101,8 @@ function TeamSettings({ team }: { team: TeamView }) {
     if (await act(() => account.leave(team.id))) navigate("/teams", { replace: true });
   };
 
-  // Signed lists on: a confirmed member of a signed team can be checked with. The client has no record of who
-  // already checked, so every confirmed member but me is offered it.
+  // Signed lists on: the confirmed members of a signed team whose check is with this admin (the one who signed the
+  // first list holding them, as their own device works it out) are offered it (R38).
   const canCheck = admin && account.signedRosters && team.trustState === "trusted";
   const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
   // A signed team's roles are the ones in the list this device trusts (the server's may differ, design §5.6.2).
@@ -178,7 +181,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="admin">Admin</option>
                       </select>
                     )}
-                    {canCheck && m.status === "confirmed" && (
+                    {canCheck && m.status === "confirmed" && mine.includes(m.userId) && (
                       <button
                         type="button"
                         className="btn btn-small"

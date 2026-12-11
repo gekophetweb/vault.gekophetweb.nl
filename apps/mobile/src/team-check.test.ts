@@ -46,7 +46,12 @@ function session(over: { onPass?: () => void } = {}) {
   return s;
 }
 
-function data(opts: { signed: boolean; open?: { id: string; name: string; trustState: string }[]; closed?: { id: string; trustState: "waiting_check" | "conflict" | "unverifiable" }[]; email?: string }) {
+function data(opts: {
+  signed: boolean;
+  open?: { id: string; name: string; trustState: string; checkAdminEmail?: string }[];
+  closed?: { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
+  email?: string;
+}) {
   const checkSession = session();
   const checkWithAdmin = vi.fn(async () => Object.assign(checkSession, { admin: { userId: "u1", email: opts.email ?? "" } }));
   const account = {
@@ -74,6 +79,18 @@ describe("VaultData team check", () => {
     expect(d.teamsToCheck()).toEqual([
       { id: "t2", name: "A team", trustState: "conflict", admin: "an admin of this team" },
       { id: "t1", name: "Crew", trustState: "waiting_check", admin: "an admin of Crew" },
+    ]);
+  });
+
+  it("names the admin by email when the account knows it, closed or open (R38)", () => {
+    const { d } = data({
+      signed: true,
+      open: [{ id: "t1", name: "Crew", trustState: "waiting_check", checkAdminEmail: "bo@example.com" }],
+      closed: [{ id: "t2", trustState: "waiting_check", adminEmail: "ann@example.com" }],
+    });
+    expect(d.teamsToCheck()).toEqual([
+      { id: "t2", name: "A team", trustState: "waiting_check", admin: "ann@example.com" },
+      { id: "t1", name: "Crew", trustState: "waiting_check", admin: "bo@example.com" },
     ]);
   });
 

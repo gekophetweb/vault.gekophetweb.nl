@@ -846,6 +846,13 @@ export class FakeServer {
         const signPublicKey = this.signKeyOverride.get(adminId)?.signPublicKey ?? admin.keys.signPublicKey;
         return { userId: adminId, email: admin.email, signPublicKey };
       },
+      teamAdmins: async (teamId) => {
+        log("teamAdmins " + teamId);
+        const t = this.access(userId, teamId);
+        // As apps/server/src/teams/members.ts: the confirmed admins, for confirmed members only.
+        const admins = [...t.members].filter(([, m]) => m.role === "admin" && m.status === "confirmed");
+        return { admins: admins.map(([id]) => ({ userId: id, email: this.user(id).email })) };
+      },
       teamRosters: async (teamId, since) => {
         log("teamRosters " + teamId);
         const t = this.access(userId, teamId);

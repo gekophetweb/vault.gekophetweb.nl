@@ -35,11 +35,11 @@ export type AwaitingCheckRow = { id: string; name: string | null; trustState: "w
 
 /**
  * The teams waiting for a check (design §5.4–§5.5) with who to check with. A team is listed once. `names`
- * maps the teams this browser has opened; a closed team has no name here. A member's check is with any
- * admin, so the admin is named by the team ("an admin of <team>").
+ * maps the teams this browser has opened; a closed team has no name here. The admin is named by email once the
+ * account fetched it (R38), else by the team ("an admin of <team>").
  */
 export function awaitingCheckRows(
-  awaiting: readonly { id: string; trustState: AwaitingCheckRow["trustState"] }[],
+  awaiting: readonly { id: string; trustState: AwaitingCheckRow["trustState"]; adminEmail?: string }[],
   names: ReadonlyMap<string, string>,
 ): AwaitingCheckRow[] {
   const seen = new Set<string>();
@@ -48,7 +48,7 @@ export function awaitingCheckRows(
     if (seen.has(t.id)) continue;
     seen.add(t.id);
     const name = names.get(t.id) ?? null;
-    const admin = t.trustState === "unverifiable" ? "" : `an admin of ${name ?? "this team"}`;
+    const admin = t.trustState === "unverifiable" ? "" : (t.adminEmail ?? `an admin of ${name ?? "this team"}`);
     out.push({ id: t.id, name, trustState: t.trustState, admin });
   }
   return out;

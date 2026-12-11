@@ -46,6 +46,8 @@ type SpaceView = {
   lastError?: { code: string; message: string } | null;
   /** How this phone trusts the team's member list (signed lists on). */
   trustState?: string;
+  /** The admin to check with, by email, when the account knows it (R38). */
+  checkAdminEmail?: string;
 };
 
 /** What VaultData reads of a safety-number check (vault-client's CheckSession). */
@@ -65,7 +67,7 @@ export type AccountLike = {
   personalVaults(): readonly SpaceView[];
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
-  teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable" }[];
+  teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
   checkWithAdmin(teamId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
   createVault(name: string): Promise<string>;
   createTeam(name: string): Promise<string>;
@@ -232,7 +234,9 @@ export class VaultData {
     if (!account?.signedRosters) return [];
     const teams = account.teams();
     const open = teams.flatMap((t) =>
-      t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable" }] : [],
+      t.trustState === "waiting_check" || t.trustState === "unverifiable"
+        ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable", adminEmail: t.checkAdminEmail }]
+        : [],
     );
     return awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
   }
