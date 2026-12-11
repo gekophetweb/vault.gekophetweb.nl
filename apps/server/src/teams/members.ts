@@ -220,6 +220,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         role: teamMembers.role,
         status: teamMembers.status,
         publicKey: userKeys.publicKey,
+        signPublicKey: userKeys.signPublicKey,
+        keySig: userKeys.keySig,
       })
       .from(teamMembers)
       .innerJoin(users, eq(users.id, teamMembers.userId))
@@ -248,6 +250,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         // What a rotation seals the new team key to. An accepted member's key is fetched (and its
         // fingerprint checked) through the confirm flow's public-key endpoint instead.
         publicKey: r.status === "confirmed" ? (r.publicKey ?? null) : null,
+        ...(r.status === "confirmed" && r.signPublicKey && r.keySig ? { signPublicKey: r.signPublicKey, keySig: r.keySig } : {}),
       })),
       invites: invites.map((i) => ({ id: i.id, email: i.email, expiresAt: i.expiresAt.toISOString() })),
       pendingRemovals: Array.isArray(team?.p) ? team.p : [],
@@ -280,12 +283,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (access?.role !== "admin") return nf(c);
     const [row] = await db.orm
-      .select({ publicKey: userKeys.publicKey })
+      .select({ publicKey: userKeys.publicKey, signPublicKey: userKeys.signPublicKey, keySig: userKeys.keySig })
       .from(teamMembers)
       .innerJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
     if (!row) return nf(c);
-    return c.json({ publicKey: row.publicKey });
+    return c.json({
+      publicKey: row.publicKey,
+      ...(row.signPublicKey && row.keySig ? { signPublicKey: row.signPublicKey, keySig: row.keySig } : {}),
+    });
   });
 
   app.post("/:id/members/:userId/confirm", async (c) => {

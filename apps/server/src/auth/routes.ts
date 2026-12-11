@@ -241,7 +241,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
     await audit(db, u.id, "login", req);
     const [k] = await db.orm
-      .select({ publicKey: userKeys.publicKey, privateKeyEnc: userKeys.privateKeyEnc })
+      .select({
+        publicKey: userKeys.publicKey,
+        privateKeyEnc: userKeys.privateKeyEnc,
+        signPublicKey: userKeys.signPublicKey,
+        signPrivateKeyEnc: userKeys.signPrivateKeyEnc,
+        keySig: userKeys.keySig,
+      })
       .from(userKeys)
       .where(eq(userKeys.userId, u.id))
       .limit(1);
@@ -252,7 +258,15 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
       userId: u.id,
-      keys: k ?? null,
+      keys: k
+        ? {
+            publicKey: k.publicKey,
+            privateKeyEnc: k.privateKeyEnc,
+            ...(k.signPublicKey && k.signPrivateKeyEnc && k.keySig
+              ? { signPublicKey: k.signPublicKey, signPrivateKeyEnc: k.signPrivateKeyEnc, keySig: k.keySig }
+              : {}),
+          }
+        : null,
     });
   });
 

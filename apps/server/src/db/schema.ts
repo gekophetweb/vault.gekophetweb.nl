@@ -70,6 +70,11 @@ export const userKeys = pgTable("user_keys", {
     .references(() => users.id, { onDelete: "cascade" }),
   publicKey: text("public_key").notNull(),
   privateKeyEnc: text("private_key_enc").notNull(),
+  /** Ed25519 signing key, uploaded after registration; the server stores these and never verifies them. */
+  signPublicKey: text("sign_public_key"),
+  signPrivateKeyEnc: text("sign_private_key_enc"),
+  /** Signature by the signing key over (userId, X25519 public key). */
+  keySig: text("key_sig"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 

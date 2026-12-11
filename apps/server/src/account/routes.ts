@@ -173,6 +173,21 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
+  /** One-time upload of the signing key; never replaced. `keySig` is stored as sent (clients verify it). */
+  app.put("/sign-key", auth, async (c) => {
+    const b = await parseBody(c, S.PutSignKeyRequest);
+    const userId = c.get("userId");
+    const rows = await db.orm
+      .update(userKeys)
+      .set({ signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig })
+      .where(and(eq(userKeys.userId, userId), isNull(userKeys.signPublicKey)))
+      .returning({ userId: userKeys.userId });
+    if (rows.length > 0) return c.body(null, 204);
+    const [has] = await db.orm.select({ userId: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
+    if (!has) return fail(c, 409, "no_keys", "Account has no keypair yet");
+    return fail(c, 409, "conflict", "Signing key already exists");
+  });
+
   /** Replaces the encrypted space list when `baseRevision` is the stored revision; otherwise 409 with the current one. */
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
