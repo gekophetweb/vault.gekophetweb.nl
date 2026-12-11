@@ -45,15 +45,38 @@ export { ROSTER_INVALID } from "./roster-trust.js";
  */
 export const ASK_SIZES = [2, 4, 12] as const;
 
-/** One pair's level: how many groups to ask, and what a miss or a pass does to it. */
-export type CheckLevel = { size(): number; miss(): void; pass(): void };
+/** One pair's level: how many groups to ask, and what a miss or a pass does to it (done once it resolves). */
+export type CheckLevel = { size(): number; miss(): void | Promise<void>; pass(): void | Promise<void> };
+
+/** A pair's misses as the device stores them: `userId` for an admin's check with a member, none for a member's. */
+export type CheckLevelEntry = { teamId: string; userId?: string; misses: number };
 
 /**
- * The misses per check, in memory only: a new session starts at the level the last one left, so restarting
- * the check doesn't go back to two groups. A pass resets it.
+ * The misses per check: a new session starts at the level the last one left, so restarting the check doesn't
+ * go back to two groups. A pass resets it. `persist` stores them on the device after each change (R39), so a
+ * restart of the app doesn't either (`entries`, `load`).
  */
 export class CheckLevels {
   private readonly misses = new Map<string, number>();
+
+  constructor(private readonly persist?: () => Promise<void>) {}
+
+  /** The pairs with misses, to store. */
+  entries(): CheckLevelEntry[] {
+    return [...this.misses].map(([key, misses]) => {
+      const [teamId, other] = key.split("\n") as [string, string];
+      return other === "*" ? { teamId, misses } : { teamId, userId: other, misses };
+    });
+  }
+
+  /** Restores stored levels (ignoring malformed ones). */
+  load(entries: readonly CheckLevelEntry[]): void {
+    const top = ASK_SIZES.length - 1;
+    for (const e of entries) {
+      if (typeof e.teamId !== "string" || !Number.isInteger(e.misses) || e.misses <= 0) continue;
+      this.misses.set(`${e.teamId}\n${e.userId ?? "*"}`, Math.min(e.misses, top));
+    }
+  }
 
   /** An admin's check with a member: per (team, member), both chosen on this device. */
   for(teamId: string, otherUserId: string): CheckLevel {
@@ -72,8 +95,14 @@ export class CheckLevels {
     const top = ASK_SIZES.length - 1;
     return {
       size: () => ASK_SIZES[Math.min(this.misses.get(key) ?? 0, top)]!,
-      miss: () => void this.misses.set(key, Math.min((this.misses.get(key) ?? 0) + 1, top)),
-      pass: () => void this.misses.delete(key),
+      miss: () => {
+        this.misses.set(key, Math.min((this.misses.get(key) ?? 0) + 1, top));
+        return this.persist?.();
+      },
+      pass: () => {
+        if (!this.misses.delete(key)) return;
+        return this.persist?.();
+      },
     };
   }
 }
@@ -138,12 +167,12 @@ class Check implements CheckSession {
 
   private async settle(ok: boolean): Promise<boolean> {
     if (!ok) {
-      this.level.miss();
+      await this.level.miss();
       this.#ask = this.pick();
       return false;
     }
     await this.onPass();
-    this.level.pass();
+    await this.level.pass();
     return true;
   }
 

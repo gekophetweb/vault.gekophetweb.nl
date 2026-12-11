@@ -366,7 +366,8 @@ export class VaultAccount {
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
   /** Missed safety-number checks (admin: per team and member; member: per team), in memory: a restarted check asks as many groups. */
-  private readonly checkLevels = new CheckLevels();
+  // Stored on the device after each miss or pass (R39); a failed save keeps the level in memory.
+  private readonly checkLevels = new CheckLevels(() => this.saveCache().catch(() => undefined));
   /**
    * Admin-side checks passed in this app run (`checkMember`, or `confirm`'s check): `teamId\nuserId` -> the signing
    * key checked. Making someone an admin of a signed team needs one for the key the trusted list holds (R35).
@@ -2136,6 +2137,8 @@ export class VaultAccount {
       const mismatched = new Set(cached.anchorMismatch ?? []);
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
       const checkedAnchor = new Map((cached.checkedAnchor ?? []).map((c) => [c.teamId, c.anchor]));
+      const seenSigned = new Set(cached.signedTeams ?? []);
+      this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       for (const d of cached.teams) {
         const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
@@ -2143,6 +2146,7 @@ export class VaultAccount {
         s.rejoin = this.tombstones.has(d.id);
         s.trustedAt = trustedAt.get(d.id) ?? null;
         s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
+        s.seenSigned = seenSigned.has(d.id);
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
           s.anchorMismatch = true;
@@ -2170,6 +2174,8 @@ export class VaultAccount {
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
+      signedTeams: [...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id),
+      checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),
       pendingResets: [...this.pendingResets].map(([teamId, replaces]) => ({ teamId, replaces })),

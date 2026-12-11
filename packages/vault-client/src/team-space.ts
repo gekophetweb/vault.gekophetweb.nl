@@ -164,6 +164,12 @@ export class TeamSpace {
    * so a key verified against the anchor through links that are withheld later stays trusted.
    */
   checkedAnchor: string | null = null;
+  /**
+   * Seen with signed member lists on this device (signed lists on): it stays on the signed rules even when the
+   * server stops naming a list, so an unchecked member can't be put back on the old ones (design §5.6.4).
+   * Persisted (CachedTeams.signedTeams).
+   */
+  seenSigned = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
   roster: RosterTrust | null = null;
   /**
@@ -276,6 +282,7 @@ export class TeamSpace {
     try {
       await this.openKeys(ctx);
       if (ctx.signed && this.isSigned(ctx.signed.trust(this.id))) {
+        this.seenSigned = true;
         await this.syncRoster(ctx, ctx.signed);
       } else {
         this.trustState = "legacy";
@@ -347,7 +354,7 @@ export class TeamSpace {
    * (VaultAccount decides signed or not for changes with this too, never from `trustState`.)
    */
   isSigned(trust: TeamTrust | undefined): boolean {
-    return (this.dto.rosterSeq ?? null) !== null || trust !== undefined || this.roster?.current() != null;
+    return this.seenSigned || (this.dto.rosterSeq ?? null) !== null || trust !== undefined || this.roster?.current() != null;
   }
 
   /**
@@ -1040,6 +1047,7 @@ export class TeamSpace {
     this.pending = null;
     this.trustedAt = null;
     this.checkedAnchor = null;
+    this.seenSigned = false;
     this.roster = null;
     this.trustState = "legacy";
     this.checkAdmin = undefined;

@@ -1575,7 +1575,7 @@ describe("VaultAccount", () => {
         const b = await openSigned(w, B, sB);
         const c = await openSigned(w, C, sC);
         for (const x of [a, b, c]) await x.sync();
-        return { w, a, b, c, sB, teamId };
+        return { w, a, b, c, sA, sB, sC, teamId };
       }
 
       const signPub = (w: World, userId: string) => fromB64url(w.server.user(userId).keys!.signPublicKey!);
@@ -1738,6 +1738,75 @@ describe("VaultAccount", () => {
         await a.sync();
         expect(await b.membersAwaitingMyCheck(teamId)).toEqual([E]);
         expect(await a.membersAwaitingMyCheck(teamId)).toEqual([B, C, D]);
+      });
+
+      it("a server that stops listing the team's signed list can't put an unchecked member back on the old rules, also after a reload (R39)", async () => {
+        const { w, a, b, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        // The server says the team has no signed list (no rosterSeq, no lists) ...
+        const t = w.server.team(teamId);
+        t.rosterSeq = null;
+        t.rosters = [];
+        await b.sync();
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        // ... and then offers a key of its own (it holds K1 through a removed member), linked down to K1: the old
+        // rules would take it.
+        const k1 = await serverKey(w, teamId, A, 1);
+        const forged = await forgeKey(w, teamId, 2);
+        t.keyLinks.set(2, await wrapTeamKeyLink(forged, k1, { teamId, keyVersion: 2 }));
+        await b.sync();
+        expect(b.team(teamId)).toBeUndefined();
+        expect(sealedVersions(sB, B, teamId)).toEqual([1]);
+        // A fresh start of the app on this device remembers it too.
+        b.lock();
+        const again = await openSigned(w, B, sB);
+        await again.sync();
+        expect(again.team(teamId)).toBeUndefined();
+        expect(sealedVersions(sB, B, teamId)).toEqual([1]);
+        expect(again.teamsAwaitingCheck().map((x) => x.trustState)).toEqual(["waiting_check"]);
+      });
+
+      it("after a reload too, a server dropping the signed list doesn't put the team back on the old rules (R39)", async () => {
+        const { w, a, b, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        const t = w.server.team(teamId);
+        t.rosterSeq = null;
+        t.rosters = [];
+        b.lock();
+        const again = await openSigned(w, B, sB);
+        await again.sync();
+        expect(again.team(teamId)!.trustState).toBe("waiting_check");
+      });
+
+      it("the escalation after a miss survives a reload, on both sides (R39)", async () => {
+        const { w, a, b, sA, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        const theirs = await a.checkMember(teamId, B);
+        expect(theirs.ask).toHaveLength(2);
+        expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
+        const mine = await b.checkWithAdmin(teamId);
+        expect(await mine.submit(mine.ask.map(() => "00000"))).toBe(false);
+        a.lock();
+        b.lock();
+        const a2 = await openSigned(w, A, sA);
+        const b2 = await openSigned(w, B, sB);
+        await a2.sync();
+        await b2.sync();
+        const theirs2 = await a2.checkMember(teamId, B);
+        const mine2 = await b2.checkWithAdmin(teamId);
+        expect(theirs2.ask).toHaveLength(4);
+        expect(mine2.ask).toHaveLength(4);
+        // A pass resets it, also after a reload.
+        expect(await mine2.submit(mine2.ask.map((i) => theirs2.groups[i]!))).toBe(true);
+        expect(await theirs2.submit(theirs2.ask.map((i) => mine2.groups[i]!))).toBe(true);
+        a2.lock();
+        const a3 = await openSigned(w, A, sA);
+        await a3.sync();
+        expect((await a3.checkMember(teamId, B)).ask).toHaveLength(2);
       });
 
       it("seq 1 names only the signing admin as admin: another admin on the server goes in as a member, marked (R35)", async () => {

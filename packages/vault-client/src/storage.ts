@@ -120,6 +120,13 @@ export type CachedTeams = {
   /** Teams whose key failed the anchor check on this device (TeamSpace.anchorMismatch). */
   anchorMismatch?: string[];
   /**
+   * Teams this device has seen with signed member lists (TeamSpace.seenSigned, signed lists on): they stay on
+   * the signed rules even when the server stops naming a list (design §5.6.4).
+   */
+  signedTeams?: string[];
+  /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */
+  checkLevels?: { teamId: string; userId?: string; misses: number }[];
+  /**
    * When this device took each team's first key (the root of the keys it holds now), to tell a key
    * taken after a reset anchor from one held before it. Absent: before any reset.
    */
