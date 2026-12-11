@@ -1,0 +1,318 @@
+# Vault — Signed Team Rosters and the Required Safety-Number Check — Design
+
+Date: 2026-12-11. Status: draft, for review.
+
+## 1. Why
+
+A member's device takes a newer team key when walking the backward key links down from it ends in the
+key it already holds (`TeamSpace.verifyPending`, `packages/vault-client/src/team-space.ts`; teams spec
+§6.4). That proves only that whoever made the new key knew the old one. Sealed boxes are anonymous and
+the roster is plain AEAD under the team key, so nothing proves an **admin** made it.
+
+**The attack this closes (security review 2026-12-11, finding H1):** an admin removes M at version `v`.
+A hostile server (or anyone with write access to the database) working with M, who still holds `K_v`,
+makes `K′`, wraps `K_v` under it, writes a roster of its choice under `K′`, seals `K′` to every
+remaining member and serves that as `v+1` to everyone but the rotating admin. Members take `K′`, and
+everything they write afterwards is readable by M.
+
+It also closes two neighbours from the same review:
+- **M3, trust on first use for a newly confirmed member:** the first sealed key is taken unchecked, so
+  the server can confirm a member into a team of its own making (teams spec §6.4 "residual risk"; team
+  key anchors spec §2 names this as the separate "signed seal + safety number" work).
+- **L4, the admin's fingerprint comparison is optional:** a server can swap in its own public key at
+  confirm time and every later rotation seals to it.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+- A device takes a team key, or a change to the team's members or roles, only when it is signed by
+  someone who is an admin in the newest member list this device trusts.
+- No device trusts a team before its user has done the safety-number check with an admin, once per
+  person per team (Jaap, 2026-12-11: required check, option B).
+- The check is done once per **account**, not per app or device: web, extension and phone share it
+  through the synced space list.
+- Existing teams switch over by every member doing the check once (Jaap, 2026-12-11).
+- Removing a member or an admin cuts them off with no extra steps.
+
+**Non-goals**
+- **A server hiding changes (forking views).** A server can still show some members an older member
+  list, for example hide a removal from them, until they see a newer signed one. There is no public
+  log. This stays a documented known limit (§8).
+- A leaked account key, a compromised device or browser (out of scope per `SECURITY.md`).
+- Replacing the key links or the anchors: both stay as they are and keep their jobs.
+
+**Anti-goals (failure even if it "works")**
+- A check that can be clicked through ("they match" without comparing).
+- Any path where the server's word alone makes someone admin, adds a key a team key is sealed to, or
+  makes a device accept a team key.
+- Locking existing members out of data they already have during the switch-over.
+- Older apps silently dropping the new trust data from the synced space list.
+
+## 3. How it works today (what this builds on)
+
+- **User keys:** one X25519 keypair per user (`packages/core/src/user-keys.ts`); the private key is
+  encrypted with the account key (AAD `"private-key"`), stored in `user_keys`. Existing accounts got
+  theirs on the next unlock (`PUT /api/account/keys`, accepted only while the user has none).
+- **Roster:** `{ members: { userId, publicKey }[] }`, encrypted with the team key (AAD
+  `team-roster:<teamId>:<keyVersion>`), stored as `teams.roster_enc`. Written by the creator, by each
+  confirm (with `baseRosterEnc` as a compare-and-swap) and by each rotation.
+- **Roles** live only on the server (`team_members.role`), changed by `PUT …/members/:id/role`.
+- **Key links** point backwards and are never deleted; `GET …/key-links?since=` returns them.
+- **Anchors:** each space-list entry can hold an HMAC fingerprint of one team key version, so a new
+  device of the same user doesn't take a first key on trust (team key anchors spec).
+- **Fingerprint check (admin side only):** the confirm screen shows the member's public-key
+  fingerprint; comparing is optional (`apps/web/src/components/ConfirmMember.tsx`).
+
+## 4. Approaches
+
+| | Approach | Trade-off |
+|---|---|---|
+| **1 (chosen)** | A personal **Ed25519 signing key** per user, and a **signed chain of member lists**: each list is signed by someone who was admin in the previous one | One new key per user, rolled out like the encryption keys. Removing anyone, admin or not, needs nothing extra: the next signed list leaves them out. |
+| 2 | One shared signing key per team, held by every admin | One key to trust per team, but removing an admin means replacing it, and the removed admin keeps the old one: the same weakness one level up. Dropped. |
+| 3 | Sign with the existing X25519 key (XEdDSA) | No new key, but non-standard crypto, against the project's "standard building blocks with cross-platform test vectors" rule, and it ties two key purposes together. Dropped. |
+
+Option 1 was picked by Jaap on 2026-12-11. The trust root is a **required, typed safety-number check**
+(option B, picked by Jaap the same day) rather than trust on first use with an optional check.
+
+## 5. Design
+
+### 5.1 Signing keys (core, server)
+
+- Every user gets an **Ed25519 keypair** via `@noble/curves` (already a dependency, pure TypeScript,
+  same code on all three apps).
+- The private key is encrypted with the account key, AAD `"sign-private-key"` (a new label, so it can
+  never be confused with the X25519 private key). A master password change or a recovery doesn't touch
+  it, because the account key doesn't change.
+- **New accounts:** `createAccount()` makes it, and register sends it with the other keys.
+- **Existing accounts:** on the next unlock the client makes one and uploads it with a new
+  `PUT /api/account/sign-key`, accepted only while the user has none (same pattern as `PUT /keys`).
+- **Each user vouches for their own encryption key.** With the signing key, the user's own device signs
+  their X25519 public key: `keySig = Ed25519(signKey, utf8("vault/encryption-key/v1\n") ‖ userId ‖ publicKey)`.
+  It is uploaded with the signing key (new accounts: at register; existing accounts: in the same
+  `PUT /sign-key`, made from the X25519 key **this device opens with the account key**, never one the
+  server serves). Every device that seals to a user, or puts a user's `publicKey` in a list, first
+  checks `keySig` against that user's checked or listed signing key. *(Added after review: the safety
+  number covers the signing keys only, so without this a server could pair a genuine signing key with
+  an X25519 key of its own, and every rotation would seal to it.)* This also makes the existing
+  teams' switch-over safe: an X25519 key the server swapped in earlier, under the optional check,
+  has no valid `keySig` and stops the first signed list (§5.6).
+- **Server:** two new columns on `user_keys`: `sign_public_key` (plain) and `sign_private_key_enc`.
+  A third, `key_sig`. All are returned to the owner at login, like the encryption keys. The admin
+  members view (`TeamMemberDto`) and `GET …/members/:id/public-key` also return `signPublicKey` and
+  `keySig`.
+- **Signing format:** Ed25519 over a domain-separated message:
+  `utf8("vault/team-roster/v1\n") ‖ canonical JSON of the signed body` (§5.2). *(my call: canonical JSON
+  with sorted keys and members sorted by `userId`, so every platform produces the same bytes; frozen test
+  vectors pin it.)*
+- New frozen test vectors in `packages/core/test-vectors/` for key creation, signing and verifying.
+
+### 5.2 The signed member list (core)
+
+The roster becomes a signed list. Plain body:
+
+```
+SignedRosterBody = {
+  v: 2,                          // format version; the old roster is v1 (no field)
+  teamId: string,
+  seq: number,                   // 1, 2, 3, …: every change to members or roles bumps it
+  keyVersion: number,            // the team key this list belongs to
+  keyCommit: string,             // teamKeyAnchor(teamKey, {teamId, keyVersion}) — reuses the anchor HMAC
+  prevHash: string | null,       // SHA-256 of the previous list's signed bytes; null only for seq 1
+  members: { userId, publicKey, signPublicKey, keySig, role: "admin" | "member" }[],
+  signer: string,                // userId of the admin who signed
+}
+SignedRoster = { body: SignedRosterBody, sig: string }   // sig = Ed25519(signer's key, message §5.1)
+```
+
+- It is still encrypted with the team key at `keyVersion` (AAD unchanged), so the server can't read who
+  is in the team or their roles. A device decrypts it with the key it is offered, then checks:
+  1. the signature verifies with `signer`'s `signPublicKey`;
+  2. `signer` is an **admin in the list this device already trusts** (for `seq 1`: the admin whose
+     safety number the user checked, §5.4);
+  3. `seq` is exactly one more than the trusted list's, and `prevHash` matches it;
+  4. `keyCommit` matches the key it decrypted with (so the list vouches for this exact key);
+  5. `keyVersion` is the trusted list's, or one more (a rotation);
+  6. every member's `keySig` verifies with their `signPublicKey`.
+- **Every list is kept.** New table `team_rosters (team_id, seq, key_version, roster_enc)`, never
+  deleted, like the key links. New `GET /api/teams/:id/rosters?since=<seq>` (confirmed members) returns
+  them oldest first, so a device that was away walks forward one list at a time, each signed by an
+  admin of the one before. `teams.roster_enc` stays as "the newest one" for the existing code paths.
+- **The server checks shape, not trust:** it refuses a list whose `seq` isn't the current one + 1
+  (`409`, the existing compare-and-swap becomes this), but it can't check signatures (it can't decrypt).
+  Trust is decided only on devices.
+
+### 5.3 What signs what (vault-client, server)
+
+Every change to members or roles is a new signed list, made on an admin's device:
+
+| Action | Signed list | Team key |
+|---|---|---|
+| Create team | `seq 1`, creator as admin | `v1` |
+| Confirm member (after the check, §5.4) | `seq+1`, member added as `member` | unchanged; sealed to them |
+| Make admin / make member | `seq+1`, role changed | unchanged |
+| Remove member or admin | `seq+1`, them left out, **in the same `rotate` request** | `v+1` |
+| A member leaves, or deletes their account | the next admin rotation signs a list without them | `v+1` |
+
+- `PUT …/members/:id/role` and `POST …/confirm` carry the new signed list (`rosterEnc`, `seq`); the
+  server applies the role or confirmation **only together with** a list one `seq` higher, in one
+  transaction. A role change without a list is refused once the team has a signed list.
+- `rotate` sends the new list (`seq+1`, new `keyVersion`) in the request it already sends;
+  `rotateOnce` builds it from the trusted list, never from the server's members view. A confirmed
+  member the server lists but who isn't in the trusted list still stops the rotation, as today.
+- **Removal and rotation become one step:** the admin's device removes, signs the list without them
+  and rotates in one request. This also closes the review's M2 (rotation depending on the server's
+  `rotationPending` flag) and L5 (a removal lost on a crash) for removals made by an admin. A
+  member leaving still relies on an admin rotating (§8).
+
+### 5.4 The safety-number check (core, all three apps)
+
+- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, shown as
+  12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
+  built from both keys, as in Signal, so one comparison covers both directions.)*
+- **Typed, not clicked.** When the check starts, each device picks **two of the 12 groups at random**
+  and asks its user to type them as the other person reads them out; it compares with what it computed.
+  The groups are picked only after both keys are fixed, so a forged key would have to match the whole
+  number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
+  forger could generate keys until those digits match.)* The phone app can also scan the other device's
+  QR code, which compares the whole number. A device that computed a different number (the server
+  swapped a key on either side) never matches; a wrong entry starts a new check with new groups.
+- **One conversation, both sides at once.** *(my call, after review: a second call per member would
+  be the friction B already costs, twice.)* The check happens while the member is still `accepted`,
+  before the admin confirms:
+  1. The admin starts "Confirm" on their device; it shows the safety number for (admin, member).
+  2. The member's device, on the Teams page, shows the same safety number for that admin. It gets the
+     admin's `signPublicKey` from a new `GET /api/teams/:id/confirming-admin` that an `accepted`
+     member may call (it returns only the admin's user id, email and `signPublicKey`; still nothing
+     about the team itself).
+  3. Each types the two random groups the other reads out. The admin's device then confirms (signs the
+     new list, seals the key). The member's device keeps the checked admin, as
+     `{ teamId, adminUserId, adminSignKeyHash }`, in the synced space list straight away (§5.5), before
+     any list or key reaches it.
+- **Admin side:** confirming without a passed check is not possible. This replaces today's optional
+  fingerprint comparison.
+- **Member side, after confirm:** the team stays closed (no key, no items, no move target) until the
+  device finds the **starting list** and it passes all of these *(added after review, so the server
+  can't choose a convenient old list as the root)*:
+  - it is signed by the **checked admin**, with the signing key whose hash was stored;
+  - it is the list that **adds this member** (they are absent from the list before it, at `seq-1`);
+  - it lists this member with **their own real keys**: the `publicKey` and `signPublicKey` this
+    device holds;
+  - and it passes the checks of §5.2 against the list before it, as far as they apply.
+  From there the device walks forward through every later list to the newest (§5.2). Whether the
+  checked admin is still an admin later doesn't matter: each step is checked against the list before.
+- **Only the admin who confirms does the check.** *(changed after review: "any admin" would let the
+  server pick which list counts as the root.)* If the member was confirmed without a check
+  (only during the switch-over, §5.6), they see "Waiting for your check with <admin>" and do the same
+  check with the admin who signed the first signed list; that list is their starting list.
+- **If the chain breaks** (the device can't connect its stored starting point or trust to the newest
+  list, or finds a conflict, §5.5), the team goes back to "Waiting for your check" with the admin who
+  signed the newest list. After the check, that list is the new starting list if it is signed by them
+  and holds this member's own real keys (the "adds this member" rule doesn't apply to a re-check); the
+  new check replaces the stored trust.
+- **Once per account, not per app.** The result goes into the synced space list (§5.5), so the
+  user's other apps and devices open the team without asking again.
+
+### 5.5 Space list entry (core)
+
+- New optional field on team entries: `trust: { a: <checked admin's userId>, k: <hash of their signPublicKey>,
+  s: <seq>, h: <SHA-256 of that signed list, b64url>, at }`. `a`/`k` are written right after the check
+  (§5.4); `s`/`h` record the newest signed list this account has verified, and move forward as devices
+  verify newer ones.
+- **Merge** *(rules after review; they keep the anchors' lesson that "newer wins" alone lets a bad list
+  replace a good one)*:
+  - A device takes another device's higher `s` **only after it has verified the chain** from its own
+    `s` up to that one (it fetches the lists and runs §5.2 on each step). Until then it keeps its own
+    and the team stays on its own `s`.
+  - If that chain doesn't connect, or the same `s` has a different `h`, it is a **conflict**: direct
+    evidence the server showed this account two histories. The device records `team_trust_conflict`,
+    closes the team and shows "This team's member list doesn't match on your devices — check again
+    with an admin". **Resolution is a new check** (§5.4, "If the chain breaks"): it writes a new
+    `trust` with a later `at`, which wins over both sides; no other reset path.
+  - A newer check (`a`/`k` with a later `at`) always replaces an older one.
+- Padding unchanged; personal-vault entries get a same-sized dummy field so presence doesn't reveal the
+  kind (same rule as anchors).
+- The anchors stay: they still pin the team **key**; `trust` pins the **member list**.
+
+### 5.6 Switching existing teams over (Jaap: everyone checks once)
+
+1. **Keys first.** Every client uploads its signing key on unlock (§5.1).
+2. **First signed list.** On an admin's device, an existing team without a signed list gets a banner:
+   "Sign this team's member list". The admin sees the current members and roles (from the old roster
+   and the server's members view) and signs `seq 1` at the current `keyVersion`. Each member's keys come with
+   their own `keySig`, checked on the admin's device; a member whose X25519 key in the old roster has no
+   valid `keySig` (it was swapped earlier, or they haven't updated and unlocked yet) is shown and blocks
+   signing until resolved. *(after review: this is what stops a key swapped under the old optional
+   check from being carried into the signed chain.)* *(my call: an
+   admin, not the client automatically, because the roles come from the server and the admin is the
+   one vouching for them.)*
+3. **Everyone checks once.** Every member, including other admins, sees "Waiting for your check with
+   <admin>" for that team, once per account, with the admin who signed `seq 1`. That list is their
+   starting list (§5.4); the admin's device shows the safety number from the member's keys **in the
+   signed `seq 1`**, not the server's members view.
+4. **Access during the switch-over:** a member who hasn't checked yet **keeps using the team key they
+   already hold** (reading and writing) under today's rules, but **takes no new key and no new list**
+   until they've checked. A rotation in the meantime closes the team for them until they check.
+   *(my call: no one loses data they already have, and the attack needs a new key, which is exactly
+   what waits for the check.)*
+5. **Server enforcement for compatibility (not security):** once a team has a signed list, the server
+   refuses confirm, role change and rotate requests without one (`426 upgrade_required`), so an old app
+   can't break the chain.
+
+### 5.7 Rollout *(my call, mirrors the anchors rollout)*
+
+1. **Release A:** core and all three apps read, keep and merge the `trust` field and the new
+   `team_rosters` data, and upload signing keys, but don't require signatures or checks.
+2. **Release B:** once the extension and Android builds with release A are out: signing, the checks,
+   and the switch-over banners go live; the server starts refusing unsigned changes for teams that have
+   a signed list.
+
+## 6. Testing
+
+- **Core:** frozen vectors for signing keys, the canonical message, signatures, safety numbers, and the
+  `trust` entry merge; tests that every check in §5.2 refuses on its own (bad signature, non-admin
+  signer, skipped or repeated `seq`, wrong `prevHash`, wrong `keyCommit`, `keyVersion` jump > 1).
+- **vault-client (fake server, hostile-server describe blocks as today):** the H1 attack end to end
+  (removed member + server forge `v+1`: members refuse it); a server promoting someone to admin without
+  a list; a server-swapped signing key on either side of the check (numbers differ, typed digits never
+  match); a device away for several changes walking the lists forward; a new device of a checked
+  account opening the team with no prompt; the switch-over with a member who hasn't checked during a
+  rotation.
+- **Server:** `seq` compare-and-swap, `team_rosters` kept and served, role and confirm refused without a
+  list, `426` for unsigned changes after switch-over, sign-key upload only once.
+- **Web, extension, phone:** the check screens (random groups typed, wrong digits start a new check, QR on phone), the "Waiting
+  for your check" state, the admin's "Sign this team's member list" banner.
+- **e2e:** create team, invite, confirm with the check on both sides, member checks, rotation after a
+  removal, member still opens the team.
+
+## 7. Left to the builder
+
+- Exact column and endpoint names, and the canonical-JSON helper.
+- The QR payload format on the phone app.
+- Copy for the check screens, within the rule "say plainly why the check matters, in one line".
+- Whether `GET …/rosters` is paged (teams are capped at `MAX_TEAM_MEMBERS`, lists are small).
+
+## 8. Known limits
+
+- **Forked views:** a hostile server can withhold newer lists from some members, for example hide a
+  removal, so they keep writing under a key the removed member holds. Signatures stop forged keys and
+  lists, not hidden ones. A public log would be a separate project.
+- **A member leaving** still relies on an admin's device rotating afterwards; until then the person who
+  left holds the current key (same as today, teams spec §6.5.3).
+- **Old data:** whatever a removed member already saw stays seen; the "passwords to change" list is
+  unchanged.
+
+## 9. Calls made by Claude (to check)
+
+- Canonical JSON with sorted keys as the signed format (§5.1).
+- `keyCommit` reuses the anchor HMAC rather than a new hash (§5.2).
+- Pairwise 60-digit safety number; two random groups of 5 typed per side, or a QR scan (§5.4).
+- Each user signs their own X25519 key (`keySig`), so the check covers both keys (§5.1).
+- One conversation: the check happens before confirm, with a new endpoint an accepted member may call
+  for the confirming admin's signing key (§5.4).
+- The starting list must be signed by the checked admin, add this member, and hold their own keys;
+  only the confirming admin does the check (§5.4).
+- Trust merge: another device's higher `s` only after verifying the chain; any break or fork is a
+  conflict whose only fix is a new check (§5.5).
+- An admin, not the client automatically, signs an existing team's first list (§5.6.2).
+- Unchecked members of existing teams keep the key they hold but take no new key (§5.6.4).
+- Two-release rollout and `426` refusals for old apps (§5.6.5, §5.7).
