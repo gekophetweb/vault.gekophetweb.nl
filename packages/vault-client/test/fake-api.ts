@@ -842,7 +842,9 @@ export class FakeServer {
         const t = this.teams.get(teamId);
         const adminId = t?.confirmingAdmins.get(userId);
         const admin = adminId ? this.users.get(adminId) : undefined;
-        if (t?.members.get(userId)?.status !== "accepted" || !adminId || !admin?.keys?.signPublicKey) this.notFound();
+        if (t?.members.get(userId)?.status !== "accepted" || !adminId || !admin?.keys) this.notFound();
+        // As apps/server/src/teams/members.ts: an admin without a signing key is a 409, not the 404.
+        if (!admin.keys.signPublicKey) throw this.verdict("no_keys", "The confirming admin has no signing key yet", 409);
         const signPublicKey = this.signKeyOverride.get(adminId)?.signPublicKey ?? admin.keys.signPublicKey;
         return { userId: adminId, email: admin.email, signPublicKey };
       },

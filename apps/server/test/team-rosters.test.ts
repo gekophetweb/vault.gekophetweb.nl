@@ -374,12 +374,14 @@ describe("signed member list chain", () => {
     expect((await admins(bob, "not-a-uuid")).status).toBe(404);
   });
 
-  it("confirming-admin is 404 when that admin has no sign key", async () => {
+  it("confirming-admin is 409 no_keys when that admin has no sign key (not the 404 of a confirmation not opened)", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
     const bob = await accepted(s, admin, t, "bob@example.com");
     await call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key`, admin.auth);
-    expect((await call(s, "GET", `/api/teams/${t.id}/confirming-admin`, bob.auth)).status).toBe(404);
+    const r = await call(s, "GET", `/api/teams/${t.id}/confirming-admin`, bob.auth);
+    expect(r.status).toBe(409);
+    expect((await json<{ code: string }>(r)).code).toBe("no_keys");
   });
 });
 void createAccount; void deriveRecoveryAuth; void FAST; void PASSWORD; void toB64url;

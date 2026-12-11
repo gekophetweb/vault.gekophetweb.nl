@@ -35,6 +35,7 @@ import {
 } from "@vault/core";
 import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
+  ADMIN_CANT_CHECK,
   CHECK_REQUIRED,
   CONFIRM_NOT_STARTED,
   CONFLICT_FIELD,
@@ -1713,6 +1714,15 @@ describe("VaultAccount", () => {
         // Once the admin opened it, the check starts.
         await a.confirm(teamId, D);
         expect((await d.checkWithAdmin(teamId)).admin.userId).toBe(A);
+        // An admin whose app has no signing key yet is a different answer, with its own line.
+        const keys = w.server.user(A).keys!;
+        const sign = keys.signPublicKey;
+        keys.signPublicKey = undefined as unknown as string;
+        await expect(d.checkWithAdmin(teamId)).rejects.toMatchObject({
+          code: ADMIN_CANT_CHECK,
+          message: "Your admin's app can't run the check yet — ask them to update and unlock it, then try again.",
+        });
+        keys.signPublicKey = sign;
       });
 
       it("a waiting member sees the admin to check with by email, open or closed (R38)", async () => {

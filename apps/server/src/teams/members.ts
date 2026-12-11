@@ -468,7 +468,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
   /**
    * For an `accepted` member: the admin who fetched their public key to confirm them, with that
    * admin's signing key, so the member can check the safety number against the right person. 404
-   * for anyone else, and when that admin is gone, no longer an admin, or has no signing key.
+   * for anyone else, before an admin opened the confirmation, and when that admin is gone or no longer
+   * an admin; 409 `no_keys` (to that member only) when that admin has no signing key yet.
    */
   app.get("/:id/confirming-admin", async (c) => {
     const teamId = uuidParam(c, "id");
@@ -492,7 +493,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           eq(teamMembers.status, "confirmed"),
         ),
       );
-    if (!a?.signPublicKey) return nf(c);
+    if (!a) return nf(c);
+    if (!a.signPublicKey) return fail(c, 409, "no_keys", "The confirming admin has no signing key yet");
     return c.json({ userId: a.userId, email: a.email, signPublicKey: a.signPublicKey });
   });
 

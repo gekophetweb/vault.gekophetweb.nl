@@ -43,7 +43,10 @@ export const API_ERROR_CODES = [
   "internal",
   /** 409: the action would leave a team without an admin. */
   "last_admin",
-  /** 409: the user has no keypair yet (an account created before keypairs existed). */
+  /**
+   * 409: the user has no keypair yet (an account created before keypairs existed); on `confirming-admin`, the
+   * confirming admin has no signing key yet.
+   */
   "no_keys",
   /** 400: a count limit (teams per user, members per team, open invites) is reached. */
   "limit",

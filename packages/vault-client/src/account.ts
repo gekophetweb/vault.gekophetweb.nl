@@ -49,6 +49,7 @@ import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
+  ADMIN_CANT_CHECK,
   CHECK_REQUIRED,
   CONFIRM_NOT_STARTED,
   CheckLevels,
@@ -366,8 +367,11 @@ export class VaultAccount {
    * bare reset never goes up. Persisted (CachedTeams.pendingResets).
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
-  /** Missed safety-number checks (admin: per team and member; member: per team), in memory: a restarted check asks as many groups. */
-  // Stored on the device after each miss or pass (R39); a failed save keeps the level in memory.
+  /**
+   * Missed safety-number checks (admin: per team and member; member: per team): a restarted check asks as many
+   * groups. Stored on the device after each miss or pass (CachedTeams.checkLevels, R39); a failed save keeps
+   * the level in memory.
+   */
   private readonly checkLevels = new CheckLevels(() => this.saveCache().catch(() => undefined));
   /**
    * Admin-side checks passed in this app run (`checkMember`, or `confirm`'s check): `teamId\nuserId` -> the signing
@@ -1318,10 +1322,14 @@ export class VaultAccount {
     const s = this.spaces.get(teamId);
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
-    // The server names the admin only once one opened this member's confirmation (404 before).
+    // The server names the admin only once one opened this member's confirmation (404 before), and answers 409
+    // `no_keys` when that admin has no signing key yet.
     const admin = await this.api.confirmingAdmin(teamId).catch((err: unknown) => {
       if (err instanceof ApiError && err.status === 404) {
         throw new VaultError(CONFIRM_NOT_STARTED, "Your admin hasn't opened your confirmation yet — ask them to start it, then try again.");
+      }
+      if (err instanceof ApiError && err.code === "no_keys") {
+        throw new VaultError(ADMIN_CANT_CHECK, "Your admin's app can't run the check yet — ask them to update and unlock it, then try again.");
       }
       throw err;
     });
@@ -1451,8 +1459,9 @@ export class VaultAccount {
 
   /**
    * The first signed list of an existing team (admin, design §5.6.2), as `signFirstList` would sign it now: every
-   * member the server lists as confirmed, with the server's role, the encryption key from the team's old member
-   * list and the server's signing key and `keySig` for it, and those who block it (see `draftFirstList`). Refused
+   * member the server lists as confirmed, the encryption key from the team's old member list and the server's
+   * signing key and `keySig` for it; only this admin as an admin, the others as members (`listed` marks who is an
+   * admin on the server; R35); and those who block it (see `draftFirstList`). Refused
    * for a team that has a signed list already (ROSTER_INVALID) or while signed lists are off.
    */
   async firstListDraft(teamId: string): Promise<FirstListDraft> {
