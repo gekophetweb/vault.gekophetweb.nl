@@ -16,9 +16,19 @@ function cameraError(e: unknown): string {
 
 /**
  * Live camera view that reports the text of the first QR code it sees. Nothing leaves the device:
- * frames are decoded in the page and the camera is switched off when this unmounts.
+ * frames are decoded in the page and the camera is switched off when this unmounts. With `continuous`
+ * it keeps scanning and reports each code once per sighting (the code in view is not repeated), for
+ * exports spread over several QR codes.
  */
-export function QrScanner({ onScan }: { onScan: (text: string) => void }) {
+export function QrScanner({
+  onScan,
+  continuous = false,
+  hint = "Point the camera at the QR code the site shows.",
+}: {
+  onScan: (text: string) => void;
+  continuous?: boolean;
+  hint?: string;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
@@ -33,6 +43,7 @@ export function QrScanner({ onScan }: { onScan: (text: string) => void }) {
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let live = true;
+    let last: string | null = null;
     const canvas = document.createElement("canvas");
 
     const tick = () => {
@@ -41,11 +52,13 @@ export function QrScanner({ onScan }: { onScan: (text: string) => void }) {
       if (video.readyState >= video.HAVE_CURRENT_DATA) {
         const pixels = framePixels(video, video.videoWidth, video.videoHeight, canvas);
         const text = pixels && decodeQrPixels(pixels.data, pixels.width, pixels.height);
-        if (text) {
+        if (text && !continuous) {
           live = false;
           onScanRef.current(text);
           return;
         }
+        if (text && text !== last) onScanRef.current(text);
+        if (text) last = text;
       }
       timer = setTimeout(tick, SCAN_INTERVAL_MS);
     };
@@ -69,7 +82,7 @@ export function QrScanner({ onScan }: { onScan: (text: string) => void }) {
       clearTimeout(timer);
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [continuous]);
 
   return (
     <div className="qr-scanner">
@@ -84,7 +97,7 @@ export function QrScanner({ onScan }: { onScan: (text: string) => void }) {
             <span className="qr-frame" aria-hidden="true" />
           </div>
           <p className="hint" aria-live="polite">
-            {ready ? "Point the camera at the QR code the site shows." : "Starting the camera…"}
+            {ready ? hint : "Starting the camera…"}
           </p>
         </>
       )}
