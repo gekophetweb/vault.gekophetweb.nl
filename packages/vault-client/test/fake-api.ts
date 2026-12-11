@@ -455,6 +455,8 @@ export class FakeServer {
   keyLinksGate: ((teamId: string) => Promise<void>) | null = null;
   /** Every accepted `putSignKey` body, in order. */
   readonly signKeyBodies: { userId: string; body: { signPublicKey: string; signPrivateKeyEnc: string; keySig: string } }[] = [];
+  /** When > 0, that many putSignKey calls fail with a network error. */
+  failSignKeyPuts = 0;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -551,6 +553,10 @@ export class FakeServer {
       },
       putSignKey: async (b) => {
         log("putSignKey");
+        if (this.failSignKeyPuts > 0) {
+          this.failSignKeyPuts--;
+          throw new ApiError("network", "offline");
+        }
         const keys = u().keys;
         if (!keys) this.notFound();
         if (keys.signPublicKey) throw this.verdict("conflict", "Sign key exists", 409);

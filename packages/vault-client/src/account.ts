@@ -108,6 +108,8 @@ export type AccountOptions = {
 export const USER_KEYS_CHANGED = "user_keys_changed";
 /** `VaultError` code: the signing key the server holds is not this account's (or doesn't vouch for this device's key). */
 export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
+/** `VaultError` code: `signKeys()` while the signing key couldn't be uploaded at unlock (offline); the next unlock retries. */
+export const SIGN_KEYS_UNAVAILABLE = "sign_keys_unavailable";
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
 /**
@@ -176,7 +178,7 @@ const MAX_LIST_ATTEMPTS = 3;
  * Opens the account's signing key from `dto`, or creates and uploads one when it has none. The key is
  * always checked against `encPublicKey`, the X25519 key this device opened (never one the server
  * serves): a mismatch is SIGN_KEY_MISMATCH. When the upload loses to another device (409), the keys
- * are reloaded and the stored one is opened and checked the same way.
+ * are reloaded and the stored one is opened and checked the same way. Other upload failures give `sign: null`.
  */
 async function ensureSignKeys(
   api: AccountApi,
@@ -185,7 +187,7 @@ async function ensureSignKeys(
   dto: UserKeysDto,
   encPublicKey: Uint8Array,
   reload: (() => Promise<UserKeysDto | null>) | undefined,
-): Promise<{ dto: UserKeysDto; sign: SignKeys }> {
+): Promise<{ dto: UserKeysDto; sign: SignKeys | null }> {
   const mismatch = () => new VaultError(SIGN_KEY_MISMATCH, "The signing key on the server isn't yours. Don't trust this account's team lists.");
   const openStored = async (stored: UserKeysDto) => {
     if (!stored.signPublicKey || !stored.signPrivateKeyEnc || !stored.keySig) throw mismatch();
@@ -209,7 +211,8 @@ async function ensureSignKeys(
     return { dto: { ...dto, ...upload }, sign: created.keys };
   } catch (err) {
     created.keys.privateKey.fill(0);
-    if (!(err instanceof ApiError && err.code === "conflict")) throw err;
+    // Any other failure (offline, 5xx) must not block unlock: no signing key until a later unlock uploads one.
+    if (!(err instanceof ApiError && err.code === "conflict")) return { dto, sign: null };
     // Another device uploaded a signing key first: use that one.
     const theirs = reload ? await reload() : null;
     if (!theirs?.signPublicKey) {
@@ -251,6 +254,7 @@ export class VaultAccount {
   private readonly clock: () => Date;
   private keysDto: UserKeysDto;
   private userKeys: UserKeys | null;
+  /** Null while locked, or unlocked without a signing key (its upload failed: SIGN_KEYS_UNAVAILABLE). */
   private sign: SignKeys | null;
   private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
   readonly signedRosters: boolean;
@@ -300,7 +304,7 @@ export class VaultAccount {
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
 
-  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys, personal: Vault) {
+  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? false;
@@ -346,7 +350,7 @@ export class VaultAccount {
         keys = await openUserKeys(o.accountKey, theirs);
       }
     }
-    let sign: SignKeys;
+    let sign: SignKeys | null;
     try {
       ({ dto, sign } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys));
     } catch (err) {
@@ -1382,9 +1386,10 @@ export class VaultAccount {
     this.emit();
   }
 
-  /** The account's signing key (Ed25519). Throws VaultLockedError while locked. */
+  /** The account's signing key (Ed25519). Throws VaultLockedError while locked, SIGN_KEYS_UNAVAILABLE when its upload failed at unlock. */
   signKeys(): SignKeys {
-    if (!this.sign) throw new VaultLockedError();
+    if (!this.userKeys) throw new VaultLockedError();
+    if (!this.sign) throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be uploaded yet. Unlock again when online.");
     return this.sign;
   }
 
@@ -1394,7 +1399,7 @@ export class VaultAccount {
     const gen = this.lockGen;
     const stored = userKeys ?? this.keysDto;
     const keys = await openUserKeys(accountKey, stored);
-    let opened: { dto: UserKeysDto; sign: SignKeys };
+    let opened: { dto: UserKeysDto; sign: SignKeys | null };
     try {
       opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys);
     } catch (err) {
@@ -1404,7 +1409,7 @@ export class VaultAccount {
     if (this.lockGen !== gen || this.closed) {
       // Locked again while the keys were opening: that lock wins.
       keys.privateKey.fill(0);
-      opened.sign.privateKey.fill(0);
+      opened.sign?.privateKey.fill(0);
       throw new VaultLockedError();
     }
     this.userKeys?.privateKey.fill(0);

@@ -33,6 +33,7 @@ export {
 } from "./storage.js";
 export {
   SIGN_KEY_MISMATCH,
+  SIGN_KEYS_UNAVAILABLE,
   TEAM_ANCHOR_CONFLICT,
   TEAM_UNVERIFIED,
   USER_KEYS_CHANGED,

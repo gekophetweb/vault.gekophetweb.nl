@@ -27,6 +27,7 @@ import {
   CONFLICT_FIELD,
   MemoryStorage,
   SIGN_KEY_MISMATCH,
+  SIGN_KEYS_UNAVAILABLE,
   TEAM_KEY_ANCHOR_MISMATCH,
   USER_KEYS_CHANGED,
   VaultAccount,
@@ -221,6 +222,25 @@ describe("VaultAccount", () => {
       const keys = w.server.user(A).keys!;
       w.server.user(A).keys = { ...keys, ...other.upload, keySig: signEncryptionKey(other.keys, A, fromB64url(keys.publicKey)) };
       await expect(open(w, A)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+    });
+
+    it("a signing key upload that fails (not 409) does not fail unlock: signKeys is unavailable until a later unlock uploads", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const dto = a.userKeysDto();
+      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
+      w.server.user(A).keys = keysOnly;
+      a.lock();
+      w.server.failSignKeyPuts = 1;
+      await a.unlock(w.keys[A]!, keysOnly);
+      expect(() => a.signKeys()).toThrow(expect.objectContaining({ code: SIGN_KEYS_UNAVAILABLE }));
+      expect(w.server.user(A).keys).toEqual(keysOnly);
+      expect(a.userKeysDto()).toEqual(keysOnly);
+
+      a.lock();
+      expect(() => a.signKeys()).toThrow(VaultLockedError);
+      await a.unlock(w.keys[A]!, null);
+      expect(a.signKeys().publicKey).toEqual(fromB64url(w.server.user(A).keys!.signPublicKey!));
     });
 
     it("an upload that loses to another device opens the stored signing key (reloaded) and checks it", async () => {
