@@ -13,6 +13,10 @@ import { CLIPBOARD_ALARM } from "./alarm-names";
 let db = 0;
 const EMAIL = "a@example.com";
 const own = () => ({ id: browser.runtime.id });
+const MISMATCH_MESSAGE =
+  "A team's key doesn't match the one your account trusts, so it stays closed here. Signing out of the extension and in again drops this browser's copy of the team; resetting the team's trusted key is done in the web app.";
+const HELD_KEY_MISMATCH_MESSAGE =
+  "Another of your devices trusts a different key for a team, so it stays closed here. If this browser has the right key, reset the team's trusted key in the web app or on your phone, on a device that has the right key too. The extension can't make its own key the trusted one, so if only this browser has the right key, it can't become the trusted key.";
 type Server = Awaited<ReturnType<typeof fakeServer>>;
 
 async function signedIn(server: Server) {
@@ -167,16 +171,42 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
   });
 
-  it("status says a team's key doesn't match the anchor, without hiding a sync error", async () => {
+  it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
-    const mismatched = vi.spyOn(s.account()!, "mismatchedTeams").mockReturnValue(["t9"]);
+    // No key held here (a first-key or reset-anchor mismatch): signing out and in again is the way out.
+    const details = vi
+      .spyOn(s.account()!, "mismatchedTeamDetails")
+      .mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false }]);
     const st = await ask<PopupState>(s, { type: "state" });
-    expect(st.status.lastError).toBe("A team's key doesn't match the one your account trusts. Open the web app to review it.");
+    expect(st.status.lastError).toBe(MISMATCH_MESSAGE);
+    expect(st.teamsToCheck).toEqual([]);
     expect(st.vaults.map((v) => v.id)).toEqual(["personal"]);
-    mismatched.mockReturnValue([]);
+    // A key held here from before the anchor: signing in again would take the server's offer, so no
+    // sign-out advice; the reset (on a device that has the right key) keeps that device's key.
+    details.mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: true }]);
+    const held = await ask<PopupState>(s, { type: "state" });
+    expect(held.status.lastError).toBe(HELD_KEY_MISMATCH_MESSAGE);
+    expect(held.status.lastError).not.toMatch(/sign/i);
+    expect(held.teamsToCheck).toEqual([]);
+    // One that can be checked again is offered in the popup instead.
+    details.mockReturnValue([{ id: "t9", name: "Ops", role: "member", memberCount: 2, canCheckAgain: true, heldKeyMismatch: true }]);
+    const st2 = await ask<PopupState>(s, { type: "state" });
+    expect(st2.status.lastError).toBeNull();
+    expect(st2.teamsToCheck).toEqual([{ id: "t9", name: "Ops" }]);
+    details.mockReturnValue([]);
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
+  });
+
+  it("status shows a team's warning about its key (team_key_untrusted)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const message = "Another of your devices trusts a different key for this team. Check that device.";
+    const acct = s.account()!;
+    const view = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } };
+    vi.spyOn(acct, "teams").mockReturnValue([view] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBe(message);
   });
 
   it("saves into a team's vault", async () => {
@@ -321,6 +351,29 @@ describe("handle: confirmation and locked states", () => {
       expect(await handle(s, { type: "acknowledgeTeam", teamId }, own())).toMatchObject({ ok: false, code: "unknown_team" });
     }
     expect(ack).not.toHaveBeenCalled();
+  });
+
+  it("checks a team again only when the popup offers it (canCheckAgain)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    let details = [
+      { id: "t8", name: null, role: "member" as const, memberCount: 2, canCheckAgain: false, heldKeyMismatch: true },
+      { id: "t9", name: null, role: "member" as const, memberCount: 2, canCheckAgain: true, heldKeyMismatch: true },
+    ];
+    vi.spyOn(acct, "mismatchedTeamDetails").mockImplementation(() => details);
+    const check = vi.spyOn(acct, "checkTeamAgain").mockImplementation(async (id) => {
+      details = details.filter((d) => d.id !== id);
+    });
+    expect((await ask<PopupState>(s, { type: "state" })).teamsToCheck).toEqual([{ id: "t9", name: null }]);
+    for (const teamId of ["t8", "t1"]) {
+      expect(await handle(s, { type: "checkTeamAgain", teamId }, own())).toMatchObject({ ok: false, code: "unknown_team" });
+    }
+    expect(check).not.toHaveBeenCalled();
+    await ask(s, { type: "checkTeamAgain", teamId: "t9" });
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledWith("t9");
+    expect((await ask<PopupState>(s, { type: "state" })).teamsToCheck).toEqual([]);
   });
 
   it("acknowledging a rejoined team removes it from teamsToConfirm", async () => {

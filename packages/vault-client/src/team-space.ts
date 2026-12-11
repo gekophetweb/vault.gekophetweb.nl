@@ -41,6 +41,17 @@ export type ActivateContext = {
 
 /** SyncError code: the server offered a team key this device can't trust; it was not taken. */
 export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
+
+/** The held-key check couldn't be made (links missing, unopenable or unreachable); see `heldVerdict`. */
+const CANT_TELL = Symbol("cant-tell");
+const COULDNT_CHECK_KEY = "This team's key couldn't be checked yet";
+/**
+ * Shown (TEAM_KEY_UNTRUSTED) on a team that stays open: its anchors disagreed in a merge here, and the
+ * key held here matches the one that won (the first).
+ */
+export const OTHER_DEVICE_KEY = "Another of your devices trusts a different key for this team. Check that device.";
+/** A held key that can't be checked, taken after the anchor was written: it gets no trust from that. */
+const UNCHECKABLE_KEY = "This team's key couldn't be checked against the one your account trusts, and this device took it after that was set";
 /**
  * SyncError code: the team's key doesn't match the anchor in the account's space list (the key the
  * user's account trusts): a first key was not taken, or the key this device holds is no longer trusted
@@ -104,8 +115,11 @@ export class TeamSpace {
    * from it through the chain); null: unknown, before any reset. Persisted (CachedTeams.trustedAt).
    */
   trustedAt: string | null = null;
-  /** The real anchor the keys held were last found to match (`v:h`; memory only). */
-  private checkedAnchor: string | null = null;
+  /**
+   * The real anchor the keys held were last found to match (`v:h`). Persisted (CachedTeams.checkedAnchor),
+   * so a key verified against the anchor through links that are withheld later stays trusted.
+   */
+  checkedAnchor: string | null = null;
 
   constructor(dto: TeamDto, sealed: Map<number, string> = new Map()) {
     this.dto = dto;
@@ -434,17 +448,34 @@ export class TeamSpace {
    * Checks the keys this device holds against the account's anchor (spec §5.3, held keys) and sets
    * `anchorMismatch` from it: a real anchor must match the key held at its version (or the key the
    * chain gives, walked down from the oldest key held above it); a reset must be older than the key
-   * (`trustedAt`); anchors that disagreed in a merge here trust neither key. Nothing changes when it
-   * can't be checked (no key held, the anchor is newer than every key held, links unreachable).
+   * (`trustedAt`). Anchors that disagreed in a merge here don't close the team by themselves: the key is
+   * checked against the anchor that won (the first), and a match stays open with a warning
+   * (OTHER_DEVICE_KEY, TEAM_KEY_UNTRUSTED) about the device that wrote the other. When it can't be checked
+   * (the anchor is newer than every key held, or the links it needs are missing, unopenable or
+   * unreachable), a key this device held before the anchor was written keeps its trust (nothing changes,
+   * or only `lastError` says so: TEAM_KEY_UNTRUSTED); any other key is a mismatch.
    */
   private async checkHeld(ctx: ActivateContext): Promise<void> {
     if (this.keys.size === 0) return;
     const verdict = await this.heldVerdict(ctx);
     if (verdict === null) return;
+    if (verdict === CANT_TELL) {
+      // Neither trusted nor refuted: the team stays as it is (an open team open, a mismatched one
+      // mismatched, with its mismatch error) and the next activation checks again.
+      if (this.lastError?.code !== TEAM_KEY_ANCHOR_MISMATCH) {
+        this.untrusted(COULDNT_CHECK_KEY, ctx.clock().toISOString());
+      }
+      return;
+    }
     if (verdict === true) {
-      if (!this.anchorMismatch) return;
-      this.anchorMismatch = false;
-      if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      const warning = ctx.anchorConflict(this.id) ? OTHER_DEVICE_KEY : null;
+      const shown = this.lastError?.code === TEAM_KEY_UNTRUSTED ? this.lastError.message : null;
+      if (shown === COULDNT_CHECK_KEY || (shown === OTHER_DEVICE_KEY && warning === null)) this.lastError = null;
+      if (this.anchorMismatch) {
+        this.anchorMismatch = false;
+        if (this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH) this.lastError = null;
+      }
+      if (warning !== null && shown !== warning) this.untrusted(warning, ctx.clock().toISOString());
       return;
     }
     if (this.anchorMismatch && this.lastError?.code === TEAM_KEY_ANCHOR_MISMATCH && this.lastError.message === verdict) return;
@@ -452,11 +483,13 @@ export class TeamSpace {
     this.lastError = { code: TEAM_KEY_ANCHOR_MISMATCH, message: verdict, at: ctx.clock().toISOString() };
   }
 
-  /** True: the keys held are trusted; a string: why not; null: can't tell now. */
-  private async heldVerdict(ctx: ActivateContext): Promise<true | string | null> {
-    if (ctx.anchorConflict(this.id)) {
-      return "Your devices trust different keys for this team; the key on this device can't be trusted until you reset it";
-    }
+  /**
+   * True: the keys held are trusted; a string: why not; CANT_TELL: the check needs the key links and
+   * they are missing, unopenable or unreachable (reported, not a mismatch); null: nothing to check yet
+   * (silent).
+   */
+  private async heldVerdict(ctx: ActivateContext): Promise<true | string | typeof CANT_TELL | null> {
+    // Under a conflict this is the anchor that won the merge here (the first real one).
     const a = ctx.anchor(this.id);
     if (!a) return true;
     if ("reset" in a) {
@@ -466,6 +499,10 @@ export class TeamSpace {
     }
     const memo = `${a.v}:${a.h}`;
     if (this.checkedAnchor === memo) return true;
+    // Can't tell gives no trust to a key this device took after the anchor was written: the anchor (or
+    // the links down to it) should have vetted it, so a server that withholds them must not keep it open.
+    // Only a key held from before the anchor existed (or of unknown age) keeps its trust meanwhile.
+    const heldBefore = this.trustedAt === null || this.trustedAt < a.at;
     const ref = { teamId: this.id, keyVersion: a.v };
     let ok: boolean;
     const held = this.keys.get(a.v);
@@ -473,13 +510,14 @@ export class TeamSpace {
       ok = await checkTeamKeyAnchor(held, ref, a.h);
     } else {
       const above = [...this.keys.keys()].filter((v) => v > a.v);
-      if (above.length === 0) return null;
+      if (above.length === 0) return heldBefore ? null : UNCHECKABLE_KEY;
       const from = Math.min(...above);
       let links: Map<number, string>;
       try {
         links = new Map((await ctx.keyLinks(this.id, a.v)).map((l) => [l.keyVersion, l.linkEnc]));
       } catch {
-        return null; // Offline or refused: checked again on the next activation.
+        // Offline or refused: checked again on the next activation.
+        return heldBefore ? CANT_TELL : UNCHECKABLE_KEY;
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       const start = this.keys.get(from);
@@ -495,8 +533,10 @@ export class TeamSpace {
         }
         next.fill(0);
       }
-      ok = walked !== null && (await checkTeamKeyAnchor(walked, ref, a.h));
-      walked?.fill(0);
+      // A link that is missing or doesn't open leaves the anchor unchecked: can't tell, not a mismatch.
+      if (walked === null) return heldBefore ? CANT_TELL : UNCHECKABLE_KEY;
+      ok = await checkTeamKeyAnchor(walked, ref, a.h);
+      walked.fill(0);
     }
     if (ok) {
       this.checkedAnchor = memo;

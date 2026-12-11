@@ -5,23 +5,52 @@ import { describeError } from "./errors";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
+import type { MismatchedTeamRow as MismatchedTeamRowData } from "../vault-data";
 
 const MISMATCH_WARNING = "This team's key doesn't match the one your account trusts.";
 const RESET_WARNING =
   "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+
+/** The reset on a phone that holds a key for the team keeps that key and makes it the trusted one. */
+const HELD_RESET_WARNING =
+  "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server. If you aren't sure, don't reset here. A key that's wrong can't open the items your team already had: if your other device shows them, that one has the right key.";
+
+const OTHER_DEVICE_RESET =
+  "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
+
+/** Check again takes the key that matches the account's anchor, whichever device's reset put it there. */
+const CHECK_AGAIN_CAUTION =
+  "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
+const CHECK_AGAIN_EXPLANATION =
+  "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
 
 /**
  * A team whose key doesn't match the anchor: its name when this phone's key still opens it, otherwise a stand-in
  * with the role and member count (see VaultData.mismatchedTeams). Resetting asks for the master password (checked
  * on this phone).
  */
-function MismatchedTeamRow({ id, name, hint }: { id: string; name: string; hint: string | null }) {
+function MismatchedTeamRow({ id, name, hint, canCheckAgain, heldKeyMismatch }: MismatchedTeamRowData) {
   const { session } = useSession();
   const t = useTheme();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const working = useRef(false);
+  const checkAgain = async () => {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await session.checkTeamAgain(id);
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  };
   const reset = async () => {
     if (working.current) return;
     working.current = true;
@@ -42,10 +71,23 @@ function MismatchedTeamRow({ id, name, hint }: { id: string; name: string; hint:
       <Text style={{ color: t.ink, fontSize: SIZES.text }}>{name}</Text>
       {hint !== null && <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{hint}</Text>}
       <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{MISMATCH_WARNING}</Text>
-      <Notice>{RESET_WARNING}</Notice>
-      <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
+      {canCheckAgain && (
+        <>
+          <Notice>{CHECK_AGAIN_EXPLANATION}</Notice>
+          <Button title="Check again on this device" busy={busy} disabled={busy} onPress={() => void checkAgain()} />
+          <Notice>{CHECK_AGAIN_CAUTION}</Notice>
+        </>
+      )}
+      {/* A key taken after the anchor is the suspect: check again is its only way out, never the reset. */}
+      {!canCheckAgain && (
+        <>
+          {heldKeyMismatch && <Notice>{OTHER_DEVICE_RESET}</Notice>}
+          <Notice>{heldKeyMismatch ? HELD_RESET_WARNING : RESET_WARNING}</Notice>
+          <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
+        </>
+      )}
       {error && <ErrorText>{error}</ErrorText>}
-      <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />
+      {!canCheckAgain && <Button title="Reset trusted key" busy={busy} disabled={password === "" || busy} onPress={() => void reset()} />}
     </View>
   );
 }

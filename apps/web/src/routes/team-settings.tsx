@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
-import type { TeamView, VaultAccount } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
@@ -114,7 +114,13 @@ function TeamSettings({ team }: { team: TeamView }) {
             : "Someone lost access: an admin's app is changing the team key."}
         </p>
       )}
-      {team.lastError && <p className="notice notice-danger">The team key could not be changed: {team.lastError.message}</p>}
+      {team.lastError &&
+        (team.lastError.code === TEAM_KEY_UNTRUSTED ? (
+          // About the key this device holds (not a rotation): a key it refused, or a warning about another device.
+          <p className="notice notice-warn">{team.lastError.message}</p>
+        ) : (
+          <p className="notice notice-danger">The team key could not be changed: {team.lastError.message}</p>
+        ))}
       <Alert error={error} />
 
       <Block title="Members">

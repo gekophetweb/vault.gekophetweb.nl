@@ -1,5 +1,5 @@
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
-import { generateTotp, parseTotpInput } from "@vault/core";
+import { createTeamKey, fromB64url, generateTotp, parseTotpInput, sealTeamKey } from "@vault/core";
 import postgres from "postgres";
 
 export const BASE = process.env.E2E_BASE_URL ?? "http://vault.test:3000";
@@ -92,6 +92,35 @@ export async function grantOperator(email: string): Promise<void> {
   try {
     const rows = await sql`UPDATE users SET is_operator = true WHERE lower(email) = lower(${email}) RETURNING id`;
     if (rows.length !== 1) throw new Error(`grantOperator: expected to update 1 user for ${email}, updated ${rows.length}`);
+  } finally {
+    await sql.end();
+  }
+}
+
+/**
+ * Plays a hostile server: replaces the team key `email` holds for their one confirmed team with a fresh
+ * key, sealed properly to their public key (user_keys) for the same team and key version, so it opens
+ * fine but isn't the key the account anchored. A key copied from another team would not do: its AAD
+ * names that team, so it wouldn't open at all. Returns the team id. Needs E2E_DATABASE_URL.
+ */
+export async function forgeTeamKey(email: string): Promise<string> {
+  const url = process.env.E2E_DATABASE_URL;
+  if (!url) throw new Error("E2E_DATABASE_URL is not set: forgeTeamKey needs database access");
+  const sql = postgres(url, { max: 1 });
+  try {
+    const users = await sql<{ id: string; public_key: string }[]>`
+      SELECT u.id, k.public_key FROM users u JOIN user_keys k ON k.user_id = u.id WHERE lower(u.email) = lower(${email})`;
+    if (users.length !== 1) throw new Error(`forgeTeamKey: expected 1 user with keys for ${email}, found ${users.length}`);
+    const { id: userId, public_key: publicKey } = users[0]!;
+    const teams = await sql<{ team_id: string; key_version: number }[]>`
+      SELECT team_id, key_version FROM team_members WHERE user_id = ${userId} AND status = 'confirmed'`;
+    if (teams.length !== 1) throw new Error(`forgeTeamKey: expected 1 confirmed team for ${email}, found ${teams.length}`);
+    const { team_id: teamId, key_version: keyVersion } = teams[0]!;
+    const forged = await sealTeamKey(createTeamKey(), fromB64url(publicKey), { teamId, keyVersion }, userId);
+    const rows = await sql`
+      UPDATE team_members SET wrapped_team_key = ${forged} WHERE team_id = ${teamId} AND user_id = ${userId} RETURNING team_id`;
+    if (rows.length !== 1) throw new Error(`forgeTeamKey: expected to update 1 row, updated ${rows.length}`);
+    return teamId;
   } finally {
     await sql.end();
   }

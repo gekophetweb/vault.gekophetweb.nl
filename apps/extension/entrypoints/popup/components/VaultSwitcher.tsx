@@ -1,8 +1,20 @@
 import { useEffect, useState } from "react";
 import { send, type PopupState } from "../../../src/messages";
 
+const NAMELESS_TEAM = "A team (name hidden until its key is trusted)";
+const CHECK_AGAIN_EXPLANATION =
+  "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
+
 /**
- * "All vaults", every vault the user can see, and the teams that still need "I know this team".
+ * Check again takes the key that matches the account's anchor. If another device's reset made a wrong key
+ * the anchor, that is the wrong key, and this device's reset is refused: shown with every check again.
+ */
+const CHECK_AGAIN_CAUTION =
+  "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
+/**
+ * "All vaults", every vault the user can see, the teams that still need "I know this team", and the
+ * teams whose key this browser holds and the account doesn't trust ("Check again on this device").
  * After a change it asks for the state again itself (`onStateChanged`); the select shows the pick at
  * once instead of waiting for that answer.
  */
@@ -11,10 +23,11 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
   const [reviewing, setReviewing] = useState(false);
   // The background's answer wins once it arrives.
   useEffect(() => setPicked(null), [state.vaultChoice]);
+  const waiting = state.teamsToConfirm.length + state.teamsToCheck.length;
   // Once nothing waits any more, a later arrival starts again at the banner.
   useEffect(() => {
-    if (state.teamsToConfirm.length === 0) setReviewing(false);
-  }, [state.teamsToConfirm.length]);
+    if (waiting === 0) setReviewing(false);
+  }, [waiting]);
   const then = (p: Promise<unknown>) =>
     void p.then(
       () => onStateChanged?.(),
@@ -50,10 +63,10 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
           {teams.length > 0 && <optgroup label="Teams">{teams.map(option)}</optgroup>}
         </select>
       </div>
-      {state.teamsToConfirm.length > 0 && !reviewing && (
+      {waiting > 0 && !reviewing && (
         <p className="teams-banner" role="status">
           <span>
-            {state.teamsToConfirm.length} {state.teamsToConfirm.length === 1 ? "team needs" : "teams need"} your OK on this device
+            {waiting} {waiting === 1 ? "team needs" : "teams need"} your OK on this device
           </span>
           <button type="button" className="btn btn-small" onClick={() => setReviewing(true)}>
             Review
@@ -71,6 +84,25 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
                 <span>{t.name ?? "A team you were in before"}</span>
                 <button type="button" className="btn btn-small" onClick={() => then(send({ type: "acknowledgeTeam", teamId: t.id }))}>
                   I know this team
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {state.teamsToCheck.length > 0 && reviewing && (
+        <section className="teams-confirm" aria-labelledby="teams-check-h">
+          <h2 id="teams-check-h" className="section-title">
+            Teams to check again
+          </h2>
+          <p className="hint">{CHECK_AGAIN_EXPLANATION}</p>
+          <p className="hint">{CHECK_AGAIN_CAUTION}</p>
+          <ul className="plain-list">
+            {state.teamsToCheck.map((t) => (
+              <li key={t.id} className="team-row">
+                <span>{t.name ?? NAMELESS_TEAM}</span>
+                <button type="button" className="btn btn-small" onClick={() => then(send({ type: "checkTeamAgain", teamId: t.id }))}>
+                  Check again on this device
                 </button>
               </li>
             ))}

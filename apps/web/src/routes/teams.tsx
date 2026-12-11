@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
-import type { MismatchedTeam as MismatchedTeamInfo, VaultAccount } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -17,14 +17,29 @@ const teamHint = (t: MismatchedTeamInfo) =>
 
 /**
  * A team whose key doesn't match the anchor: named when the key this device holds still opens its name,
- * otherwise listed by what the server says of it. Resetting takes the key the server offers next on trust
- * (spec §5.5), so it asks for the master password.
+ * otherwise listed by what the server says of it. Resetting (spec §5.5) makes the key this device holds the
+ * account's trusted key, or, with none held here, takes the key the server offers next on trust; either way
+ * it grants trust, so it asks for the master password. A device that took its key after the anchor
+ * (`canCheckAgain`) holds the suspect key: it is offered only "Check again on this device".
  */
 function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team: MismatchedTeamInfo; onDone: () => void }) {
   const session = useSession();
   const [pw, setPw] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const checkAgain = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.checkTeamAgain(team.id);
+      onDone();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!pw || busy) return;
@@ -47,21 +62,59 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
       <div>
         <strong>{team.name ?? NAMELESS_MISMATCHED_TEAM}</strong>
         {team.name === null && <span className="hint">{teamHint(team)}</span>}
-        <p className="notice notice-warn">
-          Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers and
-          trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
-        </p>
-        <form onSubmit={submit} noValidate>
-          <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
+        {team.canCheckAgain ? (
+          <>
+            <p className="notice">
+              This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this
+              device that haven&apos;t synced yet are discarded.
             </p>
-          )}
-          <button type="submit" className="btn btn-danger" disabled={busy || !pw}>
-            Reset trusted key
-          </button>
-        </form>
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button type="button" className="btn" onClick={() => void checkAgain()} disabled={busy}>
+              Check again on this device
+            </button>
+            <p className="notice">
+              If you believe this device has the right key, don&apos;t check again here: checking again takes the key your
+              account now trusts.
+            </p>
+          </>
+        ) : (
+          <>
+            {team.heldKeyMismatch && (
+              <p className="notice">
+                Another of your devices trusts a different key for this team. If this device has the right key, reset the
+                trusted key here.
+              </p>
+            )}
+            {team.heldKeyMismatch ? (
+              <p className="notice notice-warn">
+                Only do this if you&apos;re sure the key on this device is the right one: your account will trust it from then
+                on, and your devices that hold a different key close this team. This device keeps its key and its copy of the
+                team; it takes no key from the server. If you aren&apos;t sure, don&apos;t reset here. A key that&apos;s wrong
+                can&apos;t open the items your team already had: if your other device shows them, that one has the right key.
+              </p>
+            ) : (
+              <p className="notice notice-warn">
+                Only do this if you&apos;re sure the team is genuine: this device will accept the next key the server offers
+                and trust it from then on. Changes to this team on this device that haven&apos;t synced yet are discarded.
+              </p>
+            )}
+            <form onSubmit={submit} noValidate>
+              <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />
+              {error && (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              )}
+              <button type="submit" className="btn btn-danger" disabled={busy || !pw}>
+                Reset trusted key
+              </button>
+            </form>
+          </>
+        )}
       </div>
     </li>
   );
@@ -276,6 +329,11 @@ export function TeamsPage() {
                   <span className="hint">
                     {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
                   </span>
+                  {t.lastError?.code === TEAM_KEY_UNTRUSTED && (
+                    <p className="notice notice-warn" role="status">
+                      {t.lastError.message}
+                    </p>
+                  )}
                 </div>
                 <div className="actions actions-tight">
                   <Link className="btn btn-small" to={{ pathname: "/vault", search: spaceSearch(t.id) }}>
