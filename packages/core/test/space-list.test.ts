@@ -514,15 +514,21 @@ describe("space list trust", () => {
 
   it("merging lists keeps trust on a team entry and reports the flags", () => {
     const a: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H, at: T1 }, at: T0 } } };
-    const b: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H2, at: T2 }, at: T1 } } };
+    const b: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H2, at: T1 }, at: T1 } } };
     const m = mergeSpaceLists(a, b);
     expect(m.entries.t!.trust).toEqual(a.entries.t!.trust);
     expect(m.trustConflicts).toEqual(["t"]);
     const c: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", at: T0 } } };
     expect(mergeSpaceLists(c, a).entries.t!.trust).toEqual(a.entries.t!.trust);
     expect(mergeSpaceLists(a, c).entries.t!.trust).toEqual(a.entries.t!.trust);
-    const d: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 5, h: H2, at: T2 }, at: T0 } } };
+    const d: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 5, h: H2, at: T1 }, at: T0 } } };
     expect(mergeSpaceLists(a, d).needsChainCheck).toEqual(["t"]);
+    // A newer check of the same admin replaces the record: no conflict, no chain check.
+    const e: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H2, at: T2 }, at: T0 } } };
+    const me = mergeSpaceLists(a, e);
+    expect(me.entries.t!.trust).toEqual(e.entries.t!.trust);
+    expect(me.trustConflicts).toBeUndefined();
+    expect(me.needsChainCheck).toBeUndefined();
   });
 
   describe("mergeTrust", () => {
@@ -546,23 +552,36 @@ describe("space list trust", () => {
       expect(mergeTrust(x, y)).toEqual({ trust: y, needsChainCheck: false, conflict: false });
       expect(mergeTrust(y, x)).toEqual({ trust: y, needsChainCheck: false, conflict: false });
     });
-    it("same s with different h is a conflict, keeping the earlier at", () => {
+    it("same check (same at): same s with different h is a conflict, whichever side comes first", () => {
       const x = { a: A, k: K, s: 3, h: H, at: T1 };
-      const y = { a: A, k: K, s: 3, h: H2, at: T2 };
-      expect(mergeTrust(x, y)).toEqual({ trust: x, needsChainCheck: false, conflict: true });
-      expect(mergeTrust(y, x)).toEqual({ trust: x, needsChainCheck: false, conflict: true });
+      const y = { a: A, k: K, s: 3, h: H2, at: T1 };
+      const r = mergeTrust(x, y);
+      expect(r).toEqual(mergeTrust(y, x));
+      expect(r.conflict).toBe(true);
+      expect(r.needsChainCheck).toBe(false);
+      expect([x, y]).toContainEqual(r.trust);
     });
-    it("a higher s needs a chain check", () => {
-      const lo = { a: A, k: K, s: 3, h: H, at: T2 };
+    it("same check: a higher s needs a chain check", () => {
+      const lo = { a: A, k: K, s: 3, h: H, at: T1 };
       const hi = { a: A, k: K, s: 5, h: H2, at: T1 };
       expect(mergeTrust(lo, hi)).toEqual({ trust: hi, needsChainCheck: true, conflict: false });
       expect(mergeTrust(hi, lo)).toEqual({ trust: hi, needsChainCheck: true, conflict: false });
     });
-    it("only one side having s keeps that one and needs a chain check", () => {
+    it("same check: only one side having s keeps that one and needs a chain check", () => {
       const withS = { a: A, k: K, s: 3, h: H, at: T1 };
-      const without = { a: A, k: K, at: T2 };
+      const without = { a: A, k: K, at: T1 };
       expect(mergeTrust(withS, without)).toEqual({ trust: withS, needsChainCheck: true, conflict: false });
       expect(mergeTrust(without, withS)).toEqual({ trust: withS, needsChainCheck: true, conflict: false });
+    });
+    it("a newer check of the same admin replaces an older one, whatever s each holds (spec §5.5)", () => {
+      const old = { a: A, k: K, s: 5, h: H, at: T1 };
+      const recheck = { a: A, k: K, at: T2 };
+      expect(mergeTrust(old, recheck)).toEqual({ trust: recheck, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(recheck, old)).toEqual({ trust: recheck, needsChainCheck: false, conflict: false });
+      // A re-check that already rooted at the same s with another h wins too: it resolves the conflict.
+      const rooted = { a: A, k: K, s: 5, h: H2, at: T2 };
+      expect(mergeTrust(old, rooted)).toEqual({ trust: rooted, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(rooted, old)).toEqual({ trust: rooted, needsChainCheck: false, conflict: false });
     });
   });
 });

@@ -10,8 +10,9 @@ import { DecryptError } from "./crypto/errors.js";
 export type TeamKeyAnchor = { v: number; h: string; at: string } | { reset: true; at: string };
 
 /**
- * What this device last verified about the admin who signs a team (design §5.5): the admin `a` and their
- * signing key `k`, optionally the roster position `s` and hash `h` seen at the check, and when (`at`).
+ * What this account verified about a team (design §5.5): the checked admin `a` and the hash `k` of their
+ * signing key, when the check was made (`at`, never changed afterwards), and optionally the newest signed
+ * list verified since, by its `seq` (`s`) and hash (`h`).
  */
 export type TeamTrust = { a: string; k: string; s?: number; h?: string; at: string };
 
@@ -207,21 +208,23 @@ export function mergeAnchors(a?: TeamKeyAnchor, b?: TeamKeyAnchor): { anchor?: T
 }
 
 /**
- * Merges two trust records (design §5.5). One side missing: the other. A different admin or key: the later
- * `at` wins (a new check). The same admin and key: with `s` on both, equal `s` and different `h` is a
- * `conflict` (the earlier `at` is kept), different `s` keeps the higher and asks for a chain check; with
- * `s` on one side that one is kept, also with a chain check; with none, the later `at`. Ties are broken
- * on the text so the result does not depend on the argument order.
+ * Merges two trust records (design §5.5). `at` is the time of the check and never changes when `s`/`h`
+ * move forward, so a different admin, key or `at` is a different check: the later `at` wins (a newer
+ * check replaces an older one, also one of the same admin; this is how a conflict is resolved). One side
+ * missing: the other. The same check (same `a`, `k` and `at`): with `s` on both, equal `s` and different
+ * `h` is a `conflict`, different `s` keeps the higher and asks for a chain check; with `s` on one side
+ * that one is kept, also with a chain check. Ties are broken on the text so the result does not depend on
+ * the argument order.
  */
 export function mergeTrust(a?: TeamTrust, b?: TeamTrust): { trust?: TeamTrust; needsChainCheck: boolean; conflict: boolean } {
   if (!a || !b) return a || b ? { trust: (a ?? b)!, needsChainCheck: false, conflict: false } : { needsChainCheck: false, conflict: false };
   const later = (x: TeamTrust, y: TeamTrust) => (x.at !== y.at ? (x.at > y.at ? x : y) : JSON.stringify(x) >= JSON.stringify(y) ? x : y);
-  const earlier = (x: TeamTrust, y: TeamTrust) => (x.at !== y.at ? (x.at < y.at ? x : y) : JSON.stringify(x) <= JSON.stringify(y) ? x : y);
-  if (a.a !== b.a || a.k !== b.k) return { trust: later(a, b), needsChainCheck: false, conflict: false };
+  const first = (x: TeamTrust, y: TeamTrust) => (JSON.stringify(x) <= JSON.stringify(y) ? x : y);
+  if (a.a !== b.a || a.k !== b.k || a.at !== b.at) return { trust: later(a, b), needsChainCheck: false, conflict: false };
   if (a.s !== undefined && b.s !== undefined) {
     if (a.s === b.s) {
       const conflict = a.h !== b.h;
-      return { trust: conflict ? earlier(a, b) : later(a, b), needsChainCheck: false, conflict };
+      return { trust: conflict ? first(a, b) : later(a, b), needsChainCheck: false, conflict };
     }
     return { trust: a.s > b.s ? a : b, needsChainCheck: true, conflict: false };
   }
@@ -289,7 +292,7 @@ function slots(list: SpaceList): Map<string, Slot> {
  * entry wins the state. Commutative in the entries; `version` is max + 1.
  *
  * `conflicts` (not encoded) lists the ids whose anchors disagree: same key version, different hash.
- * `trustConflicts` lists ids whose trust records disagree (same admin, key and `s`, different `h`), and
+ * `trustConflicts` lists ids whose trust records disagree (the same check, same `s`, different `h`), and
  * `needsChainCheck` those whose trust now rests on a roster position this device has not verified.
  */
 export function mergeSpaceLists(
