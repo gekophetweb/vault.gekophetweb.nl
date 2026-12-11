@@ -418,10 +418,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
       } else {
         await lockAsAdmin(c, t, userId, teamId);
-        // Removing someone else is a list change; with signing required it goes through rotate.
+        // Removing a confirmed member is a list change (only confirmed members are in signed lists);
+        // with signing required it goes through rotate. Invited and accepted members stay plain removals.
         const [team] = await t.select({ rosterSeq: teams.rosterSeq }).from(teams).where(eq(teams.id, teamId));
         if (!team) throw new Stop(nf(c));
-        requireSigned(deps.config.requireSignedRosters, team, undefined);
+        const [m] = await t
+          .select({ status: teamMembers.status })
+          .from(teamMembers)
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+        if (m?.status === "confirmed") requireSigned(deps.config.requireSignedRosters, team, undefined);
       }
       const [u] = await t.select({ email: users.email }).from(users).where(eq(users.id, target));
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);

@@ -201,6 +201,23 @@ describe("signed member list chain", () => {
     expect(n!.n).toBe(2);
   });
 
+  it("DELETE on a signed team (flag on): an invited or accepted member is a plain removal (204); a confirmed one is 426", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    const carol = await accepted(s, admin, t, "carol@example.com");
+    s.config.requireSignedRosters = true;
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    // Not in any signed list: removing them changes no list.
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth)).status).toBe(204);
+    const refused = await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth);
+    expect(refused.status).toBe(426);
+    expect((await json<{ code: string }>(refused)).code).toBe("upgrade_required");
+    const rows = await db.sql`select user_id, status from team_members where team_id = ${t.id} order by status`;
+    expect(rows.map((r) => r.user_id)).not.toContain(carol.userId);
+    expect(rows.find((r) => r.user_id === bob.userId)?.status).toBe("confirmed");
+  });
+
   it("426 only when the flag is on, the team has a signed list and the request is unsigned", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
@@ -217,7 +234,8 @@ describe("signed member list chain", () => {
     expect((await json<{ code: string }>(refused)).code).toBe("upgrade_required");
     expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
     expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(426);
-    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth)).status).toBe(426);
+    // Removing a confirmed member (one in the signed list) goes through rotate.
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth)).status).toBe(426);
     // Leaving is never refused.
     expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, carol.auth)).status).toBe(204);
     // Rotate without a seq.
