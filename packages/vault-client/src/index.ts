@@ -32,6 +32,7 @@ export {
   type VaultStorage,
 } from "./storage.js";
 export {
+  SIGN_KEY_MISMATCH,
   TEAM_ANCHOR_CONFLICT,
   TEAM_UNVERIFIED,
   USER_KEYS_CHANGED,

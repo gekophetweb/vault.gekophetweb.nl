@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createSignKeys,
   createTeamKey,
   decryptSpaceList,
   decryptTeamItem,
@@ -14,14 +15,18 @@ import {
   openTeamKey,
   openUserKeys,
   sealTeamKey,
+  signEncryptionKey,
   teamKeyAnchor,
   toB64url,
+  verifyEncryptionKey,
   wrapTeamKeyLink,
   type ItemPayload,
 } from "@vault/core";
+import type { UserKeysDto } from "@vault/api-client";
 import {
   CONFLICT_FIELD,
   MemoryStorage,
+  SIGN_KEY_MISMATCH,
   TEAM_KEY_ANCHOR_MISMATCH,
   USER_KEYS_CHANGED,
   VaultAccount,
@@ -139,6 +144,101 @@ describe("VaultAccount", () => {
         userKeys: a.userKeysDto(),
       });
       expect(await again.myFingerprint()).toBe(await a.myFingerprint());
+    });
+  });
+
+  describe("signing keys", () => {
+    const putSignKeyCalls = (w: World, userId: string) => w.server.calls.filter((c) => c === `${userId} putSignKey`).length;
+
+    it("uploads a signing key on the first open only, and exposes it while unlocked", async () => {
+      const w = world();
+      const a = await open(w, A);
+      expect(putSignKeyCalls(w, A)).toBe(1);
+      const stored = w.server.user(A).keys!;
+      expect(stored.signPublicKey).toBe(toB64url(a.signKeys().publicKey));
+      expect(a.userKeysDto()).toEqual(stored);
+
+      const again = await open(w, A);
+      expect(putSignKeyCalls(w, A)).toBe(1);
+      expect(again.signKeys().publicKey).toEqual(a.signKeys().publicKey);
+      expect(a.signedRosters).toBe(false);
+    });
+
+    it("signKeys throws while locked and is back after unlock, without another upload", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const pub = a.signKeys().publicKey.slice();
+      a.lock();
+      expect(() => a.signKeys()).toThrow(VaultLockedError);
+      await a.unlock(w.keys[A]!, null);
+      expect(a.signKeys().publicKey).toEqual(pub);
+      expect(putSignKeyCalls(w, A)).toBe(1);
+    });
+
+    it("an account that has a keypair but no signing key gets one on unlock", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const keysOnly = { publicKey: a.userKeysDto().publicKey, privateKeyEnc: a.userKeysDto().privateKeyEnc };
+      w.server.user(A).keys = keysOnly;
+      a.lock();
+      await a.unlock(w.keys[A]!, keysOnly);
+      expect(putSignKeyCalls(w, A)).toBe(2);
+      expect(w.server.user(A).keys!.signPublicKey).toBe(toB64url(a.signKeys().publicKey));
+    });
+
+    it("the uploaded keySig verifies for the key this device opened, not one the server serves", async () => {
+      const w = world();
+      w.server.memberKeyOverride.set(A, toB64url(generateKeyPair().publicKey));
+      const a = await open(w, A);
+      const body = w.server.signKeyBodies.find((b) => b.userId === A)!.body;
+      const own = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      expect(verifyEncryptionKey(fromB64url(body.signPublicKey), A, own.publicKey, body.keySig)).toBe(true);
+      expect(verifyEncryptionKey(fromB64url(body.signPublicKey), A, fromB64url(w.server.memberKeyOverride.get(A)!), body.keySig)).toBe(false);
+      expect(a.signKeys().publicKey).toEqual(fromB64url(body.signPublicKey));
+    });
+
+    /** What a hostile server can hand back: a signing key of the account's own key, vouching for another encryption key. */
+    async function swappedSignKey(w: World): Promise<UserKeysDto> {
+      const mine = w.server.user(A).keys!;
+      const forged = await createSignKeys(w.keys[A]!);
+      return { ...mine, ...forged.upload, keySig: signEncryptionKey(forged.keys, A, generateKeyPair().publicKey) };
+    }
+
+    it("a signing key whose keySig does not vouch for this device's key is sign_key_mismatch, on open and unlock", async () => {
+      const w = world();
+      const a = await open(w, A);
+      w.server.user(A).keys = await swappedSignKey(w);
+      await expect(open(w, A)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+      a.lock();
+      await expect(a.unlock(w.keys[A]!, w.server.user(A).keys)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+      expect(() => a.signKeys()).toThrow(VaultLockedError);
+    });
+
+    it("a signing key someone else's account key made is sign_key_mismatch", async () => {
+      const w = world();
+      await open(w, A);
+      const other = await createSignKeys(w.keys[B]!);
+      const keys = w.server.user(A).keys!;
+      w.server.user(A).keys = { ...keys, ...other.upload, keySig: signEncryptionKey(other.keys, A, fromB64url(keys.publicKey)) };
+      await expect(open(w, A)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+    });
+
+    it("an upload that loses to another device opens the stored signing key (reloaded) and checks it", async () => {
+      const w = world();
+      const first = await open(w, A);
+      const full = w.server.user(A).keys!;
+      const stale = { publicKey: full.publicKey, privateKeyEnc: full.privateKeyEnc };
+      const base = { api: w.server.client(A), storage: new MemoryStorage(), userId: A, accountKey: w.keys[A]!, userKeys: stale };
+      const second = await VaultAccount.open({ ...base, reloadUserKeys: async () => full });
+      expect(second.signKeys().publicKey).toEqual(first.signKeys().publicKey);
+      expect(second.userKeysDto()).toEqual(full);
+
+      await expect(VaultAccount.open(base)).rejects.toMatchObject({ code: USER_KEYS_CHANGED });
+      await expect(VaultAccount.open({ ...base, reloadUserKeys: async () => stale })).rejects.toMatchObject({ code: USER_KEYS_CHANGED });
+      await expect(VaultAccount.open({ ...base, reloadUserKeys: async () => swappedSignKey(w) })).rejects.toMatchObject({
+        code: SIGN_KEY_MISMATCH,
+      });
+      expect(w.server.user(A).keys).toEqual(full);
     });
   });
 

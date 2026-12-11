@@ -10,6 +10,7 @@ import {
 import {
   VaultError,
   createTeamKey,
+  createSignKeys,
   createUserKeys,
   decryptTeamNotes,
   decryptTeamRoster,
@@ -19,12 +20,16 @@ import {
   encryptTeamRoster,
   fingerprint,
   fromB64url,
+  openSignKeys,
   openUserKeys,
   sealTeamKey,
+  signEncryptionKey,
   teamKeyAnchor,
   toB64url,
+  verifyEncryptionKey,
   type TeamNotes,
   type TeamRoster,
+  type SignKeys,
   type SpaceList,
   type TeamKeyAnchor,
   type TeamRef,
@@ -51,6 +56,7 @@ export type AccountApi = Pick<
   | "restoreFolder"
   | "moveItemToTeam"
   | "putUserKeys"
+  | "putSignKey"
   | "createTeam"
   | "listTeams"
   | "renameTeam"
@@ -94,10 +100,14 @@ export type AccountOptions = {
    * Reading, merging and checking anchors are always on.
    */
   writeTeamAnchors?: boolean;
+  /** Trust team member lists signed by their admins (release B). Only stored for now; the signing key is uploaded either way. Default false. */
+  signedRosters?: boolean;
 };
 
 /** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
 export const USER_KEYS_CHANGED = "user_keys_changed";
+/** `VaultError` code: the signing key the server holds is not this account's (or doesn't vouch for this device's key). */
+export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
 /**
@@ -163,6 +173,53 @@ const MAX_ROTATE_ATTEMPTS = 3;
 const MAX_LIST_ATTEMPTS = 3;
 
 /**
+ * Opens the account's signing key from `dto`, or creates and uploads one when it has none. The key is
+ * always checked against `encPublicKey`, the X25519 key this device opened (never one the server
+ * serves): a mismatch is SIGN_KEY_MISMATCH. When the upload loses to another device (409), the keys
+ * are reloaded and the stored one is opened and checked the same way.
+ */
+async function ensureSignKeys(
+  api: AccountApi,
+  accountKey: Uint8Array,
+  userId: string,
+  dto: UserKeysDto,
+  encPublicKey: Uint8Array,
+  reload: (() => Promise<UserKeysDto | null>) | undefined,
+): Promise<{ dto: UserKeysDto; sign: SignKeys }> {
+  const mismatch = () => new VaultError(SIGN_KEY_MISMATCH, "The signing key on the server isn't yours. Don't trust this account's team lists.");
+  const openStored = async (stored: UserKeysDto) => {
+    if (!stored.signPublicKey || !stored.signPrivateKeyEnc || !stored.keySig) throw mismatch();
+    let sign: SignKeys;
+    try {
+      sign = await openSignKeys(accountKey, { signPublicKey: stored.signPublicKey, signPrivateKeyEnc: stored.signPrivateKeyEnc });
+    } catch {
+      throw mismatch();
+    }
+    if (!verifyEncryptionKey(sign.publicKey, userId, encPublicKey, stored.keySig)) {
+      sign.privateKey.fill(0);
+      throw mismatch();
+    }
+    return { dto: stored, sign };
+  };
+  if (dto.signPublicKey) return openStored(dto);
+  const created = await createSignKeys(accountKey);
+  const upload = { ...created.upload, keySig: signEncryptionKey(created.keys, userId, encPublicKey) };
+  try {
+    await api.putSignKey(upload);
+    return { dto: { ...dto, ...upload }, sign: created.keys };
+  } catch (err) {
+    created.keys.privateKey.fill(0);
+    if (!(err instanceof ApiError && err.code === "conflict")) throw err;
+    // Another device uploaded a signing key first: use that one.
+    const theirs = reload ? await reload() : null;
+    if (!theirs?.signPublicKey) {
+      throw new VaultError(USER_KEYS_CHANGED, "Your account keys changed on another device. Sign in again.");
+    }
+    return openStored(theirs);
+  }
+}
+
+/**
  * The user's account of spaces: the personal vault plus one Vault per confirmed team, the user's
  * keypair, and the team keys (sealed to it). It owns the team lifecycle on this device:
  *
@@ -194,6 +251,9 @@ export class VaultAccount {
   private readonly clock: () => Date;
   private keysDto: UserKeysDto;
   private userKeys: UserKeys | null;
+  private sign: SignKeys | null;
+  private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
+  readonly signedRosters: boolean;
   private readonly spaces = new Map<string, TeamSpace>();
   private view: readonly TeamView[] | null = null;
   private readonly listeners = new Set<() => void>();
@@ -240,8 +300,11 @@ export class VaultAccount {
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
 
-  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, personal: Vault) {
+  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys, personal: Vault) {
     this.api = o.api;
+    this.reloadUserKeys = o.reloadUserKeys;
+    this.signedRosters = o.signedRosters ?? false;
+    this.sign = sign;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
     this.userId = o.userId;
@@ -283,6 +346,13 @@ export class VaultAccount {
         keys = await openUserKeys(o.accountKey, theirs);
       }
     }
+    let sign: SignKeys;
+    try {
+      ({ dto, sign } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys));
+    } catch (err) {
+      keys.privateKey.fill(0);
+      throw err;
+    }
     const self: { account?: VaultAccount } = {};
     const api: VaultApi = {
       ...spaceApi(o.api, null),
@@ -301,7 +371,7 @@ export class VaultAccount {
       userId: o.userId,
       ...(o.now ? { now: o.now } : {}),
     });
-    const account = new VaultAccount(o, dto, keys, personal);
+    const account = new VaultAccount(o, dto, keys, sign, personal);
     self.account = account;
     await account.loadCache();
     return account;
@@ -1307,23 +1377,41 @@ export class VaultAccount {
     for (const s of this.spaces.values()) s.lock();
     this.userKeys?.privateKey.fill(0);
     this.userKeys = null;
+    this.sign?.privateKey.fill(0);
+    this.sign = null;
     this.emit();
+  }
+
+  /** The account's signing key (Ed25519). Throws VaultLockedError while locked. */
+  signKeys(): SignKeys {
+    if (!this.sign) throw new VaultLockedError();
+    return this.sign;
   }
 
   /** Opens the keypair again and hands every space its key. `userKeys` null: the one opened before. */
   async unlock(accountKey: Uint8Array, userKeys: UserKeysDto | null): Promise<void> {
     if (this.closed) throw new VaultLockedError();
     const gen = this.lockGen;
-    const dto = userKeys ?? this.keysDto;
-    const keys = await openUserKeys(accountKey, dto);
+    const stored = userKeys ?? this.keysDto;
+    const keys = await openUserKeys(accountKey, stored);
+    let opened: { dto: UserKeysDto; sign: SignKeys };
+    try {
+      opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys);
+    } catch (err) {
+      keys.privateKey.fill(0);
+      throw err;
+    }
     if (this.lockGen !== gen || this.closed) {
       // Locked again while the keys were opening: that lock wins.
       keys.privateKey.fill(0);
+      opened.sign.privateKey.fill(0);
       throw new VaultLockedError();
     }
     this.userKeys?.privateKey.fill(0);
-    this.keysDto = dto;
+    this.sign?.privateKey.fill(0);
+    this.keysDto = opened.dto;
     this.userKeys = keys;
+    this.sign = opened.sign;
     await this.personal.unlock(personalCrypto(accountKey));
     if (this.lockGen !== gen) {
       this.personal.lock();

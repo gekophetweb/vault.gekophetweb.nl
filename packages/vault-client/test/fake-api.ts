@@ -453,6 +453,8 @@ export class FakeServer {
   failKeyLinks = 0;
   /** Awaited inside teamKeyLinks before it answers (to land a lock while the links are fetched). */
   keyLinksGate: ((teamId: string) => Promise<void>) | null = null;
+  /** Every accepted `putSignKey` body, in order. */
+  readonly signKeyBodies: { userId: string; body: { signPublicKey: string; signPrivateKeyEnc: string; keySig: string } }[] = [];
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -545,6 +547,15 @@ export class FakeServer {
         log("putUserKeys");
         if (u().keys) throw this.verdict("conflict", "Keys exist", 409);
         u().keys = { publicKey: b.publicKey, privateKeyEnc: b.privateKeyEnc };
+        return {};
+      },
+      putSignKey: async (b) => {
+        log("putSignKey");
+        const keys = u().keys;
+        if (!keys) this.notFound();
+        if (keys.signPublicKey) throw this.verdict("conflict", "Sign key exists", 409);
+        this.signKeyBodies.push({ userId, body: clone(b) });
+        u().keys = { ...keys, signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig };
         return {};
       },
       sync: async (since, epoch) => {
