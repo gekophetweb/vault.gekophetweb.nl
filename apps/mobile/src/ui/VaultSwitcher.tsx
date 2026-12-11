@@ -13,6 +13,9 @@ import { useState } from "react";
  * team (spec §5.3). The session keeps the pick. Teams waiting for "I know this team" are the banner's business.
  */
 export function VaultSwitcher() {
+  // Not compiled by the React Compiler: this reads the session's data while rendering, and the compiler would cache
+  // those reads on the session, so a change useVaultData re-renders for would not show.
+  "use no memo";
   const { session, state } = useSession();
   const router = useRouter();
   const t = useTheme();

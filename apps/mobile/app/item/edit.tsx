@@ -42,6 +42,9 @@ function Choice<T extends string | null>({ label, value, options, onChange }: { 
  * state; the screen sits under the unlocked guard, so a lock unmounts it and the draft is gone.
  */
 export default function ItemEditScreen() {
+  // Not compiled by the React Compiler: the live reads below (is the item still there, the folders) must run on every
+  // render useVaultData asks for; the compiler would cache them on the route params.
+  "use no memo";
   const { id, vault } = useLocalSearchParams<{ id?: string; vault?: string }>();
   const { session, state } = useSession();
   const router = useRouter();

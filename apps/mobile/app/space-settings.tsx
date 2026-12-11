@@ -13,6 +13,9 @@ import { webAppUrl } from "../src/ui/web-links";
  * account has 2FA, the authenticator code. Teams are managed on the web: they show a link instead.
  */
 export default function SpaceSettingsScreen() {
+  // Not compiled by the React Compiler: this reads the session's data while rendering, and the compiler would cache
+  // those reads on the session, so a change useVaultData re-renders for would not show.
+  "use no memo";
   const { session, state } = useSession();
   const router = useRouter();
   const t = useTheme();

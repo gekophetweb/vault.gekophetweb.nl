@@ -55,6 +55,9 @@ function MismatchedTeamRow({ id, name, hint }: { id: string; name: string; hint:
  * are listed again. Opens the list where each one is confirmed with "I know this team" (their names are not trusted).
  */
 export function ConfirmTeamsBanner() {
+  // Not compiled by the React Compiler: this reads the teams from the session while rendering, and the compiler would
+  // cache those reads on the session, so a team confirmed or a key reset would not show.
+  "use no memo";
   const { session } = useSession();
   const t = useTheme();
   useVaultData();
