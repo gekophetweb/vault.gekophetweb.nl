@@ -1,0 +1,9 @@
+{
+  "seedHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+  "accountKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "userId": "user-1",
+  "encPublicKeyHex": "4d27bcee3135c4944b28d27dd809b07be10c35160d20131caa7e85575498d07c",
+  "signPublicKey": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
+  "signPrivateKeyEnc": "v1.cHFyc3R1dnd4eXp7.dbUMn9bMVKIZ2kw_ssXUuK9bDkiLF9KIsyxnGhZxSz2YixgvJVT2S2YNeYaNhzwF",
+  "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ"
+}

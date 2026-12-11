@@ -1,0 +1,68 @@
+import { describe, expect, it } from "vitest";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import vectors from "../test-vectors/sign-keys.json";
+import {
+  DecryptError,
+  createSignKeys,
+  fromB64url,
+  generateKey,
+  generateKeyPair,
+  openSignKeys,
+  signEncryptionKey,
+  toB64url,
+  verifyEncryptionKey,
+} from "../src/index.js";
+
+const fromHex = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
+
+describe("sign keys", () => {
+  it("createSignKeys -> openSignKeys round-trips", async () => {
+    const ak = generateKey();
+    const { upload, keys } = await createSignKeys(ak);
+    const opened = await openSignKeys(ak, upload);
+    expect(opened.publicKey).toEqual(keys.publicKey);
+    expect(opened.privateKey).toEqual(keys.privateKey);
+    expect(upload.signPublicKey).toBe(toB64url(keys.publicKey));
+  });
+
+  it("rejects the wrong account key", async () => {
+    const { upload } = await createSignKeys(generateKey());
+    await expect(openSignKeys(generateKey(), upload)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rejects a signPublicKey that does not match the private key", async () => {
+    const ak = generateKey();
+    const { upload } = await createSignKeys(ak);
+    const other = toB64url((await createSignKeys(ak)).keys.publicKey);
+    await expect(openSignKeys(ak, { ...upload, signPublicKey: other })).rejects.toBeInstanceOf(DecryptError);
+    await expect(openSignKeys(ak, { ...upload, signPublicKey: "!!" })).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("verifyEncryptionKey accepts only the signed (userId, key)", async () => {
+    const { keys } = await createSignKeys(generateKey());
+    const enc = generateKeyPair().publicKey;
+    const sig = signEncryptionKey(keys, "user-1", enc);
+    expect(verifyEncryptionKey(keys.publicKey, "user-1", enc, sig)).toBe(true);
+    expect(verifyEncryptionKey(keys.publicKey, "user-2", enc, sig)).toBe(false);
+    expect(verifyEncryptionKey(keys.publicKey, "user-1", generateKeyPair().publicKey, sig)).toBe(false);
+    const raw = fromB64url(sig);
+    raw[10] = raw[10]! ^ 1;
+    expect(verifyEncryptionKey(keys.publicKey, "user-1", enc, toB64url(raw))).toBe(false);
+    expect(verifyEncryptionKey((await createSignKeys(generateKey())).keys.publicKey, "user-1", enc, sig)).toBe(false);
+    expect(verifyEncryptionKey(keys.publicKey, "user-1", enc, "not a sig!")).toBe(false);
+  });
+
+  it("frozen vectors verify and reproduce", async () => {
+    const seed = fromHex(vectors.seedHex);
+    const pub = ed25519.getPublicKey(seed);
+    expect(toB64url(pub)).toBe(vectors.signPublicKey);
+    const enc = fromHex(vectors.encPublicKeyHex);
+    expect(signEncryptionKey({ publicKey: pub, privateKey: seed }, vectors.userId, enc)).toBe(vectors.keySig);
+    expect(verifyEncryptionKey(pub, vectors.userId, enc, vectors.keySig)).toBe(true);
+    const opened = await openSignKeys(fromHex(vectors.accountKeyHex), {
+      signPublicKey: vectors.signPublicKey,
+      signPrivateKeyEnc: vectors.signPrivateKeyEnc,
+    });
+    expect(opened.privateKey).toEqual(seed);
+  });
+});

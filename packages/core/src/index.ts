@@ -119,3 +119,11 @@ export {
   type SpaceList,
   type SpaceListEntry,
 } from "./space-list.js";
+export {
+  createSignKeys,
+  openSignKeys,
+  signEncryptionKey,
+  verifyEncryptionKey,
+  type SignKeys,
+  type SignKeysUpload,
+} from "./sign-keys.js";

@@ -1,0 +1,72 @@
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
+import { fromB64url, toB64url, utf8 } from "./crypto/encoding.js";
+import { DecryptError } from "./crypto/errors.js";
+
+/** Ed25519 key pair; privateKey is the 32-byte seed. */
+export type SignKeys = { publicKey: Uint8Array; privateKey: Uint8Array };
+export type SignKeysUpload = { signPublicKey: string; signPrivateKeyEnc: EncString };
+
+/** Internal (vector generation only): not exported from index. Changing it locks users out. */
+export const SIGN_PRIVATE_KEY_AAD = utf8("sign-private-key");
+const KEY_SIG_PREFIX = "vault/encryption-key/v1\n";
+
+export async function createSignKeys(
+  accountKey: Uint8Array,
+): Promise<{ keys: SignKeys; upload: SignKeysUpload }> {
+  const { secretKey, publicKey } = ed25519.keygen();
+  return {
+    keys: { publicKey, privateKey: secretKey },
+    upload: {
+      signPublicKey: toB64url(publicKey),
+      signPrivateKeyEnc: await wrapKey(accountKey, secretKey, SIGN_PRIVATE_KEY_AAD),
+    },
+  };
+}
+
+/** Throws DecryptError when the key can't be opened or the private key doesn't derive the public key. */
+export async function openSignKeys(
+  accountKey: Uint8Array,
+  upload: { signPublicKey: string; signPrivateKeyEnc: string },
+): Promise<SignKeys> {
+  const privateKey = await unwrapKey(accountKey, upload.signPrivateKeyEnc, SIGN_PRIVATE_KEY_AAD);
+  let publicKey: Uint8Array;
+  let derived: Uint8Array;
+  try {
+    publicKey = fromB64url(upload.signPublicKey);
+    derived = ed25519.getPublicKey(privateKey);
+  } catch {
+    throw new DecryptError();
+  }
+  if (publicKey.length !== derived.length || !publicKey.every((b, i) => b === derived[i])) {
+    throw new DecryptError("sign public key does not match private key");
+  }
+  return { publicKey, privateKey };
+}
+
+function keySigMessage(userId: string, encPublicKey: Uint8Array): Uint8Array {
+  const head = utf8(KEY_SIG_PREFIX + userId);
+  const msg = new Uint8Array(head.length + 1 + encPublicKey.length);
+  msg.set(head, 0);
+  msg[head.length] = 0;
+  msg.set(encPublicKey, head.length + 1);
+  return msg;
+}
+
+/** Signs (userId, encryption public key) so others can check the key really belongs to that user. */
+export function signEncryptionKey(sign: SignKeys, userId: string, encPublicKey: Uint8Array): string {
+  return toB64url(ed25519.sign(keySigMessage(userId, encPublicKey), sign.privateKey));
+}
+
+export function verifyEncryptionKey(
+  signPublicKey: Uint8Array,
+  userId: string,
+  encPublicKey: Uint8Array,
+  keySig: string,
+): boolean {
+  try {
+    return ed25519.verify(fromB64url(keySig), keySigMessage(userId, encPublicKey), signPublicKey);
+  } catch {
+    return false;
+  }
+}
