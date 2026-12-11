@@ -26,6 +26,8 @@ export type Config = {
   region: string;
   /** NODE_ENV=production: enables HSTS. */
   production: boolean;
+  /** REQUIRE_SIGNED_ROSTERS: refuse unsigned member-list changes to a team that has a signed list (426). */
+  requireSignedRosters: boolean;
 };
 
 /**
@@ -121,6 +123,10 @@ const envSchema = z.object({
   NODE_ENV: z.string().optional(),
   REGIONS: z.string().min(1).optional(),
   REGION: z.string().min(1).optional(),
+  REQUIRE_SIGNED_ROSTERS: z
+    .string()
+    .optional()
+    .transform((v) => v !== undefined && ["true", "1"].includes(v.trim().toLowerCase())),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
@@ -152,5 +158,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     webDistDir: e.WEB_DIST_DIR,
     migrationsDir: e.MIGRATIONS_DIR,
     production: e.NODE_ENV === "production",
+    requireSignedRosters: e.REQUIRE_SIGNED_ROSTERS,
   };
 }
