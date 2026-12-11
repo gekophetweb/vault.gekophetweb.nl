@@ -248,8 +248,10 @@ Every change to members or roles is a new signed list, made on an admin's device
   - A device takes another device's higher `s` **only after it has verified the chain** from its own
     `s` up to that one (it fetches the lists and runs §5.2 on each step). Until then it keeps its own
     and the team stays on its own `s`.
-  - If that chain doesn't connect, or the same `s` has a different `h`, it is a **conflict**: direct
-    evidence the server showed this account two histories. The device records `team_trust_conflict`,
+  - If that chain doesn't connect (a list that opens but fails §5.2 below `s`), or the same `s` has a
+    different `h`, it is a **conflict**: direct evidence the server showed this account two histories. A
+    list that doesn't open (garbage needs no team key) is no such evidence: the device stays on the list it
+    trusts and tries again *(changed after final review)*. The device records `team_trust_conflict`,
     closes the team and shows "This team's member list doesn't match on your devices — check again
     with an admin". **Resolution is a new check** (§5.4, "If the chain breaks"): it writes a new
     `trust` with a later `at`, which wins over both sides; no other reset path.

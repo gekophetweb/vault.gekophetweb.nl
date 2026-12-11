@@ -2492,6 +2492,33 @@ describe("VaultAccount", () => {
         expect(c.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "conflict", admin: A, adminEmail: EMAIL[A] }]);
       });
 
+      it("a list that doesn't open below the account's s is no conflict: the team stays on its list and tries again (R43)", async () => {
+        const { w, a, c, storageC, teamId } = await team3();
+        const t = w.server.team(teamId);
+        const seq = t.rosterSeq!;
+        await a.setRole(teamId, B, "admin");
+        await a.setRole(teamId, B, "member");
+        const c2 = await openSigned(w, C);
+        await c2.sync();
+        expect((await serverTrust(w, C, teamId))!.s).toBe(seq + 2);
+        // To this device the server serves garbage at seq + 1 (another list's blob: no team key needed).
+        const all = [...t.rosters];
+        const other = all.find((r) => r.seq === seq)!;
+        t.rosters = all.map((r) => (r.seq === seq + 1 ? { ...r, rosterEnc: other.rosterEnc } : r));
+        await c.sync();
+        await c.sync();
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(c.team(teamId)!.lastError?.code).toBe(ROSTER_UNTRUSTED);
+        expect(c.teamsAwaitingCheck()).toEqual([]);
+        expect(storageC.teamsSnapshot(C)!.trustConflicts ?? []).toEqual([]);
+        // Served again: the device walks on to seq + 2.
+        t.rosters = all;
+        await c.sync();
+        expect(c.team(teamId)!.trustState).toBe("trusted");
+        expect(c.team(teamId)!.lastError).toBeNull();
+        expect(spaceOf(c, teamId).roster!.current()!.body.seq).toBe(seq + 2);
+      });
+
       it("two devices of the account with the same s and different h is a conflict", async () => {
         const { w, c, teamId } = await team3();
         const u = w.server.user(C);

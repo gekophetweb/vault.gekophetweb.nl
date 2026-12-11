@@ -101,9 +101,10 @@ export class RosterTrust {
   /**
    * Takes what `lists` (oldest first) add, opened with `keyFor` (null: that key isn't available here):
    * roots on `trust` when needed (see the class comment), then walks forward one list at a time. A list
-   * that fails §5.2 stops the walk and is not taken (`broken`), unless it lies below the `s` the account
-   * verified elsewhere, or the walk meets that `s` with another hash: those are a `conflict` (the
-   * account's own evidence of two histories). A gap or a missing key just stops the walk; one that stops
+   * that fails §5.2 stops the walk and is not taken (`broken`), unless it opens and lies below the `s` the
+   * account verified elsewhere, or the walk meets that `s` with another hash: those are a `conflict` (the
+   * account's own evidence of two histories). A list that doesn't open is `broken` "unreadable", never a
+   * conflict. A gap or a missing key just stops the walk; one that stops
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
    * `trust`: waiting for the check.
    */
@@ -133,9 +134,13 @@ export class RosterTrust {
       const key = await keyFor(l.keyVersion);
       if (!key) break;
       const next = await this.open(l, key);
-      const step = next ? await verifyRosterStep(cur, next, key) : ({ ok: false, reason: "unreadable" } as const);
-      // Below the account's own `s` a failed step means another device verified a different history.
-      if (!step.ok || !next) return cur.body.seq < s ? { state: "conflict" } : { state: "broken", reason: step.ok ? "unreadable" : step.reason };
+      // A list that doesn't open is no evidence of anything (anyone can serve garbage, no team key needed):
+      // the walk stops and the team stays on what it trusts (R43).
+      if (!next) return { state: "broken", reason: "unreadable" };
+      const step = await verifyRosterStep(cur, next, key);
+      // Below the account's own `s`, a list that opens but fails the step means another device verified a
+      // different history.
+      if (!step.ok) return cur.body.seq < s ? { state: "conflict" } : { state: "broken", reason: step.reason };
       if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
       this.cur = next;
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
