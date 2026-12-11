@@ -26,10 +26,14 @@ type SpaceListCrypto = {
   wipe(): void;
 };
 
-export function spaceListCrypto(accountKey: Uint8Array, userId: string): SpaceListCrypto {
+/**
+ * `padTrust` (signed lists on, release B): personal entries are written with the trust dummy so the list's
+ * size doesn't tell teams from personal vaults (design §5.5). Reading drops it either way.
+ */
+export function spaceListCrypto(accountKey: Uint8Array, userId: string, padTrust = false): SpaceListCrypto {
   const key = accountKey.slice();
   return {
-    encrypt: (list) => encryptSpaceList(key, userId, list),
+    encrypt: (list) => encryptSpaceList(key, userId, list, { padTrust }),
     decrypt: (enc) => decryptSpaceList(key, userId, enc),
     wipe: () => key.fill(0),
   };

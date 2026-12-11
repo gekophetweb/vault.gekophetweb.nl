@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createSignKeys,
   createTeamKey,
+  decrypt,
   decryptAnyRoster,
   decryptSpaceList,
   decryptTeamItem,
@@ -11,6 +12,7 @@ import {
   encryptTeamName,
   fingerprint,
   fromB64url,
+  fromUtf8,
   generateKey,
   generateKeyPair,
   newItemPayload,
@@ -24,6 +26,7 @@ import {
   signRoster,
   teamKeyAnchor,
   toB64url,
+  utf8,
   verifyEncryptionKey,
   verifyRosterStep,
   wrapTeamKeyLink,
@@ -2158,6 +2161,130 @@ describe("VaultAccount", () => {
         expect(next.body.members.find((m) => m.userId === C)!.role).toBe("admin");
         await c.sync();
         expect(c.team(teamId)!.role).toBe("admin");
+      });
+    });
+
+    describe("rollout switch (design §5.7): release A is off, release B on", () => {
+      /** The plaintext JSON of the space list `userId`'s account holds on the server (padding trimmed). */
+      async function serverListJson(w: World, userId: string): Promise<string> {
+        const enc = w.server.user(userId).spaceList!.enc;
+        return fromUtf8(await decrypt(w.keys[userId]!, enc, utf8(`space-list:${userId}`))).trimEnd();
+      }
+
+      it("release A (the default): no device writes trust or the trust dummy; a member takes the key on confirm, as before", async () => {
+        const w = world();
+        const a = await open(w, A);
+        const b = await open(w, B);
+        expect(a.signedRosters).toBe(false);
+        const teamId = await a.createTeam("Ops");
+        const vaultId = await b.createVault("Mine");
+        await join(a, b, B, teamId);
+        await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+        await a.sync();
+        await b.sync();
+        expect(w.server.team(teamId).rosterSeq).toBeNull();
+        expect(b.team(teamId)!.trustState).toBe("legacy");
+        expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
+        for (const u of [A, B]) {
+          const json = await serverListJson(w, u);
+          expect(json).toContain(teamId);
+          expect(json).not.toContain('"trust"');
+          expect(json).not.toContain('"dummy"');
+        }
+        expect(await serverListJson(w, B)).toContain(vaultId);
+      });
+
+      it("release A on a signed team: keeps and merges the trust a release-B device of the account wrote, writes none, and takes keys by the old rule", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        const b1 = await openSigned(w, B);
+        const teamId = await a.createTeam("Ops");
+        await joinSigned(a, b1, B, teamId);
+        await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+        await a.sync();
+        await b1.sync();
+        const trust = await serverTrust(w, B, teamId);
+        expect(trust).toMatchObject({ a: A, s: 2 });
+        // B1's own personal vault: release B writes the dummy in its entry.
+        const vault1 = await b1.createVault("Mine");
+        await b1.sync();
+        expect(await serverListJson(w, B)).toContain('"dummy"');
+
+        // The same account on a release-A device (signed lists off), freshly installed.
+        const from = w.server.calls.length;
+        const b2 = await open(w, B);
+        await b2.sync();
+        expect(b2.signedRosters).toBe(false);
+        expect(b2.team(teamId)!.trustState).toBe("legacy");
+        expect(names(b2.team(teamId)!.vault.items())).toEqual(["One"]);
+        // It reads the trust and keeps it, but doesn't fetch or verify any list.
+        expect(callsSince(w, B, from).filter((c) => c.startsWith(`${B} teamRosters`))).toEqual([]);
+
+        // A change of its own to the space list: B1's trust is merged in and kept; no trust or dummy of its own.
+        const vault2 = await b2.createVault("Second");
+        await b2.sync();
+        expect(await serverTrust(w, B, teamId)).toEqual(trust);
+        const json = await serverListJson(w, B);
+        expect(json).toContain(vault1);
+        expect(json).toContain(vault2);
+        expect(json).not.toContain('"dummy"');
+        expect((json.match(/"trust"/g) ?? []).length).toBe(1);
+
+        // A new key (C joins and is removed: A rotates): the release-A device takes it by the old rule.
+        const c = await openSigned(w, C);
+        await joinSigned(a, c, C, teamId);
+        await a.remove(teamId, C);
+        await a.sync();
+        await a.team(teamId)!.vault.saveItem(null, login("Two"), null);
+        await a.sync();
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        const before = w.server.calls.length;
+        await b2.sync();
+        expect(names(b2.team(teamId)!.vault.items()).sort()).toEqual(["One", "Two"]);
+        expect(callsSince(w, B, before).filter((c) => c.startsWith(`${B} teamRosters`))).toEqual([]);
+
+        // The release-B device still trusts the team and its list (no conflict), the dummy back on its next write.
+        await b1.sync();
+        expect(b1.team(teamId)!.trustState).toBe("trusted");
+        expect(b1.teamsAwaitingCheck()).toEqual([]);
+        expect(names(b1.team(teamId)!.vault.items()).sort()).toEqual(["One", "Two"]);
+        await b1.createVault("Third");
+        await b1.sync();
+        expect(await serverListJson(w, B)).toContain('"dummy"');
+        expect((await serverTrust(w, B, teamId))!.s).toBeGreaterThanOrEqual(trust!.s!);
+      });
+
+      it("release B: a member confirmed while on a release-A device needs the check on a release-B device", async () => {
+        const w = world();
+        const a = await openSigned(w, A);
+        const b0 = await open(w, B);
+        const teamId = await a.createTeam("Ops");
+        await a.invite(teamId, EMAIL[B]!);
+        await b0.acceptInvite((await b0.invites())[0]!.id);
+        // The admin's side of the check passes; B's release-A device can't do its side (signed lists off).
+        const check = await a.confirm(teamId, B);
+        expect(await check.submit(check.ask.map((i) => check.groups[i]!))).toBe(true);
+        await expect(b0.checkWithAdmin(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
+        await check.commit();
+        await a.team(teamId)!.vault.saveItem(null, login("One"), null);
+        await a.sync();
+        await b0.sync();
+        // Release A: the key on confirm, as before.
+        expect(names(b0.team(teamId)!.vault.items())).toEqual(["One"]);
+        expect(await serverTrust(w, B, teamId)).toBeUndefined();
+
+        // The same account on a release-B device: closed until the check with the admin who signed the list.
+        const b1 = await openSigned(w, B);
+        await b1.sync();
+        expect(b1.team(teamId)).toBeUndefined();
+        expect(b1.teamsAwaitingCheck()).toEqual([{ id: teamId, trustState: "waiting_check", admin: A }]);
+        const mine = await b1.checkWithAdmin(teamId);
+        const admin = await a.checkMember(teamId, B);
+        expect(await mine.submit(mine.ask.map((i) => admin.groups[i]!))).toBe(true);
+        await b1.sync();
+        expect(b1.team(teamId)!.trustState).toBe("trusted");
+        expect(names(b1.team(teamId)!.vault.items())).toEqual(["One"]);
+        expect(await serverTrust(w, B, teamId)).toMatchObject({ a: A });
       });
     });
   });
