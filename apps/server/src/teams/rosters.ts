@@ -1,5 +1,4 @@
 import { eq } from "drizzle-orm";
-import type { Context } from "hono";
 import { teamRosters, teams } from "../db/schema.js";
 import type { Tx } from "../vault/revision.js";
 import { Stop } from "./members.js";
@@ -25,6 +24,6 @@ export const needsUpgrade = (required: boolean, team: { rosterSeq: number | null
   required && team.rosterSeq !== null && rosterSeq === undefined;
 
 /** Throws the 426 `upgrade_required` answer when `needsUpgrade`. */
-export function requireSigned(_c: Context, required: boolean, team: { rosterSeq: number | null }, rosterSeq: number | undefined): void {
+export function requireSigned(required: boolean, team: { rosterSeq: number | null }, rosterSeq: number | undefined): void {
   if (needsUpgrade(required, team, rosterSeq)) throw stop(426, "upgrade_required", "This team needs an updated app");
 }

@@ -93,7 +93,7 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
   return true;
 }
 
-async function send(deps: AppDeps, m: TeamMail): Promise<void> {
+export async function sendMail(deps: AppDeps, m: TeamMail): Promise<void> {
   try {
     await deps.mailer.send(m.to, m.subject, m.text);
   } catch (err) {
@@ -204,7 +204,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     });
     if (out instanceof Response) return out;
     // The mail goes to the invited address whether or not an account exists, and names no team.
-    if (out) await send(deps, inviteMail(email, out, deps.config.appOrigin));
+    if (out) await sendMail(deps, inviteMail(email, out, deps.config.appOrigin));
     return c.body(null, 204);
   });
 
@@ -323,7 +323,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .innerJoin(teams, eq(teams.id, teamMembers.teamId))
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
-      requireSigned(c, deps.config.requireSignedRosters, m, b.rosterSeq);
+      requireSigned(deps.config.requireSignedRosters, m, b.rosterSeq);
       if (b.keyVersion !== m.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       if (b.rosterSeq !== undefined) {
         // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
@@ -345,7 +345,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       return m.email;
     });
     if (out instanceof Response) return out;
-    await send(deps, confirmedMail(out));
+    await sendMail(deps, confirmedMail(out));
     return c.body(null, 204);
   });
 
@@ -363,7 +363,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .from(teams)
         .where(eq(teams.id, teamId));
       if (!team) throw new Stop(nf(c));
-      requireSigned(c, deps.config.requireSignedRosters, team, b.rosterSeq);
+      requireSigned(deps.config.requireSignedRosters, team, b.rosterSeq);
       const [m] = await t
         .select({ role: teamMembers.role, status: teamMembers.status })
         .from(teamMembers)
@@ -421,7 +421,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         // Removing someone else is a list change; with signing required it goes through rotate.
         const [team] = await t.select({ rosterSeq: teams.rosterSeq }).from(teams).where(eq(teams.id, teamId));
         if (!team) throw new Stop(nf(c));
-        requireSigned(c, deps.config.requireSignedRosters, team, undefined);
+        requireSigned(deps.config.requireSignedRosters, team, undefined);
       }
       const [u] = await t.select({ email: users.email }).from(users).where(eq(users.id, target));
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
@@ -431,7 +431,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       return { email: u?.email ?? null };
     });
     if (out instanceof Response) return out;
-    if (!self && out.email) await send(deps, removedMail(out.email));
+    if (!self && out.email) await sendMail(deps, removedMail(out.email));
     return c.body(null, 204);
   });
 

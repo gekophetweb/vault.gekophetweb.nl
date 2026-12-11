@@ -157,7 +157,7 @@ describe("signed member list chain", () => {
     expect(rs.rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[3, 1]]);
   });
 
-  it("rotate with removeUserIds removes and re-keys in one transaction; the last admin cannot be removed", async () => {
+  it("rotate with removeUserIds removes and re-keys in one transaction, with audit and mail", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
     const bob = await accepted(s, admin, t, "bob@example.com");
@@ -171,10 +171,6 @@ describe("signed member list chain", () => {
       const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
       return { ...body, baseRevision: await base(), rosterEnc: await roster(next, 3), rosterSeq: 3, ...extra };
     };
-    // Removing the only admin is refused and nothing changes.
-    const lastAdmin = await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, await build([bob], { removeUserIds: [admin.userId] }));
-    expect(lastAdmin.status).toBe(409);
-    expect((await json<{ code: string }>(lastAdmin)).code).toBe("last_admin");
     // Members not covering the remaining set: conflict, bob stays.
     expect((await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, await build([admin, bob], { removeUserIds: [bob.userId] }))).status).toBe(409);
     const [still] = await db.sql`select count(*)::int as n from team_members where user_id = ${bob.userId}`;
@@ -185,6 +181,24 @@ describe("signed member list chain", () => {
     expect(gone.length).toBe(0);
     expect((await dto(s, admin, t)).rosterSeq).toBe(3);
     expect((await call(s, "GET", `/api/teams/${t.id}/sync`, bob.auth)).status).toBe(404);
+    const audit = await db.sql`select user_id from audit_log where team_id = ${t.id} and event = 'team_removed'`;
+    expect(audit.length).toBe(1);
+    expect(s.mailer.sent.filter((m) => m.to === "bob@example.com").length).toBeGreaterThan(0);
+    expect(s.mailer.sent.at(-1)!.to).toBe("bob@example.com");
+  });
+
+  it("rotate that removes the caller is refused up front with 400", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    const { body } = await rotateTeam({ teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] }, members: [{ userId: bob.userId, publicKey: bob.keys.publicKey }], items: [], folders: [] });
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    const r = await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, { ...body, baseRevision: base, removeUserIds: [admin.userId] });
+    expect(r.status).toBe(400);
+    expect((await json<{ code: string }>(r)).code).toBe("validation");
+    const [n] = await db.sql`select count(*)::int as n from team_members where team_id = ${t.id}`;
+    expect(n!.n).toBe(2);
   });
 
   it("426 only when the flag is on, the team has a signed list and the request is unsigned", async () => {
@@ -224,14 +238,31 @@ describe("signed member list chain", () => {
     expect((await call(s, "POST", `/api/teams/${plain.id}/members/${dan.userId}/confirm`, admin.auth, await confirmBody(s, admin, plain, dan.userId, dan.keys.publicKey))).status).toBe(204);
   });
 
-  it("flag off: an unsigned change to a signed team still applies but leaves the chain alone", async () => {
+  it("flag off: unsigned confirm, role change and rotate on a signed team apply but leave the chain alone", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
     const bob = await accepted(s, admin, t, "bob@example.com");
+    const chain = async () => (await json<Rosters>(await rosters(s, admin, t, 0))).rosters.map((r) => r.seq);
     const res = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey));
     expect(res.status).toBe(204);
     expect((await dto(s, admin, t)).rosterSeq).toBe(1);
-    expect((await json<Rosters>(await rosters(s, admin, t, 0))).rosters.map((r) => r.seq)).toEqual([1]);
+    expect(await chain()).toEqual([1]);
+    const [m] = await db.sql`select status from team_members where user_id = ${bob.userId}`;
+    expect(m!.status).toBe("confirmed");
+
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    const [r] = await db.sql`select role from team_members where user_id = ${bob.userId}`;
+    expect(r!.role).toBe("admin");
+    expect((await dto(s, admin, t)).rosterSeq).toBe(1);
+    expect(await chain()).toEqual([1]);
+
+    const { body } = await rotateTeam({ teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] }, members: [{ userId: admin.userId, publicKey: admin.keys.publicKey }, { userId: bob.userId, publicKey: bob.keys.publicKey }], items: [], folders: [] });
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    expect((await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, { ...body, baseRevision: base })).status).toBe(200);
+    const [k] = await db.sql`select key_version from teams where id = ${t.id}`;
+    expect(k!.key_version).toBe(2);
+    expect((await dto(s, admin, t)).rosterSeq).toBe(1);
+    expect(await chain()).toEqual([1]);
   });
 
   it("confirming-admin: the accepted member sees the admin who fetched their key; others get 404", async () => {

@@ -14,8 +14,9 @@ import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncQuery, syncSpace } from "../vault/space.js";
+import { removedMail } from "../mail/team-mails.js";
 import { teamAccess } from "./access.js";
-import { Stop, UUID, mountMemberRoutes } from "./members.js";
+import { Stop, UUID, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster, requireSigned } from "./rosters.js";
 import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
@@ -173,18 +174,26 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);
     const userId = c.get("userId");
+    // Removing yourself is leaving, which has its own route; refuse before anything changes.
+    if ((b.removeUserIds ?? []).some((x) => x.toLowerCase() === userId)) {
+      return fail(c, 400, "validation", "Use leave to remove yourself");
+    }
+    const removed: { email: string }[] = [];
     const out = await inTx(async (t) => {
-      const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters);
+      removed.length = 0;
+      const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters, removed);
       if (r === "not_found") throw new Stop(notFound(c));
       if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
       if (r === "upgrade_required") throw new Stop(fail(c, 426, "upgrade_required", "This team needs an updated app"));
       if (r === "quota") throw new Stop(fail(c, 400, "validation", "Invalid request: quota exceeded"));
+      for (let i = 0; i < removed.length; i++) await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
       await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
       return teamDto(t, userId, teamId);
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
+    for (const r of removed) await sendMail(deps, removedMail(r.email));
     return c.json(out);
   });
 
@@ -204,7 +213,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
         // With signing required, a new team starts its chain: the first list must carry rosterSeq 1.
-        requireSigned(c, deps.config.requireSignedRosters, { rosterSeq: 0 }, b.rosterSeq);
+        requireSigned(deps.config.requireSignedRosters, { rosterSeq: 0 }, b.rosterSeq);
         await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });
         if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc);
         await t.insert(teamMembers).values({
