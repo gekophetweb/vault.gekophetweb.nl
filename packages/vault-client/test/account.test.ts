@@ -1712,6 +1712,40 @@ describe("VaultAccount", () => {
         await expect(b.checkMember(teamId, A)).rejects.toMatchObject({ code: ROSTER_INVALID });
       });
 
+      it("signFirstList after an unsigned rotation landed (not yet taken here) is refused and stores nothing; after a sync it signs seq 1 at the new version (R27)", async () => {
+        const { w, a, b, teamId } = await legacyTeam();
+        // A's older app (signed lists off) rotates the still-unsigned team.
+        const old = await open(w, A);
+        await old.sync();
+        w.server.team(teamId).rotationPending = true;
+        await old.sync();
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        await b.sync(); // B takes version 2 by the old rules: the team has no signed list yet.
+        // This device can't check the new key yet (its links don't come), so it still drafts at version 1.
+        w.server.failKeyLinks = 1000;
+        const from = w.server.calls.length;
+        await expect(a.signFirstList(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID, message: expect.stringContaining("sync and try again") });
+        expect(callsSince(w, A, from).filter((x) => x.includes("setMemberRole"))).toHaveLength(1);
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBeNull();
+        expect(t.rosters).toEqual([]);
+        expect(await serverTrust(w, A, teamId)).toBeUndefined();
+        expect(trusted(a, teamId)).toBeNull();
+        expect(a.team(teamId)!.trustState).toBe("legacy");
+        // Once the new key is taken here, the same call signs seq 1 at version 2.
+        w.server.failKeyLinks = 0;
+        await a.sync();
+        expect(a.team(teamId)!.keyVersion).toBe(2);
+        await a.signFirstList(teamId);
+        expect(t.rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[1, 2]]);
+        const first = await serverList(w, teamId, 1, await serverKey(w, teamId, A, 2));
+        expect(first.body).toMatchObject({ seq: 1, keyVersion: 2, signer: A });
+        expect(a.team(teamId)!.trustState).toBe("trusted");
+        // B (unchecked, holding version 2 from before seq 1) keeps reading.
+        await b.sync();
+        expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
+      });
+
       it("with signed lists off there is no first list to sign", async () => {
         const w = world();
         const a = await open(w, A);

@@ -874,10 +874,11 @@ export class FakeServer {
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "confirmed") this.notFound();
-        if (b.rosterSeq !== undefined && b.rosterEnc !== undefined) {
-          // A signed role change: applied only together with the next list (the seq compare-and-swap).
-          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
-          t.rosters.push({ seq: b.rosterSeq, keyVersion: t.space.keyVersion, rosterEnc: b.rosterEnc });
+        if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
+          // A signed role change: applied only together with the next list (the seq compare-and-swap), at the
+          // key version it names, which must still be the team's (R27).
+          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1 || b.keyVersion !== t.space.keyVersion) this.conflict();
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
           t.rosterSeq = b.rosterSeq;
           t.rosterEnc = b.rosterEnc;
         }

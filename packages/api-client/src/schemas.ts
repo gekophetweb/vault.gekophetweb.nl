@@ -562,12 +562,19 @@ export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive()
 export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
 export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
 
-export const SetMemberRoleRequest = z.object({
-  role: TeamRole,
-  /** A signed role change carries the new roster and its `seq`. */
-  rosterEnc: EncStringIn.optional(),
-  rosterSeq: RosterSeq.optional(),
-});
+export const SetMemberRoleRequest = z
+  .object({
+    role: TeamRole,
+    /** A signed role change carries the new roster, its `seq` and the key version it is under (all or none). */
+    rosterEnc: EncStringIn.optional(),
+    rosterSeq: RosterSeq.optional(),
+    /** The new roster's key version: the change is refused (409) unless it is still the team's. */
+    keyVersion: z.number().int().positive().optional(),
+  })
+  .refine(
+    (b) => [b.rosterEnc, b.rosterSeq, b.keyVersion].every((x) => x === undefined) || [b.rosterEnc, b.rosterSeq, b.keyVersion].every((x) => x !== undefined),
+    { message: "rosterEnc, rosterSeq and keyVersion go together" },
+  );
 export const SetMemberRoleResponse = Empty;
 
 export const RemoveMemberResponse = Empty;

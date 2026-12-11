@@ -632,9 +632,21 @@ describe("signed team rosters", () => {
       expect(schema.safeParse({ ...base, rosterSeq: 2 ** 53 }).success).toBe(false);
     }
     expect(SetMemberRoleRequest.safeParse({ role: "admin" }).success).toBe(true);
-    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC }).success).toBe(true);
-    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 0 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC, keyVersion: 1 }).success).toBe(true);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 0, rosterEnc: ENC, keyVersion: 1 }).success).toBe(false);
     expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterEnc: "x" }).success).toBe(false);
+  });
+
+  it("a signed list's key version goes with its seq (R27): rosterSeq, rosterEnc and keyVersion all or none", () => {
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterEnc: ENC, keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC, keyVersion: 0 }).success).toBe(false);
+    // A confirm always fixes the key version it seals under, signed or not.
+    const confirm = { wrappedTeamKey: SEALED, rosterEnc: ENC, baseRosterEnc: null, rosterSeq: 2 };
+    expect(ConfirmMemberRequest.safeParse(confirm).success).toBe(false);
+    expect(ConfirmMemberRequest.safeParse({ ...confirm, keyVersion: 1 }).success).toBe(true);
   });
 
   it("RotateTeamRequest.removeUserIds is a bounded list of uuids", () => {

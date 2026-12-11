@@ -146,15 +146,62 @@ describe("signed member list chain", () => {
     expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
     const patch = (body: unknown) => call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, body);
     expect((await patch({ role: "admin", rosterSeq: 3 })).status).toBe(400);
-    expect((await patch({ role: "admin", rosterSeq: 5, rosterEnc: await roster(t, 5) })).status).toBe(409);
+    // R27: the list's key version goes with it.
+    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3) })).status).toBe(400);
+    expect((await patch({ role: "admin", rosterSeq: 5, rosterEnc: await roster(t, 5), keyVersion: 1 })).status).toBe(409);
     const [m1] = await db.sql`select role from team_members where user_id = ${bob.userId}`;
     expect(m1!.role).toBe("member");
-    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3) })).status).toBe(204);
+    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3), keyVersion: 1 })).status).toBe(204);
     const [m2] = await db.sql`select role from team_members where user_id = ${bob.userId}`;
     expect(m2!.role).toBe("admin");
     expect((await dto(s, admin, t)).rosterSeq).toBe(3);
     const rs = await json<Rosters>(await rosters(s, admin, t, 2));
     expect(rs.rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[3, 1]]);
+  });
+
+  it("a legacy rotation between the draft and the first signed list: the list at the old key version is 409, nothing stored (R27)", async () => {
+    const s = setup(db);
+    const admin = await user(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey))).status).toBe(204);
+    // Another admin's (older) app rotates the still-unsigned team.
+    const { teamKey, body } = await rotateTeam({ teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] }, members: [{ userId: admin.userId, publicKey: admin.keys.publicKey }, { userId: bob.userId, publicKey: bob.keys.publicKey }], items: [], folders: [] });
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    expect((await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, { ...body, baseRevision: base })).status).toBe(200);
+    // seq 1 signed under the key version the draft was made at.
+    const self = (b: unknown) => call(s, "PATCH", `/api/teams/${t.id}/members/${admin.userId}`, admin.auth, b);
+    const stale = await self({ role: "admin", rosterSeq: 1, rosterEnc: await roster(t, 1), keyVersion: 1 });
+    expect(stale.status).toBe(409);
+    expect((await json<{ code: string }>(stale)).code).toBe("conflict");
+    expect((await dto(s, admin, t)).rosterSeq ?? null).toBeNull();
+    expect((await json<Rosters>(await rosters(s, admin, t, 0))).rosters).toEqual([]);
+    // Built again at the new key version, it goes in, stored at that version.
+    const v2: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
+    expect((await self({ role: "admin", rosterSeq: 1, rosterEnc: await roster(v2, 1), keyVersion: 2 })).status).toBe(204);
+    expect((await json<Rosters>(await rosters(s, admin, t, 0))).rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[1, 2]]);
+  });
+
+  it("a signed confirm built before a rotation (old key version) is 409 and stores nothing (R27)", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    const confirmAtV1 = async () => {
+      const b = await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey);
+      return { ...b, rosterEnc: await roster(t, 3), rosterSeq: 3 };
+    };
+    const late = await confirmAtV1();
+    const { teamKey, body } = await rotateTeam({ teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] }, members: [{ userId: admin.userId, publicKey: admin.keys.publicKey }], items: [], folders: [] });
+    void teamKey;
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
+    expect((await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, { ...body, baseRevision: base, rosterEnc: await roster(next, 2), rosterSeq: 2 })).status).toBe(200);
+    const res = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, late);
+    expect(res.status).toBe(409);
+    expect((await dto(s, admin, t)).rosterSeq).toBe(2);
+    expect((await json<Rosters>(await rosters(s, admin, t, 0))).rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[1, 1], [2, 2]]);
+    const [m] = await db.sql`select status from team_members where user_id = ${bob.userId}`;
+    expect(m!.status).toBe("accepted");
   });
 
   it("rotate with removeUserIds removes and re-keys in one transaction, with audit and mail", async () => {

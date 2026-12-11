@@ -1361,8 +1361,10 @@ export class VaultAccount {
   /**
    * Signs an existing team's first member list (`seq 1`, at the current key version; design §5.6.2) from a draft
    * worked out here and now (`firstListDraft`), never one passed in: FIRST_LIST_BLOCKED while it blocks anyone.
-   * It goes up as a signed role change keeping this admin an admin (the server takes the list with it, as the
-   * next `seq`; a 409 means the team changed or another admin signed first). This account then trusts it at once
+   * It goes up as a signed role change keeping this admin an admin, naming the key version it is under (the
+   * server takes the list with it, as the next `seq`, only at the team's current key version). A 409 (a rotation
+   * landed since the draft, or another admin signed first) stores nothing here or there: ROSTER_INVALID, "sync
+   * and try again". This account then trusts it at once
    * (`trust` with this user as the checked admin), so its other devices open the team without a check; every
    * other member checks once with this admin (`checkWithAdmin`, `checkMember`).
    */
@@ -1380,7 +1382,15 @@ export class VaultAccount {
     const me = { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign.publicKey) };
     const ok = await verifyStartingList(list, null, key, { checkedAdmin: { userId: this.userId, signPublicKey: sign.publicKey }, me, mustAddMe: false });
     if (!ok.ok) throw new VaultError(ROSTER_INVALID, `This team's member list can't be signed here (${ok.reason})`);
-    await this.api.setMemberRole(teamId, this.userId, { role: "admin", rosterEnc: await encryptSignedRoster(key, ref, list), rosterSeq: 1 });
+    try {
+      const rosterEnc = await encryptSignedRoster(key, ref, list);
+      await this.api.setMemberRole(teamId, this.userId, { role: "admin", rosterEnc, rosterSeq: 1, keyVersion: ref.keyVersion });
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === "conflict")) throw err;
+      // The team changed since the draft (a rotation, or another admin signed first): nothing was stored.
+      await this.refreshTeams().catch(() => undefined);
+      throw new VaultError(ROSTER_INVALID, "This team changed while its member list was being signed; sync and try again");
+    }
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
       const before = this.lists.entry(teamId)?.trust;
@@ -1436,7 +1446,12 @@ export class VaultAccount {
       const members = current.body.members.map((m) => (m.userId === userId ? { ...m, role } : m));
       const next = await nextRoster(current, members, { userId: this.userId, keys: this.signKeys() }, key, ref);
       try {
-        await this.api.setMemberRole(teamId, userId, { role, rosterEnc: await encryptSignedRoster(key, ref, next), rosterSeq: next.body.seq });
+        await this.api.setMemberRole(teamId, userId, {
+          role,
+          rosterEnc: await encryptSignedRoster(key, ref, next),
+          rosterSeq: next.body.seq,
+          keyVersion: ref.keyVersion,
+        });
         break;
       } catch (err) {
         if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;

@@ -12,7 +12,7 @@ import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/t
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { teamAccess } from "./access.js";
-import { appendRoster, requireSigned } from "./rosters.js";
+import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -324,7 +324,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
       requireSigned(deps.config.requireSignedRosters, m, b.rosterSeq);
-      if (b.keyVersion !== m.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      requireCurrentKey(m, b.keyVersion);
       if (b.rosterSeq !== undefined) {
         // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
         // replaces the baseRosterEnc check, so two confirms cannot both claim the same seq.
@@ -354,7 +354,6 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.SetMemberRoleRequest);
-    if (b.rosterSeq !== undefined && b.rosterEnc === undefined) return fail(c, 400, "validation", "Invalid request: rosterEnc");
     const userId = c.get("userId");
     const out = await inTx(deps, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
@@ -364,6 +363,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(eq(teams.id, teamId));
       if (!team) throw new Stop(nf(c));
       requireSigned(deps.config.requireSignedRosters, team, b.rosterSeq);
+      // A signed change names the key version its list is under (the schema takes all three or none).
+      if (b.keyVersion !== undefined) requireCurrentKey(team, b.keyVersion);
       const [m] = await t
         .select({ role: teamMembers.role, status: teamMembers.status })
         .from(teamMembers)
@@ -388,10 +389,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      // A stale seq throws and rolls the role change back with it. (An unsigned change to a signed
-      // team leaves the chain alone: release-A compatibility while the flag is off.)
-      if (b.rosterSeq !== undefined && b.rosterEnc !== undefined) {
-        await appendRoster(t, teamId, b.rosterSeq, team.keyVersion, b.rosterEnc);
+      // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
+      // signed team leaves the chain alone: release-A compatibility while the flag is off.)
+      if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
       }
       await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId);
       return true;
