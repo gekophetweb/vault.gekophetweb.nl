@@ -1,8 +1,9 @@
 import { useEffect, useId, useState } from "react";
 import type { VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
+import { SafetyCheck } from "./SafetyCheck";
 
-type Pending = { fingerprint: string; commit(): Promise<void> };
+type Pending = Awaited<ReturnType<VaultAccount["confirm"]>>;
 
 /**
  * Confirming a member who accepted an invite: shows the fingerprint of the public key the server
@@ -24,6 +25,8 @@ export function ConfirmMember({
   const id = useId();
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
+  const [passed, setPassed] = useState(false);
+  const signed = account.signedRosters;
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -38,7 +41,7 @@ export function ConfirmMember({
   }, [account, teamId, member.userId]);
 
   const confirm = async () => {
-    if (!pending || busy) return;
+    if (!pending || busy || (signed && !passed)) return;
     setBusy(true);
     setError(null);
     try {
@@ -55,22 +58,28 @@ export function ConfirmMember({
       <div className="panel-head">
         <h2 id={`${id}-title`}>Confirm {member.email}</h2>
       </div>
-      <p>
-        Compare this code with the one {member.email} sees under Settings → Security. If they match, nobody can read the
-        team&apos;s items in their place.
-      </p>
-      <p>
-        <code className="mono fingerprint">{pending?.fingerprint ?? "…"}</code>
-      </p>
-      <p className="hint">Ask them over a call or in person, not in the channel the invite went through.</p>
+      {signed ? (
+        pending && <SafetyCheck session={pending} otherName={member.email} admin onPassed={() => setPassed(true)} />
+      ) : (
+        <>
+          <p>
+            Compare this code with the one {member.email} sees under Settings → Security. If they match, nobody can read the
+            team&apos;s items in their place.
+          </p>
+          <p>
+            <code className="mono fingerprint">{pending?.fingerprint ?? "…"}</code>
+          </p>
+          <p className="hint">Ask them over a call or in person, not in the channel the invite went through.</p>
+        </>
+      )}
       {error && (
         <p className="form-error" role="alert">
           {error}
         </p>
       )}
       <div className="actions">
-        <button type="button" className="btn btn-primary" disabled={!pending || busy} onClick={confirm}>
-          {busy ? "Confirming…" : "They match, confirm"}
+        <button type="button" className="btn btn-primary" disabled={!pending || busy || (signed && !passed)} onClick={confirm}>
+          {busy ? "Confirming…" : signed ? "Confirm" : "They match, confirm"}
         </button>
         <button type="button" className="btn btn-quiet" onClick={onCancel}>
           Cancel

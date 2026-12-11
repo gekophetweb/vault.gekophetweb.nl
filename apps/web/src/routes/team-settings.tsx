@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
-import { TEAM_KEY_UNTRUSTED, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
+import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
@@ -60,6 +61,7 @@ function TeamSettings({ team }: { team: TeamView }) {
   const navigate = useNavigate();
   const admin = team.role === "admin";
   const [members, setMembers] = useState<Members | null>(null);
+  const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -95,6 +97,9 @@ function TeamSettings({ team }: { team: TeamView }) {
     if (await act(() => account.leave(team.id))) navigate("/teams", { replace: true });
   };
 
+  // Signed lists on: a confirmed member of a signed team can be checked with. The client has no record of who
+  // already checked, so every confirmed member but me is offered it.
+  const canCheck = admin && account.signedRosters && team.trustState === "trusted";
   const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
 
   return (
@@ -162,6 +167,17 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="admin">Admin</option>
                       </select>
                     )}
+                    {canCheck && m.status === "confirmed" && (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Check with ${m.email}`}
+                        disabled={busy || checkingMember !== null}
+                        onClick={() => setCheckingMember({ userId: m.userId!, email: m.email })}
+                      >
+                        Check with {m.email}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-small btn-quiet danger"
@@ -188,6 +204,22 @@ function TeamSettings({ team }: { team: TeamView }) {
         </button>
       </Block>
 
+      {checkingMember && (
+        <Block title="Safety-number check">
+          <AdminMemberCheck
+            key={checkingMember.userId}
+            account={account}
+            teamId={team.id}
+            member={checkingMember}
+            onClose={() => setCheckingMember(null)}
+          />
+        </Block>
+      )}
+
+      {admin && account.signedRosters && team.trustState === "legacy" && (
+        <SignFirstListBlock account={account} team={team} members={members} onSigned={load} />
+      )}
+
       {admin && members && (
         <>
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
@@ -211,6 +243,84 @@ function TeamSettings({ team }: { team: TeamView }) {
         />
       )}
     </section>
+  );
+}
+
+const BLOCKED_REASON = {
+  no_sign_key: "Hasn't updated and unlocked the app yet. Ask them to open it, then try again.",
+  key_unsigned: "Their key can't be vouched for; it may have been swapped. Remove them and invite them again.",
+} as const;
+
+/** An existing team gets its first signed member list from an admin (design §5.6.2). */
+function SignFirstListBlock({
+  account,
+  team,
+  members,
+  onSigned,
+}: {
+  account: VaultAccount;
+  team: TeamView;
+  members: Members | null;
+  onSigned: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<FirstListDraft | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    account.firstListDraft(team.id).then(
+      (d) => live && setDraft(d),
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [account, team.id, team.keyVersion, team.memberCount]);
+  const emailOf = (userId: string) => members?.members.find((m) => m.userId === userId)?.email;
+  const sign = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.signFirstList(team.id);
+      await onSigned();
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Sign this team's member list">
+      <p>
+        Sign the list of who is in this team and their roles, so every device can tell a genuine member list from one the
+        server made up. Afterwards each member checks a number with you once.
+      </p>
+      {draft && draft.members.length > 0 && (
+        <p className="hint">
+          {draft.members.length} {draft.members.length === 1 ? "member" : "members"} will be on the list, with the roles they have now.
+        </p>
+      )}
+      {draft && draft.blocked.length > 0 && (
+        <>
+          <p className="notice notice-warn">These members stop you from signing yet:</p>
+          <ul className="device-list">
+            {draft.blocked.map((b) => (
+              <li key={b.userId}>
+                <div>
+                  <strong>{b.email || emailOf(b.userId) || "A member"}</strong>
+                  <span className="hint">{BLOCKED_REASON[b.reason]}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <Alert error={error} />
+      <button type="button" className="btn btn-primary" disabled={busy || !draft || draft.blocked.length > 0} onClick={() => void sign()}>
+        {busy ? "Signing…" : "Sign member list"}
+      </button>
+    </Block>
   );
 }
 
