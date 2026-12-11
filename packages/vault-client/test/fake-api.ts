@@ -397,6 +397,12 @@ export type FakeTeam = {
   notesEnc: string | null;
   /** The roster ciphertext as the clients last wrote it (null: none). */
   rosterEnc: string | null;
+  /** The `seq` of the newest signed roster (null: the team has none). */
+  rosterSeq: number | null;
+  /** Every signed roster, oldest first (`team_rosters`). */
+  rosters: { seq: number; keyVersion: number; rosterEnc: string }[];
+  /** Accepted member -> the admin who last fetched their public key (who `confirmingAdmin` names). */
+  confirmingAdmins: Map<string, string>;
   /** The key chain: link per key version (written by rotations). */
   keyLinks: Map<number, string>;
   pendingRemovals: { email: string; at: string }[];
@@ -425,6 +431,11 @@ type FakeUser = {
  * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
  * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
+ * A confirm, role change or rotation with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a
+ * `seq` compare-and-swap (instead of the `baseRosterEnc` one); a rotation's `removeUserIds` go in the same
+ * request (all or nothing; members of any status; one who isn't a member is a 409; the caller among them is a
+ * 400). With `requireSignedRosters` (on by default), an admin's DELETE of a confirmed member of a team with a
+ * signed list is a 426, as in apps/server/src/teams/members.ts; other removals stay plain. Fetching a member's public key records the admin `confirmingAdmin` names to them.
  * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
  * on the revision (409 with `current`), as in apps/server/src/account/routes.ts.
  * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
@@ -441,18 +452,28 @@ export class FakeServer {
   failRotations = 0;
   /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
   readonly memberKeyOverride = new Map<string, string>();
+  /** A hostile server: the signing key (and keySig) served for a user, instead of theirs (public-key, confirming-admin and admin members view). */
+  readonly signKeyOverride = new Map<string, { signPublicKey: string; keySig?: string }>();
   /** A hostile server: users left out of the admin members view. */
   readonly hideFromMembers = new Set<string>();
   /** A hostile server: the wrappedTeamKey a rotate answer hands back, instead of the stored one. */
   rotateResponseKey: string | null = null;
   /** False: an older server, without the space list (not in the sync answer, its PUT is a 404). */
   spaceLists = true;
+  /** REQUIRE_SIGNED_ROSTERS: removing a confirmed member of a signed team must go through a signed rotate. */
+  requireSignedRosters = true;
+  /** When true, every teamRosters call answers 500 (a hostile or broken server). */
+  rostersFail = false;
   /** When > 0, that many putSpaceList calls fail with a network error. */
   failSpaceListPuts = 0;
   /** When > 0, that many teamKeyLinks calls fail with a network error. */
   failKeyLinks = 0;
   /** Awaited inside teamKeyLinks before it answers (to land a lock while the links are fetched). */
   keyLinksGate: ((teamId: string) => Promise<void>) | null = null;
+  /** Every accepted `putSignKey` body, in order. */
+  readonly signKeyBodies: { userId: string; body: { signPublicKey: string; signPrivateKeyEnc: string; keySig: string } }[] = [];
+  /** When > 0, that many putSignKey calls fail with a network error. */
+  failSignKeyPuts = 0;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -486,6 +507,12 @@ export class FakeServer {
     }
   }
 
+  /** A confirmed member's signing key and keySig in the admin members view (`signKeyOverride` applied), when they have them. */
+  private viewSignKeys(userId: string, keys: UserKeysDto | null): { signPublicKey?: string; keySig?: string } {
+    const real = keys?.signPublicKey && keys.keySig ? { signPublicKey: keys.signPublicKey, keySig: keys.keySig } : {};
+    return { ...real, ...this.signKeyOverride.get(userId) };
+  }
+
   private verdict(code: ApiError["code"], message: string, status: number, extra: object = {}): ApiError {
     return new ApiError(code, message, status, { code, message, ...extra }, true);
   }
@@ -510,6 +537,7 @@ export class FakeServer {
       memberCount: confirmed ? t.members.size : null,
       notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
       rosterEnc: confirmed ? t.rosterEnc : null,
+      ...(confirmed && t.rosterSeq !== null ? { rosterSeq: t.rosterSeq } : {}),
     };
   }
 
@@ -545,6 +573,19 @@ export class FakeServer {
         log("putUserKeys");
         if (u().keys) throw this.verdict("conflict", "Keys exist", 409);
         u().keys = { publicKey: b.publicKey, privateKeyEnc: b.privateKeyEnc };
+        return {};
+      },
+      putSignKey: async (b) => {
+        log("putSignKey");
+        if (this.failSignKeyPuts > 0) {
+          this.failSignKeyPuts--;
+          throw new ApiError("network", "offline");
+        }
+        const keys = u().keys;
+        if (!keys) this.notFound();
+        if (keys.signPublicKey) throw this.verdict("conflict", "Sign key exists", 409);
+        this.signKeyBodies.push({ userId, body: clone(b) });
+        u().keys = { ...keys, signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig };
         return {};
       },
       sync: async (since, epoch) => {
@@ -628,6 +669,9 @@ export class FakeServer {
           rotationPending: false,
           notesEnc: null,
           rosterEnc: b.rosterEnc,
+          rosterSeq: b.rosterSeq ?? null,
+          rosters: b.rosterSeq !== undefined ? [{ seq: b.rosterSeq, keyVersion: 1, rosterEnc: b.rosterEnc }] : [],
+          confirmingAdmins: new Map(),
           keyLinks: new Map(),
           pendingRemovals: [],
           members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
@@ -668,7 +712,11 @@ export class FakeServer {
           this.failRotations--;
           this.conflict();
         }
-        const confirmed = [...t.members].filter(([, m]) => m.status === "confirmed").map(([id]) => id);
+        // A signed removal (removeUserIds): those members go in this same request, all or nothing.
+        const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
+        if (removing.has(userId.toLowerCase())) throw this.verdict("validation", "Invalid request", 400);
+        if ([...removing].some((id) => !t.members.has(id))) this.conflict();
+        const confirmed = [...t.members].filter(([id, m]) => m.status === "confirmed" && !removing.has(id)).map(([id]) => id);
         const same = (got: string[], want: string[]) =>
           got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));
         const covers =
@@ -685,6 +733,12 @@ export class FakeServer {
             [...t.space.folderRows.keys()],
           );
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
+        if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        for (const id of removing) t.members.delete(id);
+        if (b.rosterSeq !== undefined) {
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+        }
         t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
         for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
         t.nameEnc = b.nameEnc;
@@ -731,6 +785,8 @@ export class FakeServer {
             role: r.m.role,
             status: r.m.status,
             publicKey: r.m.status === "confirmed" ? (this.memberKeyOverride.get(r.id) ?? r.user.keys?.publicKey ?? null) : null,
+            // As apps/server/src/teams/members.ts: a confirmed member's signing key and keySig, when they have them.
+            ...(r.m.status === "confirmed" ? this.viewSignKeys(r.id, r.user.keys) : {}),
           })),
           invites: this.invites
             .filter((i) => i.teamId === teamId)
@@ -777,7 +833,33 @@ export class FakeServer {
         const m = t.members.get(target);
         const keys = this.users.get(target)?.keys;
         if (!m || m.status !== "accepted" || !keys) this.notFound();
-        return { publicKey: keys.publicKey };
+        t.confirmingAdmins.set(target, userId);
+        const real = keys.signPublicKey && keys.keySig ? { signPublicKey: keys.signPublicKey, keySig: keys.keySig } : {};
+        return { publicKey: keys.publicKey, ...real, ...this.signKeyOverride.get(target) };
+      },
+      confirmingAdmin: async (teamId) => {
+        log("confirmingAdmin " + teamId);
+        const t = this.teams.get(teamId);
+        const adminId = t?.confirmingAdmins.get(userId);
+        const admin = adminId ? this.users.get(adminId) : undefined;
+        if (t?.members.get(userId)?.status !== "accepted" || !adminId || !admin?.keys) this.notFound();
+        // As apps/server/src/teams/members.ts: an admin without a signing key is a 409, not the 404.
+        if (!admin.keys.signPublicKey) throw this.verdict("no_keys", "The confirming admin has no signing key yet", 409);
+        const signPublicKey = this.signKeyOverride.get(adminId)?.signPublicKey ?? admin.keys.signPublicKey;
+        return { userId: adminId, email: admin.email, signPublicKey };
+      },
+      teamAdmins: async (teamId) => {
+        log("teamAdmins " + teamId);
+        const t = this.access(userId, teamId);
+        // As apps/server/src/teams/members.ts: the confirmed admins, for confirmed members only.
+        const admins = [...t.members].filter(([, m]) => m.role === "admin" && m.status === "confirmed");
+        return { admins: admins.map(([id]) => ({ userId: id, email: this.user(id).email })) };
+      },
+      teamRosters: async (teamId, since) => {
+        log("teamRosters " + teamId);
+        const t = this.access(userId, teamId);
+        if (this.rostersFail) throw this.verdict("internal", "Internal error", 500);
+        return { rosters: clone(t.rosters.filter((r) => r.seq > since)) };
       },
       confirmMember: async (teamId, target, b) => {
         log("confirmMember " + teamId);
@@ -785,7 +867,12 @@ export class FakeServer {
         const m = t.members.get(target);
         if (!m || m.status !== "accepted") this.notFound();
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
-        if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
+        if (b.rosterSeq !== undefined) {
+          // A signed list: the seq compare-and-swap replaces the baseRosterEnc one (as the server does).
+          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+        } else if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
         t.rosterEnc = b.rosterEnc;
         m.status = "confirmed";
         m.wrappedTeamKey = b.wrappedTeamKey;
@@ -796,6 +883,14 @@ export class FakeServer {
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "confirmed") this.notFound();
+        if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
+          // A signed role change: applied only together with the next list (the seq compare-and-swap), at the
+          // key version it names, which must still be the team's (R27).
+          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1 || b.keyVersion !== t.space.keyVersion) this.conflict();
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+          t.rosterEnc = b.rosterEnc;
+        }
         m.role = b.role;
         return {};
       },
@@ -805,6 +900,9 @@ export class FakeServer {
         if (!t?.members.has(userId)) this.notFound();
         if (target !== userId) this.access(userId, teamId, true);
         if (!t.members.has(target)) this.notFound();
+        if (target !== userId && this.requireSignedRosters && t.rosterSeq !== null && t.members.get(target)!.status === "confirmed") {
+          throw this.verdict("upgrade_required", "This team needs an updated app", 426);
+        }
         this.removeMember(teamId, target);
         return {};
       },

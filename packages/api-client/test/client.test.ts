@@ -13,6 +13,15 @@ import {
   SyncResponse,
   SealedIn,
   WrappedKeyIn,
+  PutSignKeyRequest,
+  UserKeysDto,
+  TeamMemberDto,
+  MemberPublicKeyResponse,
+  TeamDto,
+  CreateTeamRequest,
+  ConfirmMemberRequest,
+  SetMemberRoleRequest,
+  RotateTeamRequest,
   MAX_PAYLOAD_CHARS,
   MAX_NAME_CHARS,
   MAX_ITEMS_PER_USER,
@@ -548,5 +557,132 @@ describe("regions", () => {
     expect(String(url)).toBe("https://vault.test/api/regions");
     expect(init?.method).toBe("GET");
     expect(auth(init!)).toBeUndefined();
+  });
+});
+
+describe("signed team rosters", () => {
+  const PUB = "A".repeat(43);
+  const SIG = "B".repeat(86);
+  const TEAM = "0190a0a0-0000-7000-8000-0000000000aa";
+  const USER = "0190a0a0-0000-7000-8000-0000000000bb";
+  const SEALED = `s1.${"A".repeat(43)}.${"B".repeat(16)}.${"C".repeat(64)}`;
+  const teamDto = {
+    id: TEAM, nameEnc: ENC, role: "admin", status: "confirmed", keyVersion: 1, wrappedTeamKey: SEALED,
+    rotationPending: false, memberCount: 1, notesEnc: null,
+  };
+  const rotate = {
+    baseRevision: 0, keyVersion: 2, nameEnc: ENC, notesEnc: ENC, rosterEnc: ENC, keyLink: ENC,
+    members: [], items: [], folders: [],
+  };
+
+  it("PutSignKeyRequest needs 32-byte key, enc string and 64-byte sig", () => {
+    const ok = { signPublicKey: PUB, signPrivateKeyEnc: ENC, keySig: SIG };
+    expect(PutSignKeyRequest.safeParse(ok).success).toBe(true);
+    expect(PutSignKeyRequest.safeParse({ ...ok, signPublicKey: "A".repeat(42) }).success).toBe(false);
+    expect(PutSignKeyRequest.safeParse({ ...ok, keySig: "B".repeat(85) }).success).toBe(false);
+    expect(PutSignKeyRequest.safeParse({ ...ok, keySig: "B".repeat(87) }).success).toBe(false);
+    expect(PutSignKeyRequest.safeParse({ ...ok, keySig: "+".repeat(86) }).success).toBe(false);
+    expect(PutSignKeyRequest.safeParse({ ...ok, signPrivateKeyEnc: "x" }).success).toBe(false);
+    expect(PutSignKeyRequest.safeParse({ signPublicKey: PUB, signPrivateKeyEnc: ENC }).success).toBe(false);
+  });
+
+  it("putSignKey sends PUT /api/account/sign-key", async () => {
+    const { client, fetchMock } = setup(() => new Response(null, { status: 204 }));
+    const b = { signPublicKey: PUB, signPrivateKeyEnc: ENC, keySig: SIG };
+    await client.putSignKey(b);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://vault.test/api/account/sign-key");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toEqual(b);
+  });
+
+  it("optional sign fields on UserKeysDto, TeamMemberDto, MemberPublicKeyResponse", () => {
+    const keys = { publicKey: PUB, privateKeyEnc: ENC };
+    expect(UserKeysDto.safeParse(keys).success).toBe(true);
+    expect(UserKeysDto.safeParse({ ...keys, signPublicKey: PUB, signPrivateKeyEnc: ENC, keySig: SIG }).success).toBe(true);
+    expect(UserKeysDto.safeParse({ ...keys, signPublicKey: "A".repeat(44) }).success).toBe(false);
+    expect(UserKeysDto.safeParse({ ...keys, keySig: "short" }).success).toBe(false);
+    const m = { email: "a@b.c", role: "member" };
+    expect(TeamMemberDto.safeParse({ ...m, signPublicKey: PUB, keySig: SIG }).success).toBe(true);
+    expect(TeamMemberDto.safeParse({ ...m, signPublicKey: "short" }).success).toBe(false);
+    expect(MemberPublicKeyResponse.safeParse({ publicKey: PUB }).success).toBe(true);
+    expect(MemberPublicKeyResponse.safeParse({ publicKey: PUB, signPublicKey: PUB, keySig: SIG }).success).toBe(true);
+    expect(MemberPublicKeyResponse.safeParse({ publicKey: PUB, keySig: "short" }).success).toBe(false);
+  });
+
+  it("TeamDto.rosterSeq is optional and nullable", () => {
+    expect(TeamDto.safeParse(teamDto).success).toBe(true);
+    expect(TeamDto.safeParse({ ...teamDto, rosterSeq: null }).success).toBe(true);
+    expect(TeamDto.safeParse({ ...teamDto, rosterSeq: 3 }).success).toBe(true);
+  });
+
+  it("rosterSeq on requests must be a positive safe integer", () => {
+    const create = { id: TEAM, nameEnc: ENC, wrappedTeamKey: SEALED, rosterEnc: ENC };
+    const confirm = { wrappedTeamKey: SEALED, keyVersion: 1, rosterEnc: ENC, baseRosterEnc: null };
+    for (const [schema, base] of [
+      [CreateTeamRequest, create],
+      [ConfirmMemberRequest, confirm],
+      [RotateTeamRequest, rotate],
+    ] as const) {
+      expect(schema.safeParse(base).success).toBe(true);
+      expect(schema.safeParse({ ...base, rosterSeq: 1 }).success).toBe(true);
+      expect(schema.safeParse({ ...base, rosterSeq: 0 }).success).toBe(false);
+      expect(schema.safeParse({ ...base, rosterSeq: -1 }).success).toBe(false);
+      expect(schema.safeParse({ ...base, rosterSeq: 1.5 }).success).toBe(false);
+      expect(schema.safeParse({ ...base, rosterSeq: 2 ** 53 }).success).toBe(false);
+    }
+    expect(SetMemberRoleRequest.safeParse({ role: "admin" }).success).toBe(true);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC, keyVersion: 1 }).success).toBe(true);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 0, rosterEnc: ENC, keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterEnc: "x" }).success).toBe(false);
+  });
+
+  it("a signed list's key version goes with its seq (R27): rosterSeq, rosterEnc and keyVersion all or none", () => {
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterEnc: ENC, keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", keyVersion: 1 }).success).toBe(false);
+    expect(SetMemberRoleRequest.safeParse({ role: "admin", rosterSeq: 2, rosterEnc: ENC, keyVersion: 0 }).success).toBe(false);
+    // A confirm always fixes the key version it seals under, signed or not.
+    const confirm = { wrappedTeamKey: SEALED, rosterEnc: ENC, baseRosterEnc: null, rosterSeq: 2 };
+    expect(ConfirmMemberRequest.safeParse(confirm).success).toBe(false);
+    expect(ConfirmMemberRequest.safeParse({ ...confirm, keyVersion: 1 }).success).toBe(true);
+  });
+
+  it("RotateTeamRequest.removeUserIds is a bounded list of uuids", () => {
+    expect(RotateTeamRequest.safeParse({ ...rotate, removeUserIds: [USER] }).success).toBe(true);
+    expect(RotateTeamRequest.safeParse({ ...rotate, removeUserIds: ["nope"] }).success).toBe(false);
+    expect(RotateTeamRequest.safeParse({ ...rotate, removeUserIds: Array(51).fill(USER) }).success).toBe(false);
+  });
+
+  it("teamRosters GETs /rosters?since=", async () => {
+    const body = { rosters: [{ seq: 2, keyVersion: 1, rosterEnc: ENC }] };
+    const { client, fetchMock } = setup(() => json(200, body));
+    expect(await client.teamRosters(TEAM, 1)).toEqual(body);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/rosters?since=1`);
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe("GET");
+  });
+
+  it("confirmingAdmin GETs /confirming-admin", async () => {
+    const body = { userId: USER, email: "a@b.c", signPublicKey: PUB };
+    const { client, fetchMock } = setup(() => json(200, body));
+    expect(await client.confirmingAdmin(TEAM)).toEqual(body);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/confirming-admin`);
+  });
+
+  it("teamAdmins GETs /admins", async () => {
+    const body = { admins: [{ userId: USER, email: "a@b.c" }] };
+    const { client, fetchMock } = setup(() => json(200, body));
+    expect(await client.teamAdmins(TEAM)).toEqual(body);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/admins`);
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe("GET");
+  });
+
+  it("maps HTTP 426 upgrade_required to an ApiError", async () => {
+    const { client } = setup(() => json(426, { code: "upgrade_required", message: "Update the app" }));
+    const err = await client.listTeams().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe("upgrade_required");
+    expect((err as ApiError).status).toBe(426);
   });
 });

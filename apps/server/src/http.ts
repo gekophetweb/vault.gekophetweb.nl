@@ -4,7 +4,7 @@ import * as S from "@vault/api-client";
 
 export type ErrCode = (typeof S.API_ERROR_CODES)[number];
 
-export const fail = (c: Context, status: 400 | 401 | 403 | 404 | 409, code: ErrCode, message: string) =>
+export const fail = (c: Context, status: 400 | 401 | 403 | 404 | 409 | 426, code: ErrCode, message: string) =>
   c.json({ code, message }, status);
 
 export class BadBody extends Error {}

@@ -22,3 +22,4 @@ export function deliverScan(text: string): ScanAnswer | null {
 
 export const CAMERA_REASON = "To scan the 2FA QR code a site shows you";
 export const CAMERA_REFUSED = "Camera access was refused. You can paste the code or pick a picture of the QR code instead.";
+export const CHECK_CAMERA_REASON = "To scan the QR code the other device shows you.";

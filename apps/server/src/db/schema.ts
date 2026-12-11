@@ -70,6 +70,11 @@ export const userKeys = pgTable("user_keys", {
     .references(() => users.id, { onDelete: "cascade" }),
   publicKey: text("public_key").notNull(),
   privateKeyEnc: text("private_key_enc").notNull(),
+  /** Ed25519 signing key, uploaded after registration; the server stores these and never verifies them. */
+  signPublicKey: text("sign_public_key"),
+  signPrivateKeyEnc: text("sign_private_key_enc"),
+  /** Signature by the signing key over (userId, X25519 public key). */
+  keySig: text("key_sig"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
@@ -112,8 +117,28 @@ export const teams = pgTable("teams", {
    * confirm and on rotation. Null for teams made before rosters existed.
    */
   rosterEnc: text("roster_enc"),
+  /** The `seq` of the current signed roster (see team_rosters); null while the team has no signed list. */
+  rosterSeq: integer("roster_seq"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
+
+/**
+ * The chain of signed member lists, one row per `seq`, kept across rotations. The server checks
+ * `seq` order only; the content is ciphertext under the team key at `key_version`.
+ */
+export const teamRosters = pgTable(
+  "team_rosters",
+  {
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    keyVersion: integer("key_version").notNull(),
+    rosterEnc: text("roster_enc").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.teamId, t.seq] })],
+);
 
 /**
  * The team key chain, pointing backwards: key `key_version - 1` wrapped by key `key_version` (AAD
@@ -144,6 +169,8 @@ export const teamMembers = pgTable(
     wrappedTeamKey: text("wrapped_team_key"),
     keyVersion: integer("key_version"),
     confirmedAt: ts("confirmed_at"),
+    /** The admin who last fetched this accepted member's public key to confirm them. */
+    confirmingAdminId: uuid("confirming_admin_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [

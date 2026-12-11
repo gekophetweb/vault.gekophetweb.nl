@@ -2,6 +2,8 @@
 # End-to-end browser test of the production stack (real CSP, bundled server, built web app).
 # Builds the images, starts app + db + mailpit on a throwaway project, runs Playwright (Chromium)
 # inside the Docker network, and tears everything down. Nothing is published on host ports.
+# It runs release B of signed member lists (web built with VITE_SIGNED_ROSTERS=true, server with
+# REQUIRE_SIGNED_ROSTERS=true; docker/compose.e2e.yml), which production turns on only later (docs/deploy.md).
 # Works in Git Bash on Windows and on Linux. Run from anywhere:
 #
 #   sh docker/e2e.sh
@@ -77,6 +79,11 @@ mkdir -p e2e/out
 
 echo "== the e2e stack publishes no host ports"
 if dc --profile e2e config | grep -q 'ports:'; then fail "the e2e stack publishes ports"; fi
+
+echo "== the e2e stack runs release B of signed member lists"
+config=$(dc --profile e2e config)
+echo "$config" | grep -q 'VITE_SIGNED_ROSTERS: "true"' || fail "the web app is not built with VITE_SIGNED_ROSTERS=true"
+echo "$config" | grep -q 'REQUIRE_SIGNED_ROSTERS: "true"' || fail "the server does not run with REQUIRE_SIGNED_ROSTERS=true"
 
 echo "== build and start"
 dc up -d --build --wait --wait-timeout 240 app db mailpit || fail "stack did not become healthy"

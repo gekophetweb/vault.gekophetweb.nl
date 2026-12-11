@@ -59,4 +59,56 @@ const withAnchors = {
   enc: await encryptWithIv(accountKey, seq(12, 0x81), anchoredPlaintext, spaceListAad(userId)),
 };
 
-writeFileSync(new URL("../test-vectors/space-list.json", import.meta.url), JSON.stringify({ ...out, withAnchors }, null, 2) + "\n");
+// Team entries with trust (design §5.5): a check only, a check with a verified list, and none. Under the top-level key and user.
+const trustA = "123e4567-e89b-42d3-a456-426614174000";
+const trustedList: SpaceList = {
+  version: 9,
+  entries: {
+    "team-checked": { state: "known", kind: "team", trust: { a: trustA, k: "C".repeat(43), at: "2026-12-05T09:00:00.000Z" }, at: "2026-12-02T11:00:00.000Z" },
+    "team-chained": {
+      state: "known",
+      kind: "team",
+      trust: { a: trustA, k: "C".repeat(43), s: 4, h: "D".repeat(43), at: "2026-12-06T09:00:00.000Z" },
+      at: "2026-12-03T11:00:00.000Z",
+    },
+    "team-plain": { state: "known", kind: "team", at: "2026-12-04T11:00:00.000Z" },
+  },
+};
+const trustedPlaintext = encodeSpaceList(trustedList);
+const withTrust = {
+  list: trustedList,
+  plaintextJson: new TextDecoder().decode(trustedPlaintext).trimEnd(),
+  plaintextLength: trustedPlaintext.length,
+  enc: await encryptWithIv(accountKey, seq(12, 0x80), trustedPlaintext, spaceListAad(userId)),
+};
+
+// Written with trust padding on (release B): the personal entries carry the trust dummy, the team entries don't.
+// `list` is what reading gives back (the dummy is dropped); encoding it again with `padTrust` gives these bytes.
+const paddedList: SpaceList = {
+  version: 11,
+  entries: {
+    "vault-known": { state: "known", kind: "personal", anchor: { v: 1, h: anchorH, at: "2026-12-05T10:00:00.000Z" }, at: "2026-12-01T10:00:00.000Z" },
+    "vault-dropped": { state: "dropped", kind: "personal", highestVersion: 2, at: "2026-12-02T10:00:00.000Z" },
+    "team-chained": {
+      state: "known",
+      kind: "team",
+      anchor: { v: 1, h: anchorH, at: "2026-12-05T10:00:00.000Z" },
+      trust: { a: trustA, k: "C".repeat(43), s: 4, h: "D".repeat(43), at: "2026-12-06T09:00:00.000Z" },
+      at: "2026-12-03T11:00:00.000Z",
+    },
+  },
+};
+const paddedPlaintext = encodeSpaceList(paddedList, { padTrust: true });
+const withTrustPadding = {
+  userId,
+  accountKeyHex: toHex(accountKey),
+  list: paddedList,
+  plaintextJson: new TextDecoder().decode(paddedPlaintext).trimEnd(),
+  plaintextLength: paddedPlaintext.length,
+  enc: await encryptWithIv(accountKey, seq(12, 0x82), paddedPlaintext, spaceListAad(userId)),
+};
+
+writeFileSync(
+  new URL("../test-vectors/space-list.json", import.meta.url),
+  JSON.stringify({ ...out, withAnchors, withTrust, withTrustPadding }, null, 2) + "\n",
+);

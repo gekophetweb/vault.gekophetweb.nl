@@ -143,6 +143,7 @@ const ROWS: Row[] = [
     },
   },
   { name: "members list", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/members`, u.auth) },
+  { name: "admins list", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/admins`, u.auth) },
   { name: "key links", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/key-links?since=0`, u.auth) },
   { name: "key links (no since)", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/key-links`, u.auth) },
   {

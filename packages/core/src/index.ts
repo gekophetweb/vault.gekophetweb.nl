@@ -115,7 +115,34 @@ export {
   decryptSpaceList,
   mergeSpaceLists,
   mergeAnchors,
+  mergeTrust,
   type TeamKeyAnchor,
+  type TeamTrust,
   type SpaceList,
   type SpaceListEntry,
+  type SpaceListEncodeOptions,
 } from "./space-list.js";
+export {
+  createSignKeys,
+  openSignKeys,
+  signEncryptionKey,
+  signKeyHash,
+  verifyEncryptionKey,
+  type SignKeys,
+  type SignKeysUpload,
+} from "./sign-keys.js";
+export { canonicalJson } from "./canonical-json.js";
+export {
+  signRoster,
+  rosterHash,
+  verifyRosterStep,
+  verifyStartingList,
+  encryptSignedRoster,
+  decryptAnyRoster,
+  type RosterMember,
+  type SignedRosterBody,
+  type SignedRoster,
+  type RosterCheck,
+  type StartingListOpts,
+} from "./signed-roster.js";
+export { safetyNumber, pickGroups, checkGroups, cryptoRandom, safetyQrPayload, checkQrPayload } from "./safety-number.js";

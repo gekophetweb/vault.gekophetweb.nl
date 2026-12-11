@@ -22,6 +22,9 @@ RUN pnpm install --frozen-lockfile
 COPY . .
 # The release tag shown in the web app (docker/update.sh passes it; .git is not in the context).
 ARG APP_VERSION=
+# Signed member lists in the web app (design §5.7): unset, so off, in release A. Only the e2e stack
+# (docker/compose.e2e.yml) builds with "true", to run release B. Vite reads VITE_* from the environment.
+ARG VITE_SIGNED_ROSTERS=
 RUN pnpm --filter @vault/web build && pnpm --filter @vault/server build
 
 # ---- smoke: the build stage plus tsx, used only by docker/smoke-test.sh (never deployed) ----

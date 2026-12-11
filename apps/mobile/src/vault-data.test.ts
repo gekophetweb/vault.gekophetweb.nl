@@ -45,6 +45,11 @@ class FakeAccount implements AccountLike {
     public rejoined: string[] = [],
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
+  signedRosters = false;
+  teamsAwaitingCheck = () => [];
+  checkWithAdmin = vi.fn(async () => {
+    throw new Error("not used");
+  });
   teams = () => this.teamList.map((t) => ({ ...t, kind: t.kind ?? ("team" as const) }));
   personalVaults = () => this.teams().filter((t) => t.kind === "personal");
   realTeams = () => this.teams().filter((t) => t.kind === "team");

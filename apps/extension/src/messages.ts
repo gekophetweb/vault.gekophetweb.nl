@@ -2,6 +2,7 @@ import { browser } from "wxt/browser";
 import type { ItemPayload, UrlMatch } from "@vault/core";
 import type { SessionState } from "./session";
 import type { VaultChoice } from "./storage/stores";
+import type { AwaitingCheckRow } from "./views";
 
 /** Popup -> background requests (spec §6). */
 export type Request =
@@ -57,6 +58,11 @@ export type PopupState = SessionState & {
    * applies to (MismatchedTeam.canCheckAgain); `name` null when the key held doesn't open it.
    */
   teamsToCheck: { id: string; name: string | null }[];
+  /**
+   * Teams waiting for the user's safety-number check with an admin, or in conflict (signed member lists
+   * on; empty otherwise). The check itself is in the web app and on the phone.
+   */
+  teamsAwaitingCheck: AwaitingCheckRow[];
   status: { pending: number; lastError: string | null };
 };
 

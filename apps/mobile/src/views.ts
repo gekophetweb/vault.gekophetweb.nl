@@ -126,3 +126,38 @@ export function folderOutline(folders: readonly FolderRow[]): FolderOption[] {
   }
   return out;
 }
+
+/** What a member sees after typing digits that don't match (the web app's wording). */
+export const WRONG_ENTRY = "Those digits don't match. Ask again — you'll be asked for more groups.";
+/** A team whose member list differs between the user's devices (design §5.5). */
+export const CONFLICT_COPY = "This team's member list doesn't match on your devices — check again with an admin";
+/** A team that can't be verified on this phone, with nobody to check with (R37). */
+export const UNVERIFIABLE_COPY = "This team's key or member list can't be verified on this device.";
+
+/** Who to check with: the admin's email, or (when the server gave none) an admin of the team. */
+export function checkAdminLabel(email: string, teamName: string | null): string {
+  return email !== "" ? email : `an admin of ${teamName ?? "this team"}`;
+}
+
+/**
+ * A confirmed team that waits for the user's check with an admin, as the vault list shows it; or one that can't be
+ * verified on this phone ("unverifiable": nobody to check with, `admin` is "").
+ */
+export type TeamToCheck = { id: string; name: string; trustState: "waiting_check" | "conflict" | "unverifiable"; admin: string };
+
+/** The teams to list (each once, the first entry winning); `names` holds the teams this phone has opened. */
+export function awaitingCheckRows(
+  awaiting: readonly { id: string; trustState: TeamToCheck["trustState"]; adminEmail?: string }[],
+  names: ReadonlyMap<string, string>,
+): TeamToCheck[] {
+  const seen = new Set<string>();
+  const out: TeamToCheck[] = [];
+  for (const t of awaiting) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    const name = names.get(t.id) ?? null;
+    const admin = t.trustState === "unverifiable" ? "" : checkAdminLabel(t.adminEmail ?? "", name);
+    out.push({ id: t.id, name: name ?? "A team", trustState: t.trustState, admin });
+  }
+  return out;
+}

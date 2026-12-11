@@ -3,7 +3,7 @@ import vector from "../test-vectors/space-list.json";
 import { encryptWithIv } from "../src/crypto/aead.js";
 import { fromB64url } from "../src/crypto/encoding.js";
 import { encodeSpaceList, spaceListAad } from "../src/space-list.js";
-import { mergeAnchors, type TeamKeyAnchor } from "../src/index";
+import { mergeAnchors, mergeTrust, type TeamKeyAnchor } from "../src/index";
 import {
   DecryptError,
   decryptSpaceList,
@@ -446,5 +446,220 @@ describe("mergeSpaceLists anchors", () => {
     const key = generateKey();
     const again = await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", merged));
     expect(again).not.toHaveProperty("conflicts");
+  });
+});
+
+describe("space list trust", () => {
+  const encRaw = (key: Uint8Array, json: unknown) => encrypt(key, utf8(JSON.stringify(json)), utf8("space-list:u1"));
+  const A = "123e4567-e89b-42d3-a456-426614174000";
+  const A2 = "123e4567-e89b-42d3-a456-426614174001";
+  const K = "C".repeat(43);
+  const K2 = "D".repeat(43);
+
+  it("a team entry with trust round trips", async () => {
+    const key = generateKey();
+    const l: SpaceList = {
+      version: 1,
+      entries: {
+        t1: { state: "known", kind: "team", trust: { a: A, k: K, at: T1 }, at: T0 },
+        t2: { state: "known", kind: "team", trust: { a: A, k: K, s: 4, h: H, at: T1 }, at: T0 },
+      },
+    };
+    expect(await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", l))).toEqual(l);
+  });
+
+  it("malformed trust makes the entry opaque", async () => {
+    const key = generateKey();
+    const bad: unknown[] = [
+      { a: "nope", k: K, at: T1 },
+      { a: A, k: "short", at: T1 },
+      { a: A, k: K, s: 0, at: T1 },
+      { a: A, k: K, s: 1.5, at: T1 },
+      { a: A, k: K, s: Number.MAX_SAFE_INTEGER + 1, at: T1 },
+      { a: A, k: K, h: "short", at: T1 },
+      { a: A, k: K, at: "yesterday" },
+      { a: A, k: K, at: T1, extra: 1 },
+      { k: K, at: T1 },
+    ];
+    const entries: Record<string, unknown> = {};
+    bad.forEach((trust, i) => (entries[`bad${i}`] = { state: "k", kind: "t", trust, at: T0 }));
+    const got = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
+    expect(got.entries).toEqual({});
+    expect(Object.keys(got.opaque ?? {}).sort()).toEqual(Object.keys(entries).sort());
+  });
+
+  it("a personal entry carrying trust stays opaque", async () => {
+    const key = generateKey();
+    const raw = { state: "k", kind: "p", trust: { a: A, k: K, at: T1 }, at: T0 };
+    const got = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries: { p: raw } }));
+    expect(got.entries).toEqual({});
+    expect(got.opaque).toEqual({ p: raw });
+  });
+
+  it("refuses to encode trust on a personal entry", () => {
+    expect(() =>
+      encodeSpaceList({ version: 1, entries: { p: { state: "known", kind: "personal", trust: { a: A, k: K, at: T1 }, at: T0 } } }),
+    ).toThrow(TypeError);
+  });
+
+  it("the withTrust vector decrypts and encodes byte-identically", async () => {
+    const v = vector.withTrust;
+    const hex = (s: string) => Uint8Array.from(s.match(/../g)!, (x) => parseInt(x, 16));
+    expect(await decryptSpaceList(hex(vector.accountKeyHex), vector.userId, v.enc)).toEqual(v.list);
+    const plain = encodeSpaceList(v.list as SpaceList);
+    expect(new TextDecoder().decode(plain).trimEnd()).toBe(v.plaintextJson);
+    const iv = fromB64url(v.enc.split(".")[1]!);
+    expect(await encryptWithIv(hex(vector.accountKeyHex), iv, plain, spaceListAad(vector.userId))).toBe(v.enc);
+  });
+
+  it("merging lists keeps trust on a team entry and reports the flags", () => {
+    const a: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H, at: T1 }, at: T0 } } };
+    const b: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H2, at: T1 }, at: T1 } } };
+    const m = mergeSpaceLists(a, b);
+    expect(m.entries.t!.trust).toEqual(a.entries.t!.trust);
+    expect(m.trustConflicts).toEqual(["t"]);
+    const c: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", at: T0 } } };
+    expect(mergeSpaceLists(c, a).entries.t!.trust).toEqual(a.entries.t!.trust);
+    expect(mergeSpaceLists(a, c).entries.t!.trust).toEqual(a.entries.t!.trust);
+    const d: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 5, h: H2, at: T1 }, at: T0 } } };
+    expect(mergeSpaceLists(a, d).needsChainCheck).toEqual(["t"]);
+    // A newer check of the same admin replaces the record: no conflict, no chain check.
+    const e: SpaceList = { version: 1, entries: { t: { state: "known", kind: "team", trust: { a: A, k: K, s: 3, h: H2, at: T2 }, at: T0 } } };
+    const me = mergeSpaceLists(a, e);
+    expect(me.entries.t!.trust).toEqual(e.entries.t!.trust);
+    expect(me.trustConflicts).toBeUndefined();
+    expect(me.needsChainCheck).toBeUndefined();
+  });
+
+  describe("mergeTrust", () => {
+    const base = { a: A, k: K, at: T1 };
+    it("one side lacking trust never loses it", () => {
+      expect(mergeTrust(base, undefined)).toEqual({ trust: base, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(undefined, base)).toEqual({ trust: base, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(undefined, undefined)).toEqual({ needsChainCheck: false, conflict: false });
+    });
+    it("a new check replaces an older one", () => {
+      const older = { a: A, k: K, s: 2, h: H, at: T1 };
+      const newer = { a: A2, k: K, at: T2 };
+      expect(mergeTrust(older, newer)).toEqual({ trust: newer, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(newer, older)).toEqual({ trust: newer, needsChainCheck: false, conflict: false });
+      const newerK = { a: A, k: K2, at: T2 };
+      expect(mergeTrust(older, newerK).trust).toEqual(newerK);
+    });
+    it("two checks of the same admin merge without conflict", () => {
+      const x = { a: A, k: K, at: T1 };
+      const y = { a: A, k: K, at: T2 };
+      expect(mergeTrust(x, y)).toEqual({ trust: y, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(y, x)).toEqual({ trust: y, needsChainCheck: false, conflict: false });
+    });
+    it("same check (same at): same s with different h is a conflict, whichever side comes first", () => {
+      const x = { a: A, k: K, s: 3, h: H, at: T1 };
+      const y = { a: A, k: K, s: 3, h: H2, at: T1 };
+      const r = mergeTrust(x, y);
+      expect(r).toEqual(mergeTrust(y, x));
+      expect(r.conflict).toBe(true);
+      expect(r.needsChainCheck).toBe(false);
+      expect([x, y]).toContainEqual(r.trust);
+    });
+    it("same check: a higher s needs a chain check", () => {
+      const lo = { a: A, k: K, s: 3, h: H, at: T1 };
+      const hi = { a: A, k: K, s: 5, h: H2, at: T1 };
+      expect(mergeTrust(lo, hi)).toEqual({ trust: hi, needsChainCheck: true, conflict: false });
+      expect(mergeTrust(hi, lo)).toEqual({ trust: hi, needsChainCheck: true, conflict: false });
+    });
+    it("same check: only one side having s keeps that one and needs a chain check", () => {
+      const withS = { a: A, k: K, s: 3, h: H, at: T1 };
+      const without = { a: A, k: K, at: T1 };
+      expect(mergeTrust(withS, without)).toEqual({ trust: withS, needsChainCheck: true, conflict: false });
+      expect(mergeTrust(without, withS)).toEqual({ trust: withS, needsChainCheck: true, conflict: false });
+    });
+    it("a newer check of the same admin replaces an older one, whatever s each holds (spec §5.5)", () => {
+      const old = { a: A, k: K, s: 5, h: H, at: T1 };
+      const recheck = { a: A, k: K, at: T2 };
+      expect(mergeTrust(old, recheck)).toEqual({ trust: recheck, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(recheck, old)).toEqual({ trust: recheck, needsChainCheck: false, conflict: false });
+      // A re-check that already rooted at the same s with another h wins too: it resolves the conflict.
+      const rooted = { a: A, k: K, s: 5, h: H2, at: T2 };
+      expect(mergeTrust(old, rooted)).toEqual({ trust: rooted, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(rooted, old)).toEqual({ trust: rooted, needsChainCheck: false, conflict: false });
+    });
+  });
+});
+
+describe("space list trust padding (design §5.5)", () => {
+  const encRaw = (key: Uint8Array, json: unknown) => encrypt(key, utf8(JSON.stringify(json)), utf8("space-list:u1"));
+  const A = "123e4567-e89b-42d3-a456-426614174000";
+  const K = "C".repeat(43);
+  const json = (l: SpaceList, padTrust?: boolean) =>
+    new TextDecoder().decode(encodeSpaceList(l, padTrust === undefined ? undefined : { padTrust })).trimEnd();
+  const one = (e: SpaceListEntry): SpaceList => ({ version: 1, entries: { x: e } });
+  const personal: SpaceListEntry = { state: "known", kind: "personal", at: T0 };
+  const checked: SpaceListEntry = { state: "known", kind: "team", trust: { a: A, k: K, s: 1, h: H, at: T1 }, at: T0 };
+
+  it("is off by default (release A): no entry gets a dummy", () => {
+    expect(json(one(personal))).not.toContain("dummy");
+    expect(json(one(personal), false)).not.toContain("dummy");
+  });
+
+  it("gives a personal entry a dummy the size of a team's trust, so its presence doesn't reveal the kind", () => {
+    const padded = json(one(personal), true);
+    expect(padded).toContain('"dummy":');
+    expect(padded.length).toBe(json(one(checked), true).length);
+    // Dropped personal entries too; a team entry never gets one (it holds trust, or none yet).
+    expect(json(one({ ...personal, state: "dropped" }), true)).toContain('"dummy":');
+    expect(json(one(checked), true)).not.toContain("dummy");
+    expect(json(one({ state: "known", kind: "team", at: T0 }), true)).not.toContain("dummy");
+  });
+
+  it("a dummy is never read as trust, nor kept in the entry", async () => {
+    const key = generateKey();
+    const l: SpaceList = { version: 2, entries: { p: personal, t: checked } };
+    const back = await decryptSpaceList(key, "u1", await encryptSpaceList(key, "u1", l, { padTrust: true }));
+    expect(back).toEqual(l);
+    expect(back.entries.p!.trust).toBeUndefined();
+    expect(back.opaque).toBeUndefined();
+  });
+
+  it("an entry with a dummy that isn't the dummy, or with trust as well, is not a v1 entry (kept opaque)", async () => {
+    const key = generateKey();
+    const dummy = JSON.parse(json(one(personal), true)).entries.x.dummy as string;
+    const entries: Record<string, unknown> = {
+      ok: { state: "k", kind: "p", dummy, at: T0 },
+      // Accepted (and ignored) on a team entry without trust, so a later release may pad those too.
+      team: { state: "k", kind: "t", dummy, at: T0 },
+      short: { state: "k", kind: "p", dummy: dummy.slice(1), at: T0 },
+      other: { state: "k", kind: "p", dummy: "x".repeat(dummy.length), at: T0 },
+      object: { state: "k", kind: "p", dummy: { a: A, k: K, at: T1 }, at: T0 },
+      both: { state: "k", kind: "t", dummy, trust: { a: A, k: K, at: T1 }, at: T0 },
+    };
+    const got = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
+    expect(got.entries).toEqual({ ok: personal, team: { state: "known", kind: "team", at: T0 } });
+    expect(Object.keys(got.opaque ?? {}).sort()).toEqual(["both", "object", "other", "short"]);
+  });
+
+  it("merges keep working: padded and unpadded lists merge, and trust from either side is kept", async () => {
+    const key = generateKey();
+    const fromB = await decryptSpaceList(
+      key,
+      "u1",
+      await encryptSpaceList(key, "u1", { version: 4, entries: { p: personal, t: checked } }, { padTrust: true }),
+    );
+    const fromA: SpaceList = { version: 5, entries: { p: personal, t: { state: "known", kind: "team", at: T0 } } };
+    for (const m of [mergeSpaceLists(fromA, fromB), mergeSpaceLists(fromB, fromA)]) {
+      expect(m.entries).toEqual({ p: personal, t: checked });
+      expect(json(m, true)).toContain('"dummy":');
+      expect(json(m, false)).not.toContain("dummy");
+    }
+  });
+
+  it("the withTrustPadding vector decrypts and encodes byte-identically", async () => {
+    const v = (vector as unknown as { withTrustPadding: typeof vector.withAnchors }).withTrustPadding;
+    const hex = (s: string) => Uint8Array.from(s.match(/../g)!, (x) => parseInt(x, 16));
+    expect(await decryptSpaceList(hex(v.accountKeyHex), v.userId, v.enc)).toEqual(v.list);
+    const plain = encodeSpaceList(v.list as SpaceList, { padTrust: true });
+    expect(plain.length).toBe(v.plaintextLength);
+    expect(new TextDecoder().decode(plain).trimEnd()).toBe(v.plaintextJson);
+    const iv = fromB64url(v.enc.split(".")[1]!);
+    expect(await encryptWithIv(hex(v.accountKeyHex), iv, plain, spaceListAad(v.userId))).toBe(v.enc);
   });
 });

@@ -6,12 +6,13 @@ import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, type AuditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { auditLog, teamInvites, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { auditLog, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { teamAccess } from "./access.js";
+import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -92,7 +93,7 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
   return true;
 }
 
-async function send(deps: AppDeps, m: TeamMail): Promise<void> {
+export async function sendMail(deps: AppDeps, m: TeamMail): Promise<void> {
   try {
     await deps.mailer.send(m.to, m.subject, m.text);
   } catch (err) {
@@ -203,7 +204,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     });
     if (out instanceof Response) return out;
     // The mail goes to the invited address whether or not an account exists, and names no team.
-    if (out) await send(deps, inviteMail(email, out, deps.config.appOrigin));
+    if (out) await sendMail(deps, inviteMail(email, out, deps.config.appOrigin));
     return c.body(null, 204);
   });
 
@@ -220,6 +221,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         role: teamMembers.role,
         status: teamMembers.status,
         publicKey: userKeys.publicKey,
+        signPublicKey: userKeys.signPublicKey,
+        keySig: userKeys.keySig,
       })
       .from(teamMembers)
       .innerJoin(users, eq(users.id, teamMembers.userId))
@@ -248,6 +251,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         // What a rotation seals the new team key to. An accepted member's key is fetched (and its
         // fingerprint checked) through the confirm flow's public-key endpoint instead.
         publicKey: r.status === "confirmed" ? (r.publicKey ?? null) : null,
+        ...(r.status === "confirmed" && r.signPublicKey && r.keySig ? { signPublicKey: r.signPublicKey, keySig: r.keySig } : {}),
       })),
       invites: invites.map((i) => ({ id: i.id, email: i.email, expiresAt: i.expiresAt.toISOString() })),
       pendingRemovals: Array.isArray(team?.p) ? team.p : [],
@@ -280,12 +284,21 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (access?.role !== "admin") return nf(c);
     const [row] = await db.orm
-      .select({ publicKey: userKeys.publicKey })
+      .select({ publicKey: userKeys.publicKey, signPublicKey: userKeys.signPublicKey, keySig: userKeys.keySig })
       .from(teamMembers)
       .innerJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
     if (!row) return nf(c);
-    return c.json({ publicKey: row.publicKey });
+    // Remember who looked at this key to confirm the member: the member asks for that admin's
+    // signing key to check the safety number (GET /confirming-admin).
+    await db.orm
+      .update(teamMembers)
+      .set({ confirmingAdminId: userId })
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
+    return c.json({
+      publicKey: row.publicKey,
+      ...(row.signPublicKey && row.keySig ? { signPublicKey: row.signPublicKey, keySig: row.keySig } : {}),
+    });
   });
 
   app.post("/:id/members/:userId/confirm", async (c) => {
@@ -298,17 +311,32 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const out = await inTx(deps, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
-        .select({ email: users.email, status: teamMembers.status, keyVersion: teams.keyVersion, rosterEnc: teams.rosterEnc })
+        .select({
+          email: users.email,
+          status: teamMembers.status,
+          keyVersion: teams.keyVersion,
+          rosterEnc: teams.rosterEnc,
+          rosterSeq: teams.rosterSeq,
+        })
         .from(teamMembers)
         .innerJoin(users, eq(users.id, teamMembers.userId))
         .innerJoin(teams, eq(teams.id, teamMembers.teamId))
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
-      if (b.keyVersion !== m.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
-      // The roster is replaced only by one built on the current one, so two confirms cannot drop
-      // each other's member. Read under the team row lock taken by lockAsAdmin.
-      if (b.baseRosterEnc !== m.rosterEnc) throw new Stop(fail(c, 409, "conflict", "The team's members changed"));
-      await t.update(teams).set({ rosterEnc: b.rosterEnc }).where(eq(teams.id, teamId));
+      requireSigned(deps.config.requireSignedRosters, m, b.rosterSeq);
+      requireCurrentKey(m, b.keyVersion);
+      if (b.rosterSeq !== undefined) {
+        // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
+        // replaces the baseRosterEnc check, so two confirms cannot both claim the same seq.
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+      } else {
+        // The roster is replaced only by one built on the current one, so two confirms cannot drop
+        // each other's member. Release-A compatibility: on a team that already has a signed list
+        // (only while REQUIRE_SIGNED_ROSTERS is off) this still updates teams.roster_enc but leaves
+        // team_rosters and roster_seq alone.
+        if (b.baseRosterEnc !== m.rosterEnc) throw new Stop(fail(c, 409, "conflict", "The team's members changed"));
+        await t.update(teams).set({ rosterEnc: b.rosterEnc }).where(eq(teams.id, teamId));
+      }
       await t
         .update(teamMembers)
         .set({ status: "confirmed", wrappedTeamKey: b.wrappedTeamKey, keyVersion: b.keyVersion, confirmedAt: now })
@@ -317,7 +345,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       return m.email;
     });
     if (out instanceof Response) return out;
-    await send(deps, confirmedMail(out));
+    await sendMail(deps, confirmedMail(out));
     return c.body(null, 204);
   });
 
@@ -329,6 +357,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await inTx(deps, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
+      const [team] = await t
+        .select({ keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
+        .from(teams)
+        .where(eq(teams.id, teamId));
+      if (!team) throw new Stop(nf(c));
+      requireSigned(deps.config.requireSignedRosters, team, b.rosterSeq);
+      // A signed change names the key version its list is under (the schema takes all three or none).
+      if (b.keyVersion !== undefined) requireCurrentKey(team, b.keyVersion);
       const [m] = await t
         .select({ role: teamMembers.role, status: teamMembers.status })
         .from(teamMembers)
@@ -353,6 +389,11 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
+      // signed team leaves the chain alone: release-A compatibility while the flag is off.)
+      if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+      }
       await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId);
       return true;
     });
@@ -378,6 +419,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
       } else {
         await lockAsAdmin(c, t, userId, teamId);
+        // Removing a confirmed member is a list change (only confirmed members are in signed lists);
+        // with signing required it goes through rotate. Invited and accepted members stay plain removals.
+        const [team] = await t.select({ rosterSeq: teams.rosterSeq }).from(teams).where(eq(teams.id, teamId));
+        if (!team) throw new Stop(nf(c));
+        const [m] = await t
+          .select({ status: teamMembers.status })
+          .from(teamMembers)
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+        if (m?.status === "confirmed") requireSigned(deps.config.requireSignedRosters, team, undefined);
       }
       const [u] = await t.select({ email: users.email }).from(users).where(eq(users.id, target));
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
@@ -387,8 +437,90 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       return { email: u?.email ?? null };
     });
     if (out instanceof Response) return out;
-    if (!self && out.email) await send(deps, removedMail(out.email));
+    if (!self && out.email) await sendMail(deps, removedMail(out.email));
     return c.body(null, 204);
+  });
+
+  /** The signed member lists above `since`, oldest first (confirmed members). */
+  app.get("/:id/rosters", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const raw = c.req.query("since");
+    const since = raw !== undefined && /^\d{1,9}$/.test(raw) ? Number(raw) : null;
+    const userId = c.get("userId");
+    const out = await db.orm.transaction(
+      async (t) => {
+        if (!(await teamAccess(t, userId, teamId))) return null;
+        if (since === null) return "invalid" as const;
+        return t
+          .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
+          .from(teamRosters)
+          .where(and(eq(teamRosters.teamId, teamId), gt(teamRosters.seq, since)))
+          .orderBy(teamRosters.seq);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return nf(c);
+    if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
+    return c.json({ rosters: out });
+  });
+
+  /**
+   * For an `accepted` member: the admin who fetched their public key to confirm them, with that
+   * admin's signing key, so the member can check the safety number against the right person. 404
+   * for anyone else, before an admin opened the confirmation, and when that admin is gone or no longer
+   * an admin; 409 `no_keys` (to that member only) when that admin has no signing key yet.
+   */
+  app.get("/:id/confirming-admin", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const userId = c.get("userId");
+    const [me] = await db.orm
+      .select({ admin: teamMembers.confirmingAdminId })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId), eq(teamMembers.status, "accepted")));
+    if (!me?.admin) return nf(c);
+    const [a] = await db.orm
+      .select({ userId: users.id, email: users.email, signPublicKey: userKeys.signPublicKey })
+      .from(teamMembers)
+      .innerJoin(users, eq(users.id, teamMembers.userId))
+      .innerJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
+      .where(
+        and(
+          eq(teamMembers.teamId, teamId),
+          eq(teamMembers.userId, me.admin),
+          eq(teamMembers.role, "admin"),
+          eq(teamMembers.status, "confirmed"),
+        ),
+      );
+    if (!a) return nf(c);
+    if (!a.signPublicKey) return fail(c, 409, "no_keys", "The confirming admin has no signing key yet");
+    return c.json({ userId: a.userId, email: a.email, signPublicKey: a.signPublicKey });
+  });
+
+  /**
+   * The team's confirmed admins (user id and email), for its confirmed members (404 for anyone else): a member
+   * waiting for a check names the admin to check with by email. Only a list: which admin's signing key a device
+   * trusts is decided on the device (design §5.4).
+   */
+  app.get("/:id/admins", async (c) => {
+    const teamId = uuidParam(c, "id");
+    if (!teamId) return nf(c);
+    const userId = c.get("userId");
+    const out = await db.orm.transaction(
+      async (t) => {
+        if (!(await teamAccess(t, userId, teamId))) return null;
+        return t
+          .select({ userId: teamMembers.userId, email: users.email })
+          .from(teamMembers)
+          .innerJoin(users, eq(users.id, teamMembers.userId))
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.role, "admin"), eq(teamMembers.status, "confirmed")))
+          .orderBy(teamMembers.createdAt, teamMembers.userId);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    if (!out) return nf(c);
+    return c.json({ admins: out });
   });
 
   app.get("/:id/audit", async (c) => {

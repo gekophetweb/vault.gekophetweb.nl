@@ -8,7 +8,7 @@ import { fillTab } from "./fill-handler";
 import type { FolderRow, ItemRow, ItemsView, PopupState, Request, Response, VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
-import { buildItemsView } from "./views";
+import { awaitingCheckRows, buildItemsView } from "./views";
 
 export const PERSONAL = "personal";
 export const PERSONAL_NAME = "My vault";
@@ -80,6 +80,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   const { options, vaults } = spaces(session);
   const teamsToConfirm: PopupState["teamsToConfirm"] = [];
   const teamsToCheck: PopupState["teamsToCheck"] = [];
+  let teamsAwaitingCheck: PopupState["teamsAwaitingCheck"] = [];
   let pending = 0;
   let lastError: string | null = null;
   if (account) {
@@ -100,6 +101,16 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       else lastError ??= t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
     }
   }
+  if (account?.signedRosters) {
+    // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
+    const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
+    const open = account
+      .teams()
+      .flatMap((t) =>
+        t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState, adminEmail: t.checkAdminEmail }] : [],
+      );
+    teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
+  }
   return {
     ...session.state(),
     autoLockMinutes: await local.getAutoLockMinutes(),
@@ -107,6 +118,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     vaults: options,
     teamsToConfirm,
     teamsToCheck,
+    teamsAwaitingCheck,
     status: { pending, lastError },
   };
 }

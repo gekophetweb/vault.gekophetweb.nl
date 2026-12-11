@@ -4,12 +4,17 @@ import {
   decryptTeamName,
   decryptTeamNotes,
   decryptTeamRoster,
+  encryptSignedRoster,
   fromB64url,
   rotateTeam,
+  type RosterMember,
+  type SignKeys,
+  type SignedRoster,
   type TeamNotes,
   type TeamRef,
 } from "@vault/core";
 import type { AccountApi } from "./account.js";
+import { nextRoster } from "./roster-trust.js";
 import type { Vault } from "./vault.js";
 
 export type RotateOutcome = "done" | "conflict";
@@ -49,6 +54,13 @@ export type RotateInput = {
    * confirmed stops the rotation (REMOVED_MEMBER_LISTED) instead of getting them the new key.
    */
   removed?: ReadonlySet<string>;
+  /**
+   * Signed member lists (design §5.3): the members come from `roster`, the list this device trusts, never
+   * from the server's view; the request carries the next list (`seq + 1`, the new key version), signed by
+   * `signer`, and removes `removeUserIds` in the same request (they are left out of it, and the "passwords to
+   * change" list gets them at once).
+   */
+  signed?: { roster: SignedRoster; signer: { userId: string; keys: SignKeys }; removeUserIds: readonly string[]; now: () => Date };
   /** Called with the server's answer and the new key once the rotation is accepted. */
   apply(r: { dto: TeamDto; teamKey: Uint8Array; sealed: string }): Promise<void>;
 };
@@ -61,7 +73,9 @@ export type RotateInput = {
  *    so the server can't forge it): every member the server lists as confirmed must be in it with
  *    exactly that key, else nothing is sent (MEMBER_KEY_MISMATCH; a team without a roster is
  *    ROSTER_MISSING). The new key is sealed to the roster's keys only; a roster member the server no
- *    longer lists as confirmed is left out (removed);
+ *    longer lists as confirmed is left out (removed). With `signed`, the roster is the signed list this
+ *    device trusts (never the server's view), the members it removes in this request are left out, and
+ *    the next signed list goes with the request;
  * 4. decrypt every server row of the team, live and trashed (`Vault.serverRows`);
  * 5. merge the pending removals into the notes, each with every live item id;
  * 6. `rotateTeam` (a fresh team key, fresh item keys, everything re-encrypted, sealed to each member,
@@ -81,20 +95,32 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   if (!key) throw new VaultError("team_key", "The team key is not available");
   const fromVersion = dto.keyVersion ?? 0;
   const ref: TeamRef = { teamId, keyVersion: fromVersion };
-  if (!dto.rosterEnc) {
-    throw new VaultError(
-      ROSTER_MISSING,
-      "This team has no list of confirmed member keys yet, so its key can't be rotated safely. Re-confirm its members.",
-    );
+  let verified: Map<string, string>;
+  if (i.signed) {
+    verified = new Map(i.signed.roster.body.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
+  } else {
+    if (!dto.rosterEnc) {
+      throw new VaultError(
+        ROSTER_MISSING,
+        "This team has no list of confirmed member keys yet, so its key can't be rotated safely. Re-confirm its members.",
+      );
+    }
+    const roster = await decryptTeamRoster(key, ref, dto.rosterEnc);
+    verified = new Map(roster.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
   }
-  const roster = await decryptTeamRoster(key, ref, dto.rosterEnc);
-  const verified = new Map(roster.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
 
   const members = await api.listMembers(teamId);
   const recipients: { userId: string; publicKey: Uint8Array }[] = [];
   const removed = new Set([...(i.removed ?? [])].map((u) => u.toLowerCase()));
+  const removing = new Set((i.signed?.removeUserIds ?? []).map((u) => u.toLowerCase()));
+  const removingEmails: string[] = [];
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
+    if (m.userId && removing.has(m.userId.toLowerCase())) {
+      // Removed by this very request: left out, and listed for the passwords to change.
+      removingEmails.push(m.email);
+      continue;
+    }
     if (m.userId && removed.has(m.userId.toLowerCase())) {
       throw new VaultError(REMOVED_MEMBER_LISTED, "Someone you removed is still listed as a member of this team — key rotation stopped");
     }
@@ -122,6 +148,10 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     if (notes.removals.some((x) => x.email === r.email && x.at === r.at)) continue;
     notes.removals.push({ email: r.email, at: r.at, itemIds: [...live], done: [] });
   }
+  if (i.signed) {
+    const at = i.signed.now().toISOString();
+    for (const email of removingEmails) notes.removals.push({ email, at, itemIds: [...live], done: [] });
+  }
 
   const { teamKey, body } = await rotateTeam({
     teamId,
@@ -133,6 +163,20 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     items: rows.items.map((r) => ({ id: r.id, payload: r.payload })),
     folders: rows.folders,
   });
+  let signedFields: { rosterSeq?: number; removeUserIds?: string[] } = {};
+  if (i.signed) {
+    const next = new Set(recipients.map((r) => r.userId.toLowerCase()));
+    const entries: RosterMember[] = i.signed.roster.body.members.filter((m) => next.has(m.userId.toLowerCase()));
+    const newRef: TeamRef = { teamId, keyVersion: body.keyVersion };
+    try {
+      const list = await nextRoster(i.signed.roster, entries, i.signed.signer, teamKey, newRef);
+      body.rosterEnc = await encryptSignedRoster(teamKey, newRef, list);
+      signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: [...i.signed.removeUserIds] } : {}) };
+    } catch (e) {
+      teamKey.fill(0);
+      throw e;
+    }
+  }
   // The key sealed to us is the one we build here, never whatever the server hands back.
   const sealed = body.members.find((m) => m.userId.toLowerCase() === i.userId.toLowerCase())?.wrappedTeamKey;
   if (!sealed) {
@@ -141,7 +185,7 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   }
   let res: TeamDto;
   try {
-    res = await api.rotateTeam(teamId, { ...body, baseRevision: rows.revision });
+    res = await api.rotateTeam(teamId, { ...body, ...signedFields, baseRevision: rows.revision });
   } catch (e) {
     teamKey.fill(0);
     if (e instanceof ApiError && e.code === "conflict") return "conflict";

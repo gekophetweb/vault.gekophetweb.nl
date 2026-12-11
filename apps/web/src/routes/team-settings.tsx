@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
-import { TEAM_KEY_UNTRUSTED, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { VaultError } from "@vault/core";
+import { CHECK_REQUIRED, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
+import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
@@ -60,6 +62,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   const navigate = useNavigate();
   const admin = team.role === "admin";
   const [members, setMembers] = useState<Members | null>(null);
+  const [mine, setMine] = useState<readonly string[]>([]);
+  const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -70,6 +74,8 @@ function TeamSettings({ team }: { team: TeamView }) {
     } catch (e) {
       setError(describeError(e));
     }
+    // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
+    if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
   }, [account, team.id]);
   useEffect(() => {
     void load();
@@ -95,7 +101,13 @@ function TeamSettings({ team }: { team: TeamView }) {
     if (await act(() => account.leave(team.id))) navigate("/teams", { replace: true });
   };
 
+  // Signed lists on: the confirmed members of a signed team whose check is with this admin (the one who signed the
+  // first list holding them, as their own device works it out) are offered it (R38).
+  const canCheck = admin && account.signedRosters && team.trustState === "trusted";
   const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
+  // A signed team's roles are the ones in the list this device trusts (the server's may differ, design §5.6.2).
+  const listed = account.listedRoles(team.id);
+  const roleOf = (m: Members["members"][number]) => (m.userId ? listed?.get(m.userId) : undefined) ?? m.role;
 
   return (
     <section className="page">
@@ -132,7 +144,7 @@ function TeamSettings({ team }: { team: TeamView }) {
               <li key={m.userId ?? m.email}>
                 <div>
                   <strong>{m.email}</strong>
-                  {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(m.role)}</span>}
+                  {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
@@ -149,18 +161,36 @@ function TeamSettings({ team }: { team: TeamView }) {
                     ) : (
                       <select
                         aria-label={`Role of ${m.email}`}
-                        value={m.role}
+                        value={roleOf(m)}
                         disabled={busy}
-                        onChange={(e) =>
-                          act(async () => {
-                            await account.setRole(team.id, m.userId!, e.target.value === "admin" ? "admin" : "member");
+                        onChange={(e) => {
+                          const role = e.target.value === "admin" ? "admin" : "member";
+                          void act(async () => {
+                            try {
+                              await account.setRole(team.id, m.userId!, role);
+                            } catch (err) {
+                              // An admin of a signed team must be someone checked first (R35): open that check.
+                              if (err instanceof VaultError && err.code === CHECK_REQUIRED) setCheckingMember({ userId: m.userId!, email: m.email });
+                              throw err;
+                            }
                             await load();
-                          })
-                        }
+                          });
+                        }}
                       >
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
                       </select>
+                    )}
+                    {canCheck && m.status === "confirmed" && mine.includes(m.userId) && (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Check with ${m.email}`}
+                        disabled={busy || checkingMember !== null}
+                        onClick={() => setCheckingMember({ userId: m.userId!, email: m.email })}
+                      >
+                        Check with {m.email}
+                      </button>
                     )}
                     <button
                       type="button"
@@ -188,6 +218,22 @@ function TeamSettings({ team }: { team: TeamView }) {
         </button>
       </Block>
 
+      {checkingMember && (
+        <Block title="Safety-number check">
+          <AdminMemberCheck
+            key={checkingMember.userId}
+            account={account}
+            teamId={team.id}
+            member={checkingMember}
+            onClose={() => setCheckingMember(null)}
+          />
+        </Block>
+      )}
+
+      {admin && account.signedRosters && team.trustState === "legacy" && (
+        <SignFirstListBlock account={account} team={team} members={members} onSigned={load} />
+      )}
+
       {admin && members && (
         <>
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
@@ -211,6 +257,101 @@ function TeamSettings({ team }: { team: TeamView }) {
         />
       )}
     </section>
+  );
+}
+
+const BLOCKED_REASON = {
+  no_sign_key: "Hasn't updated and unlocked the app yet. Ask them to open it, then try again.",
+  key_unsigned: "Their key can't be vouched for; it may have been swapped. Remove them and invite them again.",
+} as const;
+
+/** An existing team gets its first signed member list from an admin (design §5.6.2). */
+function SignFirstListBlock({
+  account,
+  team,
+  members,
+  onSigned,
+}: {
+  account: VaultAccount;
+  team: TeamView;
+  members: Members | null;
+  onSigned: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<FirstListDraft | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    account.firstListDraft(team.id).then(
+      (d) => live && setDraft(d),
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [account, team.id, team.keyVersion, team.memberCount]);
+  const emailOf = (userId: string) => members?.members.find((m) => m.userId === userId)?.email;
+  const sign = async () => {
+    if (busy || !draft) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // The draft shown is the one signed: if the team changed since, it is refused and shown again (R36).
+      await account.signFirstList(team.id, draft);
+      await onSigned();
+    } catch (e) {
+      setError(describeError(e));
+      // Show what would be signed now (the list may have changed).
+      account.firstListDraft(team.id).then(setDraft, () => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const listId = useId();
+  return (
+    <Block title="Sign this team's member list">
+      <p>
+        Sign the list of who is in this team and their roles, so every device can tell a genuine member list from one the
+        server made up. Afterwards each member checks a number with you once.
+      </p>
+      {draft && draft.listed.length > 0 && (
+        <>
+          <p className="hint" id={listId}>
+            Members on the signed list
+          </p>
+          <ul className="device-list" aria-labelledby={listId}>
+            {draft.listed.map((m) => (
+              <li key={m.userId}>
+                <div>
+                  <strong>{m.email || emailOf(m.userId) || "A member"}</strong>
+                  <span className="hint">{roleLabel(m.role)}</span>
+                  {m.adminOnServer && <span className="hint">Admin on the server — check with them, then make them admin.</span>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {draft && draft.blocked.length > 0 && (
+        <>
+          <p className="notice notice-warn">These members stop you from signing yet:</p>
+          <ul className="device-list">
+            {draft.blocked.map((b) => (
+              <li key={b.userId}>
+                <div>
+                  <strong>{b.email || emailOf(b.userId) || "A member"}</strong>
+                  <span className="hint">{BLOCKED_REASON[b.reason]}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <Alert error={error} />
+      <button type="button" className="btn btn-primary" disabled={busy || !draft || draft.blocked.length > 0} onClick={() => void sign()}>
+        {busy ? "Signing…" : "Sign member list"}
+      </button>
+    </Block>
   );
 }
 

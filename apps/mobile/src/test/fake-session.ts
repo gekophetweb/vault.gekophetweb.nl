@@ -2,8 +2,8 @@ import type { RegionsInfo } from "@vault/api-client";
 import type { FeedbackInput, MobileSession, SessionState } from "../session";
 import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
-import type { VaultOption } from "../vault-data";
-import type { EditStart, FolderRow, ItemRow } from "../views";
+import type { TeamCheck, VaultOption } from "../vault-data";
+import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "../views";
 
 export const BASE_STATE: SessionState = {
   phase: "anon",
@@ -40,6 +40,15 @@ export class FakeSession {
   options: VaultOption[] = [{ id: "personal", name: "My vault", kind: "mine" }];
   teams: { id: string; name: string; rejoined: boolean }[] = [];
   mismatched: { id: string; name: string; hint: string | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [];
+  awaiting: TeamToCheck[] = [];
+  teamCheck: TeamCheck = {
+    adminLabel: "an admin of Crew",
+    groups: Array.from({ length: 12 }, (_, i) => String(10000 + i)),
+    ask: [2, 7],
+    qr: "qr-mine",
+    submit: async () => true,
+    submitQr: async () => true,
+  };
   status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
   private readonly dataListeners = new Set<() => void>();
 
@@ -75,6 +84,8 @@ export class FakeSession {
   readonly vaultOptions = jest.fn(() => this.options);
   readonly teamsToConfirm = jest.fn(() => this.teams);
   readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
+  readonly teamsToCheck = jest.fn(() => this.awaiting);
+  readonly startTeamCheck = jest.fn<Promise<TeamCheck>, [teamId: string]>(async () => this.teamCheck);
   readonly mismatchedTeams = jest.fn(() => this.mismatched);
   readonly checkTeamAgain = jest.fn<Promise<void>, [teamId: string]>(async () => {});
   readonly resetTeamAnchor = jest.fn<Promise<void>, [teamId: string, password: string]>(async () => {});

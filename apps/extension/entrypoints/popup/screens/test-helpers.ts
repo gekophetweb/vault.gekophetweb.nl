@@ -18,6 +18,7 @@ export function popupState(over: Partial<PopupState> = {}): PopupState {
     vaults: [],
     teamsToConfirm: [],
     teamsToCheck: [],
+    teamsAwaitingCheck: [],
     status: { pending: 0, lastError: null },
     ...over,
   };

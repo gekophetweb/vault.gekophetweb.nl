@@ -9,6 +9,13 @@ import { DecryptError } from "./crypto/errors.js";
  */
 export type TeamKeyAnchor = { v: number; h: string; at: string } | { reset: true; at: string };
 
+/**
+ * What this account verified about a team (design §5.5): the checked admin `a` and the hash `k` of their
+ * signing key, when the check was made (`at`, never changed afterwards), and optionally the newest signed
+ * list verified since, by its `seq` (`s`) and hash (`h`).
+ */
+export type TeamTrust = { a: string; k: string; s?: number; h?: string; at: string };
+
 /** One space this account has seen or dropped (see the design, §5.1). */
 export type SpaceListEntry = {
   state: "known" | "dropped";
@@ -17,6 +24,8 @@ export type SpaceListEntry = {
   highestVersion?: number;
   /** The team key anchor, on either state; it has its own time and does not change `at`. */
   anchor?: TeamKeyAnchor;
+  /** What this device verified about the team admin; team entries only. Has its own time, does not change `at`. */
+  trust?: TeamTrust;
   /** ISO time of the last change to this entry. */
   at: string;
 };
@@ -56,6 +65,27 @@ export const SPACE_LIST_PAD_BYTES = 512;
  */
 const AnchorTime = z.iso.datetime({ precision: 3 });
 
+const B64url43 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
+/**
+ * The dummy that takes the place of `trust` on a personal entry when trust padding is on (design §5.5:
+ * "personal-vault entries get a same-sized dummy field so presence doesn't reveal the kind"). Its wire form,
+ * `"dummy":"0…0"`, is exactly as long as a team's `"trust":{…}` once it holds a verified list
+ * (`{a, k, s, h, at}` with a one-digit `s`), the steady state of a checked team. It carries nothing: it is
+ * only ever this constant, is dropped when the list is read (never read as trust, never kept in an entry),
+ * and is written again from the entry's kind on every upload. Frozen by the `withTrustPadding` vector.
+ */
+const TRUST_DUMMY = "0".repeat(180);
+
+/** Options for writing a list. */
+export type SpaceListEncodeOptions = {
+  /**
+   * Give every personal entry the trust dummy (release B, `signedRosters` on). Off by default: release A
+   * writes no trust and so pads nothing; it reads, ignores and drops a dummy written by a release-B device.
+   */
+  padTrust?: boolean;
+};
+
 /** A v1 entry, exactly: anything else (unknown code, extra field, malformed anchor) is kept opaque. */
 const WireEntry = z
   .object({
@@ -68,9 +98,35 @@ const WireEntry = z
         z.object({ r: z.literal(1), at: AnchorTime }).strict(),
       ])
       .optional(),
+    trust: z
+      .object({
+        a: z.uuid(),
+        k: B64url43,
+        s: z.number().int().positive().safe().optional(),
+        h: B64url43.optional(),
+        at: AnchorTime,
+      })
+      .strict()
+      .optional(),
+    // Only ever the constant; read and dropped. Accepted on a team entry without trust as well (also
+    // dropped), so a later release may pad those too without older clients keeping them opaque.
+    dummy: z.literal(TRUST_DUMMY).optional(),
     at: z.string(),
   })
-  .strict();
+  .strict()
+  // Trust belongs to teams: a personal entry carrying it is not a v1 entry (kept opaque, never written).
+  .refine((e) => e.trust === undefined || e.kind === "t")
+  // The dummy stands in for trust: an entry never carries both.
+  .refine((e) => e.trust === undefined || e.dummy === undefined);
+
+type WireTrust = NonNullable<z.infer<typeof WireEntry>["trust"]>;
+const trustToWire = (t: TeamTrust): WireTrust => ({
+  a: t.a,
+  k: t.k,
+  ...(t.s !== undefined ? { s: t.s } : {}),
+  ...(t.h !== undefined ? { h: t.h } : {}),
+  at: t.at,
+});
 
 type WireAnchor = NonNullable<z.infer<typeof WireEntry>["anchor"]>;
 
@@ -85,21 +141,27 @@ const WireList = z.object({
 
 export const spaceListAad = (userId: string) => utf8(`space-list:${userId}`);
 
-function toWire(e: SpaceListEntry): Record<string, unknown> {
+function toWire(e: SpaceListEntry, padTrust: boolean): Record<string, unknown> {
   return {
     state: STATE_CODES[e.state],
     kind: KIND_CODES[e.kind],
     ...(e.highestVersion !== undefined ? { highestVersion: e.highestVersion } : {}),
     ...(e.anchor !== undefined ? { anchor: anchorToWire(e.anchor) } : {}),
+    ...(e.trust !== undefined ? { trust: trustToWire(e.trust) } : {}),
+    // In the place trust takes on a team entry, so both encode to the same length.
+    ...(padTrust && e.kind === "personal" ? { dummy: TRUST_DUMMY } : {}),
     at: e.at,
   };
 }
 
-/** Internal (and for test vectors): the padded plaintext of a list. */
-export function encodeSpaceList(list: SpaceList): Uint8Array {
+/**
+ * Internal (and for test vectors): the padded plaintext of a list. With `padTrust`, personal entries get the
+ * trust dummy (see `SpaceListEncodeOptions`).
+ */
+export function encodeSpaceList(list: SpaceList, opts: SpaceListEncodeOptions = {}): Uint8Array {
   const entries: Record<string, unknown> = { ...(list.opaque ?? {}) };
   for (const [id, e] of Object.entries(list.entries)) {
-    const wire = toWire(e);
+    const wire = toWire(e, opts.padTrust === true);
     if (!WireEntry.safeParse(wire).success) throw new TypeError(`invalid space list entry ${id}`);
     entries[id] = wire;
   }
@@ -129,20 +191,27 @@ export function decodeSpaceList(plaintext: Uint8Array): SpaceList {
       opaque[id] = raw;
       continue;
     }
-    const { state, kind, highestVersion, anchor, at } = e.data;
+    // `dummy` is dropped here: it is never trust, and the writer adds it again from the kind.
+    const { state, kind, highestVersion, anchor, trust, at } = e.data;
     entries[id] = {
       state: STATES[state],
       kind: KINDS[kind],
       ...(highestVersion !== undefined ? { highestVersion } : {}),
       ...(anchor !== undefined ? { anchor: anchorFromWire(anchor) } : {}),
+      ...(trust !== undefined ? { trust: trustToWire(trust) } : {}),
       at,
     };
   }
   return { version: parsed.data.version, entries, ...(Object.keys(opaque).length > 0 ? { opaque } : {}) };
 }
 
-export function encryptSpaceList(accountKey: Uint8Array, userId: string, list: SpaceList): Promise<EncString> {
-  return encrypt(accountKey, encodeSpaceList(list), spaceListAad(userId));
+export function encryptSpaceList(
+  accountKey: Uint8Array,
+  userId: string,
+  list: SpaceList,
+  opts: SpaceListEncodeOptions = {},
+): Promise<EncString> {
+  return encrypt(accountKey, encodeSpaceList(list, opts), spaceListAad(userId));
 }
 
 export async function decryptSpaceList(accountKey: Uint8Array, userId: string, enc: string): Promise<SpaceList> {
@@ -173,6 +242,31 @@ export function mergeAnchors(a?: TeamKeyAnchor, b?: TeamKeyAnchor): { anchor?: T
   return { anchor: a.v >= b.v ? a : b, conflict };
 }
 
+/**
+ * Merges two trust records (design §5.5). `at` is the time of the check and never changes when `s`/`h`
+ * move forward, so a different admin, key or `at` is a different check: the later `at` wins (a newer
+ * check replaces an older one, also one of the same admin; this is how a conflict is resolved). One side
+ * missing: the other. The same check (same `a`, `k` and `at`): with `s` on both, equal `s` and different
+ * `h` is a `conflict`, different `s` keeps the higher and asks for a chain check; with `s` on one side
+ * that one is kept, also with a chain check. Ties are broken on the text so the result does not depend on
+ * the argument order.
+ */
+export function mergeTrust(a?: TeamTrust, b?: TeamTrust): { trust?: TeamTrust; needsChainCheck: boolean; conflict: boolean } {
+  if (!a || !b) return a || b ? { trust: (a ?? b)!, needsChainCheck: false, conflict: false } : { needsChainCheck: false, conflict: false };
+  const later = (x: TeamTrust, y: TeamTrust) => (x.at !== y.at ? (x.at > y.at ? x : y) : JSON.stringify(x) >= JSON.stringify(y) ? x : y);
+  const first = (x: TeamTrust, y: TeamTrust) => (JSON.stringify(x) <= JSON.stringify(y) ? x : y);
+  if (a.a !== b.a || a.k !== b.k || a.at !== b.at) return { trust: later(a, b), needsChainCheck: false, conflict: false };
+  if (a.s !== undefined && b.s !== undefined) {
+    if (a.s === b.s) {
+      const conflict = a.h !== b.h;
+      return { trust: conflict ? first(a, b) : later(a, b), needsChainCheck: false, conflict };
+    }
+    return { trust: a.s > b.s ? a : b, needsChainCheck: true, conflict: false };
+  }
+  if (a.s !== undefined || b.s !== undefined) return { trust: a.s !== undefined ? a : b, needsChainCheck: true, conflict: false };
+  return { trust: later(a, b), needsChainCheck: false, conflict: false };
+}
+
 function mergeEntry(a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry {
   const winner = a.at > b.at ? a : b.at > a.at ? b : a.state === "dropped" ? a : b.state === "dropped" ? b : a;
   // Both known (or an exact tie): "personal" wins the kind. Only createVault writes it, and a device
@@ -183,10 +277,19 @@ function mergeEntry(a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry {
   const kind = bothKnown || tie ? personalIf(a, b) : winner.kind;
   const highest = Math.max(a.highestVersion ?? 0, b.highestVersion ?? 0);
   const { anchor } = mergeAnchors(a.anchor, b.anchor);
+  // A personal entry never carries trust (it would not encode), whichever side had it.
+  const { trust } = kind === "team" ? mergeTrust(a.trust, b.trust) : { trust: undefined };
   const rest: SpaceListEntry = { ...winner };
   delete rest.highestVersion;
   delete rest.anchor;
-  return { ...rest, kind, ...(highest > 0 ? { highestVersion: highest } : {}), ...(anchor ? { anchor } : {}) };
+  delete rest.trust;
+  return {
+    ...rest,
+    kind,
+    ...(highest > 0 ? { highestVersion: highest } : {}),
+    ...(anchor ? { anchor } : {}),
+    ...(trust ? { trust } : {}),
+  };
 }
 
 /** The `at` of an opaque entry ("" when it has none: then a readable entry wins). */
@@ -224,13 +327,25 @@ function slots(list: SpaceList): Map<string, Slot> {
  * entry wins the state. Commutative in the entries; `version` is max + 1.
  *
  * `conflicts` (not encoded) lists the ids whose anchors disagree: same key version, different hash.
+ * `trustConflicts` lists ids whose trust records disagree (the same check, same `s`, different `h`), and
+ * `needsChainCheck` those whose trust now rests on a roster position this device has not verified.
  */
-export function mergeSpaceLists(a: SpaceList, b: SpaceList): SpaceList & { conflicts?: string[] } {
+export function mergeSpaceLists(
+  a: SpaceList,
+  b: SpaceList,
+): SpaceList & { conflicts?: string[]; trustConflicts?: string[]; needsChainCheck?: string[] } {
   const merged = slots(a);
   const conflicts: string[] = [];
+  const trustConflicts: string[] = [];
+  const needsChainCheck: string[] = [];
   for (const [id, s] of slots(b)) {
     const mine = merged.get(id);
     if (mine && "entry" in mine && "entry" in s && mergeAnchors(mine.entry.anchor, s.entry.anchor).conflict) conflicts.push(id);
+    if (mine && "entry" in mine && "entry" in s) {
+      const t = mergeTrust(mine.entry.trust, s.entry.trust);
+      if (t.conflict) trustConflicts.push(id);
+      if (t.needsChainCheck) needsChainCheck.push(id);
+    }
     merged.set(id, mine ? mergeSlot(mine, s) : s);
   }
   const entries: Record<string, SpaceListEntry> = {};
@@ -244,5 +359,7 @@ export function mergeSpaceLists(a: SpaceList, b: SpaceList): SpaceList & { confl
     entries,
     ...(Object.keys(opaque).length > 0 ? { opaque } : {}),
     ...(conflicts.length > 0 ? { conflicts } : {}),
+    ...(trustConflicts.length > 0 ? { trustConflicts } : {}),
+    ...(needsChainCheck.length > 0 ? { needsChainCheck } : {}),
   };
 }
