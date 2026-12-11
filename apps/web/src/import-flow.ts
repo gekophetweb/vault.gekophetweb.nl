@@ -117,6 +117,8 @@ export type ImportOutcome = {
   skipped: string[];
   /** Ids of every folder and item created, to find the ones the server later refuses. */
   ids: string[];
+  /** Google Authenticator import: items that got a two-factor code added (`items` counts the new ones). */
+  linked?: number;
 };
 
 export const CHUNK = 50;

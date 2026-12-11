@@ -6,6 +6,8 @@ import type { SessionState } from "../src/session";
 import { EU_REGIONS, FakeSession, coded } from "../src/test/fake-session";
 import { SessionProvider } from "../src/ui/session-context";
 
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { version: "1.2.3" } } }));
+
 async function setup(patch: Partial<SessionState> = {}, regions = EU_REGIONS as typeof EU_REGIONS | null) {
   const fake = new FakeSession(patch);
   fake.regionsResult = regions;
@@ -24,6 +26,11 @@ async function fillAndSubmit(email = "a@b.nl", password = "pw") {
 }
 
 describe("sign-in", () => {
+  it("shows the app version", async () => {
+    await setup();
+    expect(screen.getByText("Version 1.2.3")).toBeTruthy();
+  });
+
   it("signs in with the trimmed email and the password", async () => {
     const { fake } = await setup();
     await fillAndSubmit("  a@b.nl ", "pw");

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { DEFAULT_KDF, VaultError, exportEncrypted, newItemPayload, parseCsvHeaders, type ExportData, type ImportResult } from "@vault/core";
 import bitwardenJson from "../../../../packages/core/test/fixtures/import/bitwarden.json?raw";
 import genericCsv from "../../../../packages/core/test/fixtures/import/generic.csv?raw";
+import { SAMPLE_ENTRIES, migrationUri } from "../../../../packages/core/test/helpers/migration";
 import { CHUNK, guessColumnMap, quotaProblem, readImportFile, runImport } from "../import-flow";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
@@ -328,5 +329,61 @@ describe("import page: target space", () => {
     expect(team.items().map((i) => i.payload.name)).toContain("Café ☕");
     expect(w.session.account!.personal.items()).toEqual([]);
     w.session.dispose();
+  });
+
+  it("Google Authenticator: suggests the matching login, adds the code to it and creates the rest", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    const vault = session.vault!;
+    const gh = await vault.saveItem(null, newItemPayload({ name: "GitHub", username: "octocat", password: "pw" }), null);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/import");
+
+    await user.selectOptions(await screen.findByLabelText("Format"), "google-authenticator");
+    expect(screen.getByRole("button", { name: "Scan with camera" })).toBeTruthy();
+    const links = migrationUri(SAMPLE_ENTRIES);
+    await user.upload(screen.getByLabelText("Or a text file with the export links"), file(links, "export.txt", "text/plain"));
+
+    const list = await screen.findByRole("list", { name: "Accounts" });
+    const ghChoice = within(list).getByLabelText("Where to put GitHub (octocat)") as HTMLSelectElement;
+    expect(ghChoice.value).toBe(`item:${gh}`);
+    const cafe = within(list).getByLabelText("Where to put Café ☕ (barista@example.com)") as HTMLSelectElement;
+    expect(cafe.value).toBe("new");
+    // The HOTP entry is reported, not offered.
+    expect(screen.getByRole("list", { name: "Warnings" }).textContent).toMatch(/HOTP/);
+
+    await user.click(screen.getByRole("button", { name: "Import" }));
+    expect(await screen.findByText(/Added 1 two-factor code to existing items and created 1 new item/, {}, { timeout: 5000 })).toBeTruthy();
+    const items = vault.items().filter((i) => i.deletedAt === null);
+    expect(items).toHaveLength(2);
+    const linked = items.find((i) => i.id === gh)!;
+    expect(linked.payload).toMatchObject({ password: "pw", totp: { secret: "GEZDGNBVGY3TQOJQ" } });
+    expect(items.find((i) => i.id !== gh)!.payload.name).toBe("Café ☕");
+    session.dispose();
+  });
+
+  it("Google Authenticator: asks before replacing a code an item already has", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    const vault = session.vault!;
+    await vault.saveItem(null, newItemPayload({ name: "Mail", totp: { secret: "JBSWY3DPEHPK3PXQ", algorithm: "SHA1", digits: 6, period: 30 } }), null);
+    const user = userEvent.setup();
+    renderAt(session, "/vault/import");
+    await user.selectOptions(await screen.findByLabelText("Format"), "google-authenticator");
+    await user.upload(screen.getByLabelText("Or a text file with the export links"), file(migrationUri([SAMPLE_ENTRIES[1]!]), "e.txt", "text/plain"));
+
+    const choice = await screen.findByLabelText("Where to put GitHub (octocat)");
+    await user.selectOptions(choice, "other");
+    const picked = screen.getByLabelText("Item for GitHub (octocat)") as HTMLSelectElement;
+    const mail = [...picked.options].find((o) => o.textContent?.startsWith("Mail"))!;
+    await user.selectOptions(picked, mail.value);
+    expect(screen.getByRole("alert").textContent).toMatch(/already has a two-factor code/);
+    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByLabelText("Replace the two-factor code it has now"));
+    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Import" }));
+    expect(await screen.findByText(/Added 1 two-factor code/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(vault.items().find((i) => i.payload.name === "Mail")!.payload.totp?.secret).toBe("GEZDGNBVGY3TQOJQ");
+    session.dispose();
   });
 });

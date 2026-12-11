@@ -100,6 +100,34 @@ function dataParam(line: string): string {
   throw new ImportError("The migration link has no data");
 }
 
+/** Where one QR code sits in a multi-code export: `index` counts from 0, `id` is the same for every code of one export. */
+export type MigrationBatch = { index: number; size: number; id: number };
+
+/**
+ * The batch fields of a Google Authenticator export link (MigrationPayload fields 3, 4 and 5), so a scanner can say
+ * "2 of 3 scanned". Null when the text is not a readable migration link; a link without batch fields counts as 1 of 1.
+ */
+export function readMigrationBatch(link: string): MigrationBatch | null {
+  const s = link.trim();
+  if (!s.startsWith(PREFIX)) return null;
+  try {
+    const bytes = fromBase64(dataParam(s));
+    if (!bytes) return null;
+    const batch: MigrationBatch = { index: 0, size: 1, id: 0 };
+    const r = new Reader(bytes);
+    while (!r.done) {
+      const { no, wire } = r.field();
+      if (no === 3 && wire === 0) batch.size = Math.max(1, r.varint());
+      else if (no === 4 && wire === 0) batch.index = r.varint();
+      else if (no === 5 && wire === 0) batch.id = r.varint();
+      else r.skip(wire);
+    }
+    return batch.index < batch.size ? batch : { ...batch, size: batch.index + 1 };
+  } catch {
+    return null;
+  }
+}
+
 const ALGORITHMS: Record<number, string | undefined> = { 0: "SHA1", 1: "SHA1", 2: "SHA256", 3: "SHA512" };
 
 /** Google Authenticator "Export accounts" links: otpauth-migration://offline?data=... (one per line). */

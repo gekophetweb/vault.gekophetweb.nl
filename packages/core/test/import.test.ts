@@ -1,6 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { IMPORTERS, ImportError, VaultError, type ImportFormatId, type ImportResult } from "../src/index.js";
+import { IMPORTERS, ImportError, readMigrationBatch, VaultError, type ImportFormatId, type ImportResult } from "../src/index.js";
 import aegis from "./fixtures/import/aegis.json?raw";
 import bitwardenCsv from "./fixtures/import/bitwarden.csv?raw";
 import bitwardenJson from "./fixtures/import/bitwarden.json?raw";
@@ -362,6 +362,13 @@ describe("google-authenticator", () => {
     await expect(parse("google-authenticator", "otpauth-migration://offline?data=%%%")).rejects.toBeInstanceOf(ImportError);
     // truncated protobuf: a length-delimited field claiming more bytes than exist
     await expect(parse("google-authenticator", "otpauth-migration://offline?data=CjEKCkhlbGxv")).rejects.toBeInstanceOf(ImportError);
+  });
+
+  it("reads the batch position of a link (which of several QR codes it is)", () => {
+    expect(readMigrationBatch(migrationUri(SAMPLE_ENTRIES))).toEqual({ index: 0, size: 1, id: 123456 });
+    expect(readMigrationBatch(migrationUri(SAMPLE_ENTRIES, { index: 1, size: 3, id: 9 }))).toEqual({ index: 1, size: 3, id: 9 });
+    expect(readMigrationBatch("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP")).toBeNull();
+    expect(readMigrationBatch("otpauth-migration://offline?data=CjEKCkhlbGxv")).toBeNull();
   });
 
   it("warns about unsupported algorithms instead of failing", async () => {

@@ -27,7 +27,9 @@ export type MigrationEntry = {
   counter?: number;
 };
 
-export function encodeMigrationPayload(entries: MigrationEntry[]): Uint8Array {
+export type BatchFields = { index: number; size: number; id: number };
+
+export function encodeMigrationPayload(entries: MigrationEntry[], batch: BatchFields = { index: 0, size: 1, id: 123456 }): Uint8Array {
   const out: number[] = [];
   for (const e of entries) {
     const body = [
@@ -41,13 +43,13 @@ export function encodeMigrationPayload(entries: MigrationEntry[]): Uint8Array {
     ];
     out.push(...lenDelim(1, Uint8Array.from(body)));
   }
-  out.push(...intField(2, 1), ...intField(3, 1), ...intField(4, 0), ...intField(5, 123456));
+  out.push(...intField(2, 1), ...intField(3, batch.size), ...intField(4, batch.index), ...intField(5, batch.id));
   return Uint8Array.from(out);
 }
 
 /** `otpauth-migration://offline?data=` with standard base64, URL-encoded. */
-export function migrationUri(entries: MigrationEntry[]): string {
-  const bytes = encodeMigrationPayload(entries);
+export function migrationUri(entries: MigrationEntry[], batch?: BatchFields): string {
+  const bytes = encodeMigrationPayload(entries, batch);
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   return "otpauth-migration://offline?data=" + encodeURIComponent(btoa(bin));

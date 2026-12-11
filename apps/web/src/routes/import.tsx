@@ -11,6 +11,8 @@ import {
   type ImportFormatId,
   type ImportResult,
 } from "@vault/core";
+import { LinkAccounts } from "../components/LinkAccounts";
+import { MigrationScan } from "../components/MigrationScan";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
 import {
@@ -25,6 +27,7 @@ import {
   type ImportProgress,
 } from "../import-flow";
 import { useSession, useSpaceParam, useSpaces } from "../session-context";
+import { rowProblems, runLink, suggestRows, type LinkRow } from "../totp-link";
 
 const VAULT_EXPORT = "vault-export";
 type FormatChoice = ImportFormatId | typeof VAULT_EXPORT;
@@ -35,6 +38,9 @@ type Stage =
   | { s: "map"; text: string; headers: string[]; map: Record<string, keyof GenericColumns> }
   | { s: "password"; text: string; memoryKiB: number }
   | { s: "preview"; result: ImportResult }
+  /** Google Authenticator: each account goes to a new item, nowhere, or onto an existing item. */
+  | { s: "link"; rows: LinkRow[]; warnings: string[] }
+  | { s: "linking" }
   | { s: "running"; result: ImportResult }
   | { s: "syncing"; outcome: ImportOutcome }
   | { s: "done"; outcome: ImportOutcome; rejected: number; unsynced: boolean };
@@ -62,7 +68,23 @@ export function ImportPage() {
   const parse = async (input: string | Uint8Array, columnMap?: Record<string, keyof GenericColumns>) => {
     if (format === VAULT_EXPORT) throw new Error("not a parser");
     const result = await IMPORTERS[format].parse(input, columnMap ? { columnMap } : undefined);
-    setStage({ s: "preview", result });
+    if (format === "google-authenticator") {
+      setStage({ s: "link", rows: suggestRows(result.items.map((i) => i.payload), view.items), warnings: result.warnings });
+    } else {
+      setStage({ s: "preview", result });
+    }
+  };
+
+  const fromLinks = async (links: string[]) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await parse(links.join("\n"));
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const onFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -132,6 +154,32 @@ export function ImportPage() {
     } finally {
       abort.current = null;
     }
+    await finish(outcome);
+  };
+
+  const startLink = async (rows: LinkRow[]) => {
+    setError(null);
+    setStage({ s: "linking" });
+    let outcome: ImportOutcome = {
+      folders: 0,
+      items: 0,
+      totalItems: rows.filter((r) => r.choice.kind === "new").length,
+      cancelled: false,
+      skipped: [],
+      ids: [],
+      linked: 0,
+    };
+    try {
+      const r = await runLink(view.vault, rows, view.items);
+      outcome = { ...outcome, items: r.created, linked: r.linked, skipped: r.skipped, ids: r.ids };
+    } catch (err) {
+      outcome = { ...outcome, cancelled: true };
+      setError(`${describeError(err)} Nothing more was saved.`);
+    }
+    await finish(outcome);
+  };
+
+  const finish = async (outcome: ImportOutcome) => {
     // Wait for the sync: the server may refuse some of what was queued (quota, validation).
     setStage({ s: "syncing", outcome });
     await session.syncAndWait();
@@ -186,8 +234,9 @@ export function ImportPage() {
               ))}
             </select>
           </div>
+          {format === "google-authenticator" && <MigrationScan disabled={busy} onContinue={(links) => void fromLinks(links)} />}
           <div className="field">
-            <label htmlFor="import-file">File</label>
+            <label htmlFor="import-file">{format === "google-authenticator" ? "Or a text file with the export links" : "File"}</label>
             <input
               id="import-file"
               key={format}
@@ -327,6 +376,64 @@ export function ImportPage() {
         </div>
       )}
 
+      {stage.s === "link" &&
+        (() => {
+          const { rows } = stage;
+          const fresh = rows.filter((r) => r.choice.kind === "new");
+          const quota = quotaProblem(
+            { items: view.items.length + view.unsupported.length, folders: view.folders.length },
+            { folders: [], items: fresh.map((r) => ({ payload: r.payload })), warnings: [] },
+          );
+          const blocked = rowProblems(rows, view.items).some((p) => p !== null);
+          const linked = rows.filter((r) => r.choice.kind === "link").length;
+          return (
+            <div>
+              {quota && (
+                <p className="form-error" role="alert">
+                  {quota}
+                </p>
+              )}
+              <p className="preview-count">
+                {plural(rows.length, "account")} found. Choose for each one whether it becomes a new item or its code
+                is added to an item you already have.
+              </p>
+              {rows.length > 0 && (
+                <LinkAccounts rows={rows} items={view.items} onChange={(next) => setStage({ ...stage, rows: next })} />
+              )}
+              {stage.warnings.length > 0 && (
+                <ul className="warn-list" aria-label="Warnings">
+                  {stage.warnings.slice(0, MAX_WARNINGS_SHOWN).map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="hint">
+                {plural(fresh.length, "new item")}, {plural(linked, "code")} added to existing items,{" "}
+                {plural(rows.length - fresh.length - linked, "account")} left out.
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={blocked || quota !== null || fresh.length + linked === 0}
+                  onClick={() => startLink(rows)}
+                >
+                  Import
+                </button>
+                <button type="button" className="btn btn-quiet" onClick={reset}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+      {stage.s === "linking" && (
+        <p className="notice" role="status">
+          Saving…
+        </p>
+      )}
+
       {stage.s === "running" && (
         <div>
           <label htmlFor="import-progress" className="label">
@@ -350,7 +457,9 @@ export function ImportPage() {
       {stage.s === "done" && (
         <div>
           <p className="notice" role="status">
-            {stage.outcome.cancelled
+            {stage.outcome.linked !== undefined
+              ? `Added ${plural(stage.outcome.linked, "two-factor code")} to existing items and created ${plural(stage.outcome.items, "new item")}.`
+              : stage.outcome.cancelled
               ? `Import stopped. ${stage.outcome.items} of ${plural(stage.outcome.totalItems, "item")} were imported and stay in your vault.`
               : `Imported ${plural(stage.outcome.items, "item")} and ${plural(stage.outcome.folders, "folder")}.`}
           </p>

@@ -91,6 +91,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "passwordEntropy",
   "randomBytes",
   "randomInt",
+  "readMigrationBatch",
   "recoverAccount",
   "reencryptItem",
   "reencryptTeamItem",

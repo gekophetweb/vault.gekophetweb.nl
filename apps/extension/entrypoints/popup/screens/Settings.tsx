@@ -1,10 +1,9 @@
 import { send, type PopupState } from "../../../src/messages";
 import { RegionLine } from "../components/RegionSelect";
 import { SignOutButton } from "../components/SignOutButton";
+import { VersionLine } from "../components/VersionLine";
 import { AUTO_LOCK_CHOICES } from "../../../src/storage/stores";
 
-declare const __APP_VERSION__: string;
-const VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
 
 const label = (m: number) => (m === 0 ? "Never" : m === 60 ? "After 1 hour" : `After ${m} minute${m === 1 ? "" : "s"}`);
 
@@ -40,7 +39,7 @@ export function Settings({ state, onBack }: { state: PopupState; onBack: () => v
           Open web vault
         </a>
       </p>
-      <p className="alt">Version {VERSION}</p>
+      <VersionLine />
     </main>
   );
 }

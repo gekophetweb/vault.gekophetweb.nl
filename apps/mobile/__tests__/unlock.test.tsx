@@ -5,6 +5,8 @@ import type { SessionState } from "../src/session";
 import { EU_REGIONS, FakeSession, coded } from "../src/test/fake-session";
 import { SessionProvider } from "../src/ui/session-context";
 
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { version: "1.2.3" } } }));
+
 const LOCKED: Partial<SessionState> = { phase: "locked", userId: "u1", email: "a@b.nl" };
 
 async function setup(patch: Partial<SessionState> = {}) {
@@ -19,6 +21,11 @@ async function setup(patch: Partial<SessionState> = {}) {
 }
 
 describe("unlock with the master password", () => {
+  it("shows the app version", async () => {
+    await setup();
+    expect(screen.getByText("Version 1.2.3")).toBeTruthy();
+  });
+
   it("shows the account and the region name when known", async () => {
     await setup();
     expect(screen.getByText("a@b.nl")).toBeTruthy();
