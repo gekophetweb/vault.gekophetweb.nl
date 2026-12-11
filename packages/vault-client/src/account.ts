@@ -325,7 +325,7 @@ export class VaultAccount {
    * bare reset never goes up. Persisted (CachedTeams.pendingResets).
    */
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
-  /** Missed safety-number checks per (team, other user), in memory: a restarted check asks as many groups. */
+  /** Missed safety-number checks (admin: per team and member; member: per team), in memory: a restarted check asks as many groups. */
   private readonly checkLevels = new CheckLevels();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
@@ -1042,7 +1042,8 @@ export class VaultAccount {
   /**
    * The member's side of the check (design §5.4), for a team this user accepted an invite to: the safety
    * number of this user and the admin who is confirming them (`confirmingAdmin`, named in `admin`), asking
-   * more groups after each miss with that admin (`ASK_SIZES`, kept across sessions until a pass). A passed
+   * more groups after each miss for this team, whichever admin the server names (`ASK_SIZES`, kept across
+   * sessions until a pass). A passed
    * submit keeps that admin in the space list, `trust: { a, k, at }`, only if this device stayed unlocked
    * since the check started (VaultLockedError otherwise: nothing is kept, start a new one). Once kept here,
    * the submit answers true whatever the upload does: a failed upload is recorded (`spaceListError`) and
@@ -1076,7 +1077,7 @@ export class VaultAccount {
         // pending; `unauthorized` resurfaces on the next sync.
         await this.uploadSpaceList().catch(() => undefined);
       },
-      this.checkLevels.for(teamId, admin.userId),
+      this.checkLevels.forTeam(teamId),
     );
     return Object.assign(check, { admin: { userId: admin.userId, email: admin.email } });
   }

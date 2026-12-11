@@ -53,14 +53,26 @@ export const ASK_SIZES = [2, 4, 12] as const;
 export type CheckLevel = { size(): number; miss(): void; pass(): void };
 
 /**
- * The misses per (team, other user), in memory only: a new session for the pair starts at the level the
- * last one left, so restarting the check doesn't go back to two groups. A pass resets it.
+ * The misses per check, in memory only: a new session starts at the level the last one left, so restarting
+ * the check doesn't go back to two groups. A pass resets it.
  */
 export class CheckLevels {
   private readonly misses = new Map<string, number>();
 
+  /** An admin's check with a member: per (team, member), both chosen on this device. */
   for(teamId: string, otherUserId: string): CheckLevel {
-    const key = `${teamId}\n${otherUserId}`;
+    return this.level(`${teamId}\n${otherUserId}`);
+  }
+
+  /**
+   * A member's check for a team: per team alone. The server picks which admin `confirmingAdmin` names, so
+   * naming another one must not reset the level.
+   */
+  forTeam(teamId: string): CheckLevel {
+    return this.level(`${teamId}\n*`);
+  }
+
+  private level(key: string): CheckLevel {
     const top = ASK_SIZES.length - 1;
     return {
       size: () => ASK_SIZES[Math.min(this.misses.get(key) ?? 0, top)]!,

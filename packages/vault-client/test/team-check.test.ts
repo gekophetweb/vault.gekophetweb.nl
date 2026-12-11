@@ -530,6 +530,23 @@ describe("the safety-number check", () => {
     expect((await b.checkWithAdmin(teamId)).ask).toHaveLength(2);
   });
 
+  it("the member's level is per team: a server naming another admin after a miss doesn't reset it", async () => {
+    const { w, a, b, teamId } = await setup();
+    const check = await a.confirm(teamId, B);
+    const member = await b.checkWithAdmin(teamId);
+    expect(await member.submit(misread(member, check))).toBe(false);
+    expect(member.ask).toHaveLength(4);
+    // Another account with a signing key; the server now names it as the confirming admin.
+    const C = "0190a0a0-0000-7000-8000-0000000000c3";
+    w.server.addUser(C, "c@example.com");
+    w.keys[C] = generateKey();
+    await open(w, C);
+    w.server.team(teamId).confirmingAdmins.set(B, C);
+    const next = await b.checkWithAdmin(teamId);
+    expect(next.admin.userId).toBe(C);
+    expect(next.ask).toHaveLength(4);
+  });
+
   it("the member's session names the admin it checks with", async () => {
     const { a, b, teamId } = await setup();
     await a.confirm(teamId, B);
