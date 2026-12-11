@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
-import { LIMITS, SEPARATORS, clampTo, generate, withPassphrase, withPassword } from "../generator";
+import { LIMITS, SEPARATORS, clampTo, generate, withPassphrase, withPassword, type Generated } from "../generator";
 import type { GeneratorSettings } from "../platform/settings";
 import { Button } from "./components";
 import { CopyButton } from "./CopyButton";
@@ -98,14 +98,16 @@ function Chips<T extends string>({ label, value, options, onChange }: { label: s
 export function Generator({ onUse }: { onUse?: (value: string) => void }) {
   const { session } = useSession();
   const t = useTheme();
-  const [settings, setSettings] = useState<GeneratorSettings | null>(null);
-  const [round, setRound] = useState(0);
+  // The options and the value made with them, set together: a new value is made where the options change or
+  // Regenerate is pressed, never derived while rendering (the React Compiler would keep a derived value as long as
+  // the options stay the same, so Regenerate would show the same value again).
+  const [shown, setShown] = useState<{ settings: GeneratorSettings; out: Generated } | null>(null);
   const touched = useRef(false);
 
   useEffect(() => {
     let live = true;
     session.generatorSettings().then(
-      (s) => live && !touched.current && setSettings(s),
+      (s) => live && !touched.current && setShown({ settings: s, out: generate(s) }),
       () => undefined,
     );
     return () => {
@@ -113,14 +115,13 @@ export function Generator({ onUse }: { onUse?: (value: string) => void }) {
     };
   }, [session]);
 
-  // `round` only forces a new value.
-  const out = useMemo(() => (settings ? generate(settings) : null), [settings, round]);
-  if (!settings || !out) return <View accessibilityState={{ busy: true }} style={{ minHeight: 120 }} />;
+  if (!shown) return <View accessibilityState={{ busy: true }} style={{ minHeight: 120 }} />;
+  const { settings, out } = shown;
   const { mode, password: pw, passphrase: phrase } = settings;
 
   const update = (next: GeneratorSettings) => {
     touched.current = true;
-    setSettings(next);
+    setShown({ settings: next, out: generate(next) });
     session.saveGeneratorSettings(next).catch(() => undefined);
   };
   const setPw = (patch: Partial<GeneratorSettings["password"]>) => update(withPassword(settings, patch));
@@ -194,7 +195,7 @@ export function Generator({ onUse }: { onUse?: (value: string) => void }) {
       )}
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-        <Button title="Regenerate" onPress={() => setRound(round + 1)} />
+        <Button title="Regenerate" onPress={() => setShown({ settings, out: generate(settings) })} />
         <CopyButton label="Copy password" value={() => out.value} secret disabled={!out.value} />
       </View>
       {onUse && <Button title="Use this password" primary disabled={!out.value} onPress={() => onUse(out.value)} />}

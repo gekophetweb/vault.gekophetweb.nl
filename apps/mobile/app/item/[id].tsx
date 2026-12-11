@@ -51,6 +51,10 @@ function Secret({ label, value }: { label: string; value: string }) {
 
 /** One item (spec §8.4): its fields with copy buttons, the live 2FA code, Open for a web address, and Delete. */
 export default function ItemScreen() {
+  // Not compiled by the React Compiler: this screen reads the item from the session while rendering, and the
+  // compiler would cache that read on the route params, so a save (a 2FA code added) would leave the old item shown
+  // until the screen opened again. useVaultData re-renders it; every render must read the session again.
+  "use no memo";
   const { id, vault } = useLocalSearchParams<{ id: string; vault: string }>();
   const { session } = useSession();
   const router = useRouter();

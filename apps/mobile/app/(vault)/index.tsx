@@ -14,6 +14,9 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 /** The vault list (spec §8.2): vault switcher, search, folders, the items, and what is waiting to sync. */
 export default function VaultScreen() {
+  // Not compiled by the React Compiler: this reads the session's data while rendering, and the compiler would cache
+  // those reads on the session, so a change useVaultData re-renders for would not show.
+  "use no memo";
   const { session, state } = useSession();
   const router = useRouter();
   const t = useTheme();

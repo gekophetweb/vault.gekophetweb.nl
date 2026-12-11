@@ -594,9 +594,19 @@ export class MobileSession {
     return this.data.mismatchedTeams();
   }
 
+  /** Checks a mismatched team again on this phone: no master password, nothing written to the synced list. */
+  async checkTeamAgain(teamId: string): Promise<void> {
+    try {
+      await this.data.checkTeamAgain(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
   /**
-   * Resets a mismatched team's trusted key after the master password (checked on this phone): this phone then
-   * accepts the next key the server offers for it, and drops what it holds of the team.
+   * Resets a mismatched team's trusted key after the master password (checked on this phone): a key this phone
+   * holds for it becomes the account's trusted key; holding none, this phone accepts the next key the server
+   * offers for it, and drops what it holds of the team.
    */
   async resetTeamAnchor(teamId: string, password: string): Promise<void> {
     const { accountKey } = await this.confirmPassword(password);

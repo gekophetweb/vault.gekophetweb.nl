@@ -49,7 +49,14 @@ const KINDS = { t: "team", p: "personal" } as const;
 /** The plaintext is padded with spaces to a multiple of this many bytes. */
 export const SPACE_LIST_PAD_BYTES = 512;
 
-/** A v1 entry, exactly: anything else (unknown code, extra field) is kept opaque. */
+/**
+ * An anchor's time, exactly as `toISOString` writes it (UTC, milliseconds): anchors are merged by comparing
+ * these as strings, and their time is used in arithmetic, so one that doesn't parse (or sorts out of order)
+ * makes the entry opaque. Every client writes this form, so no valid list changes.
+ */
+const AnchorTime = z.iso.datetime({ precision: 3 });
+
+/** A v1 entry, exactly: anything else (unknown code, extra field, malformed anchor) is kept opaque. */
 const WireEntry = z
   .object({
     state: z.enum(["k", "d"]),
@@ -57,8 +64,8 @@ const WireEntry = z
     highestVersion: z.number().int().positive().optional(),
     anchor: z
       .union([
-        z.object({ v: z.number().int().positive(), h: z.string().regex(/^[A-Za-z0-9_-]{43}$/), at: z.string() }).strict(),
-        z.object({ r: z.literal(1), at: z.string() }).strict(),
+        z.object({ v: z.number().int().positive(), h: z.string().regex(/^[A-Za-z0-9_-]{43}$/), at: AnchorTime }).strict(),
+        z.object({ r: z.literal(1), at: AnchorTime }).strict(),
       ])
       .optional(),
     at: z.string(),
@@ -146,17 +153,22 @@ const personalIf = (a: SpaceListEntry, b: SpaceListEntry): SpaceListEntry["kind"
   a.kind === "personal" || b.kind === "personal" ? "personal" : "team";
 
 /**
- * Merges two anchors on their own time: the later `at` wins; the same `at`: a reset wins, then the
- * larger `h` (then the larger `v`, to stay deterministic). One side lacking an anchor never loses it.
- * `conflict` is true when both are real anchors for the same `v` with a different `h`: a correct client
- * cannot produce that.
+ * Merges two anchors on their own time. The first real anchor wins: of two real anchors the earlier `at`
+ * wins (the same `at`: the larger `h`, then the larger `v`, to stay deterministic), so a later forged
+ * anchor cannot replace it. A reset is an explicit user action: it beats a real anchor written at or
+ * before it (`reset.at >= real.at`); a real anchor written after it wins; of two resets the later wins.
+ * One side lacking an anchor never loses it. `conflict` is true when both are real anchors for the same
+ * `v` with a different `h`: a correct client cannot produce that.
  */
 export function mergeAnchors(a?: TeamKeyAnchor, b?: TeamKeyAnchor): { anchor?: TeamKeyAnchor; conflict: boolean } {
   if (!a || !b) return a || b ? { anchor: (a ?? b)!, conflict: false } : { conflict: false };
-  const conflict = !("reset" in a) && !("reset" in b) && a.v === b.v && a.h !== b.h;
-  if (a.at !== b.at) return { anchor: a.at > b.at ? a : b, conflict };
-  if ("reset" in a) return { anchor: a, conflict };
-  if ("reset" in b) return { anchor: b, conflict };
+  const aReset = "reset" in a;
+  const bReset = "reset" in b;
+  const conflict = !aReset && !bReset && a.v === b.v && a.h !== b.h;
+  if (aReset && bReset) return { anchor: a.at >= b.at ? a : b, conflict };
+  if (aReset) return { anchor: a.at >= b.at ? a : b, conflict };
+  if (bReset) return { anchor: b.at >= a.at ? b : a, conflict };
+  if (a.at !== b.at) return { anchor: a.at < b.at ? a : b, conflict };
   if (a.h !== b.h) return { anchor: a.h > b.h ? a : b, conflict };
   return { anchor: a.v >= b.v ? a : b, conflict };
 }
@@ -208,7 +220,7 @@ function slots(list: SpaceList): Map<string, Slot> {
 /**
  * Per id: the later `at` wins (tie: `dropped`), `highestVersion` is the max of both, and when both
  * are `known` a `personal` kind wins. Opaque entries take part by their `at` (a readable entry wins a
- * tie) and are kept as they are. The anchor is merged on its own time (see `mergeAnchors`), whichever
+ * tie) and are kept as they are. The anchor is merged by its own rule (the first real anchor wins; see `mergeAnchors`), whichever
  * entry wins the state. Commutative in the entries; `version` is max + 1.
  *
  * `conflicts` (not encoded) lists the ids whose anchors disagree: same key version, different hash.

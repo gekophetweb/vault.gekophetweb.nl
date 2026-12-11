@@ -283,7 +283,18 @@ describe("space list anchors", () => {
 
   it("a malformed anchor makes the entry opaque", async () => {
     const key = generateKey();
-    const bad = [{ v: 0, h: H, at: T1 }, { v: 1, h: "short", at: T1 }, { v: 1, h: H }, { r: 2, at: T1 }, { v: 1, h: H, at: T1, x: 1 }];
+    const bad = [
+      { v: 0, h: H, at: T1 },
+      { v: 1, h: "short", at: T1 },
+      { v: 1, h: H },
+      { r: 2, at: T1 },
+      { v: 1, h: H, at: T1, x: 1 },
+      // An anchor time must be what toISOString writes: one that doesn't parse, or sorts out of order, is refused.
+      { v: 1, h: H, at: "garbage" },
+      { r: 1, at: "not a date" },
+      { v: 1, h: H, at: "2026-01-02" },
+      { r: 1, at: "2026-01-02T00:00:00Z" },
+    ];
     const entries: Record<string, unknown> = { ok: { state: "k", kind: "t", at: T0 } };
     bad.forEach((anchor, i) => (entries[`bad${i}`] = { state: "k", kind: "t", anchor, at: T0 }));
     const l = await decryptSpaceList(key, "u1", await encRaw(key, { version: 1, entries }));
@@ -326,21 +337,58 @@ describe("mergeAnchors", () => {
     expect(mergeAnchors(undefined, undefined)).toEqual({ conflict: false });
   });
 
-  it("the later at wins", () => {
-    expect(mergeAnchors(real(1, H, T1), real(2, H2, T2)).anchor).toEqual(real(2, H2, T2));
-    expect(mergeAnchors(real(2, H2, T2), reset(T1)).anchor).toEqual(real(2, H2, T2));
-    expect(mergeAnchors(reset(T2), real(2, H2, T1)).anchor).toEqual(reset(T2));
+  it("two real anchors: the earlier at wins", () => {
+    expect(mergeAnchors(real(1, H, T1), real(2, H2, T2)).anchor).toEqual(real(1, H, T1));
+    expect(mergeAnchors(real(2, H2, T2), real(1, H, T1)).anchor).toEqual(real(1, H, T1));
   });
 
-  it("same at: a reset wins, then the larger h", () => {
-    expect(mergeAnchors(real(1, H, T1), reset(T1)).anchor).toEqual(reset(T1));
-    expect(mergeAnchors(reset(T1), real(1, H, T1)).anchor).toEqual(reset(T1));
+  it("same at, real anchors: larger h, then larger v", () => {
     expect(mergeAnchors(real(1, H, T1), real(2, H2, T1)).anchor).toEqual(real(2, H2, T1));
     expect(mergeAnchors(real(2, H2, T1), real(1, H, T1)).anchor).toEqual(real(2, H2, T1));
+    expect(mergeAnchors(real(1, H, T1), real(2, H, T1)).anchor).toEqual(real(2, H, T1));
+    expect(mergeAnchors(real(2, H, T1), real(1, H, T1)).anchor).toEqual(real(2, H, T1));
   });
 
-  it("same v, different h is a conflict, whatever the at", () => {
-    expect(mergeAnchors(real(1, H, T1), real(1, H2, T2))).toEqual({ anchor: real(1, H2, T2), conflict: true });
+  it("a reset beats a real anchor written at or before it", () => {
+    expect(mergeAnchors(real(1, H, T1), reset(T1)).anchor).toEqual(reset(T1));
+    expect(mergeAnchors(reset(T1), real(1, H, T1)).anchor).toEqual(reset(T1));
+    expect(mergeAnchors(real(1, H, T1), reset(T2)).anchor).toEqual(reset(T2));
+    expect(mergeAnchors(reset(T2), real(1, H, T1)).anchor).toEqual(reset(T2));
+  });
+
+  it("a real anchor written after a reset beats it", () => {
+    expect(mergeAnchors(reset(T1), real(2, H2, T2)).anchor).toEqual(real(2, H2, T2));
+    expect(mergeAnchors(real(2, H2, T2), reset(T1)).anchor).toEqual(real(2, H2, T2));
+  });
+
+  it("two resets: the later wins", () => {
+    expect(mergeAnchors(reset(T1), reset(T2)).anchor).toEqual(reset(T2));
+    expect(mergeAnchors(reset(T2), reset(T1)).anchor).toEqual(reset(T2));
+  });
+
+  it("a forged later anchor no longer replaces the first", () => {
+    const first = real(1, H, T1);
+    const forged = real(1, H2, T5);
+    expect(mergeAnchors(first, forged)).toEqual({ anchor: first, conflict: true });
+    expect(mergeAnchors(forged, first)).toEqual({ anchor: first, conflict: true });
+  });
+
+  it("merge stays commutative", () => {
+    const all = [
+      real(1, H, T1),
+      real(2, H2, T2),
+      real(1, H2, T5),
+      real(2, H, T1),
+      real(2, H2, T1),
+      reset(T1),
+      reset(T2),
+      reset(T5),
+    ];
+    for (const x of all) for (const y of all) expect(mergeAnchors(x, y)).toEqual(mergeAnchors(y, x));
+  });
+
+  it("conflict detection unchanged: same v, different h, whatever the at", () => {
+    expect(mergeAnchors(real(1, H, T1), real(1, H2, T2))).toEqual({ anchor: real(1, H, T1), conflict: true });
     expect(mergeAnchors(real(1, H, T1), real(1, H2, T1)).conflict).toBe(true);
     expect(mergeAnchors(real(1, H, T1), real(1, H, T2)).conflict).toBe(false);
     expect(mergeAnchors(real(1, H, T1), real(2, H2, T1)).conflict).toBe(false);
@@ -365,11 +413,11 @@ describe("mergeSpaceLists anchors", () => {
     }
   });
 
-  it("the later anchor wins even when the other entry wins the state", () => {
+  it("the earlier real anchor wins even when the other entry wins the state", () => {
     const a = one(entry("known", T2, { v: 1, h: H, at: T0 }));
     const b = one(entry("dropped", T1, { v: 2, h: H2, at: T5 }));
     for (const m of [mergeSpaceLists(a, b), mergeSpaceLists(b, a)]) {
-      expect(m.entries.x).toEqual(entry("known", T2, { v: 2, h: H2, at: T5 }));
+      expect(m.entries.x).toEqual(entry("known", T2, { v: 1, h: H, at: T0 }));
     }
   });
 

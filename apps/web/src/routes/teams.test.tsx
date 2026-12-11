@@ -158,10 +158,12 @@ describe("teams whose key doesn't match the anchor", () => {
   const WARNING = "This team's key doesn't match the one your account trusts.";
   const RESET_WARNING =
     "Only do this if you're sure the team is genuine: this device will accept the next key the server offers and trust it from then on. Changes to this team on this device that haven't synced yet are discarded.";
+  const HELD_RESET_WARNING =
+    "Only do this if you're sure the key on this device is the right one: your account will trust it from then on, and your devices that hold a different key close this team. This device keeps its key and its copy of the team; it takes no key from the server. If you aren't sure, don't reset here. A key that's wrong can't open the items your team already had: if your other device shows them, that one has the right key.";
 
   it("shows the warning and the reset block", async () => {
     const w = await teamWorld();
-    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3 }]);
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]);
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
     expect(block.getByText(WARNING)).toBeTruthy();
@@ -175,9 +177,9 @@ describe("teams whose key doesn't match the anchor", () => {
   it("names a team whose key this device still holds; nameless ones show their role and member count", async () => {
     const w = await teamWorld();
     vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([
-      { id: "t1", name: "Ops", role: "admin", memberCount: 4 },
-      { id: "t2", name: null, role: "admin", memberCount: 2 },
-      { id: "t3", name: null, role: "member", memberCount: 1 },
+      { id: "t1", name: "Ops", role: "admin", memberCount: 4, canCheckAgain: false, heldKeyMismatch: true },
+      { id: "t2", name: null, role: "admin", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false },
+      { id: "t3", name: null, role: "member", memberCount: 1, canCheckAgain: false, heldKeyMismatch: false },
     ]);
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
@@ -200,7 +202,7 @@ describe("teams whose key doesn't match the anchor", () => {
   it("reset asks for the master password, then calls resetTeamAnchor", async () => {
     const w = await teamWorld();
     const reset = vi.spyOn(w.session.account!, "resetTeamAnchor").mockResolvedValue(undefined);
-    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3 }]);
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]);
     const user = userEvent.setup();
     renderAt(w.session, "/teams");
     const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
@@ -213,6 +215,101 @@ describe("teams whose key doesn't match the anchor", () => {
     await user.click(block.getByRole("button", { name: "Reset trusted key" }));
     await waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
     expect(reset).toHaveBeenCalledWith("t9");
+    w.session.dispose();
+  });
+
+  const CHECK_EXPLANATION =
+    "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.";
+
+  const CHECK_CAUTION =
+    "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.";
+
+  it("offers only Check again on this device when canCheckAgain, with no password and no reset", async () => {
+    const w = await teamWorld();
+    const check = vi.spyOn(w.session.account!, "checkTeamAgain").mockResolvedValue(undefined);
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: true, heldKeyMismatch: true }]);
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    const button = block.getByRole("button", { name: "Check again on this device" });
+    expect(block.getByText(CHECK_EXPLANATION)).toBeTruthy();
+    expect(block.getByText(CHECK_CAUTION)).toBeTruthy();
+    // This device took its key after the anchor: its key is the suspect, so it can't be made the trusted one here.
+    expect(block.queryByRole("button", { name: "Reset trusted key" })).toBeNull();
+    expect(block.queryByLabelText("Master password")).toBeNull();
+    expect(block.queryByText(HELD_RESET_WARNING)).toBeNull();
+    await user.click(button);
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    expect(check).toHaveBeenCalledWith("t9");
+    w.session.dispose();
+  });
+
+  const OTHER_DEVICE_RESET =
+    "Another of your devices trusts a different key for this team. If this device has the right key, reset the trusted key here.";
+
+  it("a held key that can't be checked again: the reset block keeps its copy and says another device trusts a different key", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([
+      { id: "t9", name: "Ops", role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: true },
+    ]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    expect(block.getByText(OTHER_DEVICE_RESET)).toBeTruthy();
+    // The reset keeps this device's key: it no longer says it accepts the next key the server offers.
+    expect(block.getByText(HELD_RESET_WARNING)).toBeTruthy();
+    expect(block.queryByText(RESET_WARNING)).toBeNull();
+    expect(block.queryByText(/next key the server offers/)).toBeNull();
+    expect(block.getByRole("button", { name: "Reset trusted key" })).toBeTruthy();
+    expect(block.queryByRole("button", { name: "Check again on this device" })).toBeNull();
+    w.session.dispose();
+  });
+
+  it("no other-device copy when check again is offered, or when this device holds no key", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([
+      { id: "t8", name: "Ops", role: "member", memberCount: 3, canCheckAgain: true, heldKeyMismatch: true },
+      { id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false },
+    ]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    // Only the team without a key here gets a reset (t8 gets check again), and it takes the server's next key.
+    expect(block.getAllByRole("button", { name: "Reset trusted key" })).toHaveLength(1);
+    expect(block.queryByText(OTHER_DEVICE_RESET)).toBeNull();
+    expect(block.queryByText(HELD_RESET_WARNING)).toBeNull();
+    expect(block.getAllByText(RESET_WARNING)).toHaveLength(1);
+    w.session.dispose();
+  });
+
+  it("an open team whose anchors disagreed shows the warning about the other device in Your teams", async () => {
+    const w = await teamWorld();
+    const id = await sharedTeam(w, "Ops");
+    const account = w.session.account!;
+    const teams = account.teams.bind(account);
+    const message = "Another of your devices trusts a different key for this team. Check that device.";
+    // Stable until the account's own view changes (useSyncExternalStore needs that).
+    let seen: ReturnType<typeof teams> | null = null;
+    let warned: ReturnType<typeof teams> = [];
+    vi.spyOn(account, "teams").mockImplementation(() => {
+      const now = teams();
+      if (now !== seen) {
+        seen = now;
+        warned = now.map((t) => (t.id === id ? { ...t, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } } : t));
+      }
+      return warned;
+    });
+    renderAt(w.session, "/teams");
+    const mine = within(await screen.findByRole("region", { name: "Your teams" }));
+    expect(await mine.findByText(message)).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("offers no Check again when canCheckAgain is false", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams with a key you don't trust" }));
+    expect(block.queryByRole("button", { name: "Check again on this device" })).toBeNull();
+    expect(block.queryByText(CHECK_EXPLANATION)).toBeNull();
     w.session.dispose();
   });
 });

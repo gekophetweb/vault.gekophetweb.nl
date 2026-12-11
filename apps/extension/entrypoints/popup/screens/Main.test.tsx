@@ -155,6 +155,29 @@ describe("Main", () => {
     expect(sendMock).toHaveBeenCalledWith({ type: "acknowledgeTeam", teamId: "t9" });
   });
 
+  it("offers Check again on this device for a team whose key this browser holds and the account doesn't trust", async () => {
+    answer({ suggested: [], items: [] });
+    const user = userEvent.setup();
+    render(<Main state={unlocked({ teamsToCheck: [{ id: "t9", name: "Team Red" }, { id: "t8", name: null }] })} onSettings={() => undefined} />);
+    expect(screen.getByText("2 teams need your OK on this device")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const group = screen.getByRole("region", { name: "Teams to check again" });
+    expect(within(group).getByText("Team Red")).toBeTruthy();
+    expect(within(group).getByText("A team (name hidden until its key is trusted)")).toBeTruthy();
+    expect(
+      within(group).getByText(
+        "This device drops its copy of the team and waits for the key your account trusts. Changes to this team on this device that haven't synced yet are discarded.",
+      ),
+    ).toBeTruthy();
+    expect(
+      within(group).getByText(
+        "If you believe this device has the right key, don't check again here: checking again takes the key your account now trusts.",
+      ),
+    ).toBeTruthy();
+    await user.click(within(group).getAllByRole("button", { name: "Check again on this device" })[0]!);
+    expect(sendMock).toHaveBeenCalledWith({ type: "checkTeamAgain", teamId: "t9" });
+  });
+
   it("says '1 team needs your OK' in the singular and shows no banner when nothing waits", async () => {
     answer({ suggested: [], items: [] });
     const { unmount } = render(<Main state={unlocked({ teamsToConfirm: [{ id: "t9", name: "Team Red" }] })} onSettings={() => undefined} />);
