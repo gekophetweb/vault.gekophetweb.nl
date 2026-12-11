@@ -1797,6 +1797,84 @@ describe("VaultAccount", () => {
         expect(again.team(teamId)!.trustState).toBe("waiting_check");
       });
 
+      /** A signs seq 1, makes B admin (seq 2), then member again (seq 3); a reloaded device of A follows. */
+      async function demotedB() {
+        const { w, a, b, c, sA, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        await checkBoth(a, b, teamId, B);
+        await a.setRole(teamId, B, "admin");
+        await a.setRole(teamId, B, "member");
+        await a.sync();
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBe(3);
+        a.lock();
+        return { w, a, b, c, sA, teamId, t };
+      }
+
+      it("a reloaded creator's device with seq s withheld trusts no stale list: no signed change is possible (R41)", async () => {
+        const { w, sA, teamId, t } = await demotedB();
+        const all = [...t.rosters];
+        t.rosters = all.filter((r) => r.seq !== 3);
+        const a2 = await openSigned(w, A, sA);
+        await a2.sync();
+        // Not on seq 2 (where B is still an admin): no list here, and the lists are reported unavailable.
+        expect(a2.listedRoles(teamId)).toBeNull();
+        expect(a2.team(teamId)!.lastError?.code).toBe(ROSTER_UNTRUSTED);
+        expect(a2.team(teamId)!.trustState).not.toBe("conflict");
+        const before = w.server.calls.length;
+        await expect(a2.setRole(teamId, B, "admin")).rejects.toBeInstanceOf(Error);
+        await expect(a2.setRole(teamId, C, "admin")).rejects.toBeInstanceOf(Error);
+        expect(w.server.calls.slice(before).filter((x) => x.includes("setMemberRole"))).toEqual([]);
+        // Served again: the device takes seq 3, B a member.
+        t.rosters = all;
+        await a2.sync();
+        expect(a2.listedRoles(teamId)?.get(B)).toBe("member");
+        expect(a2.team(teamId)!.lastError).toBeNull();
+      });
+
+      it("a reloaded creator's device with garbage at seq s stores no conflict and isn't sent to check with itself (R41)", async () => {
+        const { w, sA, teamId, t } = await demotedB();
+        const all = [...t.rosters];
+        const two = all.find((r) => r.seq === 2)!;
+        t.rosters = all.map((r) => (r.seq === 3 ? { ...r, rosterEnc: two.rosterEnc } : r));
+        const a2 = await openSigned(w, A, sA);
+        await a2.sync();
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).not.toBe("conflict");
+        expect(a2.team(teamId)!.lastError?.code).toBe(ROSTER_UNTRUSTED);
+        expect(a2.teamsAwaitingCheck()).toEqual([]);
+        expect(a2.team(teamId)!.checkAdmin).toBeUndefined();
+        expect(a2.listedRoles(teamId)).toBeNull();
+        expect(sA.teamsSnapshot(A)!.trustConflicts ?? []).toEqual([]);
+        // Nothing stuck: the real list served again is taken.
+        t.rosters = all;
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("trusted");
+        expect(a2.listedRoles(teamId)?.get(B)).toBe("member");
+      });
+
+      it("a fake rosterSeq with no list this device can open doesn't mark the team signed (R42)", async () => {
+        const { w, a, sA, teamId } = await legacyTeam();
+        const t = w.server.team(teamId);
+        // A server without the team key names a signed list it can't make: garbage at seq 5.
+        t.rosterSeq = 5;
+        t.rosters = [{ seq: 5, keyVersion: 1, rosterEnc: "v1.AAAAAAAAAAAAAAAA.xxxxxxxxxxxxxxxxxxxxxxxx" }];
+        await a.sync();
+        expect(sA.teamsSnapshot(A)!.signedTeams ?? []).not.toContain(teamId);
+        t.rosterSeq = null;
+        t.rosters = [];
+        await a.sync();
+        expect(a.team(teamId)!.trustState).toBe("legacy");
+        a.lock();
+        const a2 = await openSigned(w, A, sA);
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("legacy");
+        expect((await a2.firstListDraft(teamId)).blocked).toEqual([]);
+        await a2.signFirstList(teamId, await a2.firstListDraft(teamId));
+        expect(t.rosterSeq).toBe(1);
+      });
+
       it("the escalation after a miss survives a reload, on both sides (R39)", async () => {
         const { w, a, b, sA, sB, teamId } = await legacyTeam();
         await a.signFirstList(teamId, await a.firstListDraft(teamId));

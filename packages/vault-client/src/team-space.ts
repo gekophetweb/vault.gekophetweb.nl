@@ -15,7 +15,7 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, openList, type RosterListDto } from "./roster-trust.js";
+import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -281,9 +281,12 @@ export class TeamSpace {
     if (!this.confirmed || this.rejoin) return;
     try {
       await this.openKeys(ctx);
-      if (ctx.signed && this.isSigned(ctx.signed.trust(this.id))) {
-        this.seenSigned = true;
+      const trust = ctx.signed?.trust(this.id);
+      if (ctx.signed && this.isSigned(trust)) {
         await this.syncRoster(ctx, ctx.signed);
+        // Remembered only on evidence a server without the team key can't fake (R42): a check, a verified list,
+        // or a served list that opened under a key held here (`rootWithoutCheck`).
+        if (trust !== undefined || ctx.signed.trust(this.id) !== undefined || this.roster?.current()) this.seenSigned = true;
       } else {
         this.trustState = "legacy";
         await this.verifyPending(ctx);
@@ -415,6 +418,7 @@ export class TeamSpace {
         lists = null; // Offline or refused: tried again on the next activation.
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
         const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: ctx.clock().toISOString() };
@@ -427,6 +431,15 @@ export class TeamSpace {
     const signer = await this.startingSigner(ctx, sc, lists);
     this.setWaiting(signer, ctx.userId);
     return undefined;
+  }
+
+  /** True when one of `lists` opens under a team key this device holds (not one only offered or derived). */
+  private async opensUnderHeldKey(lists: readonly RosterListDto[]): Promise<boolean> {
+    for (const l of lists) {
+      const key = this.keys.get(l.keyVersion);
+      if (key && (await openList(this.id, l, key))) return true;
+    }
+    return false;
   }
 
   /** "waiting_check" with `admin`, or "unverifiable" when that is this user (never a check with oneself). */
@@ -471,6 +484,20 @@ export class TeamSpace {
     return null;
   }
 
+  /**
+   * A self-root under a stored check is kept only when the walk from it ends `trusted` at or past the check's
+   * `s`, through the list of that `seq` with hash `h` (R41). Otherwise the server could withhold or garble the
+   * list at `s` and have this device trust an older list (a rolled-back change), or, from a list below `s`,
+   * record a conflict that closes the team until a check with oneself. Such a walk never reports a conflict.
+   */
+  private async selfRootReaches(root: SignedRoster, walked: RosterTrustResult, trust: TeamTrust): Promise<boolean> {
+    if (walked.state !== "trusted") return false;
+    if (trust.s === undefined) return true;
+    if (root.body.seq > trust.s || walked.roster.body.seq < trust.s) return false;
+    // Passing `s` on the walk compares its hash (`adopt`: another one is a conflict); rooting on it doesn't.
+    return root.body.seq < trust.s || (await rosterHash(root)) === trust.h;
+  }
+
   /** `syncRoster` once the team has a check (or rooted on a list of its own): see there. */
   private async walkRoster(
     ctx: ActivateContext,
@@ -492,11 +519,14 @@ export class TeamSpace {
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
         result = await rt.adopt(lists, keyFor, trust);
         if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
-          // The account's own check doesn't root here: a list it signed itself still can (R37).
+          // The account's own check doesn't root here: a list it signed itself still can (R37), but only when
+          // the walk from it reaches what the account verified (R41).
           const self = await this.selfRoot(ctx, sc, lists, keyFor);
           if (self) {
             rt.rootAt(self.list, trust);
-            result = await rt.adopt(lists, keyFor, trust);
+            const walked = await rt.adopt(lists, keyFor, trust);
+            if (await this.selfRootReaches(self.list, walked, trust)) result = walked;
+            else rt.clear();
           }
         }
       } catch (err) {
