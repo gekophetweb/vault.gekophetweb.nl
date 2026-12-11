@@ -354,6 +354,11 @@ export class VaultAccount {
   private readonly pendingResets = new Map<string, TeamKeyAnchor>();
   /** Missed safety-number checks (admin: per team and member; member: per team), in memory: a restarted check asks as many groups. */
   private readonly checkLevels = new CheckLevels();
+  /**
+   * Admin-side checks passed in this app run (`checkMember`, or `confirm`'s check): `teamId\nuserId` -> the signing
+   * key checked. Making someone an admin of a signed team needs one for the key the trusted list holds (R35).
+   */
+  private readonly checkedMembers = new Map<string, string>();
 
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
@@ -564,6 +569,18 @@ export class VaultAccount {
     if (!this.signedTeam(s)) return s.dto.role;
     const list = s.trustState === "trusted" ? s.roster?.current() : null;
     return list?.body.members.find((m) => m.userId === this.userId)?.role ?? "member";
+  }
+
+  /**
+   * The roles in the member list this device trusts for a signed team (signed lists on): user id -> role. Null for
+   * a team without one here (legacy, or not trusted yet), where the server's roles are all there is. The server's
+   * roles may differ: after the switch-over its admins are members in the list until checked (design §5.6.2).
+   */
+  listedRoles(teamId: string): ReadonlyMap<string, TeamRole> | null {
+    const s = this.spaces.get(teamId);
+    if (!s || !this.signedTeam(s)) return null;
+    const list = s.trustState === "trusted" ? s.roster?.current() : null;
+    return list ? new Map(list.body.members.map((m) => [m.userId, m.role] as const)) : null;
   }
 
   /** Signed lists on and a team with signed lists (`TeamSpace.isSigned`): every change to it is signed. */
@@ -1111,6 +1128,7 @@ export class VaultAccount {
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
         passed = true;
+        this.checkedMembers.set(`${teamId}\n${userId}`, toB64url(theirs));
       },
       this.checkLevels.for(teamId, userId),
     );
@@ -1326,9 +1344,10 @@ export class VaultAccount {
    * The admin's side of the check with a member already confirmed (design §5.6.3: a team switched over to
    * signed lists; or a member's re-check after their chain broke, §5.4): the safety number of this admin and
    * the member's signing key **in the list this device trusts** (never the server's members view), asking more
-   * groups after each miss for this member (`ASK_SIZES`). Nothing is signed: a pass only completes the
-   * conversation, and the member's own device keeps its trust. ROSTER_INVALID unless this user is an admin in
-   * that list and the member is in it; SIGNED_ROSTERS_OFF while signed lists are off.
+   * groups after each miss for this member (`ASK_SIZES`). Nothing is signed: a pass completes the conversation
+   * (the member's own device keeps its trust), and lets this device make them an admin in this app run (`setRole`,
+   * R35). ROSTER_INVALID unless this user is an admin in that list and the member is in it; SIGNED_ROSTERS_OFF
+   * while signed lists are off.
    */
   async checkMember(teamId: string, userId: string): Promise<CheckSession> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with a member isn't on yet");
@@ -1347,6 +1366,7 @@ export class VaultAccount {
       theirs,
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
+        this.checkedMembers.set(`${teamId}\n${member!.userId}`, member!.signPublicKey);
       },
       this.checkLevels.for(teamId, member!.userId),
     );
@@ -1433,7 +1453,10 @@ export class VaultAccount {
    * Makes a member an admin or a member (admin). With signed lists on, a signed team's change is the next
    * signed list with the role changed (design §5.3), sent with its `seq`; a 409 (the list changed meanwhile)
    * reloads the team list and builds it once more. Refused here (ROSTER_INVALID) when this device's trusted
-   * list doesn't make this user an admin or doesn't hold the member.
+   * list doesn't make this user an admin or doesn't hold the member. Making a member an admin needs a check
+   * with them that passed on this device in this app run (`checkMember`, or the check of `confirm`), for the
+   * signing key the trusted list holds for them (CHECK_REQUIRED otherwise, nothing sent): an admin signs the
+   * lists every member accepts, so their key must be one somebody checked (R35).
    */
   async setRole(teamId: string, userId: string, role: TeamRole): Promise<void> {
     const s = this.spaces.get(teamId);
@@ -1444,8 +1467,13 @@ export class VaultAccount {
     for (let attempt = 1; ; attempt++) {
       const { key, ref } = this.currentKey(teamId);
       const current = this.requireList(teamId, ref);
-      if (!current.body.members.some((m) => m.userId === userId)) {
-        throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
+      if (current.body.members.find((m) => m.userId === this.userId)?.role !== "admin") {
+        throw new VaultError(ROSTER_INVALID, "You're not an admin in this team's member list");
+      }
+      const listed = current.body.members.find((m) => m.userId === userId);
+      if (!listed) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
+      if (role === "admin" && listed.role !== "admin" && this.checkedMembers.get(`${teamId}\n${userId}`) !== listed.signPublicKey) {
+        throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you make them an admin.");
       }
       const members = current.body.members.map((m) => (m.userId === userId ? { ...m, role } : m));
       const next = await nextRoster(current, members, { userId: this.userId, keys: this.signKeys() }, key, ref);

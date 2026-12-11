@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { CheckSession, VaultAccount } from "@vault/vault-client";
+import { VaultError } from "@vault/core";
+import { CHECK_REQUIRED, type CheckSession, type VaultAccount } from "@vault/vault-client";
 import { installFastArgon2 } from "../test/fake-server";
 import { renderAt } from "../test/render";
 import { B_EMAIL, B_ID, sharedTeam, teamWorld } from "../test/teams";
@@ -147,7 +148,7 @@ describe("Team settings with signed lists", () => {
     signed(account);
     const teamId = await account.createTeam("Ops");
     const draft = vi.spyOn(account, "firstListDraft");
-    draft.mockResolvedValueOnce({ members: [], blocked: [{ userId: B_ID, email: B_EMAIL, reason: "no_sign_key" }] });
+    draft.mockResolvedValueOnce({ members: [], blocked: [{ userId: B_ID, email: B_EMAIL, reason: "no_sign_key" }], listed: [] });
     trustAs(account, "legacy");
     const sign = vi.spyOn(account, "signFirstList").mockResolvedValue();
     renderAt(w.session, `/teams/${teamId}/settings`);
@@ -164,7 +165,7 @@ describe("Team settings with signed lists", () => {
     signed(account);
     const teamId = await account.createTeam("Ops");
     trustAs(account, "legacy");
-    vi.spyOn(account, "firstListDraft").mockResolvedValue({ members: [], blocked: [] });
+    vi.spyOn(account, "firstListDraft").mockResolvedValue({ members: [], blocked: [], listed: [] });
     const sign = vi.spyOn(account, "signFirstList").mockResolvedValue();
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
@@ -173,6 +174,29 @@ describe("Team settings with signed lists", () => {
     await waitFor(() => expect(btn.disabled).toBe(false));
     await user.click(btn);
     await waitFor(() => expect(sign).toHaveBeenCalledWith(teamId));
+    w.session.dispose();
+  });
+
+  it("roles come from the trusted list; making someone an admin without a check opens the check with them (R35)", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    trustAs(account, "trusted");
+    // B is an admin on the server, a member in the list this device trusts.
+    vi.spyOn(account, "listedRoles").mockReturnValue(new Map([[B_ID, "member"]]));
+    const message = "Check the safety number with them before you make them an admin.";
+    const setRole = vi.spyOn(account, "setRole").mockRejectedValue(new VaultError(CHECK_REQUIRED, message));
+    const checkMember = vi.spyOn(account, "checkMember").mockResolvedValue(check());
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const select = (await screen.findByLabelText(`Role of ${B_EMAIL}`)) as HTMLSelectElement;
+    expect(select.value).toBe("member");
+    await user.selectOptions(select, "admin");
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(setRole).toHaveBeenCalledWith(teamId, B_ID, "admin");
+    expect(await screen.findByLabelText("Group 1")).toBeTruthy();
+    expect(checkMember).toHaveBeenCalledWith(teamId, B_ID);
     w.session.dispose();
   });
 

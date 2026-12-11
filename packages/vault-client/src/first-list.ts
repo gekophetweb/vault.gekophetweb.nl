@@ -1,4 +1,4 @@
-import type { TeamMemberDto } from "@vault/api-client";
+import type { TeamMemberDto, TeamRole } from "@vault/api-client";
 import { VaultError, decryptAnyRoster, fromB64url, verifyEncryptionKey, type RosterMember, type TeamRef } from "@vault/core";
 import { ROSTER_INVALID } from "./roster-trust.js";
 
@@ -14,20 +14,33 @@ export type BlockedMember = {
   reason: "no_sign_key" | "key_unsigned";
 };
 
-/** What an admin signs as an existing team's `seq 1` (`members`), and who stops it (`blocked`). */
-export type FirstListDraft = { members: RosterMember[]; blocked: BlockedMember[] };
+/**
+ * One member of a first list as the admin reviews it: `role` is the one the list gives them. `adminOnServer`: the
+ * server makes them an admin, but the list makes them a member (design §5.6.2): check with them, then make them
+ * admin (`setRole` after `checkMember`).
+ */
+export type FirstListEntry = { userId: string; email: string; role: TeamRole; adminOnServer: boolean };
+
+/**
+ * What an admin signs as an existing team's `seq 1` (`members`), who stops it (`blocked`), and the members as the
+ * admin reviews them (`listed`, in the same order as `members`, with emails).
+ */
+export type FirstListDraft = { members: RosterMember[]; blocked: BlockedMember[]; listed: FirstListEntry[] };
 
 /** `VaultError` code: `signFirstList` while a member is blocked (see `FirstListDraft.blocked`). */
 export const FIRST_LIST_BLOCKED = "first_list_blocked";
 
 /**
  * The first signed list of an existing team (design §5.6.2), as this admin would sign it: every member the
- * server lists as confirmed, with the role the server gives them (the admin vouches for those by signing), the
- * encryption key from the team's **old member list** (opened with the team key, so the server can't choose
- * it) and the signing key and `keySig` from the server's members view. The `keySig` must vouch for that old
- * key (`verifyEncryptionKey`), else the member is blocked: a key the server swapped in earlier has none. This
- * admin goes in with their own keys, as known on this device. A member of the old list the server no longer
- * lists as confirmed is left out.
+ * server lists as confirmed, with the encryption key from the team's **old member list** (opened with the team
+ * key, so the server can't choose it) and the signing key and `keySig` from the server's members view. The
+ * `keySig` must vouch for that old key (`verifyEncryptionKey`), else the member is blocked: a key the server
+ * swapped in earlier has none. This admin goes in with their own keys, as known on this device, and is the
+ * list's **only admin**: everyone else goes in as a member, admins on the server included (`adminOnServer`).
+ * Their signing key comes from the server and nobody checked it yet; `keySig` only shows that key vouches for
+ * the X25519 key, so a key the server made itself would pass, and as an admin it could sign the next list. A
+ * check with them (`checkMember`) comes before they are made admin. A member of the old list the server no
+ * longer lists as confirmed is left out.
  */
 export async function draftFirstList(i: {
   teamKey: Uint8Array;
@@ -44,12 +57,14 @@ export async function draftFirstList(i: {
   const me = i.self.userId.toLowerCase();
   const members: RosterMember[] = [];
   const blocked: BlockedMember[] = [];
+  const listed: FirstListEntry[] = [];
   for (const m of i.view) {
     if (m.status !== "confirmed") continue;
     if (!m.userId) throw new VaultError(ROSTER_INVALID, "Only an admin can sign this team's member list");
     if (m.userId.toLowerCase() === me) {
       if (m.role !== "admin") throw new VaultError(ROSTER_INVALID, "Only an admin can sign this team's member list");
       members.push({ ...i.self, role: "admin" });
+      listed.push({ userId: i.self.userId, email: m.email, role: "admin", adminOnServer: false });
       continue;
     }
     const block = (reason: BlockedMember["reason"]) => blocked.push({ userId: m.userId!, email: m.email, reason });
@@ -62,13 +77,15 @@ export async function draftFirstList(i: {
       block("key_unsigned");
       continue;
     }
-    members.push({ userId: m.userId, publicKey, signPublicKey: m.signPublicKey, keySig: m.keySig, role: m.role });
+    // Only this admin is an admin in it (R35): a signing key nobody checked must never sign lists others accept.
+    members.push({ userId: m.userId, publicKey, signPublicKey: m.signPublicKey, keySig: m.keySig, role: "member" });
+    listed.push({ userId: m.userId, email: m.email, role: "member", adminOnServer: m.role === "admin" });
   }
   if (!members.some((m) => m.userId.toLowerCase() === me)) {
     throw new VaultError(ROSTER_INVALID, "You're not listed as a confirmed admin of this team");
   }
   const byId = (x: { userId: string }, y: { userId: string }) => (x.userId < y.userId ? -1 : x.userId > y.userId ? 1 : 0);
-  return { members: members.sort(byId), blocked: blocked.sort(byId) };
+  return { members: members.sort(byId), blocked: blocked.sort(byId), listed: listed.sort(byId) };
 }
 
 function vouches(signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean {

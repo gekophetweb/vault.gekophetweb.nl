@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
-import { TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { VaultError } from "@vault/core";
+import { CHECK_REQUIRED, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
 import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
@@ -101,6 +102,9 @@ function TeamSettings({ team }: { team: TeamView }) {
   // already checked, so every confirmed member but me is offered it.
   const canCheck = admin && account.signedRosters && team.trustState === "trusted";
   const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
+  // A signed team's roles are the ones in the list this device trusts (the server's may differ, design §5.6.2).
+  const listed = account.listedRoles(team.id);
+  const roleOf = (m: Members["members"][number]) => (m.userId ? listed?.get(m.userId) : undefined) ?? m.role;
 
   return (
     <section className="page">
@@ -137,7 +141,7 @@ function TeamSettings({ team }: { team: TeamView }) {
               <li key={m.userId ?? m.email}>
                 <div>
                   <strong>{m.email}</strong>
-                  {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(m.role)}</span>}
+                  {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
@@ -154,14 +158,21 @@ function TeamSettings({ team }: { team: TeamView }) {
                     ) : (
                       <select
                         aria-label={`Role of ${m.email}`}
-                        value={m.role}
+                        value={roleOf(m)}
                         disabled={busy}
-                        onChange={(e) =>
-                          act(async () => {
-                            await account.setRole(team.id, m.userId!, e.target.value === "admin" ? "admin" : "member");
+                        onChange={(e) => {
+                          const role = e.target.value === "admin" ? "admin" : "member";
+                          void act(async () => {
+                            try {
+                              await account.setRole(team.id, m.userId!, role);
+                            } catch (err) {
+                              // An admin of a signed team must be someone checked first (R35): open that check.
+                              if (err instanceof VaultError && err.code === CHECK_REQUIRED) setCheckingMember({ userId: m.userId!, email: m.email });
+                              throw err;
+                            }
                             await load();
-                          })
-                        }
+                          });
+                        }}
                       >
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
