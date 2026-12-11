@@ -76,7 +76,7 @@ export function RegisterPage() {
   if (step.kind === "done") {
     return (
       <AuthShell title="Check your email" lead={`We sent a confirmation link to ${step.email}.`}>
-        <p>Open the link to activate your account, then sign in with your master password.</p>
+        <p>Open the link and enter your email and master password to activate your account.</p>
         <Link className="btn btn-primary btn-wide" to="/login">
           Go to sign in
         </Link>

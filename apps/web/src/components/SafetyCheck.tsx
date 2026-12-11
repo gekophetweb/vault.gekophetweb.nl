@@ -1,0 +1,118 @@
+import { useEffect, useId, useState, type FormEvent } from "react";
+import QRCode from "qrcode";
+import type { CheckSession } from "@vault/vault-client";
+import { describeError } from "../errors";
+
+/**
+ * The safety-number check with one other person (design §5.4). Shows this device's 12 groups of digits (for
+ * the other person to read, or scan as the QR code) and asks for the few groups the other person reads out.
+ * Passing is only by typing the right digits: there is no "they match" button. A miss asks for more groups.
+ * `admin`: the admin's side of a confirm, which says what to do when even all 12 groups don't match.
+ */
+export function SafetyCheck({
+  session,
+  otherName,
+  admin = false,
+  onPassed,
+}: {
+  session: CheckSession;
+  otherName: string;
+  admin?: boolean;
+  onPassed: () => void;
+}) {
+  const id = useId();
+  const [ask, setAsk] = useState<readonly number[]>(() => [...session.ask]);
+  const [typed, setTyped] = useState<string[]>(() => session.ask.map(() => ""));
+  const [missed, setMissed] = useState(false);
+  const [passed, setPassed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [qr, setQr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    QRCode.toString(session.qr, { type: "svg", margin: 2, errorCorrectionLevel: "M", color: { dark: "#000000", light: "#ffffff" } }).then(
+      (svg) => live && setQr(`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [session]);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || passed || typed.some((t) => !t.trim())) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const ok = await session.submit(typed.map((t) => t.replace(/\s/g, "")));
+      if (ok) {
+        setPassed(true);
+        onPassed();
+      } else {
+        setMissed(true);
+        setAsk([...session.ask]);
+        setTyped(session.ask.map(() => ""));
+      }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} noValidate>
+      <p>
+        Checking the number with {otherName} makes sure nobody sits between the two of you. Do it over a call or in person.
+      </p>
+      <p className="hint">Read them your number:</p>
+      <ol className="mono fingerprint" aria-label={`Your number with ${otherName}`}>
+        {session.groups.map((g, i) => (
+          <li key={i}>{g}</li>
+        ))}
+      </ol>
+      {qr && <img src={qr} width={160} height={160} alt="QR code of this number, for the other person's phone to scan" />}
+      {passed ? (
+        <p className="notice" role="status">
+          Checked: the number matches.
+        </p>
+      ) : (
+        <>
+          <p className="hint">Then ask {otherName} to read you these groups of their number, and type them:</p>
+          {ask.map((g, i) => (
+            <div className="field" key={g}>
+              <label htmlFor={`${id}-${g}`}>Group {g + 1}</label>
+              <input
+                id={`${id}-${g}`}
+                className="mono"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={5}
+                value={typed[i] ?? ""}
+                onChange={(e) => setTyped((t) => t.map((v, j) => (j === i ? e.target.value : v)))}
+              />
+            </div>
+          ))}
+          {missed && (
+            <p className="form-error" role="alert">
+              Those digits don&apos;t match. Ask again — you&apos;ll be asked for more groups.
+            </p>
+          )}
+          {missed && admin && ask.length === 12 && (
+            <p className="notice notice-warn">If they still don&apos;t match, don&apos;t confirm: remove them and invite them again.</p>
+          )}
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+          <button type="submit" className="btn" disabled={busy || typed.some((t) => !t.trim())}>
+            Check
+          </button>
+        </>
+      )}
+    </form>
+  );
+}

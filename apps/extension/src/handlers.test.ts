@@ -171,6 +171,25 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
   });
 
+  it("lists teams waiting for a check or in conflict only when signed member lists are on", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    const teamVault = addTeam(s, { id: "t1", name: "Team Blue", unverified: false });
+    const open = { id: "t1", name: "Team Blue", unverified: false, kind: "team", vault: teamVault, trustState: "waiting_check" };
+    vi.spyOn(acct, "teams").mockImplementation(() => [open] as never);
+    vi.spyOn(acct, "realTeams").mockImplementation(() => [open] as never);
+    vi.spyOn(acct, "teamsAwaitingCheck").mockReturnValue([{ id: "t2", trustState: "conflict" }]);
+    // Release A: nothing new.
+    expect((await ask<PopupState>(s, { type: "state" })).teamsAwaitingCheck).toEqual([]);
+    Object.defineProperty(acct, "signedRosters", { value: true });
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.teamsAwaitingCheck).toEqual([
+      { id: "t2", name: null, trustState: "conflict", admin: "an admin of this team" },
+      { id: "t1", name: "Team Blue", trustState: "waiting_check", admin: "an admin of Team Blue" },
+    ]);
+  });
+
   it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

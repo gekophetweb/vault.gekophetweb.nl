@@ -52,7 +52,7 @@ async function registerAndVerify(s: ReturnType<typeof setup>, email = EMAIL) {
   const reg = await s.post("/api/auth/register", made.body);
   expect(reg.status).toBe(201);
   const token = tokenFrom(s.mailer.sent.at(-1)!.text);
-  expect((await s.post("/api/auth/verify-email", { token })).status).toBe(204);
+  expect((await s.post("/api/auth/verify-email", { token, authKey: made.acct.registration.authKey })).status).toBe(204);
   return { ...made, token };
 }
 
@@ -201,8 +201,9 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(await db.sql`select 1 from users`).toHaveLength(1);
     const newToken = tokenFrom(s.mailer.sent.at(-1)!.text);
     expect(newToken).not.toBe(oldToken);
-    expect((await s.post("/api/auth/verify-email", { token: oldToken })).status).toBe(400);
-    expect((await s.post("/api/auth/verify-email", { token: newToken })).status).toBe(204);
+    const secondKey = second.acct.registration.authKey;
+    expect((await s.post("/api/auth/verify-email", { token: oldToken, authKey: secondKey })).status).toBe(400);
+    expect((await s.post("/api/auth/verify-email", { token: newToken, authKey: secondKey })).status).toBe(204);
     expect((await s.post("/api/auth/login", loginBody(first.acct.registration.authKey))).status).toBe(401);
     const ok = await s.post("/api/auth/login", loginBody(second.acct.registration.authKey));
     expect(ok.status).toBe(200);
@@ -234,9 +235,9 @@ describe("auth: register, verify, prelogin, login", () => {
 
   it("verify-email for an already-verified account is refused with 400 and changes nothing", async () => {
     const s = setup();
-    const { token } = await registerAndVerify(s);
+    const { token, acct } = await registerAndVerify(s);
     const [before] = await db.sql`select email_verified_at from users`;
-    expect((await s.post("/api/auth/verify-email", { token })).status).toBe(400);
+    expect((await s.post("/api/auth/verify-email", { token, authKey: acct.registration.authKey })).status).toBe(400);
     const [after] = await db.sql`select email_verified_at from users`;
     expect(after!.email_verified_at).toEqual(before!.email_verified_at);
   });
@@ -264,16 +265,45 @@ describe("auth: register, verify, prelogin, login", () => {
 
   it("verification token is single-use, expires after 24h, and unknown tokens fail", async () => {
     const s = setup();
-    const { token } = await registerAndVerify(s);
-    expect((await s.post("/api/auth/verify-email", { token })).status).toBe(400);
-    expect((await s.post("/api/auth/verify-email", { token: "bogus" })).status).toBe(400);
+    const { token, acct } = await registerAndVerify(s);
+    const authKey = acct.registration.authKey;
+    expect((await s.post("/api/auth/verify-email", { token, authKey })).status).toBe(400);
+    expect((await s.post("/api/auth/verify-email", { token: "bogus", authKey })).status).toBe(400);
 
     const s2 = setup();
-    const { body } = await makeAccount("bob@example.com");
-    await s2.post("/api/auth/register", body);
+    const bob = await makeAccount("bob@example.com");
+    await s2.post("/api/auth/register", bob.body);
     const t2 = tokenFrom(s2.mailer.sent.at(-1)!.text);
     s2.now.t += 24 * 3600 * 1000 + 1000;
-    expect((await s2.post("/api/auth/verify-email", { token: t2 })).status).toBe(400);
+    expect((await s2.post("/api/auth/verify-email", { token: t2, authKey: bob.acct.registration.authKey })).status).toBe(400);
+  });
+
+  it("verify-email needs the login key of the sign-up: a wrong key is 401 and leaves the link usable", async () => {
+    const s = setup();
+    const made = await makeAccount();
+    await s.post("/api/auth/register", made.body);
+    const token = tokenFrom(s.mailer.sent.at(-1)!.text);
+    expect((await s.post("/api/auth/verify-email", { token })).status).toBe(400);
+    const wrong = await s.post("/api/auth/verify-email", { token, authKey: "d3JvbmcK" });
+    expect(wrong.status).toBe(401);
+    expect(((await wrong.json()) as { code: string }).code).toBe("invalid_credentials");
+    const [u] = await db.sql`select email_verified_at from users`;
+    expect(u!.email_verified_at).toBeNull();
+    expect((await s.post("/api/auth/verify-email", { token, authKey: made.acct.registration.authKey })).status).toBe(204);
+  });
+
+  it("a victim can't confirm a sign-up a squatter put over theirs", async () => {
+    const s = setup();
+    const victim = await makeAccount();
+    await s.post("/api/auth/register", victim.body);
+    const squatter = await makeAccount(EMAIL, "the squatter's own password");
+    await s.post("/api/auth/register", squatter.body);
+    const squatterLink = tokenFrom(s.mailer.sent.at(-1)!.text);
+    // The victim opens the newest mail and types their own password.
+    const res = await s.post("/api/auth/verify-email", { token: squatterLink, authKey: victim.acct.registration.authKey });
+    expect(res.status).toBe(401);
+    const [u] = await db.sql`select email_verified_at from users`;
+    expect(u!.email_verified_at).toBeNull();
   });
 });
 

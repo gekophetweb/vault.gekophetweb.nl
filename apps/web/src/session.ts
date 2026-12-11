@@ -157,7 +157,20 @@ export type SessionDeps = {
   locks?: WriterLocks | null;
   /** Where the account's vault and team calls go (defaults to `api`; tests pass an in-memory server). */
   accountApi?: AccountApi;
+  /**
+   * Signed member lists on for the account (release B, `AccountOptions.signedRosters`; design §5.7). Off by
+   * default (release A). main.tsx sets it from the build (`signedRostersFromEnv`).
+   */
+  signedRosters?: boolean;
 };
+
+/**
+ * Whether this build turns signed member lists on: only a build with `VITE_SIGNED_ROSTERS=true` (the e2e
+ * stack builds release B so). Release A builds leave it unset: off.
+ */
+export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
+  return env.VITE_SIGNED_ROSTERS === "true";
+}
 
 type LastUser = { userId: string; email: string };
 
@@ -271,6 +284,20 @@ export class Session {
       return { recoveryKey: secrets.recoveryKey };
     } finally {
       secrets.accountKey.fill(0);
+    }
+  }
+
+  /**
+   * Confirms the email of a new account. The link alone is not enough: the login key of the sign-up
+   * (one Argon2 run, as for sign-in) goes with it, so a sign-up someone else put over this one can't be
+   * confirmed by its owner clicking the newest mail.
+   */
+  async verifyEmail(token: string, email: string, password: string): Promise<void> {
+    const a = await this.prepareLogin(email, password);
+    try {
+      await this.api.verifyEmail({ token, authKey: a.authKey });
+    } finally {
+      a.wrapKey.fill(0);
     }
   }
 
@@ -637,6 +664,7 @@ export class Session {
             userId,
             accountKey,
             userKeys: keys,
+            ...(this.deps.signedRosters ? { signedRosters: true } : {}),
           });
           this.account = account;
           this.vault = account.personal;

@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
-import { BASE, TOTP_SECRET, expectTotpCode, registerVerifyLogin } from "./helpers";
+import { BASE, TOTP_SECRET, checkBothSides, expectTotpCode, registerVerifyLogin } from "./helpers";
 
 const ITEM = "Acme VPN";
 const B_NOTE = "edited by the second member";
@@ -71,26 +71,25 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
     await expect(pageB.getByText("Waiting for an admin to confirm you")).toBeVisible();
   });
 
-  await test.step("A confirms B after comparing the fingerprint with B's Settings -> Security", async () => {
-    await topNav(pageB, "Settings").click();
-    const fingerprintB = pageB.locator(".fingerprint");
-    await expect(pageB.getByText("Your key fingerprint")).toBeVisible();
-    await expect(fingerprintB).not.toHaveText("…");
-    const shownToB = ((await fingerprintB.textContent()) ?? "").trim();
-    expect(shownToB.length).toBeGreaterThan(8);
-
+  await test.step("A confirms B after both check the safety number", async () => {
+    // A's side first: the confirm dialog holds the check, and Confirm stays off until it passed.
     await openAcmeSettings(page);
     await page.getByRole("button", { name: `Confirm ${emailB}` }).click();
     const dialog = page.getByRole("dialog");
-    await expect(
-      dialog.getByText(`Compare this code with the one ${emailB} sees under Settings → Security.`, { exact: false }),
-    ).toBeVisible();
-    const fingerprintA = dialog.locator(".fingerprint");
-    await expect(fingerprintA).not.toHaveText("…");
-    expect(((await fingerprintA.textContent()) ?? "").trim()).toBe(shownToB);
-    await dialog.getByRole("button", { name: "They match, confirm" }).click();
+    await expect(dialog.getByRole("list", { name: `Your number with ${emailB}` })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "They match, confirm" })).toHaveCount(0);
+
+    // B's side: from the Teams page, while waiting to be confirmed, the same number for A.
+    await pageB.getByRole("region", { name: "Joining" }).getByRole("button", { name: "Check with an admin" }).click();
+    const checkB = pageB.getByRole("group", { name: `Check with ${emailA}` });
+    await expect(checkB.getByRole("list", { name: `Your number with ${emailA}` })).toBeVisible();
+
+    await checkBothSides(dialog, checkB);
+    await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(page.getByLabel(`Role of ${emailB}`)).toBeVisible();
+    await checkB.getByRole("button", { name: "Done" }).click();
   });
 
   await test.step("A moves an item with a TOTP secret into Acme", async () => {

@@ -71,6 +71,7 @@ function Routes() {
         {/* The form and the camera hold a decrypted draft: under this guard a lock unmounts them. */}
         <Stack.Screen name="item/edit" options={{ headerShown: true, title: "Item" }} />
         <Stack.Screen name="scan" options={{ headerShown: true, title: "Scan QR code" }} />
+        <Stack.Screen name="team-check" options={{ headerShown: true, title: "Check with an admin" }} />
         {/* A name and a master password are typed here: under this guard a lock unmounts them. */}
         <Stack.Screen name="space-new" options={{ headerShown: true, title: "New" }} />
         <Stack.Screen name="space-settings" options={{ headerShown: true, title: "Vault settings" }} />

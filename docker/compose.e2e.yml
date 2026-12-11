@@ -6,6 +6,11 @@
 # drives Chromium from inside the Docker network, so NOTHING is published on the host.
 services:
   app:
+    # Release B of signed member lists (design §5.7), for e2e only: the web bundle turns them on and the
+    # server refuses unsigned member-list changes to signed teams. Production builds and .env leave both off.
+    build:
+      args:
+        VITE_SIGNED_ROSTERS: "true"
     # compose.local.yml publishes a port for the smoke test; the e2e stack publishes none.
     ports: !reset []
     # Chromium force-upgrades the host "app" to https (the .app TLD is on the HSTS preload list),
@@ -18,6 +23,7 @@ services:
       SMTP_URL: smtp://mailpit:1025
       # The URL the browser (and so the verification link) uses.
       APP_ORIGIN: http://vault.test:3000
+      REQUIRE_SIGNED_ROSTERS: "true"
 
   # Only on `edge` (with app and the runner): the app sends mail over it and the runner reads the
   # Mailpit API on it. Not on `internal`, so the db network gains no new member.

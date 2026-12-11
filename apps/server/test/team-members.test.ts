@@ -302,7 +302,7 @@ describe("team members", () => {
     void keys;
     await s.post("/api/auth/register", { email: "nk@example.com", ...rest, recoveryAuth });
     const m = /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text);
-    await s.post("/api/auth/verify-email", { token: m![1]! });
+    await s.post("/api/auth/verify-email", { token: m![1]!, authKey: rest.authKey });
     const login = await s.post("/api/auth/login", loginBody(rest.authKey, "nk@example.com"));
     const nk = bearer(((await login.json()) as { accessToken: string }).accessToken);
     await invite(s, admin, t.id, "nk@example.com");

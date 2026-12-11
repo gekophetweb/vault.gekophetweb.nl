@@ -257,6 +257,8 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", "/api/account", b, S.DeleteAccountResponse, true),
     putUserKeys: (b: In<typeof S.PutUserKeysRequest>): Promise<Out<typeof S.PutUserKeysResponse>> =>
       call("PUT", "/api/account/keys", b, S.PutUserKeysResponse, true),
+    putSignKey: (b: In<typeof S.PutSignKeyRequest>): Promise<Out<typeof S.PutSignKeyResponse>> =>
+      call("PUT", "/api/account/sign-key", b, S.PutSignKeyResponse, true),
     /** 409 (ApiError) on a stale baseRevision; its body carries `current`. */
     putSpaceList: (b: In<typeof S.PutSpaceListRequest>): Promise<Out<typeof S.PutSpaceListResponse>> =>
       call("PUT", "/api/account/space-list", b, S.PutSpaceListResponse, true),
@@ -324,6 +326,12 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
     memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
       call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
+    teamRosters: (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/rosters?since=${since}`, undefined, S.TeamRostersResponse, true),
+    confirmingAdmin: (id: string): Promise<Out<typeof S.ConfirmingAdminResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/confirming-admin`, undefined, S.ConfirmingAdminResponse, true),
+    teamAdmins: (id: string): Promise<Out<typeof S.TeamAdminsResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/admins`, undefined, S.TeamAdminsResponse, true),
     confirmMember: (
       id: string,
       userId: string,

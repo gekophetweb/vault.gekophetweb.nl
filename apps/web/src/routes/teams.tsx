@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
 import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
+import { MemberCheck } from "../components/TeamCheck";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -132,6 +133,7 @@ export function TeamsPage() {
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!account) return;
@@ -165,6 +167,26 @@ export function TeamsPage() {
   // The approval list is everything the banner counts: unverified spaces of any kind (a personal vault
   // added without this device seeing it created is unverified too).
   const unverified = teams.filter((t) => t.unverified);
+
+  // Signed member lists (release B): teams closed for a check with an admin, and those that keep their old key
+  // until the check. Nothing of this shows while signed lists are off.
+  const signed = account.signedRosters;
+  const closed = signed ? account.teamsAwaitingCheck() : [];
+  const awaiting = signed
+    ? [
+        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail }])),
+        ...teams
+          .filter((t) => t.trustState === "waiting_check")
+          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail })),
+      ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
+    : [];
+  // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
+  const unverifiable = signed
+    ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
+        (id, i, all) => all.indexOf(id) === i,
+      )
+    : [];
+  const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
 
   const act = async (fn: () => Promise<void>) => {
     if (busy) return;
@@ -207,6 +229,69 @@ export function TeamsPage() {
         <p className="form-error" role="alert">
           {error}
         </p>
+      )}
+
+      {checking && (
+        <Block title="Safety-number check">
+          <MemberCheck
+            account={account}
+            teamId={checking}
+            teamName={nameOf(checking)}
+            onClose={() => {
+              setChecking(null);
+              void load();
+            }}
+          />
+        </Block>
+      )}
+
+      {signed && awaiting.length > 0 && (
+        <Block title="Teams waiting for your check">
+          <ul className="device-list">
+            {awaiting.map((t) => {
+              const name = nameOf(t.id);
+              // By email once the account fetched the team's admins (R38).
+              const admin = t.adminEmail ?? `an admin of ${name ?? "this team"}`;
+              return (
+                <li key={t.id}>
+                  <div>
+                    <strong>{name ?? "A team"}</strong>
+                    {t.trustState === "conflict" ? (
+                      <p className="notice notice-danger">
+                        This team&apos;s member list doesn&apos;t match on your devices — check again with an admin
+                      </p>
+                    ) : (
+                      <>
+                        <span className="hint">Waiting for your check with {admin}</span>
+                        <span className="hint">Checking takes a minute and makes sure nobody can read the team in your place.</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="actions actions-tight">
+                    <button type="button" className="btn btn-small btn-primary" disabled={checking !== null} onClick={() => setChecking(t.id)}>
+                      {t.trustState === "conflict" ? "Check again" : "Check with an admin"}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </Block>
+      )}
+
+      {signed && unverifiable.length > 0 && (
+        <Block title="Teams that can't be verified here">
+          <ul className="device-list">
+            {unverifiable.map((id) => (
+              <li key={id}>
+                <div>
+                  <strong>{nameOf(id) ?? "A team"}</strong>
+                  <p className="notice notice-warn">This team&apos;s key or member list can&apos;t be verified on this device.</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Block>
       )}
 
       {invites && invites.length > 0 && (
@@ -279,7 +364,15 @@ export function TeamsPage() {
                 <div>
                   <strong>A team</strong>
                   <span className="hint">Waiting for an admin to confirm you</span>
+                  {signed && <span className="hint">When they confirm you, you both check a number over a call. Start it here.</span>}
                 </div>
+                {signed && (
+                  <div className="actions actions-tight">
+                    <button type="button" className="btn btn-small btn-primary" disabled={checking !== null} onClick={() => setChecking(id)}>
+                      Check with an admin
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { BASE, MASTER, TOTP_SECRET, expectTotpCode, login, verificationLink } from "./helpers";
+import { BASE, MASTER, TOTP_SECRET, confirmEmail, expectTotpCode, login, verificationLink } from "./helpers";
 
 const B_NOTE = "edited on the second browser";
 const EXPORT_PW = "copper-willow-harbor-mosaic-river-77";
@@ -33,9 +33,7 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
   });
 
   await test.step("verify the email address from the Mailpit message", async () => {
-    const link = await verificationLink(request, email);
-    await page.goto(link);
-    await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
+    await confirmEmail(page, await verificationLink(request, email), email);
   });
 
   await test.step("log in", async () => {

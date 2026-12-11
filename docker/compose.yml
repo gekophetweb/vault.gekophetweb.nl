@@ -23,6 +23,8 @@ services:
       # Optional: every region of this vault and which one this is (docs/deploy.md, "More regions").
       REGIONS: ${REGIONS:-}
       REGION: ${REGION:-}
+      # Optional: "true" from release B of signed member lists on (docs/deploy.md, "Signed member lists").
+      REQUIRE_SIGNED_ROSTERS: ${REQUIRE_SIGNED_ROSTERS:-}
     depends_on:
       db:
         condition: service_healthy

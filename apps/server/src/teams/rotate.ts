@@ -1,13 +1,15 @@
 import { and, eq, sql } from "drizzle-orm";
 import type * as S from "@vault/api-client";
 import type { z } from "zod";
-import { folders, items, teamKeyLinks, teamMembers, teams } from "../db/schema.js";
+import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
+import { removeMemberIn } from "./members.js";
+import { appendRoster, needsUpgrade } from "./rosters.js";
 
 export type RotateBody = z.infer<typeof S.RotateTeamRequest>;
-export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota";
+export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota" | "last_admin" | "upgrade_required";
 
 /**
  * The rotate body limit: a whole team's storage plus room for its names, keys and JSON. A function,
@@ -31,17 +33,28 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
  * neither, they are ciphertext under team keys.
  */
-export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date): Promise<RotateOutcome> {
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date, requireSigned = false, removed: { email: string }[] = []): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
   if ((await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
   const [team] = await tx
-    .select({ revision: teams.revision, keyVersion: teams.keyVersion })
+    .select({ revision: teams.revision, keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
     .from(teams)
     .where(eq(teams.id, teamId))
     .for("update");
   // Re-checked under the lock: a demotion or removal that committed first is seen.
   if (!team || (await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
+  if (needsUpgrade(requireSigned, team, b.rosterSeq)) return "upgrade_required";
   if (b.baseRevision !== team.revision || b.keyVersion !== team.keyVersion + 1) return "conflict";
+
+  // A signed removal: these memberships go in this transaction, recorded as pending removals
+  // exactly as DELETE does (the rotation below clears them); then `members` must equal who remains.
+  for (const id of new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()))) {
+    const [u] = await tx.select({ email: users.email }).from(users).where(eq(users.id, id));
+    const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now);
+    if (r.outcome === "last_admin") return "last_admin";
+    if (r.outcome === "gone") return "conflict";
+    if (u?.email) removed.push({ email: u.email });
+  }
 
   const members = await tx
     .select({ id: teamMembers.userId })
@@ -61,6 +74,9 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
 
   const rev = await nextTeamRevision(tx, teamId);
   if (rev === null) return "not_found";
+  // Signed list: the seq compare-and-swap (a stale seq throws and rolls everything back). Unsigned
+  // rotations of a signed team (flag off) still store teams.roster_enc below and leave the chain alone.
+  if (b.rosterSeq !== undefined) await appendRoster(tx, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
   const kv = b.keyVersion;
   const at = now.toISOString();
   // One statement per table, the rows passed as a single JSON parameter.

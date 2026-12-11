@@ -1,4 +1,4 @@
-import { expect, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { createTeamKey, fromB64url, generateTotp, parseTotpInput, sealTeamKey } from "@vault/core";
 import postgres from "postgres";
 
@@ -36,6 +36,15 @@ export async function verificationLink(request: APIRequestContext, to: string): 
   return link;
 }
 
+/** Opens the confirmation link and confirms it with the sign-up's email and master password. */
+export async function confirmEmail(page: Page, link: string, email: string) {
+  await page.goto(link);
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByLabel("Master password", { exact: true }).fill(MASTER);
+  await page.getByRole("button", { name: "Confirm email" }).click();
+  await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
+}
+
 export async function login(page: Page, email: string) {
   await page.goto("/login");
   await page.getByLabel("Email", { exact: true }).fill(email);
@@ -55,8 +64,7 @@ export async function registerVerifyLogin(page: Page, request: APIRequestContext
   await page.getByLabel("I saved my recovery key").check();
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
-  await page.goto(await verificationLink(request, email));
-  await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
+  await confirmEmail(page, await verificationLink(request, email), email);
   await login(page, email);
 }
 
@@ -124,4 +132,32 @@ export async function forgeTeamKey(email: string): Promise<string> {
   } finally {
     await sql.end();
   }
+}
+
+/**
+ * One side of the safety-number check (design §5.4): `mine` asks for a few groups ("Group N" inputs) of the
+ * number the other person's device shows (`theirs`, its "Your number with …" list). Reads each asked group from
+ * the other page, as the other person would read it out, types it and checks. The check must pass.
+ */
+export async function typeTheirGroups(mine: Locator, theirs: Locator): Promise<void> {
+  const shown = theirs.getByRole("list", { name: /^Your number with / }).getByRole("listitem");
+  await expect(shown).toHaveCount(12);
+  const labels = mine.locator("label").filter({ hasText: /^Group \d+$/ });
+  await expect(labels.first()).toBeVisible();
+  const asked = (await labels.allTextContents()).map((l) => l.trim());
+  expect(asked.length, "groups a fresh check asks for").toBe(2);
+  for (const label of asked) {
+    const n = Number(/^Group (\d+)$/.exec(label)![1]);
+    const digits = ((await shown.nth(n - 1).textContent()) ?? "").trim();
+    expect(digits).toMatch(/^\d{5}$/);
+    await mine.getByLabel(label, { exact: true }).fill(digits);
+  }
+  await mine.getByRole("button", { name: "Check", exact: true }).click();
+  await expect(mine.getByText("Checked: the number matches.")).toBeVisible();
+}
+
+/** Both sides of a check: each types the groups its own page asks for, read from the other page. */
+export async function checkBothSides(a: Locator, b: Locator): Promise<void> {
+  await typeTheirGroups(a, b);
+  await typeTheirGroups(b, a);
 }

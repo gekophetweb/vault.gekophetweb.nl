@@ -115,7 +115,7 @@ describe("teams", () => {
     void keys;
     expect((await s.post("/api/auth/register", { email: "nk@example.com", ...rest, recoveryAuth })).status).toBe(201);
     const m = /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text);
-    expect((await s.post("/api/auth/verify-email", { token: m![1]! })).status).toBe(204);
+    expect((await s.post("/api/auth/verify-email", { token: m![1]!, authKey: rest.authKey })).status).toBe(204);
     const login = await s.post("/api/auth/login", loginBody(rest.authKey, "nk@example.com"));
     const auth = bearer(((await login.json()) as { accessToken: string }).accessToken);
     const other = await newUser(s, "other@example.com");

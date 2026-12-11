@@ -43,7 +43,10 @@ export const API_ERROR_CODES = [
   "internal",
   /** 409: the action would leave a team without an admin. */
   "last_admin",
-  /** 409: the user has no keypair yet (an account created before keypairs existed). */
+  /**
+   * 409: the user has no keypair yet (an account created before keypairs existed); on `confirming-admin`, the
+   * confirming admin has no signing key yet.
+   */
   "no_keys",
   /** 400: a count limit (teams per user, members per team, open invites) is reached. */
   "limit",
@@ -51,6 +54,8 @@ export const API_ERROR_CODES = [
   "thread_closed",
   /** 409: the user already has the maximum number of open feedback threads. */
   "too_many_open",
+  /** 426: the team needs signed rosters and this client is too old to make them. */
+  "upgrade_required",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -148,10 +153,24 @@ export const PreloginResponse = z.object({ kdf: KdfParamsDto, salt: Salt });
 
 /** An X25519 public key: exactly 32 bytes as unpadded base64url (43 chars). */
 const B64url32 = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-export const UserKeysDto = z.object({ publicKey: B64url32, privateKeyEnc: EncStringIn });
+/** An Ed25519 signature: exactly 64 bytes as unpadded base64url (86 chars). */
+const B64url64 = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
+/** A roster sequence number: a positive safe integer. */
+const RosterSeq = z.number().int().positive().safe();
+export const UserKeysDto = z.object({
+  publicKey: B64url32,
+  privateKeyEnc: EncStringIn,
+  /** Ed25519 signing key, its encryption under the account key, and its signature over `publicKey`; absent until uploaded. */
+  signPublicKey: B64url32.optional(),
+  signPrivateKeyEnc: EncStringIn.optional(),
+  keySig: B64url64.optional(),
+});
 export type UserKeysDto = z.infer<typeof UserKeysDto>;
 export const PutUserKeysRequest = UserKeysDto;
 export const PutUserKeysResponse = Empty;
+/** `PUT /api/account/sign-key`: the signing key, and `keySig` binding the encryption key to it. */
+export const PutSignKeyRequest = z.object({ signPublicKey: B64url32, signPrivateKeyEnc: EncStringIn, keySig: B64url64 });
+export const PutSignKeyResponse = Empty;
 
 /** The encrypted space list (which spaces the user has joined): v1 EncString, at most 256 KiB. */
 const SpaceListEnc = z
@@ -184,7 +203,11 @@ export const RegisterRequest = z.object({
 });
 export const RegisterResponse = Empty;
 
-export const VerifyEmailRequest = z.object({ token: z.string().min(1) });
+/**
+ * The link alone is not enough: the login key of the sign-up must come with it, so whoever replaced a
+ * pending sign-up can't have its owner confirm theirs by clicking the newest mail.
+ */
+export const VerifyEmailRequest = z.object({ token: z.string().min(1), authKey: AuthKey });
 export const VerifyEmailResponse = Empty;
 
 export const LoginRequest = z.object({
@@ -397,6 +420,8 @@ export const TeamDto = z.object({
    * Absent in team lists cached before rosters existed.
    */
   rosterEnc: EncString.nullable().optional(),
+  /** The `seq` of the current roster; null when the team has none. Absent on older servers. */
+  rosterSeq: z.number().int().nullable().optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
@@ -410,6 +435,8 @@ export const CreateTeamRequest = z.object({
   wrappedTeamKey: SealedIn,
   /** The roster with the creator alone, under the new team key. */
   rosterEnc: EncStringIn,
+  /** The `seq` of that roster. */
+  rosterSeq: RosterSeq.optional(),
 });
 export const CreateTeamResponse = TeamDto;
 
@@ -450,6 +477,10 @@ export const RotateTeamRequest = z.object({
   notesEnc: EncStringIn,
   /** The new roster (exactly `members`), under the new key. */
   rosterEnc: EncStringIn,
+  /** The `seq` of the new roster. */
+  rosterSeq: RosterSeq.optional(),
+  /** Members this rotation removes (a signed removal). */
+  removeUserIds: z.array(Uuid).max(MAX_TEAM_MEMBERS).optional(),
   /** The new key wrapped by the current one (the key chain). */
   keyLink: WrappedKeyIn,
   members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
@@ -486,6 +517,8 @@ export const TeamMemberDto = z.object({
   status: TeamMemberStatus.optional(),
   /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
   publicKey: z.string().nullable().optional(),
+  signPublicKey: B64url32.optional(),
+  keySig: B64url64.optional(),
 });
 export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
 export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
@@ -504,7 +537,27 @@ export const RevokeInviteResponse = Empty;
 export const AcceptInviteResponse = Empty;
 export const DeclineInviteResponse = Empty;
 
-export const MemberPublicKeyResponse = z.object({ publicKey: z.string() });
+export const MemberPublicKeyResponse = z.object({
+  publicKey: z.string(),
+  signPublicKey: B64url32.optional(),
+  keySig: B64url64.optional(),
+});
+
+/** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
+export const TeamRosterDto = z.object({ seq: z.number().int().positive(), keyVersion: z.number().int().positive(), rosterEnc: EncString });
+export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
+export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto) });
+
+/** `GET /api/teams/:id/confirming-admin` (accepted member): the admin who will confirm me, to check safety numbers with. */
+export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32 });
+export type ConfirmingAdminResponse = z.infer<typeof ConfirmingAdminResponse>;
+
+/**
+ * `GET /api/teams/:id/admins` (confirmed members): the team's confirmed admins, to name the one a member checks
+ * with. The server only lists them: which admin's key a device trusts is decided on the device.
+ */
+export const TeamAdminsResponse = z.object({ admins: z.array(z.object({ userId: Uuid, email: z.string() })) });
+export type TeamAdminsResponse = z.infer<typeof TeamAdminsResponse>;
 
 export const ConfirmMemberRequest = z.object({
   wrappedTeamKey: SealedIn,
@@ -513,6 +566,8 @@ export const ConfirmMemberRequest = z.object({
   rosterEnc: EncStringIn,
   /** The roster it was built on (null: the team had none); another one answers 409 conflict. */
   baseRosterEnc: EncStringIn.nullable(),
+  /** The `seq` of `rosterEnc`. */
+  rosterSeq: RosterSeq.optional(),
 });
 export const ConfirmMemberResponse = Empty;
 
@@ -521,7 +576,19 @@ export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive()
 export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
 export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
 
-export const SetMemberRoleRequest = z.object({ role: TeamRole });
+export const SetMemberRoleRequest = z
+  .object({
+    role: TeamRole,
+    /** A signed role change carries the new roster, its `seq` and the key version it is under (all or none). */
+    rosterEnc: EncStringIn.optional(),
+    rosterSeq: RosterSeq.optional(),
+    /** The new roster's key version: the change is refused (409) unless it is still the team's. */
+    keyVersion: z.number().int().positive().optional(),
+  })
+  .refine(
+    (b) => [b.rosterEnc, b.rosterSeq, b.keyVersion].every((x) => x === undefined) || [b.rosterEnc, b.rosterSeq, b.keyVersion].every((x) => x !== undefined),
+    { message: "rosterEnc, rosterSeq and keyVersion go together" },
+  );
 export const SetMemberRoleResponse = Empty;
 
 export const RemoveMemberResponse = Empty;

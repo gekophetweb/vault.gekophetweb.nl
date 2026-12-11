@@ -21,7 +21,7 @@ async function registerWith(s: Setup, withKeys: boolean) {
   const reg = await s.post("/api/auth/register", { email: EMAIL, ...(withKeys ? { ...rest, keys } : rest), recoveryAuth });
   expect(reg.status).toBe(201);
   const m = /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text);
-  expect((await s.post("/api/auth/verify-email", { token: m![1]! })).status).toBe(204);
+  expect((await s.post("/api/auth/verify-email", { token: m![1]!, authKey: rest.authKey })).status).toBe(204);
   const res = await s.post("/api/auth/login", loginBody(rest.authKey, EMAIL));
   expect(res.status).toBe(200);
   const body = (await res.json()) as { accessToken: string; keys: unknown };

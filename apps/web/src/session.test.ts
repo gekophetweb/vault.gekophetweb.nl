@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, newItemPayload } from "@vault/core";
-import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes } from "./session";
+import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
@@ -96,6 +96,28 @@ describe("Session login", () => {
     expect((await storage.getAccount(USER_ID))!.keys).toEqual(server.state.keys);
     expect(server.paths()).not.toContain("/api/account/keys");
     s1.dispose();
+  });
+
+  it("signed member lists are off unless the build turns them on (release A; VITE_SIGNED_ROSTERS=true builds release B)", async () => {
+    expect(signedRostersFromEnv({})).toBe(false);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "" })).toBe(false);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "1" })).toBe(false);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "false" })).toBe(false);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "true" })).toBe(true);
+    // This test run is built without it.
+    expect(signedRostersFromEnv(import.meta.env)).toBe(false);
+
+    const server = await fakeServer();
+    const off = newSession(server);
+    await off.ready;
+    await off.completeLogin(await off.prepareLogin("a@example.com", server.password));
+    expect(off.account!.signedRosters).toBe(false);
+    off.dispose();
+    const on = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", signedRosters: true });
+    await on.ready;
+    await on.completeLogin(await on.prepareLogin("a@example.com", server.password));
+    expect(on.account!.signedRosters).toBe(true);
+    on.dispose();
   });
 
   it("an account without keys gets one on login; it is cached, so the next unlock uploads nothing", async () => {
