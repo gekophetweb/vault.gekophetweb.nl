@@ -9,6 +9,7 @@ import {
   generateKeyPair,
   openSignKeys,
   signEncryptionKey,
+  signKeyHash,
   toB64url,
   verifyEncryptionKey,
 } from "../src/index.js";
@@ -82,5 +83,16 @@ describe("sign keys", () => {
       signPrivateKeyEnc: vectors.signPrivateKeyEnc,
     });
     expect(opened.privateKey).toEqual(seed);
+    expect(await signKeyHash(pub)).toBe(vectors.signKeyHash);
+  });
+
+  it("signKeyHash is the b64url SHA-256 of the key, and refuses a key that is not 32 bytes", async () => {
+    const { keys } = await createSignKeys(generateKey());
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new Uint8Array(keys.publicKey)));
+    expect(await signKeyHash(keys.publicKey)).toBe(toB64url(digest));
+    expect(await signKeyHash(keys.publicKey)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    for (const bad of [keys.publicKey.slice(0, 31), new Uint8Array(33)]) {
+      await expect(signKeyHash(bad)).rejects.toThrow();
+    }
   });
 });

@@ -115,6 +115,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "secondsRemaining",
   "setArgon2id",
   "signEncryptionKey",
+  "signKeyHash",
   "signRoster",
   "siteOrigin",
   "teamKeyAnchor",

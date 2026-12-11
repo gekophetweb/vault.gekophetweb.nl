@@ -8,6 +8,7 @@ import {
   type SpaceList,
   type SpaceListEntry,
   type TeamKeyAnchor,
+  type TeamTrust,
 } from "@vault/core";
 import type { CachedTeams } from "./storage.js";
 import type { SyncError } from "./vault.js";
@@ -186,11 +187,14 @@ export class SpaceListSync {
 
   /**
    * An explicit user action: sets the entry of `id` (at now; it replaces an opaque one) and marks the
-   * list for upload.
+   * list for upload. The anchor and (on a team entry) the trust already there are kept unless given.
    */
   set(id: string, entry: Omit<SpaceListEntry, "at">): void {
     const anchor = entry.anchor ?? this.list.entries[id]?.anchor;
+    const trust = entry.kind === "team" ? (entry.trust ?? this.list.entries[id]?.trust) : undefined;
     const e: SpaceListEntry = { ...entry, at: this.clock().toISOString(), ...(anchor ? { anchor } : {}) };
+    if (trust) e.trust = trust;
+    else delete e.trust;
     if (e.highestVersion !== undefined && e.highestVersion < 1) delete e.highestVersion;
     const opaque = { ...this.list.opaque };
     delete opaque[id];
@@ -217,6 +221,22 @@ export class SpaceListSync {
       entries: { ...this.list.entries, [id]: { ...entry, anchor: merged } },
     };
     this.pending = true;
+  }
+
+  /**
+   * Records a passed safety-number check for team `id` (design §5.5): `trust` replaces the one there. The
+   * entry's own `at` and `state` stay as they are. False (nothing changes) without a readable team entry.
+   */
+  setTrust(id: string, trust: TeamTrust): boolean {
+    const entry = this.list.entries[id];
+    if (!entry || entry.kind !== "team") return false;
+    this.list = {
+      ...this.list,
+      version: Math.max(this.list.version, this.accepted) + 1,
+      entries: { ...this.list.entries, [id]: { ...entry, trust } },
+    };
+    this.pending = true;
+    return true;
   }
 
   /**

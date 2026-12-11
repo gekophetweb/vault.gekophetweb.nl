@@ -397,6 +397,12 @@ export type FakeTeam = {
   notesEnc: string | null;
   /** The roster ciphertext as the clients last wrote it (null: none). */
   rosterEnc: string | null;
+  /** The `seq` of the newest signed roster (null: the team has none). */
+  rosterSeq: number | null;
+  /** Every signed roster, oldest first (`team_rosters`). */
+  rosters: { seq: number; keyVersion: number; rosterEnc: string }[];
+  /** Accepted member -> the admin who last fetched their public key (who `confirmingAdmin` names). */
+  confirmingAdmins: Map<string, string>;
   /** The key chain: link per key version (written by rotations). */
   keyLinks: Map<number, string>;
   pendingRemovals: { email: string; at: string }[];
@@ -425,6 +431,8 @@ type FakeUser = {
  * confirmed members and every row (else 409). Like the server it stores the roster ciphertext
  * (create, confirm with a compare-and-swap on `baseRosterEnc`, rotate) and the key chain links
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
+ * A confirm with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a `seq` compare-and-swap
+ * instead; fetching a member's public key records the admin `confirmingAdmin` names to them.
  * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
  * on the revision (409 with `current`), as in apps/server/src/account/routes.ts.
  * Tests play a hostile server by editing its state directly (or `memberKeyOverride`).
@@ -441,6 +449,8 @@ export class FakeServer {
   failRotations = 0;
   /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
   readonly memberKeyOverride = new Map<string, string>();
+  /** A hostile server: the signing key (and keySig) served for a user, instead of theirs (public-key and confirming-admin routes). */
+  readonly signKeyOverride = new Map<string, { signPublicKey: string; keySig?: string }>();
   /** A hostile server: users left out of the admin members view. */
   readonly hideFromMembers = new Set<string>();
   /** A hostile server: the wrappedTeamKey a rotate answer hands back, instead of the stored one. */
@@ -514,6 +524,7 @@ export class FakeServer {
       memberCount: confirmed ? t.members.size : null,
       notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
       rosterEnc: confirmed ? t.rosterEnc : null,
+      ...(confirmed && t.rosterSeq !== null ? { rosterSeq: t.rosterSeq } : {}),
     };
   }
 
@@ -645,6 +656,9 @@ export class FakeServer {
           rotationPending: false,
           notesEnc: null,
           rosterEnc: b.rosterEnc,
+          rosterSeq: null,
+          rosters: [],
+          confirmingAdmins: new Map(),
           keyLinks: new Map(),
           pendingRemovals: [],
           members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
@@ -794,7 +808,23 @@ export class FakeServer {
         const m = t.members.get(target);
         const keys = this.users.get(target)?.keys;
         if (!m || m.status !== "accepted" || !keys) this.notFound();
-        return { publicKey: keys.publicKey };
+        t.confirmingAdmins.set(target, userId);
+        const real = keys.signPublicKey && keys.keySig ? { signPublicKey: keys.signPublicKey, keySig: keys.keySig } : {};
+        return { publicKey: keys.publicKey, ...real, ...this.signKeyOverride.get(target) };
+      },
+      confirmingAdmin: async (teamId) => {
+        log("confirmingAdmin " + teamId);
+        const t = this.teams.get(teamId);
+        const adminId = t?.confirmingAdmins.get(userId);
+        const admin = adminId ? this.users.get(adminId) : undefined;
+        if (t?.members.get(userId)?.status !== "accepted" || !adminId || !admin?.keys?.signPublicKey) this.notFound();
+        const signPublicKey = this.signKeyOverride.get(adminId)?.signPublicKey ?? admin.keys.signPublicKey;
+        return { userId: adminId, email: admin.email, signPublicKey };
+      },
+      teamRosters: async (teamId, since) => {
+        log("teamRosters " + teamId);
+        const t = this.access(userId, teamId);
+        return { rosters: clone(t.rosters.filter((r) => r.seq > since)) };
       },
       confirmMember: async (teamId, target, b) => {
         log("confirmMember " + teamId);
@@ -802,7 +832,12 @@ export class FakeServer {
         const m = t.members.get(target);
         if (!m || m.status !== "accepted") this.notFound();
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
-        if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
+        if (b.rosterSeq !== undefined) {
+          // A signed list: the seq compare-and-swap replaces the baseRosterEnc one (as the server does).
+          if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosterSeq = b.rosterSeq;
+        } else if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
         t.rosterEnc = b.rosterEnc;
         m.status = "confirmed";
         m.wrappedTeamKey = b.wrappedTeamKey;

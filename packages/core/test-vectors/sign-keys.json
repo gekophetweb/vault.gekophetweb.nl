@@ -5,5 +5,6 @@
   "encPublicKeyHex": "4d27bcee3135c4944b28d27dd809b07be10c35160d20131caa7e85575498d07c",
   "signPublicKey": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
   "signPrivateKeyEnc": "v1.cHFyc3R1dnd4eXp7.dbUMn9bMVKIZ2kw_ssXUuK9bDkiLF9KIsyxnGhZxSz2YixgvJVT2S2YNeYaNhzwF",
-  "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ"
+  "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ",
+  "signKeyHash": "yUXL8qVgIAIUHi-50XBU1soGmVHfc_SdH4rKh_mHj2A"
 }

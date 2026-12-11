@@ -125,6 +125,7 @@ export {
   createSignKeys,
   openSignKeys,
   signEncryptionKey,
+  signKeyHash,
   verifyEncryptionKey,
   type SignKeys,
   type SignKeysUpload,

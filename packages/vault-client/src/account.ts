@@ -12,8 +12,10 @@ import {
   createTeamKey,
   createSignKeys,
   createUserKeys,
+  decryptAnyRoster,
   decryptTeamNotes,
   decryptTeamRoster,
+  encryptSignedRoster,
   encryptTeamItem,
   encryptTeamName,
   encryptTeamNotes,
@@ -24,12 +26,14 @@ import {
   openUserKeys,
   sealTeamKey,
   signEncryptionKey,
+  signKeyHash,
   teamKeyAnchor,
   toB64url,
   verifyEncryptionKey,
   type TeamNotes,
   type TeamRoster,
   type SignKeys,
+  type SignedRoster,
   type SpaceList,
   type TeamKeyAnchor,
   type TeamRef,
@@ -39,6 +43,17 @@ import { v7 as uuidv7 } from "uuid";
 import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
+import {
+  CHECK_REQUIRED,
+  MEMBER_KEY_UNSIGNED,
+  ROSTER_INVALID,
+  SIGNED_ROSTERS_OFF,
+  TEAM_NOT_SIGNED,
+  noCheck,
+  rosterAdding,
+  startCheck,
+  type CheckSession,
+} from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TeamSpace, type ActivateContext } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
@@ -69,6 +84,8 @@ export type AccountApi = Pick<
   | "acceptInvite"
   | "declineInvite"
   | "memberPublicKey"
+  | "confirmingAdmin"
+  | "teamRosters"
   | "confirmMember"
   | "setMemberRole"
   | "removeMember"
@@ -100,7 +117,11 @@ export type AccountOptions = {
    * Reading, merging and checking anchors are always on.
    */
   writeTeamAnchors?: boolean;
-  /** Trust team member lists signed by their admins (release B). Only stored for now; the signing key is uploaded either way. Default false. */
+  /**
+   * Trust team member lists signed by their admins (release B): confirming a member needs the safety-number
+   * check and signs the next list, and `checkWithAdmin` keeps the checked admin. The signing key is uploaded
+   * either way. Default false.
+   */
   signedRosters?: boolean;
 };
 
@@ -897,45 +918,140 @@ export class VaultAccount {
   }
 
   /**
-   * Confirming an accepted member (admin): fetches their public key and returns its fingerprint, to
-   * compare with what the member sees (`myFingerprint`) over another channel. `commit()` seals the
-   * current team key to exactly that key and adds it to the team's roster (the keys a rotation seals
-   * to), in the same request. When the roster or the key changed meanwhile (409), it reloads the
-   * team list and tries once more.
+   * Confirming an accepted member (admin): fetches their public key (and `fingerprint`, to compare with
+   * what the member sees in `myFingerprint`). `commit()` seals the current team key to exactly that key and
+   * adds it to the team's member list, in the same request. When the list or the key changed meanwhile
+   * (409), it reloads the team list and tries once more.
+   *
+   * With `signedRosters` on (design §5.4) the member's `keySig` must verify with their signing key
+   * (MEMBER_KEY_UNSIGNED otherwise, before anything is shown), and the result is the safety-number check of
+   * this admin and that signing key: `commit()` throws CHECK_REQUIRED until a submit returned true in this
+   * unlock (a lock ends the session: VaultLockedError), then sends the signed `seq+1` list with the member
+   * added (TEAM_NOT_SIGNED for a team without a signed list). With it off the check is inert (`noCheck`) and
+   * `commit()` sends the unsigned list, as before.
    */
-  async confirm(teamId: string, userId: string): Promise<{ fingerprint: string; commit(): Promise<void> }> {
-    const { publicKey } = await this.api.memberPublicKey(teamId, userId);
-    const pub = fromB64url(publicKey);
-    const entry = { userId, publicKey: toB64url(pub) };
-    return {
-      fingerprint: await fingerprint(pub),
+  async confirm(teamId: string, userId: string): Promise<CheckSession & { fingerprint: string; commit(): Promise<void> }> {
+    const member = await this.api.memberPublicKey(teamId, userId);
+    const pub = fromB64url(member.publicKey);
+    const fp = await fingerprint(pub);
+    if (!this.signedRosters) {
+      return Object.assign(noCheck(), { fingerprint: fp, commit: () => this.confirmUnsigned(teamId, userId, pub) });
+    }
+    const { signPublicKey, keySig } = member;
+    const theirs = signPublicKey ? safeB64url(signPublicKey) : null;
+    if (!theirs || !keySig || !verifyEncryptionKey(theirs, userId, pub, keySig)) {
+      throw new VaultError(MEMBER_KEY_UNSIGNED, "This member's keys aren't signed yet. Ask them to update their app and unlock it.");
+    }
+    const gen = this.lockGen;
+    let passed = false;
+    const check = await startCheck(new Uint8Array(this.signKeys().publicKey), theirs, async () => {
+      if (this.lockGen !== gen) throw new VaultLockedError();
+      passed = true;
+    });
+    const entry = { userId, publicKey: toB64url(pub), signPublicKey: toB64url(theirs), keySig };
+    return Object.assign(check, {
+      fingerprint: fp,
       commit: async () => {
-        for (let attempt = 1; ; attempt++) {
-          const { key, ref } = this.currentKey(teamId);
-          const baseRosterEnc = this.spaces.get(teamId)?.dto.rosterEnc ?? null;
-          // A team without a roster (made before rosters) starts one with this admin, whose key is known here.
-          const roster: TeamRoster = baseRosterEnc
-            ? await decryptTeamRoster(key, ref, baseRosterEnc)
-            : { members: [this.selfInRoster()] };
-          roster.members = [...roster.members.filter((m) => m.userId !== userId), entry];
-          const body = {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+        if (!passed) throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you confirm them.");
+        await this.sendConfirm(teamId, userId, async (key, ref) => {
+          const current = await this.newestRoster(teamId, key, ref);
+          const next = await rosterAdding(current, entry, { userId: this.userId, keys: this.signKeys() }, key, ref);
+          return {
             wrappedTeamKey: await sealTeamKey(key, pub, ref, userId),
             keyVersion: ref.keyVersion,
-            rosterEnc: await encryptTeamRoster(key, ref, roster),
-            baseRosterEnc,
+            rosterEnc: await encryptSignedRoster(key, ref, next),
+            baseRosterEnc: this.spaces.get(teamId)?.dto.rosterEnc ?? null,
+            rosterSeq: next.body.seq,
           };
-          try {
-            await this.api.confirmMember(teamId, userId, body);
-            break;
-          } catch (err) {
-            if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
-            await this.refreshTeams();
-          }
-        }
-        // The new roster is the team's now: pick it up.
-        await this.refreshTeams();
+        });
       },
-    };
+    });
+  }
+
+  /** Today's confirm (signed lists off): the old roster with this member's key added, no `rosterSeq`. */
+  private confirmUnsigned(teamId: string, userId: string, pub: Uint8Array): Promise<void> {
+    const entry = { userId, publicKey: toB64url(pub) };
+    return this.sendConfirm(teamId, userId, async (key, ref) => {
+      const baseRosterEnc = this.spaces.get(teamId)?.dto.rosterEnc ?? null;
+      // A team without a roster (made before rosters) starts one with this admin, whose key is known here.
+      const roster: TeamRoster = baseRosterEnc ? await decryptTeamRoster(key, ref, baseRosterEnc) : { members: [this.selfInRoster()] };
+      roster.members = [...roster.members.filter((m) => m.userId !== userId), entry];
+      return {
+        wrappedTeamKey: await sealTeamKey(key, pub, ref, userId),
+        keyVersion: ref.keyVersion,
+        rosterEnc: await encryptTeamRoster(key, ref, roster),
+        baseRosterEnc,
+      };
+    });
+  }
+
+  /** Sends a confirm built on the current key; on a 409 reloads the team list and builds it once more. */
+  private async sendConfirm(
+    teamId: string,
+    userId: string,
+    build: (key: Uint8Array, ref: TeamRef) => Promise<Parameters<AccountApi["confirmMember"]>[2]>,
+  ): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      const { key, ref } = this.currentKey(teamId);
+      const body = await build(key, ref);
+      try {
+        await this.api.confirmMember(teamId, userId, body);
+        break;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
+        await this.refreshTeams();
+      }
+    }
+    // The new list is the team's now: pick it up.
+    await this.refreshTeams();
+  }
+
+  /**
+   * The list a signed change builds on: the newest signed list the server has, opened with the current key
+   * held here. (Task 9 replaces this with the list this device trusts.) TEAM_NOT_SIGNED when there is none.
+   */
+  private async newestRoster(teamId: string, key: Uint8Array, ref: TeamRef): Promise<SignedRoster> {
+    const { rosters } = await this.api.teamRosters(teamId, 0);
+    const newest = rosters.reduce<(typeof rosters)[number] | null>((a, r) => (!a || r.seq > a.seq ? r : a), null);
+    if (!newest) throw new VaultError(TEAM_NOT_SIGNED, "This team's member list isn't signed yet");
+    const invalid = () => new VaultError(ROSTER_INVALID, "This team's member list doesn't match its key");
+    if (newest.keyVersion !== ref.keyVersion) throw invalid();
+    const list = await decryptAnyRoster(key, ref, newest.rosterEnc).catch(() => null);
+    if (!list || !("body" in list) || list.body.seq !== newest.seq || list.body.teamId !== teamId) throw invalid();
+    return list;
+  }
+
+  /**
+   * The member's side of the check (design §5.4), for a team this user accepted an invite to: the safety
+   * number of this user and the admin who is confirming them (`confirmingAdmin`). A passed submit keeps that
+   * admin in the space list, `trust: { a, k, at }` (synced to the user's other devices), only if this device
+   * stayed unlocked since the check started (VaultLockedError otherwise: nothing is kept, start a new one).
+   * SIGNED_ROSTERS_OFF while signed lists are off; `unknown_team` for a team the space list doesn't hold as
+   * a known team.
+   */
+  async checkWithAdmin(teamId: string): Promise<CheckSession> {
+    if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with an admin isn't on yet");
+    const mine = new Uint8Array(this.signKeys().publicKey);
+    const gen = this.lockGen;
+    const unknown = () => new VaultError("unknown_team", "Accept the invite to this team first");
+    const e = this.lists.entry(teamId);
+    if (e?.state !== "known" || e.kind !== "team") throw unknown();
+    const admin = await this.api.confirmingAdmin(teamId);
+    const adminKey = fromB64url(admin.signPublicKey);
+    const k = await signKeyHash(adminKey);
+    return startCheck(mine, adminKey, async () => {
+      await this.exclusive(async () => {
+        if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
+        const before = this.lists.entry(teamId)?.trust;
+        // A new check replaces the stored one: written strictly after it, even when this clock is behind.
+        const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
+        if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
+        await this.saveCache();
+        this.emit();
+      });
+      await this.uploadSpaceList();
+    });
   }
 
   async setRole(teamId: string, userId: string, role: TeamRole): Promise<void> {
@@ -1569,6 +1685,15 @@ const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 const unreadableAnchorTime = () =>
   new VaultError("team_key", "This team's trusted key can't be reset on this device: the time of the key your account trusts can't be read");
+
+/** The bytes of a b64url string, or null when it isn't one. */
+function safeB64url(s: string): Uint8Array | null {
+  try {
+    return fromB64url(s);
+  } catch {
+    return null;
+  }
+}
 
 /** A team this user administers, with an open vault: it can rotate the team's key. */
 function canRotate(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {

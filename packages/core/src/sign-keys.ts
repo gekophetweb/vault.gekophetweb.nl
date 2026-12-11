@@ -44,6 +44,15 @@ export async function openSignKeys(
   return { publicKey, privateKey };
 }
 
+/**
+ * The hash of a signing public key kept as `trust.k` in the space list (design §5.5): b64url SHA-256 of
+ * the 32 key bytes. Throws on a key that is not 32 bytes.
+ */
+export async function signKeyHash(signPublicKey: Uint8Array): Promise<string> {
+  if (signPublicKey.length !== 32) throw new Error("sign public key must be 32 bytes");
+  return toB64url(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new Uint8Array(signPublicKey))));
+}
+
 /** Throws on an encryption key that is not 32 bytes or a userId with a NUL byte (it is the separator). */
 function keySigMessage(userId: string, encPublicKey: Uint8Array): Uint8Array {
   if (encPublicKey.length !== 32) throw new Error("encryption public key must be 32 bytes");
