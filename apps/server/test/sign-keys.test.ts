@@ -40,7 +40,8 @@ describe("signing keys", () => {
     const s = setup(db);
     const acct = await createAccount(PASSWORD, FAST);
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
-    const { keys: _k, ...rest } = acct.registration;
+    // No keypair in the body: JSON.stringify drops the undefined `keys`.
+    const rest = { ...acct.registration, keys: undefined };
     expect((await s.post("/api/auth/register", { email: "nokeys@example.com", ...rest, recoveryAuth })).status).toBe(201);
     const m = /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text);
     expect((await s.post("/api/auth/verify-email", { token: m![1]! })).status).toBe(204);
