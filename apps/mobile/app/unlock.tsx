@@ -3,6 +3,7 @@ import { Button, ErrorText, Field, Heading, Hint, Notice, Screen } from "../src/
 import { describeError } from "../src/ui/errors";
 import { SignOutButton } from "../src/ui/SignOutButton";
 import { useSession } from "../src/ui/session-context";
+import { VersionHint } from "../src/ui/VersionHint";
 import { currentRegion, useRegions } from "../src/ui/use-regions";
 
 export default function UnlockScreen() {
@@ -83,6 +84,7 @@ export default function UnlockScreen() {
       )}
       {!showPassword && error && <ErrorText>{error}</ErrorText>}
       <SignOutButton />
+      <VersionHint />
     </Screen>
   );
 }

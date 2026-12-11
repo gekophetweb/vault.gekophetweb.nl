@@ -1,4 +1,3 @@
-import Constants from "expo-constants";
 import { Link, useRouter } from "expo-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Linking, Pressable, ScrollView, Switch, Text, View } from "react-native";
@@ -10,6 +9,7 @@ import { SignOutButton } from "../../src/ui/SignOutButton";
 import { SIZES, useTheme } from "../../src/ui/theme";
 import { currentRegion, useRegions } from "../../src/ui/use-regions";
 import { webAppUrl, type WebPage } from "../../src/ui/web-links";
+import { VersionHint } from "../../src/ui/VersionHint";
 
 // The choices of AutoLockChoice with their labels (settings.ts is not imported for its list: it pulls in @vault/core).
 const AUTO_LOCK_OPTIONS: { value: AutoLockChoice; label: string }[] = [
@@ -208,7 +208,7 @@ export default function SettingsScreen() {
 
       <Section title="About">
         <Button title="Send feedback" onPress={() => router.push("/feedback")} />
-        <Hint>{`Version ${Constants.expoConfig?.version ?? "unknown"}`}</Hint>
+        <VersionHint />
         <SignOutButton />
         {__DEV__ && (
           <Link href="/self-test">

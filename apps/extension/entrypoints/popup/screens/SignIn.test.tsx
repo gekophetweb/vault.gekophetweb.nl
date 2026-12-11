@@ -16,6 +16,11 @@ beforeEach(() => {
 });
 
 describe("SignIn", () => {
+  it("shows the extension version", () => {
+    render(<SignIn state={popupState()} />);
+    expect(screen.getByText(/^Version \S+$/)).toBeTruthy();
+  });
+
   it("submits signIn with the email and master password", async () => {
     const user = userEvent.setup();
     render(<SignIn state={popupState()} />);

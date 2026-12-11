@@ -17,6 +17,11 @@ beforeEach(() => {
 });
 
 describe("Unlock", () => {
+  it("shows the extension version", () => {
+    render(<Unlock state={locked()} />);
+    expect(screen.getByText(/^Version \S+$/)).toBeTruthy();
+  });
+
   it("shows the email and submits unlock with the master password", async () => {
     const user = userEvent.setup();
     render(<Unlock state={locked()} />);

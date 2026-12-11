@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
 import { SignOutButton } from "../components/SignOutButton";
+import { VersionLine } from "../components/VersionLine";
 import { RegionLine } from "../components/RegionSelect";
 import { Access } from "./Access";
 
@@ -48,6 +49,7 @@ export function Unlock({ state }: { state: PopupState }) {
       <div className="alt">
         <SignOutButton className="link" />
       </div>
+      <VersionLine />
     </main>
   );
 }

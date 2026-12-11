@@ -4,6 +4,7 @@ import { isAllowedServer } from "../../../src/server-url";
 import { send, type PopupState } from "../../../src/messages";
 import { describeError } from "../errors";
 import { RegionSelect } from "../components/RegionSelect";
+import { VersionLine } from "../components/VersionLine";
 import { Access } from "./Access";
 
 /** "https://host:port" for an https address (http only for localhost), otherwise null. */
@@ -156,6 +157,7 @@ export function SignIn({ state }: { state: PopupState }) {
           Save server
         </button>
       </details>
+      <VersionLine />
     </main>
   );
 }

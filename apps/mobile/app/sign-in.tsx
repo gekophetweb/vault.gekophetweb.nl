@@ -3,6 +3,7 @@ import { Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Button, ErrorText, Field, Heading, Hint, LinkText, Notice, Screen } from "../src/ui/components";
 import { describeError } from "../src/ui/errors";
 import { useSession } from "../src/ui/session-context";
+import { VersionHint } from "../src/ui/VersionHint";
 import { SIZES, useTheme } from "../src/ui/theme";
 import { currentRegion, useRegions } from "../src/ui/use-regions";
 import { webAppUrl } from "../src/ui/web-links";
@@ -94,6 +95,7 @@ export default function SignInScreen() {
         <LinkText title="Forgot password" onPress={() => void Linking.openURL(webAppUrl(server, "recover"))} />
       </View>
       <Advanced />
+      <VersionHint />
     </Screen>
   );
 }
