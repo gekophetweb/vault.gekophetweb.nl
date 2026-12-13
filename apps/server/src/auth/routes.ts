@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
@@ -8,8 +8,9 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq, clientIp } from "../audit.js";
 import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
-import { clearAttempts, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
+import { DEFAULT_RATE_LIMITS, ipBucket, ipRateLimit } from "../security/rate-limit.js";
+import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
+import { clearAttempts, emailHash, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
 import { checkNewMaterial, normEmail } from "../account/routes.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
@@ -41,6 +42,8 @@ type PendingSignup = {
   wrappedAccountKeyRecovery: string;
   recoveryAuthHash: string;
   keys?: S.UserKeysDto;
+  /** The network it came from (HMAC): see dropOldPending. */
+  net?: string;
 };
 
 export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
@@ -55,6 +58,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.onError((err, c) => {
     if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
+    if (err instanceof AccountChanged) return fail(c, 409, "conflict", ACCOUNT_CHANGED);
     console.error("auth route error:", err instanceof Error ? err.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -88,10 +92,14 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     );
   }
 
-  /** Keeps the newest MAX_PENDING_SIGNUPS - 1 open later sign-ups of a user, so a flood of them can't pile up rows. */
+  /**
+   * Keeps at most MAX_PENDING_SIGNUPS - 1 open later sign-ups of a user, so a flood of them can't pile up rows. The
+   * network with the most of them loses its oldest first: someone signing up over and over pushes out their own
+   * links, not the owner's.
+   */
   async function dropOldPending(userId: string): Promise<void> {
     const open = await db.orm
-      .select({ id: emailTokens.id })
+      .select({ id: emailTokens.id, net: sql<string | null>`${emailTokens.pending} ->> 'net'` })
       .from(emailTokens)
       .where(
         and(
@@ -101,8 +109,15 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
           sql`${emailTokens.pending} is not null`,
         ),
       )
-      .orderBy(desc(emailTokens.id));
-    const drop = open.slice(MAX_PENDING_SIGNUPS - 1).map((r) => r.id);
+      .orderBy(asc(emailTokens.id));
+    const drop: string[] = [];
+    while (open.length > MAX_PENDING_SIGNUPS - 1) {
+      const perNet = new Map<string | null, number>();
+      for (const r of open) perNet.set(r.net, (perNet.get(r.net) ?? 0) + 1);
+      const most = Math.max(...perNet.values());
+      const [gone] = open.splice(open.findIndex((r) => perNet.get(r.net) === most), 1);
+      drop.push(gone!.id);
+    }
     if (drop.length > 0) await db.orm.delete(emailTokens).where(inArray(emailTokens.id, drop));
   }
 
@@ -147,8 +162,10 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       // link carrying its own credentials; the first link confirmed with its own login key wins and voids the rest.
       // Nothing is replaced now, so signing up again can't void the owner's link. Nothing can be logged in yet
       // (login needs a verified email).
+      const ip = clientIp(c);
+      const net = emailHash(config.preloginSecret, `signup\n${ip ? ipBucket(ip) : "unknown"}`);
       await dropOldPending(existing.id);
-      await sendVerification(existing.id, email, { ...creds, ...(b.keys ? { keys: b.keys } : {}) });
+      await sendVerification(existing.id, email, { ...creds, net, ...(b.keys ? { keys: b.keys } : {}) });
       return c.json({}, 201);
     }
     if (userId) {
@@ -203,7 +220,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         )
         .returning({ userId: emailTokens.userId });
       if (!row) return false;
-      const { keys, ...creds } = signup ?? {};
+      const { keys, net: _net, ...creds } = signup ?? {};
       const verified = await tx
         .update(users)
         .set({ ...(signup ? creds : {}), emailVerifiedAt: now })
@@ -287,14 +304,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const now = deps.clock();
     const sessionId = uuidv7();
     const refresh = makeRefreshToken(sessionId);
-    await db.orm.insert(sessions).values({
-      id: sessionId,
-      userId: u.id,
-      deviceName: b.deviceName,
-      deviceType: b.deviceType,
-      refreshTokenHash: refresh.hash,
-      createdAt: now,
-      lastSeenAt: now,
+    // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
+    // re-encryption that landed meanwhile signed out every session, and must not miss this one.
+    await db.orm.transaction(async (tx) => {
+      await lockUnchanged(tx, u);
+      await tx.insert(sessions).values({
+        id: sessionId,
+        userId: u.id,
+        deviceName: b.deviceName,
+        deviceType: b.deviceType,
+        refreshTokenHash: refresh.hash,
+        createdAt: now,
+        lastSeenAt: now,
+      });
     });
     await audit(db, u.id, "login", req);
     const [k] = await db.orm
@@ -314,6 +336,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       kdf: u.kdfParams as KdfParams,
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
+      accountKeyVersion: u.accountKeyVersion,
       userId: u.id,
       keys: k
         ? {

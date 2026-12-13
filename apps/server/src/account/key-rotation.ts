@@ -11,6 +11,8 @@ import { folders, items, keyRotationRows, keyRotations, sessions, userKeys, user
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextRevision } from "../vault/revision.js";
+import { QUOTA_CHARS } from "../vault/routes.js";
+import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { checkNewMaterial, recoverySet, totpGate } from "./routes.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -19,9 +21,12 @@ export const KEY_ROTATION_TTL_MS = 86_400_000;
 
 /** Thrown inside the commit transaction to roll it back with a 409. */
 class Stale extends Error {}
+/** Thrown inside the rows transaction: the staged items are over the vault's quota. */
+class OverQuota extends Error {}
 
 const onError = (err: unknown, c: Context) => {
   if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
+  if (err instanceof AccountChanged) return fail(c, 409, "conflict", ACCOUNT_CHANGED);
   console.error("key rotation route error:", err instanceof Error ? err.name : "unknown");
   return c.json({ code: "internal", message: "Internal error" }, 500);
 };
@@ -30,7 +35,8 @@ const onError = (err: unknown, c: Context) => {
  * Account-key rotation (password-vault design, "Account-key rotation"): the client re-encrypts every personal
  * item, folder name, the space list and both private keys under a new account key. The rows go up in batches
  * (a vault may hold 64 MiB, far over one request body) and wait here; the commit swaps all of it in at once,
- * and only if the vault didn't change since the rows were made, so no row is ever left under the old key.
+ * and only if the vault didn't change since the rows were made. The account is at the next key version then, and
+ * every personal write names the version it is under, so nothing lands under the old key afterwards either.
  */
 export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db, config } = deps;
@@ -53,6 +59,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/key-rotation", async (c) => {
     const userId = c.get("userId");
     const id = await db.orm.transaction(async (tx) => {
+      // The user row first, as the commit does: the two can't deadlock.
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
       await tx.delete(keyRotations).where(eq(keyRotations.userId, userId));
       const [r] = await tx.insert(keyRotations).values({ userId }).returning({ id: keyRotations.id });
       return r!.id;
@@ -76,15 +84,31 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       ...b.items.map((r) => ({ rotationId: id, kind: "item" as const, rowId: r.id, wrappedItemKey: r.wrappedItemKey, enc: r.payloadEnc })),
       ...b.folders.map((r) => ({ rotationId: id, kind: "folder" as const, rowId: r.id, wrappedItemKey: null, enc: r.nameEnc })),
     ];
-    if (values.length > 0) {
-      await db.orm
+    if (values.length === 0) return c.body(null, 204);
+    const stored = await db.orm.transaction(async (tx) => {
+      // Locked, so batches sent at once are counted one after the other.
+      const own = await tx.select({ id: keyRotations.id }).from(keyRotations).where(eq(keyRotations.id, id)).for("update");
+      if (own.length === 0) return "gone" as const;
+      await tx
         .insert(keyRotationRows)
         .values(values)
         .onConflictDoUpdate({
           target: [keyRotationRows.rotationId, keyRotationRows.kind, keyRotationRows.rowId],
           set: { wrappedItemKey: sql`excluded.wrapped_item_key`, enc: sql`excluded.enc` },
         });
-    }
+      // The vault's own quota: a rotation must not be a way to store more than a vault may hold.
+      const [used] = await tx
+        .select({ n: sql<string>`coalesce(sum(octet_length(${keyRotationRows.enc}) + octet_length(${keyRotationRows.wrappedItemKey})), 0)` })
+        .from(keyRotationRows)
+        .where(and(eq(keyRotationRows.rotationId, id), eq(keyRotationRows.kind, "item")));
+      if (Number(used?.n ?? 0) > QUOTA_CHARS) throw new OverQuota();
+      return "ok" as const;
+    }).catch((e: unknown) => {
+      if (e instanceof OverQuota) return "quota" as const;
+      throw e;
+    });
+    if (stored === "gone") return fail(c, 404, "not_found", "Not found");
+    if (stored === "quota") return fail(c, 400, "validation", "Invalid request: quota exceeded");
     return c.body(null, 204);
   });
 
@@ -116,12 +140,17 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       const recovery = await recoverySet(b.newRecovery);
       try {
         await db.orm.transaction(async (tx) => {
-          // The row lock serializes this against every other write of the account (they all bump the revision).
+          // The row lock serializes this against every other write of the account: vault writes bump the revision,
+          // credential writes check what they were verified against (lockUnchanged), as this one does.
+          await lockUnchanged(tx, u);
+          if (b.accountKeyVersion !== u.accountKeyVersion) throw new Stale();
+          // Held too, so the daily purge can't take the staged rows from under the checks below.
+          const own = await tx.select({ id: keyRotations.id }).from(keyRotations).where(eq(keyRotations.id, id)).for("update");
+          if (own.length === 0) throw new Stale();
           const [cur] = await tx
             .select({ revision: users.revision, spaceListEnc: users.spaceListEnc, spaceListRevision: users.spaceListRevision })
             .from(users)
-            .where(eq(users.id, userId))
-            .for("update");
+            .where(eq(users.id, userId));
           if (!cur || cur.revision !== b.revision) throw new Stale();
           if ((cur.spaceListEnc === null) !== (b.spaceList === null)) throw new Stale();
           if (b.spaceList && b.spaceList.baseRevision !== cur.spaceListRevision) throw new Stale();
@@ -155,6 +184,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
               kdfSalt: b.salt,
               authHash,
               wrappedAccountKey: b.wrappedAccountKey,
+              accountKeyVersion: u.accountKeyVersion + 1,
               ...recovery,
               ...(b.spaceList
                 ? { spaceListEnc: b.spaceList.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` }

@@ -57,6 +57,7 @@ async function commitBody(w: W, over: Record<string, unknown> = {}) {
     material,
     body: {
       currentAuthKey: w.reg.authKey,
+      accountKeyVersion: 1,
       revision: await revision(w.userId),
       ...material,
       newRecovery,
@@ -213,6 +214,87 @@ describe("account-key rotation", () => {
     const weak = await commitBody(w);
     const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, { ...weak.body, kdf: { ...FAST, memoryKiB: 8 } });
     expect(res.status).toBe(400);
+  });
+
+  it("afterwards a personal write must name the new key version: an old one is refused before anything is compared", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    const { body, material } = await commitBody(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
+    const login = (await (await w.s.post("/api/auth/login", loginBody(material.authKey))).json()) as { accountKeyVersion: number };
+    expect(login.accountKeyVersion).toBe(2);
+
+    const item = { folderId: null, wrappedItemKey: enc("oldkey"), payloadEnc: enc("old"), baseRevision: null };
+    const folder = { parentId: null, nameEnc: enc("oldname"), baseRevision: null };
+    const list = { enc: enc("oldlist"), baseRevision: 0 };
+    const code = async (res: Response) => `${res.status} ${((await res.json()) as { code?: string }).code}`;
+    const before = await revision(w.userId);
+    for (const [path, b] of [
+      [`/api/items/${uuid()}`, item],
+      [`/api/items/${r.live}`, item],
+      [`/api/folders/${uuid()}`, folder],
+      [`/api/folders/${r.folder}`, folder],
+      ["/api/account/space-list", list],
+    ] as const) {
+      expect(await code(await w.send("PUT", path, { ...b, accountKeyVersion: 1 }))).toBe("409 account_key_changed");
+      // An app from before versions existed.
+      expect(await code(await w.send("PUT", path, b))).toBe("426 upgrade_required");
+    }
+    expect(await revision(w.userId)).toBe(before);
+    expect((await w.send("PUT", `/api/items/${uuid()}`, { ...item, accountKeyVersion: 2 })).status).toBe(201);
+    expect((await w.send("PUT", "/api/account/space-list", { ...list, accountKeyVersion: 2 })).status).toBe(200);
+  });
+
+  it("refuses a commit that replaces another key version than the account's", async () => {
+    const w = await world();
+    const id = await start(w);
+    const { body } = await commitBody(w, { accountKeyVersion: 2 });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(409);
+  });
+
+  it("a password or recovery-key change at the same moment can't put the old account key back", async () => {
+    for (const path of ["/api/account/password", "/api/account/recovery-key"]) {
+      await db.sql`truncate users cascade`;
+      const w = await world();
+      const id = await start(w);
+      const { body } = await commitBody(w);
+      const oldKey = w.reg.acct.secrets.accountKey;
+      const { recoveryKey: _k, ...recovery } = await createRecoveryMaterial(oldKey);
+      const other =
+        path === "/api/account/password"
+          ? { currentAuthKey: w.reg.authKey, ...(await rewrapForNewPassword(oldKey, "another password", FAST)) }
+          : { currentAuthKey: w.reg.authKey, ...recovery };
+      const [a, b] = await Promise.all([
+        w.send("POST", `/api/account/key-rotation/${id}/commit`, body),
+        w.send("POST", path, other),
+      ]);
+      // One of them wins; the other sees that the account is not what it was checked against.
+      expect([a!.status, b!.status].sort()).toEqual([204, 409]);
+      const [u] = await db.sql`select account_key_version as v, wrapped_account_key as k, wrapped_account_key_recovery as r from users`;
+      const rotated = a!.status === 204;
+      expect(u!.v).toBe(rotated ? 2 : 1);
+      if (rotated) expect([u!.k, u!.r]).toEqual([body.wrappedAccountKey, body.newRecovery.wrappedAccountKeyRecovery]);
+    }
+  });
+
+  it("stages no more than a vault may hold", async () => {
+    const w = await world();
+    const ids = Array.from({ length: 1100 }, () => uuid());
+    await db.sql`insert into items (id, user_id, wrapped_item_key, payload_enc, revision)
+      select x::uuid, ${w.userId}::uuid, 'k', 'p', 1 from jsonb_array_elements_text(${JSON.stringify(ids)}::text::jsonb) x`;
+    const id = await start(w);
+    // Just under the quota already staged (what many batches would add up to).
+    await db.sql`insert into key_rotation_rows (rotation_id, kind, row_id, wrapped_item_key, enc)
+      select ${id}::uuid, 'item', x::uuid, 'k', repeat('a', 64000) from jsonb_array_elements_text(${JSON.stringify(ids.slice(0, 1048))}::text::jsonb) x`;
+    const payloadEnc = enc("a".repeat(60_000));
+    const batch = (from: number) => ({ folders: [], items: ids.slice(from, from + 2).map((x) => ({ id: x, wrappedItemKey: enc("k"), payloadEnc })) });
+    const res = await w.send("PUT", `/api/account/key-rotation/${id}/rows`, batch(1050));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { message: string }).message).toContain("quota");
+    const [n] = await db.sql`select count(*)::int as n from key_rotation_rows`;
+    expect(n!.n).toBe(1048);
   });
 
   it("the maintenance purge drops rotations left over a day", async () => {

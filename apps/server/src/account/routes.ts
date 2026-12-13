@@ -8,9 +8,11 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { clearFailures, emailHash, lockedFor, reserveAttempt } from "../security/lockout.js";
+import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
@@ -23,6 +25,7 @@ class LastAdmin extends Error {}
 
 const onError = (err: unknown, c: Context) => {
   if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
+  if (err instanceof AccountChanged) return fail(c, 409, "conflict", ACCOUNT_CHANGED);
   console.error("account route error:", err instanceof Error ? err.name : "unknown");
   return c.json({ code: "internal", message: "Internal error" }, 500);
 };
@@ -70,7 +73,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
   };
   const denied = (c: Context) => fail(c, 401, "invalid_credentials", "Invalid recovery key");
   // The recovery secret is 256 bits: only the per-network lock applies, so someone who knows the address can't
-  // lock its owner out of recovery from many networks (see reserveAttempts).
+  // lock its owner out of recovery from many networks (see reserveAttempts). The 2FA code has its own: recoveryTotpGate.
   const RECOVERY_LOCK = { emailWide: false } as const;
   /** Verifies recoveryAuth; unknown and unverified accounts burn the same Argon2 work. */
   const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
@@ -97,13 +100,14 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
       if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
-      const gate = await totpGate(deps, c, u, b.totpCode);
+      const gate = await recoveryTotpGate(deps, c, u, email, b.totpCode);
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       // The recovery key just used is best replaced in the same step (newRecovery): it may be why the account
       // needed recovering.
       const recovery = b.newRecovery ? await recoverySet(b.newRecovery) : {};
       await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u);
         await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
         await tx
           .update(sessions)
@@ -162,6 +166,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u);
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
         await tx
           .update(sessions)
@@ -188,7 +193,11 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const gate = await totpGate(deps, c, u, b.totpCode);
       if (gate) return gate;
-      await db.orm.update(users).set(await recoverySet(b)).where(eq(users.id, u.id));
+      const recovery = await recoverySet(b);
+      await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u);
+        await tx.update(users).set(recovery).where(eq(users.id, u.id));
+      });
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyRecoveryKeyChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
@@ -211,11 +220,19 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.put("/sign-key", auth, async (c) => {
     const b = await parseBody(c, S.PutSignKeyRequest);
     const userId = c.get("userId");
-    const rows = await db.orm
-      .update(userKeys)
-      .set({ signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig })
-      .where(and(eq(userKeys.userId, userId), isNull(userKeys.signPublicKey)))
-      .returning({ userId: userKeys.userId });
+    // Under the user row lock, and only under the current account key: this key is never replaced, so one wrapped
+    // under a key that a re-encryption just retired could never be opened again.
+    const rows = await db.orm.transaction(async (tx) => {
+      const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
+      const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
+      if (bad) return bad;
+      return tx
+        .update(userKeys)
+        .set({ signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig })
+        .where(and(eq(userKeys.userId, userId), isNull(userKeys.signPublicKey)))
+        .returning({ userId: userKeys.userId });
+    });
+    if (!Array.isArray(rows)) return fail(c, rows.status, rows.code, rows.message);
     if (rows.length > 0) return c.body(null, 204);
     const [has] = await db.orm.select({ userId: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
     if (!has) return fail(c, 409, "no_keys", "Account has no keypair yet");
@@ -226,12 +243,19 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
     const userId = c.get("userId");
-    const [row] = await db.orm
-      .update(users)
-      .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
-      .where(and(eq(users.id, userId), isNull(users.deletedAt), eq(users.spaceListRevision, b.baseRevision)))
-      .returning({ revision: users.spaceListRevision });
-    if (row) return c.json({ revision: row.revision });
+    const put = await db.orm.transaction(async (tx) => {
+      const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
+      const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
+      if (bad) return bad;
+      const [row] = await tx
+        .update(users)
+        .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
+        .where(and(eq(users.id, userId), isNull(users.deletedAt), eq(users.spaceListRevision, b.baseRevision)))
+        .returning({ revision: users.spaceListRevision });
+      return row ?? null;
+    });
+    if (put && "code" in put) return fail(c, put.status, put.code, put.message);
+    if (put) return c.json({ revision: put.revision });
     const [u] = await db.orm
       .select({ enc: users.spaceListEnc, revision: users.spaceListRevision })
       .from(users)
@@ -300,7 +324,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Team memberships go first (as removals, or the team itself when they are its only member); the
       // user row lock serializes this against that user's concurrent accepts.
       const dropped = await db.orm.transaction(async (tx) => {
-        await tx.select({ id: users.id }).from(users).where(eq(users.id, u.id)).for("update");
+        await lockUnchanged(tx, u);
         if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
           throw new LastAdmin();
         }
@@ -349,6 +373,45 @@ export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string 
     return { res: fail(c, 401, "totp_invalid", "Invalid two-factor code"), failed: true };
   }
   return null;
+}
+
+/**
+ * The 2FA step of a recovery, with a lock of its own on the whole account. The per-network lock is enough for the
+ * recovery secret (256 bits), not for the 6-digit code after it: from enough networks that can be guessed. Only
+ * someone who holds the recovery key gets this far, so it gives nobody else a way to lock the owner out. The owner
+ * hears about it when the lock falls: their recovery key is in someone else's hands.
+ */
+async function recoveryTotpGate(
+  deps: AppDeps,
+  c: Context,
+  u: Totp & { email: string },
+  email: string,
+  code: string | undefined,
+): Promise<GuardOutcome | null> {
+  if (!u.totpLoginSecretEnc || code === undefined) return totpGate(deps, c, u, code);
+  const key = emailHash(deps.config.preloginSecret, `${email}\nrecovery-totp`);
+  const r = await reserveAttempt(deps.db, key, deps.clock());
+  if (!r) return { res: lockedResponse(c, (await lockedFor(deps.db, key, deps.clock())) ?? 1), failed: false };
+  const gate = await totpGate(deps, c, u, code);
+  if (!gate) {
+    await clearFailures(deps.db, key);
+    return null;
+  }
+  if (r.tookLock) await notifyRecoveryGuessed(deps, u.email);
+  return gate;
+}
+
+/** Warns the owner that someone with their recovery key keeps missing the 2FA code. */
+async function notifyRecoveryGuessed(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Someone is trying to recover your vault",
+      "Someone entered your correct recovery key several times with a wrong two-factor code. Recovery is paused for a while.\n\nIf this was not you, your recovery key has leaked: sign in and make a new one under Settings > Security.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
 }
 
 /** Tells the owner their recovery key was replaced. Mail errors never change the response. */

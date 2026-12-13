@@ -326,8 +326,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       // Re-read under the team row lock taken by the bump: a concurrent rotation may have changed it.
-      const [cur] = await t.select({ keyVersion: teams.keyVersion }).from(teams).where(eq(teams.id, teamId));
-      if (b.keyVersion !== cur?.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      // The role too: a demotion that committed while this waited wins.
+      const cur = await teamAccess(t, userId, teamId);
+      if (cur?.role !== "admin") throw new Stop(notFound(c));
+      if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       return teamDto(t, userId, teamId);
     });

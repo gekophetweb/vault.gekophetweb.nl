@@ -56,6 +56,8 @@ export const API_ERROR_CODES = [
   "too_many_open",
   /** 426: the team needs signed rosters and this client is too old to make them. */
   "upgrade_required",
+  /** 409: the write was encrypted under an account key that has since been replaced (a re-encryption of the vault). */
+  "account_key_changed",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -172,10 +174,22 @@ export const UserKeysDto = z.object({
   keySig: B64url64.optional(),
 });
 export type UserKeysDto = z.infer<typeof UserKeysDto>;
+
+/**
+ * Counts the account's keys: 1 from registration, one more for each re-encryption of the vault. Every personal write
+ * names the version its ciphertext is under; another one than the account's answers `409 account_key_changed`, and
+ * leaving it out (an older app) is only accepted while the account is at version 1 (`426 upgrade_required` after).
+ */
+const AccountKeyVersion = z.number().int().positive();
 export const PutUserKeysRequest = UserKeysDto;
 export const PutUserKeysResponse = Empty;
 /** `PUT /api/account/sign-key`: the signing key, and `keySig` binding the encryption key to it. */
-export const PutSignKeyRequest = z.object({ signPublicKey: B64url32, signPrivateKeyEnc: EncStringIn, keySig: B64url64 });
+export const PutSignKeyRequest = z.object({
+  signPublicKey: B64url32,
+  signPrivateKeyEnc: EncStringIn,
+  keySig: B64url64,
+  accountKeyVersion: AccountKeyVersion.optional(),
+});
 export const PutSignKeyResponse = Empty;
 
 /** The encrypted space list (which spaces the user has joined): v1 EncString, at most 256 KiB. */
@@ -186,7 +200,11 @@ const SpaceListEnc = z
 export const SpaceListDto = z.object({ enc: SpaceListEnc, revision: z.number().int().nonnegative() });
 export type SpaceListDto = z.infer<typeof SpaceListDto>;
 /** `PUT /api/account/space-list`: replaces the list if `baseRevision` is the stored revision, else 409 with `current`. */
-export const PutSpaceListRequest = z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() });
+export const PutSpaceListRequest = z.object({
+  enc: SpaceListEnc,
+  baseRevision: z.number().int().nonnegative(),
+  accountKeyVersion: AccountKeyVersion.optional(),
+});
 export const PutSpaceListResponse = z.object({ revision: z.number() });
 /** Body of a `409 conflict` on the space-list PUT: the server's current list (null if it has none). */
 export const SpaceListConflictBody = z.object({
@@ -231,6 +249,8 @@ export const LoginResponse = z.object({
   wrappedAccountKey: EncString,
   userId: Uuid,
   keys: UserKeysDto.nullable(),
+  /** The version of the account key in `wrappedAccountKey`. Absent on older servers: 1. */
+  accountKeyVersion: AccountKeyVersion.optional(),
 });
 
 export const RefreshRequest = z.object({ refreshToken: z.string() });
@@ -310,6 +330,8 @@ export const KeyRotationRowsResponse = Empty;
  */
 export const CommitKeyRotationRequest = z.object({
   currentAuthKey: AuthKey,
+  /** The version of the key being replaced: the account is at the next one afterwards. */
+  accountKeyVersion: AccountKeyVersion,
   /** Required when the account has two-step verification on. */
   totpCode: z.string().max(16).optional(),
   revision: z.number().int().nonnegative(),
@@ -370,6 +392,8 @@ export const SyncResponse = z.object({
  * current one answers `409 conflict`.
  */
 const TeamTarget = { teamId: Uuid.optional(), keyVersion: z.number().int().positive().optional() };
+/** A personal write: the account-key version it is encrypted under (see AccountKeyVersion; ignored for a team). */
+const PersonalKey = { accountKeyVersion: AccountKeyVersion.optional() };
 const bothOrNeither = (b: { teamId?: string; keyVersion?: number }) => (b.teamId === undefined) === (b.keyVersion === undefined);
 /** Delete and restore name only the space (no key material is written). */
 const SpaceOnly = z.object({ teamId: Uuid.optional() });
@@ -380,6 +404,7 @@ export const PutFolderRequest = z
     nameEnc: EncStringIn,
     baseRevision: z.number().int().nullable(),
     ...TeamTarget,
+    ...PersonalKey,
   })
   .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutFolderResponse = FolderDto;
@@ -397,6 +422,7 @@ export const PutItemRequest = z
     payloadEnc: EncStringIn,
     baseRevision: z.number().int().nullable(),
     ...TeamTarget,
+    ...PersonalKey,
   })
   .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutItemResponse = ItemDto;
@@ -608,7 +634,8 @@ export const MemberPublicKeyResponse = z.object({
 /** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
 export const TeamRosterDto = z.object({ seq: z.number().int().positive(), keyVersion: z.number().int().positive(), rosterEnc: EncString });
 export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
-export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto) });
+/** One page, oldest first. `more`: there are newer lists, ask again from the last `seq` (the api client does). */
+export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto), more: z.boolean().optional() });
 
 /** `GET /api/teams/:id/confirming-admin` (accepted member): the admin who will confirm me, to check safety numbers with. */
 export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32 });
@@ -656,15 +683,18 @@ export const SetMemberRoleResponse = Empty;
 export const RemoveMemberResponse = Empty;
 
 export const TeamAuditEventDto = z.object({
+  /** Where the next page starts (`before`). Absent on older servers. */
+  id: Uuid.optional(),
   event: z.string(),
   actorEmail: z.string().nullable(),
   /** The member the event is about, when it names one (null after their account was deleted). */
   targetEmail: z.string().nullable().optional(),
-  /** A short detail: the new role, or the email of a revoked invite. */
+  /** A short detail: the new role, or the email of a sent or revoked invite. */
   detail: z.string().nullable().optional(),
   createdAt: Iso,
 });
-export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });
+/** One page, newest first. `more`: older events follow (`?before=<id of the last event>`). */
+export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto), more: z.boolean().optional() });
 
 // ---- feedback ----
 

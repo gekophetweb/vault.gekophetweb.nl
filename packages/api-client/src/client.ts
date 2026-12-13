@@ -343,8 +343,18 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
     memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
       call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
-    teamRosters: (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/rosters?since=${since}`, undefined, S.TeamRostersResponse, true),
+    /** Every signed member list above `since`: the server sends them in pages. */
+    teamRosters: async (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> => {
+      const rosters: Out<typeof S.TeamRostersResponse>["rosters"] = [];
+      for (let from = since; ; ) {
+        const page = await call("GET", `/api/teams/${enc(id)}/rosters?since=${from}`, undefined, S.TeamRostersResponse, true);
+        rosters.push(...page.rosters);
+        const last = page.rosters.at(-1)?.seq;
+        // A page that doesn't move forward ends it, whatever the server claims.
+        if (!page.more || last === undefined || last <= from) return { rosters };
+        from = last;
+      }
+    },
     confirmingAdmin: (id: string): Promise<Out<typeof S.ConfirmingAdminResponse>> =>
       call("GET", `/api/teams/${enc(id)}/confirming-admin`, undefined, S.ConfirmingAdminResponse, true),
     teamAdmins: (id: string): Promise<Out<typeof S.TeamAdminsResponse>> =>
@@ -367,8 +377,9 @@ export function createApiClient(opts: ApiClientOptions) {
     /** The key chain links above `since` (oldest first), to check a newly sealed team key. */
     teamKeyLinks: (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> =>
       call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
-    teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
+    /** The team's events, newest first; `before` is the id of the last event of the page before. */
+    teamAudit: (id: string, before?: string): Promise<Out<typeof S.TeamAuditResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/audit${before ? `?before=${enc(before)}` : ""}`, undefined, S.TeamAuditResponse, true),
 
     createFeedback: (b: In<typeof S.CreateFeedbackRequest>): Promise<Out<typeof S.FeedbackThread>> =>
       call("POST", "/api/feedback", b, S.FeedbackThread, true),
