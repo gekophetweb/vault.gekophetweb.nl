@@ -97,6 +97,18 @@ export function matchUrl(tabUrl: string, itemUrl: string, rule: UrlRule): UrlMat
   return a === b ? "domain" : null;
 }
 
+/**
+ * True when both URLs name the same port (a missing port is the scheme's default). Matching ignores the port, so a
+ * fill without asking checks it too: another port on the same host can be another service.
+ */
+export function samePort(tabUrl: string, itemUrl: string): boolean {
+  const tab = parse(tabUrl);
+  const item = parse(itemUrl);
+  if (!tab || !item) return false;
+  const port = (p: Parts) => p.port || (p.scheme === "https" ? "443" : "80");
+  return port(tab) === port(item);
+}
+
 export function matchItem(
   tabUrl: string,
   urls: readonly { url: string; match: UrlRule }[],

@@ -75,7 +75,7 @@ export const KdfParamsDto = z.object({
   alg: z.literal("argon2id"),
   memoryKiB: z.number().int().positive().max(1_048_576),
   iterations: z.number().int().positive().max(20),
-  parallelism: z.number().int().positive(),
+  parallelism: z.number().int().positive().max(16),
 });
 export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
 
@@ -100,6 +100,12 @@ export const SealedIn = z
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
+/**
+ * A key the server stores a hash of (sign-up, password change, recovery): exactly 32 bytes, base64url, as the clients
+ * derive it. The server hashes it with a cheap Argon2 only, so a short or low-entropy one would be quick to guess from
+ * a database dump; checking a key (login, re-auth) still takes any `AuthKey`.
+ */
+const NewAuthKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Expected a 32-byte base64url key");
 const Salt = z.string().min(1).max(64);
 const Uuid = z.string().uuid();
 const Iso = z.string();
@@ -193,11 +199,11 @@ export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
-  recoveryAuth: AuthKey,
+  recoveryAuth: NewAuthKey,
   /** Optional while older web builds still register without a keypair. */
   keys: UserKeysDto.optional(),
 });
@@ -244,9 +250,11 @@ export const RecoverRequest = z.object({
   recoveryAuth: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   totpCode: z.string().max(16).optional(),
+  /** A new recovery key in the same step: the one just used stops working. */
+  newRecovery: z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn }).optional(),
 });
 export const RecoverResponse = Empty;
 
@@ -256,12 +264,23 @@ export const ChangePasswordRequest = z.object({
   currentAuthKey: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   /** Required when the account has two-step verification on. */
   totpCode: z.string().max(16).optional(),
 });
 export const ChangePasswordResponse = Empty;
+
+/** A new recovery key: what the server stores for it (the old one stops working). */
+const NewRecovery = z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn });
+
+/** `POST /api/account/recovery-key`: replaces the recovery key, after the password (and the 2FA code when on). */
+export const ChangeRecoveryKeyRequest = NewRecovery.extend({
+  currentAuthKey: AuthKey,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
+});
+export const ChangeRecoveryKeyResponse = Empty;
 
 export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
 export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
@@ -596,6 +615,10 @@ export const RemoveMemberResponse = Empty;
 export const TeamAuditEventDto = z.object({
   event: z.string(),
   actorEmail: z.string().nullable(),
+  /** The member the event is about, when it names one (null after their account was deleted). */
+  targetEmail: z.string().nullable().optional(),
+  /** A short detail: the new role, or the email of a revoked invite. */
+  detail: z.string().nullable().optional(),
   createdAt: Iso,
 });
 export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });

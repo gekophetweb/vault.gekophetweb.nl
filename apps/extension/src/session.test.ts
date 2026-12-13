@@ -206,6 +206,18 @@ describe("ExtensionSession", () => {
     expect(await browser.storage.session.get()).toEqual({});
   });
 
+  it("online, an unlock with a password changed elsewhere signs out with a notice", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    server.state.newSalt = "c29tZSBvdGhlciBzYWx0IG9mIDE2Yg";
+    await expect(s.unlock(server.password)).rejects.toMatchObject({ code: "password_changed_elsewhere" });
+    expect(s.state()).toMatchObject({ phase: "anon", notice: expect.stringMatching(/changed on another device/) });
+    expect(s.account()).toBeNull();
+    expect(await session.getUnlocked()).toBeNull();
+    expect(await local.getRefreshToken(USER_ID)).toBeFalsy();
+  });
+
   it("sign out during unlock leaves nothing open", async () => {
     const server = await fakeServer();
     const storage = freshStorage();

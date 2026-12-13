@@ -7,6 +7,7 @@ import {
   decryptTeamRoster,
   deriveRecoveryAuth,
   encryptTeamName,
+  encryptTeamNotes,
   encryptTeamRoster,
   fromB64url,
   openTeamKey,
@@ -596,5 +597,87 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     const t = await makeTeam(s, admin);
     const bob = await fullMember(s, admin, t, "bob@example.com");
     expect((await call(s, "GET", `/api/teams/${t.id}/audit`, bob.auth)).status).toBe(404);
+  });
+});
+
+describe("team audit details and stale invites", () => {
+  type Ev = { event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null };
+  const events = async (s: Setup, u: U, teamId: string) =>
+    ((await (await call(s, "GET", `/api/teams/${teamId}/audit`, u.auth)).json()) as { events: Ev[] }).events;
+
+  it("names the member an event is about, the new role, and records withdrawn, declined and notes events", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth);
+
+    await invite(s, admin, t.id, "dave@example.com");
+    const [inv] = await db.orm.select({ id: teamInvites.id }).from(teamInvites).where(eq(teamInvites.teamId, t.id));
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${inv!.id}`, admin.auth)).status).toBe(204);
+    const erin = await newUser(s, "erin@example.com");
+    await invite(s, admin, t.id, "erin@example.com");
+    const einv = (await listTeams(s, erin)).invites[0]!;
+    expect((await call(s, "DELETE", `/api/team-invites/${einv.id}`, erin.auth)).status).toBe(204);
+    const notesEnc = await encryptTeamNotes(t.key, t.ref, { removals: [] });
+    expect((await call(s, "PUT", `/api/teams/${t.id}/notes`, admin.auth, { notesEnc, keyVersion: 1 })).status).toBe(204);
+
+    const ev = await events(s, admin, t.id);
+    const one = (e: string) => ev.find((x) => x.event === e)!;
+    expect(one("team_role_changed")).toMatchObject({ targetEmail: "bob@example.com", detail: "admin" });
+    expect(one("team_removed")).toMatchObject({ targetEmail: "carol@example.com" });
+    expect(ev.filter((x) => x.event === "team_confirmed").map((x) => x.targetEmail).sort()).toEqual(["bob@example.com", "carol@example.com"]);
+    expect(one("team_invite_revoked")).toMatchObject({ actorEmail: "admin@example.com", detail: "dave@example.com" });
+    expect(one("team_invite_declined")).toMatchObject({ actorEmail: "erin@example.com" });
+    expect(one("team_notes_changed")).toMatchObject({ actorEmail: "admin@example.com" });
+  });
+
+  it("a team id a deleted team's log still names cannot be taken again", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const old = await makeTeam(s, admin);
+    // The team goes; its audit rows stay.
+    await db.orm.delete(teams).where(eq(teams.id, old.id));
+    const key = createTeamKey();
+    const ref = { teamId: old.id, keyVersion: 1 };
+    const res = await call(s, "POST", "/api/teams", admin.auth, {
+      id: old.id,
+      nameEnc: await encryptTeamName(key, ref, "Squatter"),
+      wrappedTeamKey: await sealTeamKey(key, admin.keys.publicKey, ref, admin.userId),
+      rosterEnc: await encryptTeamRoster(key, ref, { members: [{ userId: admin.userId, publicKey: toB64url(admin.keys.publicKey) }] }),
+    });
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("conflict");
+  });
+
+  it("open invites an admin sent go when they are made a member, removed, or leave", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const openBy = async (u: U) =>
+      (await db.orm.select({ id: teamInvites.id }).from(teamInvites).where(eq(teamInvites.invitedBy, u.userId))).length;
+
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, bob, t.id, "x1@example.com")).status).toBe(204);
+    expect(await openBy(bob)).toBe(1);
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "member" })).status).toBe(204);
+    expect(await openBy(bob)).toBe(0);
+
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, bob, t.id, "x2@example.com")).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth)).status).toBe(204);
+    expect(await openBy(bob)).toBe(0);
+
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, carol, t.id, "x3@example.com")).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, carol.auth)).status).toBe(204);
+    expect(await openBy(carol)).toBe(0);
+    // The remaining admin's own invites stay.
+    expect((await invite(s, admin, t.id, "x4@example.com")).status).toBe(204);
+    expect(await openBy(admin)).toBe(1);
   });
 });

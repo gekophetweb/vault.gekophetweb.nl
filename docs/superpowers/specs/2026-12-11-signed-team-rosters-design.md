@@ -170,17 +170,19 @@ Every change to members or roles is a new signed list, made on an admin's device
 
 ### 5.4 The safety-number check (core, all three apps)
 
-- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, shown as
-  12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
+- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, expanded with HKDF into
+  the digits (5 bytes per group, so every group is uniform), shown as 12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
   built from both keys, as in Signal, so one comparison covers both directions.)*
-- **Typed, not clicked.** When the check starts, each device picks **two of the 12 groups at random**
+- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**
   and asks its user to type them as the other person reads them out; it compares with what it computed.
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
   QR code, which compares the whole number. A device that computed a different number (the server
   swapped a key on either side) never matches; a wrong entry starts a new check with new groups, asking
-  more of them after each miss (2, then 4, then all 12; a pass resets it). The level is stored on the
+  more of them after each miss (4, then 8, then all 12; a pass resets it). *(Was 2/4/12; raised in the security
+  review of 2026-12-13: two groups are ~33 bits, which a forger with many tries could reach.)* The own number is
+  shown while it is read out, then hidden while the other person's groups are typed, so the user can't copy it in. The level is stored on the
   device, so restarting the app doesn't reset it *(changed after final review)*.
 - **One conversation, both sides at once.** *(my call, after review: a second call per member would
   be the friction B already costs, twice.)* The check happens while the member is still `accepted`,
@@ -377,3 +379,17 @@ default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in pr
 - An admin, not the client automatically, signs an existing team's first list (§5.6.2).
 - Unchecked members of existing teams keep the key they hold but take no new key (§5.6.4).
 - Two-release rollout and `426` refusals for old apps (§5.6.5, §5.7).
+
+## Security review changes (2026-12-13)
+
+- **No trust on first use under release B for a device's first key.** A device with signed lists on, and no
+  anchor (or only a reset) for a team, no longer takes the first sealed key it sees: it waits for a signed list or
+  the safety-number check. Release A (flag off) keeps trust on first use.
+- **Release A confirm types the fingerprint.** The admin's confirm screen no longer shows the member's 8-group
+  key fingerprint to click through; the admin types 4 groups picked at random, read out by the member.
+- **A rotation can't silently drop a trusted member.** In signed mode, a rotation refuses
+  (`trusted_member_missing`) when members of the trusted list are missing from the server's confirmed list
+  beyond the pending removals.
+- **No item rollback across a key change.** Once a pull ran under the current team key, rows from the server open
+  only under that key; a kept older key opens only rows that were already local.
+

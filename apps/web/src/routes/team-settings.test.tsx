@@ -33,7 +33,7 @@ async function acceptedC(w: TeamWorld, teamId: string, inviter: VaultAccount) {
 const region = (name: string) => within(screen.getByRole("region", { name }));
 
 describe("team settings as an admin", () => {
-  it("lists members and invites; Confirm shows the fingerprint and the exact text, then confirms", async () => {
+  it("lists members and invites; Confirm asks for typed fingerprint groups (never shown), then confirms", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");
     const c = await acceptedC(w, teamId, w.session.account!);
@@ -49,13 +49,22 @@ describe("team settings as an admin", () => {
 
     await user.click(members.getByRole("button", { name: `Confirm ${C_EMAIL}` }));
     const dialog = within(await screen.findByRole("dialog"));
-    expect(
-      dialog.getByText(
-        `Compare this code with the one ${C_EMAIL} sees under Settings → Security. If they match, nobody can read the team's items in their place.`,
-      ),
-    ).toBeTruthy();
-    expect(await dialog.findByText(await c.myFingerprint())).toBeTruthy();
-    await user.click(dialog.getByRole("button", { name: "They match, confirm" }));
+    // Release A: the fingerprint is never shown here; the admin types the groups C reads out, Confirm waits for them.
+    const fp = (await c.myFingerprint()).split(" ");
+    expect(dialog.queryByText(fp.join(" "))).toBeNull();
+    const confirmButton = dialog.getByRole("button", { name: /^Confirm$/ });
+    const inputs = dialog.getAllByLabelText(/^Group \d$/) as HTMLInputElement[];
+    expect(inputs).toHaveLength(4);
+    for (const input of inputs) await user.type(input, "0000");
+    expect(await dialog.findByText(/Those groups don't match/)).toBeTruthy();
+    expect((confirmButton as HTMLButtonElement).disabled).toBe(true);
+    for (const input of inputs) {
+      const n = Number(/^Group (\d)$/.exec(input.labels![0]!.textContent!)![1]);
+      await user.clear(input);
+      await user.type(input, fp[n - 1]!.toUpperCase());
+    }
+    await waitFor(() => expect((confirmButton as HTMLButtonElement).disabled).toBe(false));
+    await user.click(confirmButton);
     await waitFor(() => expect(w.world.team(teamId).members.get(C_ID)?.status).toBe("confirmed"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await c.sync();

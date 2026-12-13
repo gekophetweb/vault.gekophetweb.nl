@@ -286,7 +286,7 @@ export class TeamSpace {
     try {
       await this.openKeys(ctx);
       const trust = ctx.signed?.trust(this.id);
-      if (ctx.signed && this.isSigned(trust)) {
+      if (ctx.signed && (this.isSigned(trust) || this.unanchoredFirstKey(ctx))) {
         await this.syncRoster(ctx, ctx.signed);
         // Remembered only on evidence a server without the team key can't fake (R42): a check, a verified list,
         // or a served list that opened under a key held here (`rootWithoutCheck`).
@@ -362,6 +362,18 @@ export class TeamSpace {
    */
   isSigned(trust: TeamTrust | undefined): boolean {
     return this.seenSigned || (this.dto.rosterSeq ?? null) !== null || trust !== undefined || this.roster?.current() != null;
+  }
+
+  /**
+   * Signed lists on and no team key held here, with no real anchor to check a first key against: the old rules
+   * would take the server's first key on trust (`trustFirst`). Whether a team is signed rests partly on the
+   * server's word (`rosterSeq`, the space list), which a new device or a new member can't check, so such a team
+   * goes the signed way and waits for a trusted list (design §2: no device trusts a team before its user checked).
+   */
+  private unanchoredFirstKey(ctx: ActivateContext): boolean {
+    if (this.keys.size > 0) return false;
+    const anchor = ctx.anchor(this.id);
+    return !anchor || "reset" in anchor;
   }
 
   /**

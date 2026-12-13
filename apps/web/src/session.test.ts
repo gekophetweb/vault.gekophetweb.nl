@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
-import { KdfParamsError, deriveLoginKeys, newItemPayload } from "@vault/core";
+import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount } from "@vault/core";
 import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -80,10 +80,26 @@ describe("Session login", () => {
     await s2.unlock(server.password);
     expect(s2.state().phase).toBe("unlocked");
     expect(s2.vault!.items()).toEqual([]);
-    // No prelogin/login round trip (only background syncs, which fail offline).
+    // No login round trip: only the stale-cache check, which fails offline (and background syncs).
     const paths = server.fetch.mock.calls.slice(before).map((c) => pathOf(c[0]));
-    expect(paths.filter((p) => p.startsWith("/api/auth"))).toEqual([]);
+    expect(paths.filter((p) => p.startsWith("/api/auth"))).toEqual(["/api/auth/prelogin"]);
     s2.dispose();
+  });
+
+  it("online, an unlock with a password changed elsewhere signs this device out", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s1 = newSession(server, storage);
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    s1.lock();
+    // Another device changed the master password: the server now has another salt.
+    server.state.newSalt = "c29tZSBvdGhlciBzYWx0IG9mIDE2Yg";
+    await expect(s1.unlock(server.password)).rejects.toMatchObject({ code: "password_changed_elsewhere" });
+    expect(s1.state().phase).toBe("anon");
+    expect(s1.signInNotice()).toMatch(/changed on another device/);
+    // The old password opens nothing here any more (the cache waits for a sign-in with the new one).
+    await expect(s1.unlock(server.password)).rejects.toMatchObject({ code: "not_signed_in" });
+    s1.dispose();
   });
 
   it("opens the account with the login's keys and caches them for an offline unlock", async () => {
@@ -235,6 +251,21 @@ describe("Session recover", () => {
     installFastArgon2();
   });
 
+  it("replaces the recovery key in the same step and returns the new one (never sent)", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    const { recoveryKey } = await s.finishRecovery(rec, "a brand new master password");
+    expect(recoveryKey).not.toBe(server.state.acct.secrets.recoveryKey);
+    const [req] = server.state.requests.filter((r) => r.path === "/api/auth/recover");
+    const sent = req!.body.newRecovery as { recoveryAuth: string; wrappedAccountKeyRecovery: string };
+    expect(sent.recoveryAuth).toBe(await deriveRecoveryAuth(recoveryKey));
+    expect(await recoverAccount(recoveryKey, sent.wrappedAccountKeyRecovery)).toEqual(
+      await recoverAccount(server.state.acct.secrets.recoveryKey, server.state.acct.registration.wrappedAccountKeyRecovery),
+    );
+    expect(JSON.stringify(server.state.requests)).not.toContain(recoveryKey);
+  });
+
   it("resubmits with a TOTP code without recomputing the new keys", async () => {
     const server = await fakeServer({ totp: "654321" });
     const s = newSession(server);
@@ -244,6 +275,8 @@ describe("Session recover", () => {
     const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover");
     expect(recs).toHaveLength(2);
     expect(recs[0]!.body.authKey).toBe(recs[1]!.body.authKey);
+    // The same new recovery key on the retry, too.
+    expect(recs[0]!.body.newRecovery).toEqual(recs[1]!.body.newRecovery);
     expect(recs[0]!.body.wrappedAccountKey).toBe(recs[1]!.body.wrappedAccountKey);
     expect(recs[1]!.body.totpCode).toBe("654321");
     expect(JSON.stringify(server.state.requests)).not.toContain(server.state.acct.secrets.recoveryKey);

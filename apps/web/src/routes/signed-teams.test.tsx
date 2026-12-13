@@ -41,6 +41,7 @@ function trustAs(account: VaultAccount, state: "trusted" | "legacy" | "waiting_c
   });
 }
 const typeRight = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(screen.getByRole("button", { name: "Next: type their groups" }));
   await user.type(screen.getByLabelText("Group 1"), GROUPS[0]!);
   await user.type(screen.getByLabelText("Group 5"), GROUPS[4]!);
   await user.click(screen.getByRole("button", { name: "Check" }));
@@ -126,8 +127,9 @@ describe("Teams page (member) with signed lists", () => {
   it("names the admin to check with by email (R38), closed or open", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "closed-team", trustState: "waiting_check", admin: B_ID, adminEmail: B_EMAIL }]);
     const orig = account.teams.bind(account);
     let mapped: ReturnType<typeof orig> = [];
@@ -149,8 +151,9 @@ describe("Teams page (member) with signed lists", () => {
   it("an admin with no email shows 'an admin of <team name>'", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "waiting_check" }]);
     vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: "" } }));
     const user = userEvent.setup();
@@ -164,8 +167,9 @@ describe("Teams page (member) with signed lists", () => {
   it("a team that can't be verified here is listed with its line, and no check (R37)", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "closed-team", trustState: "unverifiable" }]);
     trustAs(account, "unverifiable");
     renderAt(w.session, "/teams");
@@ -182,8 +186,9 @@ describe("Teams page (member) with signed lists", () => {
   it("a conflict shows the member-list copy and Check again", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "conflict", admin: B_ID }]);
     vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
     const user = userEvent.setup();
@@ -192,6 +197,7 @@ describe("Teams page (member) with signed lists", () => {
       await screen.findByText("This team's member list doesn't match on your devices — check again with an admin"),
     ).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Check again" }));
+    await user.click(await screen.findByRole("button", { name: "Next: type their groups" }));
     expect(await screen.findByLabelText("Group 1")).toBeTruthy();
     w.session.dispose();
   });
@@ -258,8 +264,9 @@ describe("Team settings with signed lists", () => {
   it("roles come from the trusted list; making someone an admin without a check opens the check with them (R35)", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops", "admin");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     trustAs(account, "trusted");
     // B is an admin on the server, a member in the list this device trusts.
     vi.spyOn(account, "listedRoles").mockReturnValue(new Map([[B_ID, "member"]]));
@@ -273,6 +280,7 @@ describe("Team settings with signed lists", () => {
     await user.selectOptions(select, "admin");
     expect(await screen.findByText(message)).toBeTruthy();
     expect(setRole).toHaveBeenCalledWith(teamId, B_ID, "admin");
+    await user.click(await screen.findByRole("button", { name: "Next: type their groups" }));
     expect(await screen.findByLabelText("Group 1")).toBeTruthy();
     expect(checkMember).toHaveBeenCalledWith(teamId, B_ID);
     w.session.dispose();
@@ -281,8 +289,9 @@ describe("Team settings with signed lists", () => {
   it("offers the check only with members whose check admin is this admin (R38)", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops", "admin");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     trustAs(account, "trusted");
     vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([]);
     renderAt(w.session, `/teams/${teamId}/settings`);
@@ -295,8 +304,9 @@ describe("Team settings with signed lists", () => {
   it("an admin can check with a confirmed member of a signed team", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
-    signed(account);
     const teamId = await sharedTeam(w, "Ops", "admin");
+    // Joined under release A (key held here), then this device switched to signed lists.
+    signed(account);
     trustAs(account, "trusted");
     const awaiting = vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([B_ID]);
     const checkMember = vi.spyOn(account, "checkMember").mockResolvedValue(check());
@@ -304,6 +314,7 @@ describe("Team settings with signed lists", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await screen.findByRole("button", { name: `Check with ${B_EMAIL}` }));
     expect(awaiting).toHaveBeenCalledWith(teamId);
+    await user.click(await screen.findByRole("button", { name: "Next: type their groups" }));
     expect(await screen.findByLabelText("Group 1")).toBeTruthy();
     expect(checkMember).toHaveBeenCalledWith(teamId, B_ID);
     w.session.dispose();

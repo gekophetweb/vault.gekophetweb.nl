@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { deriveRecoveryAuth } from "@vault/core";
 import { AUTO_LOCK_KEY } from "../session";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
@@ -354,6 +355,36 @@ describe("settings: fingerprint failure", () => {
     renderAt(session, "/vault/settings");
     const r = within(await screen.findByRole("region", { name: "Security" }));
     expect((await r.findByRole("alert")).textContent).toMatch(/couldn't show your key fingerprint/i);
+    session.dispose();
+  });
+});
+
+describe("settings: recovery key", () => {
+  it("checks the password here, shows the new key, and sends it only once it is saved", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Recovery key");
+    await user.type(r.getByLabelText("Master password"), "not my password at all");
+    await user.click(r.getByRole("button", { name: "Make a new recovery key" }));
+    expect(await r.findByRole("alert")).toBeTruthy();
+    expect(calls(server, "/api/account/recovery-key")).toHaveLength(0);
+
+    await user.clear(r.getByLabelText("Master password"));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Make a new recovery key" }));
+    const key = (await r.findByTestId("recovery-key")).textContent!;
+    expect(key).toMatch(/^[A-Z0-9-]+$/);
+    // Nothing is sent before the user says they saved it.
+    const use = r.getByRole("button", { name: "Use this recovery key" }) as HTMLButtonElement;
+    expect(use.disabled).toBe(true);
+    expect(calls(server, "/api/account/recovery-key")).toHaveLength(0);
+    await user.click(r.getByLabelText(/I saved my recovery key/));
+    await user.click(use);
+    expect(await r.findByText("New recovery key saved. The old one no longer works.")).toBeTruthy();
+
+    const [req] = calls(server, "/api/account/recovery-key");
+    expect(Object.keys(req!.body).sort()).toEqual(["currentAuthKey", "recoveryAuth", "wrappedAccountKeyRecovery"]);
+    expect(req!.body.recoveryAuth).toBe(await deriveRecoveryAuth(key));
+    expect(JSON.stringify(server.state.requests)).not.toContain(key);
     session.dispose();
   });
 });

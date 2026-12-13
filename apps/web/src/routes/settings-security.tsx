@@ -2,8 +2,9 @@ import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode
 import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
-import { rewrapForNewPassword } from "@vault/core";
+import { createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
 import { MasterPasswordField } from "../components/MasterPasswordField";
+import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
@@ -148,6 +149,113 @@ export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled
           {busy ? "Working…" : "Change master password"}
         </button>
       </form>
+    </Block>
+  );
+}
+
+// ---- recovery key ----
+
+type RecoveryStage = { s: "idle" } | { s: "show"; recoveryKey: string; recoveryAuth: string; wrappedAccountKeyRecovery: string; currentAuthKey: string } | { s: "done" };
+
+/**
+ * Makes a new recovery key (a leaked one, or after a recovery): the old one stops working. The new key is shown and
+ * must be saved before it is sent, so an answer lost on the way never leaves the account with a key nobody saw.
+ */
+export function RecoveryKeySection({ twoFactorEnabled = false }: { twoFactorEnabled?: boolean }) {
+  const session = useSession();
+  const { email } = useSessionState();
+  const [stage, setStage] = useState<RecoveryStage>({ s: "idle" });
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const showCode = twoFactorEnabled || needCode;
+  const { busy, error, run } = useAction();
+  const id = useId();
+
+  const prepare = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pw || busy) return;
+    await run(async () => {
+      // Checked on this device first (no network call for a wrong password).
+      const { authKey: currentAuthKey, accountKey } = await session.confirmPassword(pw);
+      try {
+        const fresh = await createRecoveryMaterial(accountKey);
+        setStage({ s: "show", ...fresh, currentAuthKey });
+      } finally {
+        accountKey.fill(0);
+      }
+    });
+  };
+
+  const send = async () => {
+    if (stage.s !== "show") return;
+    const { recoveryAuth, wrappedAccountKeyRecovery, currentAuthKey } = stage;
+    const ok = await run(async () => {
+      try {
+        await session.api.changeRecoveryKey({
+          currentAuthKey,
+          recoveryAuth,
+          wrappedAccountKeyRecovery,
+          ...(showCode ? { totpCode: code.trim() } : {}),
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+        throw err;
+      }
+    });
+    if (ok) {
+      setPw("");
+      setCode("");
+      setStage({ s: "done" });
+    }
+  };
+
+  return (
+    <Block title="Recovery key">
+      {stage.s === "show" ? (
+        <>
+          <p>Save this new recovery key. Once you use it, your old recovery key stops working.</p>
+          {showCode && (
+            <div className="field">
+              <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+              <input
+                id={`${id}-code`}
+                className="mono code-input"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={10}
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+              />
+            </div>
+          )}
+          <Alert error={error} />
+          <RecoveryKeyBox recoveryKey={stage.recoveryKey} email={email ?? ""} doneLabel={busy ? "Working…" : "Use this recovery key"} onDone={() => void send()} />
+          <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => setStage({ s: "idle" })}>
+            Cancel
+          </button>
+        </>
+      ) : (
+        <form onSubmit={prepare} noValidate>
+          <p className="hint">
+            Make a new recovery key if yours may have been seen by someone else, or after you used it. The old one stops
+            working.
+          </p>
+          <div className="field">
+            <label htmlFor={`${id}-pw`}>Master password</label>
+            <SecretInput id={`${id}-pw`} value={pw} onChange={setPw} autoComplete="current-password" />
+          </div>
+          <Alert error={error} />
+          {stage.s === "done" && (
+            <p className="notice" role="status">
+              New recovery key saved. The old one no longer works.
+            </p>
+          )}
+          <button type="submit" className="btn" disabled={!pw || busy}>
+            {busy ? "Working…" : "Make a new recovery key"}
+          </button>
+        </form>
+      )}
     </Block>
   );
 }

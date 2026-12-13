@@ -13,12 +13,15 @@ import { Block } from "./settings-security";
 import { roleLabel } from "./teams";
 
 type Members = Awaited<ReturnType<VaultAccount["members"]>>;
-type AuditEvent = { event: string; actorEmail: string | null; createdAt: string };
+type AuditEvent = { event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null; createdAt: string };
 
 const EVENT_LABELS: Record<string, string> = {
   team_created: "Team created",
   team_renamed: "Team renamed",
   team_invited: "Member invited",
+  team_invite_revoked: "Invite withdrawn",
+  team_invite_declined: "Invite declined",
+  team_notes_changed: "Notes changed",
   team_accepted: "Invite accepted",
   team_confirmed: "Member confirmed",
   team_role_changed: "Role changed",
@@ -414,7 +417,10 @@ function ActivityBlock({ teamId }: { teamId: string }) {
           {events.map((e, i) => (
             <li key={`${e.createdAt}-${i}`}>
               <div>
-                <strong>{EVENT_LABELS[e.event] ?? e.event}</strong>
+                <strong>
+                  {EVENT_LABELS[e.event] ?? e.event}
+                  {(e.targetEmail || e.detail) && `: ${[e.targetEmail, e.detail].filter(Boolean).join(", ")}`}
+                </strong>
                 <span className="hint">
                   {e.actorEmail ?? "A deleted account"}, {new Date(e.createdAt).toLocaleString()}
                 </span>

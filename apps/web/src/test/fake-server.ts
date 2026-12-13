@@ -278,6 +278,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           throw new TypeError("Failed to fetch");
         }
         return json(204, null);
+      case "/api/account/recovery-key":
+        if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+        return json(204, null);
       case "/api/account/2fa/setup":
         if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
         return json(200, {

@@ -6,51 +6,11 @@ import { Generator } from "../components/Generator";
 import { RevealToggle } from "../components/RevealToggle";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
+import { RecoveryKeyStep } from "../components/RecoveryKeyStep";
 import { describeError } from "../errors";
 import { useSession } from "../session-context";
 
 type Step = { kind: "form" } | { kind: "key"; recoveryKey: string; email: string } | { kind: "done"; email: string };
-
-function downloadRecoveryKey(key: string, email: string) {
-  const text =
-    `Vault recovery key for ${email}\n\n${key}\n\n` +
-    "Keep this somewhere safe and offline. With it you can reset your master password.\n" +
-    "Anyone who has it and access to your email can take over your vault.\n";
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "vault-recovery-key.txt";
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function RecoveryKeyStep({ recoveryKey, email, onDone }: { recoveryKey: string; email: string; onDone: () => void }) {
-  const [saved, setSaved] = useState(false);
-  return (
-    <AuthShell
-      title="Save your recovery key"
-      lead="If you forget your master password, this key is the only way back into your vault. We can't reset it for you."
-    >
-      <code className="recovery-key" data-testid="recovery-key">
-        {recoveryKey}
-      </code>
-      <div className="actions">
-        <button type="button" className="btn" onClick={() => downloadRecoveryKey(recoveryKey, email)}>
-          Download as text
-        </button>
-      </div>
-      <label className="check check-strong">
-        <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I saved my recovery key
-        somewhere safe
-      </label>
-      <button type="button" className="btn btn-primary btn-wide" disabled={!saved} onClick={() => saved && onDone()}>
-        Continue
-      </button>
-    </AuthShell>
-  );
-}
 
 export function RegisterPage() {
   const session = useSession();

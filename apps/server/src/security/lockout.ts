@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { and, eq, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { loginAttempts } from "../db/schema.js";
+import { loginAttempts, loginKnownNetworks } from "../db/schema.js";
 import { ipBucket } from "./rate-limit.js";
 
 /**
@@ -19,6 +19,8 @@ export const BASE_LOCK_S = 60;
 export const MAX_LOCK_S = 3600;
 /** The counter restarts when the last counted attempt is older than this. */
 export const DECAY_HOURS = 24;
+/** A network where the email signed in stays exempt from the email-wide lock this long after the last sign-in. */
+export const KNOWN_NETWORK_DAYS = 30;
 
 /**
  * Failures are tracked per email, not per user, so unknown emails behave exactly like known ones
@@ -89,6 +91,9 @@ export async function clearFailures(db: Db, hash: string): Promise<void> {
 /** Deletes rows with no active lock whose last counted attempt is over 24 h old. Returns the count. */
 export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
   const nowTs = sql`${now.toISOString()}::timestamptz`;
+  await db.orm
+    .delete(loginKnownNetworks)
+    .where(sql`${loginKnownNetworks.lastOkAt} < ${nowTs} - interval '${sql.raw(String(KNOWN_NETWORK_DAYS))} days'`);
   const rows = await db.orm
     .delete(loginAttempts)
     .where(
@@ -110,19 +115,44 @@ export function lockKeys(secret: string, normalizedEmail: string, ip: string | u
   };
 }
 
-export type HeldAttempt = { keys: LockKeys; pair: Reservation; email: Reservation };
+export type HeldAttempt = { keys: LockKeys; pair: Reservation; email: Reservation | null };
+
+/** True when this email signed in from this network (`pair`) within KNOWN_NETWORK_DAYS. */
+export async function isKnownNetwork(db: Db, pair: string, now: Date): Promise<boolean> {
+  const since = new Date(now.getTime() - KNOWN_NETWORK_DAYS * 86_400_000);
+  const [row] = await db.orm
+    .select({ lastOkAt: loginKnownNetworks.lastOkAt })
+    .from(loginKnownNetworks)
+    .where(eq(loginKnownNetworks.pairHash, pair))
+    .limit(1);
+  return !!row && row.lastOkAt.getTime() > since.getTime();
+}
+
+/** A sign-in from this network: it is exempt from the email-wide lock for the next KNOWN_NETWORK_DAYS. */
+export async function rememberNetwork(db: Db, pair: string, now: Date): Promise<void> {
+  await db.orm
+    .insert(loginKnownNetworks)
+    .values({ pairHash: pair, lastOkAt: now })
+    .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now } });
+}
 
 /**
  * Counts one attempt against both counters, before any password work. `locked` (seconds) when
  * either refuses; then nothing stays counted.
+ *
+ * The email-wide counter is skipped for a network where the email signed in lately (`isKnownNetwork`), and with
+ * `emailWide: false` (recovery: a 256-bit secret nobody guesses): spread over many networks, someone who only knows
+ * the address could otherwise keep its owner locked out everywhere. The per-network counter always applies.
  */
 export async function reserveAttempts(
   db: Db,
   keys: LockKeys,
   now: Date,
+  opts: { emailWide?: boolean } = {},
 ): Promise<{ held: HeldAttempt } | { locked: number }> {
   const pair = await reserveAttempt(db, keys.pair, now, LOCK_AFTER);
   if (!pair) return { locked: (await lockedFor(db, keys.pair, now)) ?? 1 };
+  if (opts.emailWide === false || (await isKnownNetwork(db, keys.pair, now))) return { held: { keys, pair, email: null } };
   const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
   if (!email) {
     await releaseAttempt(db, keys.pair, pair.tookLock);
@@ -134,7 +164,7 @@ export async function reserveAttempts(
 /** Gives back an attempt that was not a failure, on both counters. */
 export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
   await releaseAttempt(db, h.keys.pair, h.pair.tookLock);
-  await releaseAttempt(db, h.keys.email, h.email.tookLock);
+  if (h.email) await releaseAttempt(db, h.keys.email, h.email.tookLock);
 }
 
 /** A success: both counters start over. */

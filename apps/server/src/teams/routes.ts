@@ -8,7 +8,7 @@ import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -163,6 +163,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
       return true;
     });
     if (out instanceof Response) return out;
@@ -178,7 +179,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if ((b.removeUserIds ?? []).some((x) => x.toLowerCase() === userId)) {
       return fail(c, 400, "validation", "Use leave to remove yourself");
     }
-    const removed: { email: string }[] = [];
+    const removed: { email: string; userId: string }[] = [];
     const out = await inTx(async (t) => {
       removed.length = 0;
       const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters, removed);
@@ -187,7 +188,9 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
       if (r === "upgrade_required") throw new Stop(fail(c, 426, "upgrade_required", "This team needs an updated app"));
       if (r === "quota") throw new Stop(fail(c, 400, "validation", "Invalid request: quota exceeded"));
-      for (let i = 0; i < removed.length; i++) await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
+      for (const r of removed) {
+        await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: r.userId });
+      }
       await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
       return teamDto(t, userId, teamId);
     });
@@ -212,6 +215,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
         const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
+        // A deleted team's audit rows outlive it (no foreign key): an id they still name is taken, or its new admin
+        // would read the old team's log.
+        const [used] = await t.select({ id: auditLog.id }).from(auditLog).where(eq(auditLog.teamId, b.id)).limit(1);
+        if (used) throw new Stop(fail(c, 409, "conflict", "Team id already exists"));
         // Never refused for being unsigned, even with signing required (R40a): a team made without a list has no
         // signed list yet, like any team before an admin signs one, so there is nothing to downgrade.
         await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });

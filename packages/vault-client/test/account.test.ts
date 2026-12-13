@@ -49,6 +49,7 @@ import {
   TEAM_KEY_ANCHOR_MISMATCH,
   TEAM_KEY_UNTRUSTED,
   TEAM_TRUST_CONFLICT,
+  TRUSTED_MEMBER_MISSING,
   USER_KEYS_CHANGED,
   VaultAccount,
   VaultLockedError,
@@ -488,6 +489,21 @@ describe("VaultAccount", () => {
       const row = t.space.itemRows.get(one)!;
       const p = await decryptTeamItem(key2, { teamId, keyVersion: 2 }, one, row.wrappedItemKey, row.payloadEnc);
       expect(p.name).toBe("One");
+    });
+
+    it("after the rotation, a server serving an item's pre-rotation row can't roll it back on a member's device", async () => {
+      const { w, a, c, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      const before = structuredClone(space.itemRows.get(one)!);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      await c.sync();
+      expect(space.keyVersion).toBe(2);
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+      // The server puts back the row from before the rotation (opens only under key 1, which C still keeps).
+      space.itemRows.set(one, { ...before, revision: ++space.revision });
+      await c.sync();
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["Two"]);
     });
 
     it("a rotation that gets one 409 resyncs, retries and keeps the edit that raced it", async () => {
@@ -1841,6 +1857,23 @@ describe("VaultAccount", () => {
         expect(sealedVersions(sB, B, teamId)).toEqual([1]);
       });
 
+      it("a new device takes no first key on the server's word: a server hiding the list, the space list and rosterSeq can't make it trust a key of its own", async () => {
+        const { w, a, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        // The server hides every sign that the team is signed, and B's space list (with its anchor) ...
+        const t = w.server.team(teamId);
+        t.rosterSeq = null;
+        t.rosters = [];
+        w.server.user(B).spaceList = null;
+        // ... and seals a team key of its own to B's real public key.
+        await forgeKey(w, teamId, 2);
+        t.keyLinks.clear();
+        const fresh = await openSigned(w, B);
+        await fresh.sync();
+        expect(fresh.team(teamId)).toBeUndefined();
+        expect(fresh.teamsAwaitingCheck().map((x) => x.id)).toEqual([teamId]);
+      });
+
       it("after a reload too, a server dropping the signed list doesn't put the team back on the old rules (R39)", async () => {
         const { w, a, b, sB, teamId } = await legacyTeam();
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
@@ -1998,7 +2031,7 @@ describe("VaultAccount", () => {
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.ask).toHaveLength(2);
+        expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
         const mine = await b.checkWithAdmin(teamId);
         expect(await mine.submit(mine.ask.map(() => "00000"))).toBe(false);
@@ -2010,15 +2043,15 @@ describe("VaultAccount", () => {
         await b2.sync();
         const theirs2 = await a2.checkMember(teamId, B);
         const mine2 = await b2.checkWithAdmin(teamId);
-        expect(theirs2.ask).toHaveLength(4);
-        expect(mine2.ask).toHaveLength(4);
+        expect(theirs2.ask).toHaveLength(8);
+        expect(mine2.ask).toHaveLength(8);
         // A pass resets it, also after a reload.
         expect(await mine2.submit(mine2.ask.map((i) => theirs2.groups[i]!))).toBe(true);
         expect(await theirs2.submit(theirs2.ask.map((i) => mine2.groups[i]!))).toBe(true);
         a2.lock();
         const a3 = await openSigned(w, A, sA);
         await a3.sync();
-        expect((await a3.checkMember(teamId, B)).ask).toHaveLength(2);
+        expect((await a3.checkMember(teamId, B)).ask).toHaveLength(4);
       });
 
       it("seq 1 names only the signing admin as admin: another admin on the server goes in as a member, marked (R35)", async () => {
@@ -2206,9 +2239,9 @@ describe("VaultAccount", () => {
         const mine = await b.checkWithAdmin(teamId);
         expect(mine.groups).toEqual(theirs.groups);
         // A miss asks more groups in the admin's next session for that member.
-        expect(theirs.ask).toHaveLength(2);
+        expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
-        expect((await a.checkMember(teamId, B)).ask).toHaveLength(4);
+        expect((await a.checkMember(teamId, B)).ask).toHaveLength(8);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         await b.sync();
         expect(b.team(teamId)!.trustState).toBe("trusted");
@@ -2752,6 +2785,16 @@ describe("VaultAccount", () => {
         const next = await serverList(w, teamId, seq + 1, await serverKey(w, teamId, B, 2));
         expect(next.body.members.map((m) => m.userId)).toEqual([A, B].sort());
         expect(trusted(a, teamId)!.body.seq).toBe(seq + 1);
+      });
+
+      it("a server hiding a trusted member who never left can't get them dropped from the next signed list", async () => {
+        const { w, a, teamId } = await team3();
+        const seq = w.server.team(teamId).rosterSeq!;
+        w.server.hideFromMembers.add(C);
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: TRUSTED_MEMBER_MISSING });
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBe(seq);
+        expect(t.space.keyVersion).toBe(1);
       });
 
       it("setRole signs seq+1 with the role changed and sends its seq", async () => {

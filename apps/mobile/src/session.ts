@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -406,6 +406,11 @@ export class MobileSession {
   /** Opens the cached account with `accountKey`, then wipes it. */
   private async openCached(userId: string, accountKey: Uint8Array, rec: AccountRecord): Promise<void> {
     try {
+      // Also after a biometric unlock: the stored key outlives a password change made elsewhere.
+      if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
+        await this.abortLogin(PASSWORD_CHANGED_MESSAGE);
+        throw new VaultError(PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE);
+      }
       await this.openAccount(userId, accountKey, rec.keys ?? null);
     } catch (e) {
       if (e instanceof VaultError && e.code === USER_KEYS_CHANGED) {

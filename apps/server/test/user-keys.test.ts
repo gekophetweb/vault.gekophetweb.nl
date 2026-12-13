@@ -58,22 +58,26 @@ describe("user keypairs", () => {
       const { keys, ...rest } = acct.registration;
       const res = await s.post("/api/auth/register", { email: EMAIL, ...(withKeys ? { ...rest, keys } : rest), recoveryAuth });
       expect(res.status).toBe(201);
-      return { keys, authKey: rest.authKey };
+      return { keys, authKey: rest.authKey, link: /verify\?token=([A-Za-z0-9_-]+)/.exec(s.mailer.sent.at(-1)!.text)?.[1] ?? "" };
     };
+    const verify = async (s: Setup, r: { authKey: string; link: string }) =>
+      expect((await s.post("/api/auth/verify-email", { token: r.link, authKey: r.authKey })).status).toBe(204);
 
-    it("replaces the old keypair with the new one", async () => {
+    it("a later sign-up's keypair replaces the old one only once its own link is confirmed", async () => {
       const s = setup(db);
-      await reg(s, true);
+      const first = await reg(s, true);
       const second = await reg(s, true);
+      expect(await keysRow(EMAIL)).toMatchObject([{ public_key: first.keys.publicKey }]);
+      await verify(s, second);
       const rows = await keysRow(EMAIL);
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ public_key: second.keys.publicKey, private_key_enc: second.keys.privateKeyEnc });
     });
 
-    it("removes the old keypair when the new registration has none", async () => {
+    it("removes the old keypair when the confirmed later sign-up has none", async () => {
       const s = setup(db);
       await reg(s, true);
-      await reg(s, false);
+      await verify(s, await reg(s, false));
       expect(await keysRow(EMAIL)).toHaveLength(0);
     });
 

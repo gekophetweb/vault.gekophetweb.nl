@@ -15,6 +15,7 @@ export { ImportError, KdfParamsError, UnsupportedPayloadError, VaultError } from
 export { hkdf } from "./crypto/hkdf.js";
 export {
   DEFAULT_KDF,
+  KDF_MAX,
   KDF_MIN,
   assertKdfParams,
   deriveMasterKey,
@@ -26,6 +27,7 @@ export {
 export { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 export {
   createAccount,
+  createRecoveryMaterial,
   unlockAccount,
   deriveAuthKey,
   deriveLoginKeys,
@@ -109,7 +111,7 @@ export {
   type RotateTeamInput,
   type RotateTeamBody,
 } from "./team.js";
-export { MATCH_RANK, isWebUrl, matchItem, matchUrl, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
+export { MATCH_RANK, isWebUrl, matchItem, matchUrl, samePort, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
 export {
   encryptSpaceList,
   decryptSpaceList,

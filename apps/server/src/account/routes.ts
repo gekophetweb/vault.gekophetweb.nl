@@ -47,6 +47,12 @@ const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: 
   wrappedAccountKey: b.wrappedAccountKey,
 });
 
+/** What the server stores for a new recovery key: the hash of its auth secret, and the account key wrapped under it. */
+const recoverySet = async (r: { recoveryAuth: string; wrappedAccountKeyRecovery: string }) => ({
+  recoveryAuthHash: await hashSecret(r.recoveryAuth),
+  wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery,
+});
+
 /** Unauthenticated recovery, step 1 and 2. Both share one 10/hour per-IP limit and the email lockout. */
 export function recoveryRoutes(deps: AppDeps): Hono {
   const { db, config } = deps;
@@ -63,6 +69,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     return u && u.emailVerifiedAt ? u : undefined;
   };
   const denied = (c: Context) => fail(c, 401, "invalid_credentials", "Invalid recovery key");
+  // The recovery secret is 256 bits: only the per-network lock applies, so someone who knows the address can't
+  // lock its owner out of recovery from many networks (see reserveAttempts).
+  const RECOVERY_LOCK = { emailWide: false } as const;
   /** Verifies recoveryAuth; unknown and unverified accounts burn the same Argon2 work. */
   const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
     (await verifySecret(u ? u.recoveryAuthHash : await dummyHash(), recoveryAuth)) && !!u;
@@ -77,7 +86,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
         res: c.json({ wrappedAccountKeyRecovery: u.wrappedAccountKeyRecovery }),
         failed: false,
       };
-    });
+    }, RECOVERY_LOCK);
   });
 
   app.post("/recover", limit, async (c) => {
@@ -91,17 +100,21 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       const gate = await totpGate(deps, c, u, b.totpCode);
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
+      // The recovery key just used is best replaced in the same step (newRecovery): it may be why the account
+      // needed recovering.
+      const recovery = b.newRecovery ? await recoverySet(b.newRecovery) : {};
       await db.orm.transaction(async (tx) => {
-        await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
+        await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
         await tx
           .update(sessions)
           .set({ revokedAt: deps.clock() })
           .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
+      if (b.newRecovery) await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false, clear: true };
-    });
+    }, RECOVERY_LOCK);
   });
 
   return app;
@@ -157,6 +170,27 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
+      return { res: c.body(null, 204), failed: false };
+    });
+  });
+
+  /**
+   * Replaces the recovery key (a leaked one, or after a recovery): the old one stops working at once. Needs the
+   * password, and the 2FA code when on, like a password change; the owner is told by mail.
+   */
+  app.post("/recovery-key", auth, async (c) => {
+    const b = await parseBody(c, S.ChangeRecoveryKeyRequest);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await totpGate(deps, c, u, b.totpCode);
+      if (gate) return gate;
+      await db.orm.update(users).set(await recoverySet(b)).where(eq(users.id, u.id));
+      await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
+      await notifyRecoveryKeyChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
     });
   });
@@ -315,6 +349,19 @@ export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string 
     return { res: fail(c, 401, "totp_invalid", "Invalid two-factor code"), failed: true };
   }
   return null;
+}
+
+/** Tells the owner their recovery key was replaced. Mail errors never change the response. */
+async function notifyRecoveryKeyChanged(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your recovery key was replaced",
+      "A new recovery key was just made for your vault; the old one no longer works.\n\nIf this was not you, change your master password now.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
 }
 
 /** Tells the owner their password changed. Mail errors never change the response. */

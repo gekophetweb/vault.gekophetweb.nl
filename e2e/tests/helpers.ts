@@ -142,10 +142,12 @@ export async function forgeTeamKey(email: string): Promise<string> {
 export async function typeTheirGroups(mine: Locator, theirs: Locator): Promise<void> {
   const shown = theirs.getByRole("list", { name: /^Your number with / }).getByRole("listitem");
   await expect(shown).toHaveCount(12);
+  // The own number and the inputs are two steps: step to the inputs (the other page still shows its number).
+  await mine.getByRole("button", { name: "Next: type their groups" }).click();
   const labels = mine.locator("label").filter({ hasText: /^Group \d+$/ });
   await expect(labels.first()).toBeVisible();
   const asked = (await labels.allTextContents()).map((l) => l.trim());
-  expect(asked.length, "groups a fresh check asks for").toBe(2);
+  expect(asked.length, "groups a fresh check asks for").toBe(4);
   for (const label of asked) {
     const n = Number(/^Group (\d+)$/.exec(label)![1]);
     const digits = ((await shown.nth(n - 1).textContent()) ?? "").trim();

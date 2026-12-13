@@ -4,9 +4,11 @@ import { watchChanges } from "../src/changes";
 import { handle } from "../src/handlers";
 import { isRequest } from "../src/messages";
 import { ExtensionSession } from "../src/session";
+import { lockSessionStorage } from "../src/storage/access-level";
 import { IdbStorage } from "../src/storage/idb";
 
 export default defineBackground(() => {
+  lockSessionStorage();
   const session = new ExtensionSession({ storage: new IdbStorage() });
   // Registered synchronously at start: a background woken by an alarm must see its listener.
   browser.alarms.onAlarm.addListener((alarm) => {
