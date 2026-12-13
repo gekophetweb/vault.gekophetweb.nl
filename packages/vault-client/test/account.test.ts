@@ -553,6 +553,30 @@ describe("VaultAccount", () => {
       }
     });
 
+    it("a lock while the rows are re-encrypted stops the rotation, and no row is sent as unreadable", async () => {
+      const { w, a, storageA, teamId } = await team3();
+      const space = w.server.team(teamId).space;
+      w.server.removeMember(teamId, B);
+      const vault = a.team(teamId)!.vault;
+      const real = vault.serverRows.bind(vault);
+      let locked = false;
+      vault.serverRows = () => {
+        const rows = real();
+        if (!locked) {
+          locked = true;
+          a.lock();
+        }
+        return rows;
+      };
+      await a.sync().catch(() => undefined);
+      expect(locked).toBe(true);
+      expect(space.keyVersion).toBe(1);
+      const again = await open(w, A, storageA);
+      await again.sync();
+      expect(space.keyVersion).toBe(2);
+      expect(names(again.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+    });
+
     it("a row nobody can open doesn't stop the rotation", async () => {
       const { w, a, teamId, one } = await team3();
       const space = w.server.team(teamId).space;

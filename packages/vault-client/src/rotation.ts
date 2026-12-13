@@ -98,6 +98,16 @@ export type RotateInput = {
  * Anything else that goes wrong throws.
  */
 export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
+  // A copy: a lock wipes the caller's key, and under a wiped key every row would look like one nobody opens.
+  const teamKey = i.teamKey && new Uint8Array(i.teamKey);
+  try {
+    return await rotateWith({ ...i, teamKey });
+  } finally {
+    teamKey?.fill(0);
+  }
+}
+
+async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const { api, teamId, vault, dto } = i;
   await vault.sync();
   const status = vault.status();
@@ -230,6 +240,8 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   }
   let res: TeamDto;
   try {
+    // Locked meanwhile (throws): the signing keys are wiped, and there is nothing to apply the new key to.
+    vault.serverRows();
     res = await api.rotateTeam(teamId, { ...body, ...signedFields, baseRevision: rows.revision });
   } catch (e) {
     teamKey.fill(0);
