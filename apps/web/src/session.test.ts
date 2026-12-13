@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount } from "@vault/core";
-import { Session, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
+import { PENDING_CHANGES, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
@@ -568,5 +568,92 @@ describe("Session and team spaces", () => {
     expect(session.state().phase).toBe("unlocked");
     expect(session.account!.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
     session.dispose();
+  });
+});
+
+describe("Session.rotateAccountKey", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  async function signedIn() {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    return { server, storage, s };
+  }
+  const rotationCalls = (server: Server) => server.paths().filter((p) => p.startsWith("/api/account/key-rotation"));
+
+  it("re-encrypts the vault, opens it again under the new key and caches the new material", async () => {
+    const { server, storage, s } = await signedIn();
+    await s.vault!.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await s.syncAndWait();
+    const before = [...server.state.items.values()][0]!;
+
+    const { recoveryKey } = await s.rotateAccountKey(server.password);
+    // Held until the user saves it (the screen showing it remounts while the vault reopens).
+    expect(s.unsavedRecoveryKey()).toBe(recoveryKey);
+    const rotated = server.state.rotated!;
+    expect(await recoverAccount(recoveryKey, String((rotated.newRecovery as Record<string, unknown>).wrappedAccountKeyRecovery))).toHaveLength(32);
+    const after = [...server.state.items.values()][0]!;
+    expect(after.wrappedItemKey).not.toBe(before.wrappedItemKey);
+    expect(s.state().phase).toBe("unlocked");
+    await s.syncAndWait();
+    expect(s.vault!.items().map((i) => i.payload.name)).toEqual(["Bank"]);
+    const cached = (await storage.getAccount(USER_ID))!;
+    expect(cached.salt).toBe(rotated.salt);
+    expect(cached.wrappedAccountKey).toBe(rotated.wrappedAccountKey);
+    expect(cached.keys!.privateKeyEnc).toBe(rotated.privateKeyEnc);
+
+    s.recoveryKeySaved();
+    expect(s.unsavedRecoveryKey()).toBeNull();
+    // The same password unlocks the cache again (the server's salt is the new one).
+    s.lock();
+    await s.unlock(server.password);
+    expect(s.vault!.items().map((i) => i.payload.name)).toEqual(["Bank"]);
+    s.dispose();
+  });
+
+  it("refuses while changes on this device haven't reached the server, and starts nothing", async () => {
+    const { server, s } = await signedIn();
+    server.state.offline = true;
+    await s.vault!.saveItem(null, newItemPayload({ name: "Draft" }), null);
+    await expect(s.rotateAccountKey(server.password)).rejects.toMatchObject({ code: PENDING_CHANGES });
+    expect(rotationCalls(server)).toEqual([]);
+    expect(s.state().phase).toBe("unlocked");
+    s.dispose();
+  });
+
+  it("a wrong password is refused on this device; a missing 2FA code comes back as totp_required, the vault still open", async () => {
+    const { server, s } = await signedIn();
+    await expect(s.rotateAccountKey("not my password")).rejects.toBeInstanceOf(WrongPasswordError);
+    expect(rotationCalls(server)).toEqual([]);
+
+    server.state.twoFactorEnabled = true;
+    const err = await s.rotateAccountKey(server.password).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe("totp_required");
+    expect(server.state.rotated).toBeNull();
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.vault).not.toBeNull();
+    s.dispose();
+  });
+});
+
+describe("Session.rotateAccountKey: the new recovery key", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("is dropped when the vault locks before it was saved", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    await s.rotateAccountKey(server.password);
+    expect(s.unsavedRecoveryKey()).not.toBeNull();
+    s.lock();
+    expect(s.unsavedRecoveryKey()).toBeNull();
+    s.dispose();
   });
 });

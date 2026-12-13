@@ -20,6 +20,7 @@ export function installFastArgon2() {
 
 export const STRONG_KDF: KdfParams = { alg: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 };
 export const USER_ID = "0190a000-0000-7000-8000-000000000001";
+const ROTATION_ID = "0190a000-0000-7000-8000-0000000000f1";
 
 type Json = Record<string, unknown>;
 const json = (status: number, body: unknown) =>
@@ -197,6 +198,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     lastAdmin: false,
     /** What GET /api/account reports as isOperator. */
     isOperator: false,
+    /** The rows of the open account-key rotation, and the last committed rotation body. */
+    rotationRows: null as { items: Map<string, Json>; folders: Map<string, Json> } | null,
+    rotated: null as Json | null,
     /** What GET /api/teams/:id/audit answers. */
     teamAudit: [] as Json[],
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
@@ -314,6 +318,30 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
         if (sm && init?.method === "DELETE") {
           state.sessions = state.sessions.filter((x) => x.id !== sm[1]);
+          return json(204, null);
+        }
+        if (url.pathname === "/api/account/key-rotation" && init?.method === "POST") {
+          state.rotationRows = { items: new Map(), folders: new Map() };
+          return json(200, { rotationId: ROTATION_ID });
+        }
+        if (url.pathname === `/api/account/key-rotation/${ROTATION_ID}/rows`) {
+          for (const x of body.items as Json[]) state.rotationRows!.items.set(String(x.id), x);
+          for (const x of body.folders as Json[]) state.rotationRows!.folders.set(String(x.id), x);
+          return json(204, null);
+        }
+        if (url.pathname === `/api/account/key-rotation/${ROTATION_ID}/commit`) {
+          if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+          if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+          const rows = state.rotationRows!;
+          if (body.revision !== state.revision || [...state.items.keys()].some((id) => !rows.items.has(id))) {
+            return json(409, { code: "conflict", message: "The vault changed meanwhile; start again" });
+          }
+          const rev = ++state.revision;
+          for (const [id, row] of state.items) state.items.set(id, { ...row, ...rows.items.get(id)!, revision: rev });
+          for (const [id, row] of state.folders) state.folders.set(id, { ...row, nameEnc: rows.folders.get(id)!.nameEnc, revision: rev });
+          state.keys = { ...state.keys!, privateKeyEnc: body.privateKeyEnc };
+          state.newSalt = String(body.salt);
+          state.rotated = body;
           return json(204, null);
         }
         const fm = /^\/api\/folders\/([^/]+)$/.exec(url.pathname);

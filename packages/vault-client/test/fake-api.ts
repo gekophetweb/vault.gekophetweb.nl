@@ -30,7 +30,7 @@ import {
   type TeamRole,
   type UserKeysDto,
 } from "@vault/api-client";
-import type { AccountApi, VaultApi } from "../src/index.js";
+import type { AccountApi, KeyRotationApi, VaultApi } from "../src/index.js";
 
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
@@ -474,6 +474,14 @@ export class FakeServer {
   readonly signKeyBodies: { userId: string; body: { signPublicKey: string; signPrivateKeyEnc: string; keySig: string } }[] = [];
   /** When > 0, that many putSignKey calls fail with a network error. */
   failSignKeyPuts = 0;
+  /** Open account-key rotations by id, with the rows uploaded so far. */
+  readonly keyRotations = new Map<string, { userId: string; items: Map<string, { wrappedItemKey: string; payloadEnc: string }>; folders: Map<string, string> }>();
+  /** The row count of every accepted putKeyRotationRows batch, in order. */
+  readonly keyRotationBatches: number[] = [];
+  /** Every committed key rotation body. */
+  readonly keyRotationCommits: { userId: string; body: Parameters<KeyRotationApi["commitKeyRotation"]>[1] }[] = [];
+  /** Awaited inside commitKeyRotation before its checks (to land a write between the upload and the commit). */
+  keyRotationGate: (() => Promise<void>) | null = null;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
@@ -565,7 +573,7 @@ export class FakeServer {
     return i;
   }
 
-  client(userId: string): AccountApi {
+  client(userId: string): AccountApi & KeyRotationApi {
     const log = (call: string) => this.calls.push(`${userId} ${call}`);
     const u = () => this.user(userId);
     return {
@@ -593,6 +601,50 @@ export class FakeServer {
         const r = await u().personal.sync(since, epoch);
         const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
         return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}) };
+      },
+      startKeyRotation: async () => {
+        log("startKeyRotation");
+        for (const [id, r] of this.keyRotations) if (r.userId === userId) this.keyRotations.delete(id);
+        const rotationId = `00000000-0000-7000-8000-${String(++this.ids).padStart(12, "0")}`;
+        this.keyRotations.set(rotationId, { userId, items: new Map(), folders: new Map() });
+        return { rotationId };
+      },
+      putKeyRotationRows: async (rotationId, b) => {
+        log("putKeyRotationRows");
+        const r = this.keyRotations.get(rotationId);
+        if (!r || r.userId !== userId) this.notFound();
+        const p = u().personal;
+        if (b.items.some((x) => !p.itemRows.has(x.id)) || b.folders.some((x) => !p.folderRows.has(x.id))) this.notFound();
+        for (const x of b.items) r.items.set(x.id, { wrappedItemKey: x.wrappedItemKey, payloadEnc: x.payloadEnc });
+        for (const x of b.folders) r.folders.set(x.id, x.nameEnc);
+        this.keyRotationBatches.push(b.items.length + b.folders.length);
+        return {};
+      },
+      commitKeyRotation: async (rotationId, b) => {
+        log("commitKeyRotation");
+        const r = this.keyRotations.get(rotationId);
+        if (!r || r.userId !== userId) this.notFound();
+        if (this.keyRotationGate) await this.keyRotationGate();
+        const p = u().personal;
+        const keys = u().keys;
+        const list = u().spaceList;
+        const stale =
+          b.revision !== p.revision ||
+          (list === null) !== (b.spaceList === null) ||
+          (b.spaceList !== null && b.spaceList.baseRevision !== list?.revision) ||
+          !keys ||
+          !keys.signPrivateKeyEnc !== (b.signPrivateKeyEnc === null) ||
+          [...p.itemRows.keys()].some((id) => !r.items.has(id)) ||
+          [...p.folderRows.keys()].some((id) => !r.folders.has(id));
+        if (stale) throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
+        const rev = ++p.revision;
+        for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
+        for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
+        if (b.spaceList) u().spaceList = { enc: b.spaceList.enc, revision: list!.revision + 1 };
+        u().keys = { ...keys!, privateKeyEnc: b.privateKeyEnc, ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}) };
+        this.keyRotationCommits.push({ userId, body: clone(b) });
+        this.keyRotations.delete(rotationId);
+        return {};
       },
       putSpaceList: async (b) => {
         log("putSpaceList");

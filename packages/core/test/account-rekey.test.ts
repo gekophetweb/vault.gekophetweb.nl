@@ -1,0 +1,77 @@
+import { describe, expect, it } from "vitest";
+import {
+  DecryptError,
+  createSignKeys,
+  createUserKeys,
+  decryptFolderName,
+  decryptItem,
+  decryptSpaceList,
+  encryptFolderName,
+  encryptItem,
+  encryptSpaceList,
+  generateKey,
+  newItemPayload,
+  openSignKeys,
+  openUserKeys,
+  rekeyFolderName,
+  rekeyItem,
+  rekeyPrivateKey,
+  rekeySignPrivateKey,
+  rekeySpaceList,
+  unwrapKey,
+} from "../src/index.js";
+import { itemKeyAad } from "../src/item.js";
+
+const ITEM = "0190a000-0000-7000-8000-000000000001";
+const FOLDER = "0190a000-0000-7000-8000-000000000002";
+const USER = "0190a000-0000-7000-8000-000000000003";
+
+describe("account-key rotation helpers", () => {
+  const oldKey = generateKey();
+  const newKey = generateKey();
+
+  it("rekeyItem: the new account key opens the same payload under a fresh item key; the old key opens nothing", async () => {
+    const payload = newItemPayload({ name: "Bank", password: "hunter2" });
+    const before = await encryptItem(oldKey, ITEM, payload);
+    const after = await rekeyItem(oldKey, newKey, ITEM, before.wrappedItemKey, before.payloadEnc);
+    expect(await decryptItem(newKey, ITEM, after.wrappedItemKey, after.payloadEnc)).toEqual(
+      await decryptItem(oldKey, ITEM, before.wrappedItemKey, before.payloadEnc),
+    );
+    const oldItemKey = await unwrapKey(oldKey, before.wrappedItemKey, itemKeyAad(ITEM));
+    const newItemKey = await unwrapKey(newKey, after.wrappedItemKey, itemKeyAad(ITEM));
+    expect(newItemKey).not.toEqual(oldItemKey);
+    await expect(decryptItem(oldKey, ITEM, after.wrappedItemKey, after.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
+    // Bound to the item id, as before.
+    const other = "0190a000-0000-7000-8000-0000000000ff";
+    await expect(decryptItem(newKey, other, after.wrappedItemKey, after.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rekeyItem refuses a row the old key doesn't open", async () => {
+    const before = await encryptItem(generateKey(), ITEM, newItemPayload({ name: "x" }));
+    await expect(rekeyItem(oldKey, newKey, ITEM, before.wrappedItemKey, before.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rekeyFolderName and rekeySpaceList keep the plaintext, bound to the same id", async () => {
+    const name = await rekeyFolderName(oldKey, newKey, FOLDER, await encryptFolderName(oldKey, FOLDER, "Work"));
+    expect(await decryptFolderName(newKey, FOLDER, name)).toBe("Work");
+    await expect(decryptFolderName(oldKey, FOLDER, name)).rejects.toBeInstanceOf(DecryptError);
+
+    const list = { version: 1, entries: {} };
+    const enc = await encryptSpaceList(oldKey, USER, list);
+    const moved = await rekeySpaceList(oldKey, newKey, USER, enc);
+    expect(moved.length).toBe(enc.length);
+    expect(await decryptSpaceList(newKey, USER, moved)).toEqual(await decryptSpaceList(oldKey, USER, enc));
+    await expect(rekeySpaceList(oldKey, newKey, FOLDER, enc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rekeyPrivateKey and rekeySignPrivateKey keep both keypairs", async () => {
+    const { upload, keys } = await createUserKeys(oldKey);
+    const privateKeyEnc = await rekeyPrivateKey(oldKey, newKey, upload.privateKeyEnc);
+    expect(await openUserKeys(newKey, { publicKey: upload.publicKey, privateKeyEnc })).toEqual(keys);
+    await expect(openUserKeys(oldKey, { publicKey: upload.publicKey, privateKeyEnc })).rejects.toBeInstanceOf(DecryptError);
+
+    const sign = await createSignKeys(oldKey);
+    const signPrivateKeyEnc = await rekeySignPrivateKey(oldKey, newKey, sign.upload.signPrivateKeyEnc);
+    expect(await openSignKeys(newKey, { signPublicKey: sign.upload.signPublicKey, signPrivateKeyEnc })).toEqual(sign.keys);
+  });
+});

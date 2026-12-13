@@ -1,4 +1,5 @@
 import type { Db } from "./db/client.js";
+import { purgeKeyRotations } from "./account/key-rotation.js";
 import { purgeLoginAttempts } from "./security/lockout.js";
 import { purgeDeleted } from "./vault/purge.js";
 
@@ -29,7 +30,8 @@ export function startMaintenance(deps: { db: Db; clock: () => Date }, intervalMs
     try {
       const a = await job("purgeDeleted", () => purgeDeleted(deps.db, deps.clock()));
       const b = await job("purgeLoginAttempts", () => purgeLoginAttempts(deps.db, deps.clock()));
-      return a && b;
+      const k = await job("purgeKeyRotations", () => purgeKeyRotations(deps.db, deps.clock()));
+      return a && b && k;
     } finally {
       running = false;
     }

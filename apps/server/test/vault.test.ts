@@ -564,15 +564,15 @@ describe("startMaintenance", () => {
       const broken = { sql: {}, orm: { selectDistinct: boom, delete: boom } } as never;
       const stop = startMaintenance({ db: broken, clock: () => new Date() });
       await vi.advanceTimersByTimeAsync(0);
-      expect(spy).toHaveBeenCalledTimes(2); // boot: both jobs failed
+      expect(spy).toHaveBeenCalledTimes(3); // boot: all three jobs failed
       await vi.advanceTimersByTimeAsync(4 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(2); // not yet
+      expect(spy).toHaveBeenCalledTimes(3); // not yet
       await vi.advanceTimersByTimeAsync(60_000 + 1);
-      expect(spy).toHaveBeenCalledTimes(4); // retried at 5 min
+      expect(spy).toHaveBeenCalledTimes(6); // retried at 5 min
       await vi.advanceTimersByTimeAsync(10 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(4); // no further retries
+      expect(spy).toHaveBeenCalledTimes(6); // no further retries
       await vi.advanceTimersByTimeAsync(DAY);
-      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(6); // the daily tick
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(9); // the daily tick
       stop();
     } finally {
       spy.mockRestore();

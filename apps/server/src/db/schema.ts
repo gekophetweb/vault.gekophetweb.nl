@@ -318,6 +318,34 @@ export const loginKnownNetworks = pgTable("login_known_networks", {
   lastOkAt: ts("last_ok_at").notNull(),
 });
 
+/**
+ * An unfinished account-key rotation: at most one per account (starting another drops it). Its re-encrypted rows
+ * wait in key_rotation_rows until the commit swaps them in; the maintenance job drops rotations left over a day.
+ */
+export const keyRotations = pgTable("key_rotations", {
+  id: id(),
+  userId: uuid("user_id")
+    .notNull()
+    .unique()
+    .references(() => users.id, { onDelete: "cascade" }),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/** A personal item (`wrappedItemKey` set) or folder (null) re-encrypted under the new account key, by row id. */
+export const keyRotationRows = pgTable(
+  "key_rotation_rows",
+  {
+    rotationId: uuid("rotation_id")
+      .notNull()
+      .references(() => keyRotations.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["item", "folder"] }).notNull(),
+    rowId: uuid("row_id").notNull(),
+    wrappedItemKey: text("wrapped_item_key"),
+    enc: text("enc").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.rotationId, t.kind, t.rowId] })],
+);
+
 /** A bug report or feature request; the conversation is in feedback_messages and feedback_events. */
 export const feedbackThreads = pgTable(
   "feedback_threads",

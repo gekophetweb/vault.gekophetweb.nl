@@ -282,6 +282,49 @@ export const ChangeRecoveryKeyRequest = NewRecovery.extend({
 });
 export const ChangeRecoveryKeyResponse = Empty;
 
+/**
+ * Account-key rotation, in three steps (`/api/account/key-rotation`): start one (an earlier unfinished one of the
+ * account is dropped), upload every personal item and folder re-encrypted under the new account key in batches,
+ * then commit, which swaps it all in at once if nothing changed meanwhile.
+ */
+export const StartKeyRotationResponse = z.object({ rotationId: Uuid });
+/** A batch of re-encrypted rows (at most 512 KiB as a whole); a row sent again replaces the earlier copy. */
+export const KeyRotationRowsRequest = z.object({
+  items: z
+    .array(
+      z.object({
+        id: Uuid,
+        wrappedItemKey: WrappedKeyIn,
+        payloadEnc: EncStringIn.refine((s) => s.length <= MAX_PAYLOAD_CHARS),
+      }),
+    )
+    .max(1000),
+  folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(1000),
+});
+export const KeyRotationRowsResponse = Empty;
+/**
+ * Swaps the new account key in. `revision` is the personal revision the uploaded rows were made from and
+ * `spaceList.baseRevision` the space list's (null: the account has none); either one stale, or a row left out,
+ * is a 409 and nothing changes. The password stays; new password material (a new salt) and a new recovery key
+ * are part of it, and every other session is signed out.
+ */
+export const CommitKeyRotationRequest = z.object({
+  currentAuthKey: AuthKey,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
+  revision: z.number().int().nonnegative(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: NewAuthKey,
+  wrappedAccountKey: EncStringIn,
+  newRecovery: NewRecovery,
+  privateKeyEnc: EncStringIn,
+  /** The signing key's private half under the new key; null for an account that has no signing key yet. */
+  signPrivateKeyEnc: EncStringIn.nullable(),
+  spaceList: z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() }).nullable(),
+});
+export const CommitKeyRotationResponse = Empty;
+
 export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
 export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
 export const TwoFactorEnableRequest = z.object({ code: z.string().min(1).max(16) });

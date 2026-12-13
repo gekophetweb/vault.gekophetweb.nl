@@ -48,7 +48,7 @@ const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: 
 });
 
 /** What the server stores for a new recovery key: the hash of its auth secret, and the account key wrapped under it. */
-const recoverySet = async (r: { recoveryAuth: string; wrappedAccountKeyRecovery: string }) => ({
+export const recoverySet = async (r: { recoveryAuth: string; wrappedAccountKeyRecovery: string }) => ({
   recoveryAuthHash: await hashSecret(r.recoveryAuth),
   wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery,
 });

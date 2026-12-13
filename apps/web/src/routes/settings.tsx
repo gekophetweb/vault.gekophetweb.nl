@@ -10,6 +10,7 @@ import {
   DevicesSection,
   PasswordSection,
   RecoveryKeySection,
+  ReencryptSection,
   SecuritySection,
   TwoFactorSection,
   type AccountInfo,
@@ -67,6 +68,7 @@ export function SettingsPage() {
       </Block>
       <PasswordSection twoFactorEnabled={info?.twoFactorEnabled ?? false} />
       <RecoveryKeySection twoFactorEnabled={info?.twoFactorEnabled ?? false} />
+      <ReencryptSection twoFactorEnabled={info?.twoFactorEnabled ?? false} />
       <TwoFactorSection info={info} loadError={loadError} onChanged={load} />
       <SecuritySection />
       <DevicesSection />
