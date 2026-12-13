@@ -20,6 +20,8 @@ export type AccountRecord = {
   kdf: KdfParams;
   salt: string;
   wrappedAccountKey: string;
+  /** The account key's version (one higher with every rotation). Absent in records from before versions: 1. */
+  accountKeyVersion?: number;
   /** Null: the account had no keypair at login. Absent: a record written before keypairs existed. */
   keys?: UserKeysDto | null;
 };

@@ -1,6 +1,6 @@
 /** Code of the error an unlock throws when the cached account no longer matches the server's. */
 export const PASSWORD_CHANGED_ELSEWHERE = "password_changed_elsewhere";
-export const PASSWORD_CHANGED_MESSAGE = "Your master password was changed on another device. Sign in again with the new one.";
+export const PASSWORD_CHANGED_MESSAGE = "Your master password or your vault's encryption key was changed on another device. Sign in again.";
 
 /** How long an unlock waits for the server before going ahead on the cache alone. */
 export const STALE_CHECK_MS = 4000;

@@ -51,4 +51,13 @@ export { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, type
 export { ROSTER_UNTRUSTED, RosterTrust, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 export { ADMIN_CANT_CHECK, CHECK_REQUIRED, CONFIRM_NOT_STARTED, MEMBER_KEY_UNSIGNED, ROSTER_INVALID, SIGNED_ROSTERS_OFF, TEAM_NOT_SIGNED, type CheckSession } from "./team-check.js";
 export { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, STALE_CHECK_MS, cacheIsStale } from "./stale-cache.js";
-export { rotateAccountKey, type KeyRotationApi, type RotateAccountKeyInput, type RotatedAccount } from "./account-rekey.js";
+export {
+  followKeyChange,
+  keyChangeNotice,
+  keyVersionOfRecord,
+  materialApplied,
+  moveCacheToNewKey,
+  replyLost,
+  wrapKeyForRecord,
+} from "./key-change.js";
+export { ROTATION_REFUSED, ROTATION_UNCERTAIN, rotateAccountKey, type KeyRotationApi, type RotateAccountKeyInput, type RotatedAccount } from "./account-rekey.js";

@@ -201,6 +201,11 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     /** The rows of the open account-key rotation, and the last committed rotation body. */
     rotationRows: null as { items: Map<string, Json>; folders: Map<string, Json> } | null,
     rotated: null as Json | null,
+    /** One higher with every rotation; personal writes must name the current one. */
+    accountKeyVersion: 1,
+    /** Awaited by the next commit before it is applied, and then after it was (before its answer). */
+    beforeCommit: null as (() => unknown) | null,
+    afterCommit: null as (() => unknown) | null,
     /** What GET /api/teams/:id/audit answers. */
     teamAudit: [] as Json[],
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
@@ -222,7 +227,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     if (state.failOnce.delete(url.pathname)) throw new TypeError("Failed to fetch");
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Json;
     state.requests.push({ path: url.pathname, body });
-    const r = state.acct.registration;
+    // After a rotation the server has the new material.
+    const r = { ...state.acct.registration, ...(state.rotated as Partial<typeof state.acct.registration> | null) };
+    const underKey = () => (Number(body.accountKeyVersion ?? 1) === state.accountKeyVersion ? null : json(409, { code: "account_key_changed", message: "The account key changed" }));
     switch (url.pathname) {
       case "/api/regions":
         return state.regions === "fail" ? json(500, { code: "internal", message: "down" }) : json(200, state.regions);
@@ -240,6 +247,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           kdf: r.kdf,
           salt: r.salt,
           wrappedAccountKey: r.wrappedAccountKey,
+          accountKeyVersion: state.accountKeyVersion,
           userId: USER_ID,
           keys: state.keys,
         });
@@ -308,6 +316,13 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(200, { wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery });
       case "/api/auth/recover":
         if (state.totp && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+        if (body.recoveryAuth !== state.recoveryAuth) return json(401, { code: "invalid_credentials", message: "bad" });
+        state.newSalt = String(body.salt);
+        state.recoveryAuth = String((body.newRecovery as Json).recoveryAuth);
+        if (state.loseResponse) {
+          state.loseResponse = false;
+          throw new TypeError("Failed to fetch");
+        }
         return json(204, null);
       default: {
         if (url.pathname.startsWith("/api/admin/feedback")) {
@@ -332,7 +347,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (url.pathname === `/api/account/key-rotation/${ROTATION_ID}/commit`) {
           if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
           if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+          await state.beforeCommit?.();
           const rows = state.rotationRows!;
+          if (body.accountKeyVersion !== state.accountKeyVersion) return json(409, { code: "conflict", message: "key version" });
           if (body.revision !== state.revision || [...state.items.keys()].some((id) => !rows.items.has(id))) {
             return json(409, { code: "conflict", message: "The vault changed meanwhile; start again" });
           }
@@ -342,10 +359,14 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           state.keys = { ...state.keys!, privateKeyEnc: body.privateKeyEnc };
           state.newSalt = String(body.salt);
           state.rotated = body;
+          state.accountKeyVersion++;
+          await state.afterCommit?.();
           return json(204, null);
         }
         const fm = /^\/api\/folders\/([^/]+)$/.exec(url.pathname);
         if (fm && init?.method === "PUT") {
+          const refused = underKey();
+          if (refused) return refused;
           const row = {
             id: fm[1]!,
             parentId: body.parentId ?? null,
@@ -359,6 +380,8 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         }
         const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
         if (m && init?.method === "PUT") {
+          const refused = underKey();
+          if (refused) return refused;
           if (state.rejectItems) return json(400, { code: "validation", message: "Over the storage quota" });
           const row = {
             id: m[1]!,

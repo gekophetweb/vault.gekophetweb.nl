@@ -45,6 +45,8 @@ import {
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
 import { RosterTrust, nextRoster } from "./roster-trust.js";
+import type { HeldVault } from "./account-rekey.js";
+import { withAccountKeyVersion } from "./key-change.js";
 import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
@@ -111,6 +113,8 @@ export type AccountOptions = {
    * once.
    */
   accountKey: Uint8Array;
+  /** The version of `accountKey` (login's `accountKeyVersion`; default 1): writes under it name it. */
+  accountKeyVersion?: number;
   /** The keypair upload from the login response; null when the account has none yet (it is created). */
   userKeys: UserKeysDto | null;
   /**
@@ -403,7 +407,8 @@ export class VaultAccount {
    * Opens the keypair (creating and uploading one when `userKeys` is null), the personal vault and
    * every team cached on this device. Nothing is synced yet: call `sync()`.
    */
-  static async open(o: AccountOptions): Promise<VaultAccount> {
+  static async open(opts: AccountOptions): Promise<VaultAccount> {
+    const o = { ...opts, api: withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1) };
     let dto = o.userKeys;
     let keys: UserKeys;
     if (dto) {
@@ -668,6 +673,11 @@ export class VaultAccount {
    */
   userKeysDto(): UserKeysDto {
     return { ...this.keysDto };
+  }
+
+  /** What this device holds of the personal vault, for `rotateAccountKey` to check the server's copy against. */
+  heldForRotation(): HeldVault {
+    return { rows: this.personal.heldRows(), spaceListVersion: this.lists.acceptedVersion() };
   }
 
   /** Called when the team list or a team's state changes (not for changes inside a vault). */

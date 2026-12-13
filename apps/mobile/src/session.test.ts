@@ -425,6 +425,27 @@ describe("MobileSession", () => {
     await s.account()!.personal.idle();
   });
 
+  it("after the account key was rotated elsewhere, the next sign-in keeps what was queued here; biometrics go off", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await s.account()!.sync();
+    await s.enableBiometrics();
+    expect(s.state().biometric).toBe("on");
+    server.state.offline = true;
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Queued" }), null);
+    await s.lock();
+    server.state.offline = false;
+    await server.rotateElsewhere();
+
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: null, biometric: "off" });
+    await s.account()!.sync();
+    expect(s.account()!.personal.items().map((i) => i.payload.name).sort()).toEqual(["Bank", "Queued"]);
+    expect(s.account()!.personal.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect((await env.storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+  });
+
   it("a refresh finishing during sign-out puts no token back", async () => {
     const server = await fakeServer();
     let armed = false;

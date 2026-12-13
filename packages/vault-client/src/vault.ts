@@ -1376,6 +1376,16 @@ export class Vault {
     });
   }
 
+  /** The server's live rows as last pulled, and whether this device's key opens each (for an account-key rotation). */
+  heldRows(): { id: string; revision: number; readable: boolean }[] {
+    const opens = (p: PlainItem | PlainFolder | undefined) => !(p && "error" in p && p.error === "decrypt");
+    const live = (r: { deletedAt: string | null }) => r.deletedAt === null;
+    return [
+      ...[...this.srvItems.values()].filter(live).map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainItems.get(r.id)) })),
+      ...[...this.srvFolders.values()].filter(live).map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainFolders.get(r.id)) })),
+    ];
+  }
+
   /**
    * Queues every live local row the server is missing, or holds at a lower revision, as a PUT
    * against the server's revision (a create when missing). Rows that changed on the server since

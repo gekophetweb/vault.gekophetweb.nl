@@ -157,6 +157,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       return session.submitTotp(req.code);
     case "cancelSignIn":
       return session.cancelSignIn();
+    case "dismissNotice":
+      return session.dismissNotice();
     case "unlock":
       return session.unlock(req.password);
     case "lock":
