@@ -13,7 +13,8 @@ import { SIZES, useTheme } from "../src/ui/theme";
  * The member's safety-number check with an admin of a team (design §5.4). Shows this device's 12 groups (for the
  * admin to compare) and asks for the few groups the admin reads out, or takes a scan of the QR code on the admin's
  * device. Passing is only by the right digits or a matching QR code: there is no "they match" button. A miss asks
- * for more groups.
+ * for more groups. The own number and the inputs are two steps, never on screen together, so the digits typed
+ * can't be copied from this screen.
  */
 export default function TeamCheckScreen() {
   const { session } = useSession();
@@ -25,6 +26,8 @@ export default function TeamCheckScreen() {
   const [typed, setTyped] = useState<string[]>([]);
   const [missed, setMissed] = useState(false);
   const [passed, setPassed] = useState(false);
+  // "read": this device's number is shown for the admin; "type": the inputs for theirs, without it.
+  const [step, setStep] = useState<"read" | "type">("read");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const working = useRef(false);
@@ -57,6 +60,7 @@ export default function TeamCheckScreen() {
         setMissed(false);
       } else {
         setMissed(true);
+        setStep("type");
         setAsk([...check.ask]);
         setTyped(check.ask.map(() => ""));
       }
@@ -82,12 +86,16 @@ export default function TeamCheckScreen() {
       {check && (
         <>
           <Hint>Checking the number makes sure nobody sits between the two of you. Do it over a call or in person.</Hint>
-          <Hint>Read them your number:</Hint>
-          {check.groups.map((g, i) => (
+          {(passed || step === "read") && (
+            <>
+              <Hint>Read them your number:</Hint>
+              {check.groups.map((g, i) => (
             <Text key={i} accessibilityLabel={`Your group ${i + 1}`} style={{ color: t.ink, fontSize: SIZES.h2, fontFamily: "monospace" }}>
               {g}
             </Text>
-          ))}
+              ))}
+            </>
+          )}
           {passed ? (
             <>
               <Text accessibilityRole="alert" style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>
@@ -95,9 +103,11 @@ export default function TeamCheckScreen() {
               </Text>
               <Button title="Done" primary onPress={() => router.back()} />
             </>
+          ) : step === "read" ? (
+            <Button title="Next: type their groups" primary onPress={() => setStep("type")} />
           ) : (
             <>
-              <Hint>Then ask them to read you these groups of their number, and type them:</Hint>
+              <Hint>Ask them to read you these groups of their number, and type them:</Hint>
               {ask.map((g, i) => (
                 <Field
                   key={g}
@@ -118,6 +128,14 @@ export default function TeamCheckScreen() {
                 onPress={() => void attempt((c) => c.submit(typed.map((v) => v.replace(/\s/g, ""))))}
               />
               <Button title="Scan their QR code" disabled={busy} onPress={() => router.push({ pathname: "/scan", params: { purpose: "check" } })} />
+              <Button
+                title="Show my number again"
+                disabled={busy}
+                onPress={() => {
+                  setTyped(ask.map(() => ""));
+                  setStep("read");
+                }}
+              />
             </>
           )}
         </>

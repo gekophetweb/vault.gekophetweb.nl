@@ -25,6 +25,12 @@ export const MEMBER_KEY_MISMATCH = "member_key_mismatch";
 export const SELF_NOT_IN_ROTATION = "self_not_in_rotation";
 /** VaultError code: the server still lists as confirmed a member this device removed. */
 export const REMOVED_MEMBER_LISTED = "removed_member_listed";
+/**
+ * VaultError code (signed lists on): members of the trusted list are missing from the server's members view, more
+ * than the departures it recorded (`pendingRemovals`). Signing on would drop them from the team without anyone
+ * removing them.
+ */
+export const TRUSTED_MEMBER_MISSING = "trusted_member_missing";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 
@@ -136,6 +142,19 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   const listed = recipients.some((r) => r.userId.toLowerCase() === i.userId.toLowerCase());
   if (!listed || mine === undefined || !sameKey(mine, i.selfPublicKey)) {
     throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
+  }
+  if (i.signed) {
+    // Members of the trusted list the server no longer lists as confirmed leave the next list. That is right for
+    // someone who left or deleted their account (each recorded as a pending removal), never for someone the server
+    // just hides: more missing than recorded departures stops the rotation.
+    const listedNow = new Set(recipients.map((r) => r.userId.toLowerCase()));
+    const missing = i.signed.roster.body.members.filter((m) => !listedNow.has(m.userId.toLowerCase()) && !removing.has(m.userId.toLowerCase()));
+    if (missing.length > (members.pendingRemovals ?? []).length) {
+      throw new VaultError(
+        TRUSTED_MEMBER_MISSING,
+        "A member in the team's signed list is missing from the server's member list without having left — rotation stopped",
+      );
+    }
   }
 
   const rows = await vault.serverRows();

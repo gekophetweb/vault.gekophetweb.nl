@@ -43,11 +43,11 @@ export const TEAM_NOT_SIGNED = "team_not_signed";
 export { ROSTER_INVALID } from "./roster-trust.js";
 
 /**
- * How many groups a check asks for, by the number of misses for the pair: 2, then 4, then all 12. A server
- * can search for a key whose number matches the real one in a couple of groups; with retries at two groups
- * such a key would pass by chance, with four or more it can't.
+ * How many groups a check asks for, by the number of misses for the pair: 4, then 8, then all 12. A server
+ * can search for a key whose number matches the real one in a couple of groups (about 2^33 work for two);
+ * at two groups such a key would pass by chance now and then, at four or more it can't.
  */
-export const ASK_SIZES = [2, 4, 12] as const;
+export const ASK_SIZES = [4, 8, 12] as const;
 
 /** One pair's level: how many groups to ask, and what a miss or a pass does to it (done once it resolves). */
 export type CheckLevel = { size(): number; miss(): void | Promise<void>; pass(): void | Promise<void> };

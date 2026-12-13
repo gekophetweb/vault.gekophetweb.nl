@@ -220,6 +220,15 @@ export class Vault {
   private retired: SpaceCrypto[] = [];
   /** Cryptos of older key versions of this team, kept to open writes queued under them (see unlock). */
   private previous: SpaceCrypto[] = [];
+  /**
+   * Team spaces: the key version the last completed pull ran under. From then on a server row must open under the
+   * current key: rotation re-encrypts every row, so one that only an older key opens is a pre-rotation copy a server
+   * serves to roll an item back, and it is shown as unreadable. Before that pull, cached rows from before a rotation
+   * stay readable with the kept older keys.
+   */
+  private pulledUnder: number | null = null;
+  /** Rows (`i:id`, `f:id`) last opened with a kept older key: checked again once a pull ran under the current key. */
+  private readonly openedByKept = new Set<string>();
   /** Bumped by lock(): an operation that started before a lock must not show its result. */
   private lockGen = 0;
   /** Writes whose cached ciphertext no kept crypto opened, already given one full pull (resolveKey). */
@@ -1280,6 +1289,11 @@ export class Vault {
     this.revision = res.revision;
     this.epoch = res.epoch;
     this.forceFull = false;
+    if (this.keyVersion !== null) {
+      this.pulledUnder = this.keyVersion;
+      for (const k of this.openedByKept) (k.startsWith("i:") ? this.plainItems : this.plainFolders).delete(k.slice(2));
+      this.openedByKept.clear();
+    }
     if (before) this.requeueAfterRollback(before.items, before.folders);
     const moved = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
     if (moved.length > 0) await this.dropMoved(moved);
@@ -1702,14 +1716,16 @@ export class Vault {
    * before a rotation stay readable until the rotated rows arrive. Throws `key`'s error if none
    * opens it. The personal vault keeps no older cryptos: one attempt, as before.
    */
-  private async openWithKept<T>(key: SpaceCrypto, open: (c: SpaceCrypto) => Promise<T>): Promise<T> {
+  private async openWithKept<T>(key: SpaceCrypto, open: (c: SpaceCrypto) => Promise<T>, onKept?: () => void): Promise<T> {
     try {
       return await open(key);
     } catch (e) {
       if (!(e instanceof VaultError && e.code === "decrypt")) throw e;
       for (const c of [...this.previous]) {
         try {
-          return await open(c);
+          const out = await open(c);
+          onKept?.();
+          return out;
         } catch {
           // not this one either
         }
@@ -1727,6 +1743,14 @@ export class Vault {
     const key = this.key;
     if (!key) return;
     let changed = false;
+    // After a pull under the current key, a server row opens under that key only (see pulledUnder). Local edits
+    // (queued or refused) are not the server's word and keep the kept keys.
+    const strict = this.keyVersion !== null && this.pulledUnder === this.keyVersion;
+    const open = <T>(fromServer: boolean, tag: string, run: (c: SpaceCrypto) => Promise<T>): Promise<T> => {
+      this.openedByKept.delete(tag);
+      if (strict && fromServer) return run(key);
+      return this.openWithKept(key, run, () => this.openedByKept.add(tag));
+    };
     for (const dto of [...this.viewItems.values()]) {
       if (this.plainItems.get(dto.id)?.enc === dto.payloadEnc) continue;
       let entry: PlainItem;
@@ -1734,7 +1758,9 @@ export class Vault {
         entry = {
           enc: dto.payloadEnc,
           payload: deepFreeze(
-            await this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc)),
+            await open(this.srvItems.get(dto.id)?.payloadEnc === dto.payloadEnc, `i:${dto.id}`, (c) =>
+              c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc),
+            ),
           ),
         };
       } catch (e) {
@@ -1749,7 +1775,10 @@ export class Vault {
       if (this.plainFolders.get(dto.id)?.enc === dto.nameEnc) continue;
       let entry: PlainFolder;
       try {
-        entry = { enc: dto.nameEnc, name: await this.openWithKept(key, (c) => c.decryptFolderName(dto.id, dto.nameEnc)) };
+        entry = {
+          enc: dto.nameEnc,
+          name: await open(this.srvFolders.get(dto.id)?.nameEnc === dto.nameEnc, `f:${dto.id}`, (c) => c.decryptFolderName(dto.id, dto.nameEnc)),
+        };
       } catch (e) {
         entry = { enc: dto.nameEnc, error: e instanceof VaultError ? e.code : "decrypt" };
       }

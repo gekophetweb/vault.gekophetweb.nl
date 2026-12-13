@@ -49,6 +49,9 @@ async function setup(over: Partial<FakeSession["teamCheck"]> = {}) {
   return { fake, c };
 }
 
+/** From the own number to the inputs for the admin's groups. */
+const next = () => fireEvent.press(screen.getByRole("button", { name: "Next: type their groups" }));
+
 beforeEach(() => jest.clearAllMocks());
 
 describe("team-check screen", () => {
@@ -57,6 +60,10 @@ describe("team-check screen", () => {
     expect(fake.startTeamCheck).toHaveBeenCalledWith("t1");
     expect(screen.getByText("10000")).toBeTruthy();
     expect(screen.getByText("10011")).toBeTruthy();
+    expect(screen.queryByLabelText("Group 3")).toBeNull();
+    await next();
+    // The own number is gone while typing: the digits can't be copied from this screen.
+    expect(screen.queryByText("10000")).toBeNull();
     expect(screen.getByLabelText("Group 3")).toBeTruthy();
     expect(screen.getByLabelText("Group 8")).toBeTruthy();
     expect(screen.queryByLabelText("Group 1")).toBeNull();
@@ -67,6 +74,7 @@ describe("team-check screen", () => {
 
   it("passes on the right digits (whitespace ignored)", async () => {
     const { c } = await setup();
+    await next();
     await fireEvent.changeText(screen.getByLabelText("Group 3"), " 30002 ");
     await fireEvent.changeText(screen.getByLabelText("Group 8"), "30 007");
     await fireEvent.press(screen.getByRole("button", { name: "Check" }));
@@ -78,6 +86,7 @@ describe("team-check screen", () => {
 
   it("a miss says so and asks for more groups, with empty fields", async () => {
     await setup();
+    await next();
     await fireEvent.changeText(screen.getByLabelText("Group 3"), "11111");
     await fireEvent.changeText(screen.getByLabelText("Group 8"), "22222");
     await fireEvent.press(screen.getByRole("button", { name: "Check" }));
@@ -88,6 +97,7 @@ describe("team-check screen", () => {
 
   it("scans the other device's QR through the existing camera screen and passes on a match", async () => {
     const { c } = await setup();
+    await next();
     await fireEvent.press(screen.getByRole("button", { name: "Scan their QR code" }));
     expect(mockPush).toHaveBeenCalledWith({ pathname: "/scan", params: { purpose: "check" } });
     let answer: ReturnType<typeof deliverScan> = null;
@@ -105,6 +115,17 @@ describe("team-check screen", () => {
       deliverScan("qr-other");
     });
     expect(await screen.findByText(WRONG)).toBeTruthy();
+  });
+
+  it("'Show my number again' goes back to the own number and clears what was typed", async () => {
+    await setup();
+    await next();
+    await fireEvent.changeText(screen.getByLabelText("Group 3"), "123");
+    await fireEvent.press(screen.getByRole("button", { name: "Show my number again" }));
+    expect(screen.getByText("10000")).toBeTruthy();
+    expect(screen.queryByLabelText("Group 3")).toBeNull();
+    await next();
+    expect(screen.getByLabelText("Group 3").props.value).toBe("");
   });
 
   it("shows why a check can't start", async () => {
