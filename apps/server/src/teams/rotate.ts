@@ -33,7 +33,7 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
  * neither, they are ciphertext under team keys.
  */
-export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date, requireSigned = false, removed: { email: string }[] = []): Promise<RotateOutcome> {
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
   if ((await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
   const [team] = await tx
@@ -53,7 +53,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
     const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now);
     if (r.outcome === "last_admin") return "last_admin";
     if (r.outcome === "gone") return "conflict";
-    if (u?.email) removed.push({ email: u.email });
+    if (u?.email) removed.push({ email: u.email, userId: id });
   }
 
   const members = await tx

@@ -1,10 +1,11 @@
 import { and, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { auditIn, auditReq, type AuditReq } from "../audit.js";
+import { audit, auditIn, auditReq, type AuditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
@@ -28,6 +29,11 @@ export class Stop {
 }
 
 export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "last_admin" } | { outcome: "gone" };
+
+/** Open invites someone sent for a team go when they stop being its admin (removed, left or made a member). */
+export async function dropInvitesBy(tx: Tx, teamId: string, userId: string): Promise<void> {
+  await tx.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)));
+}
 
 /**
  * Removes one membership. The caller must hold the team row lock (nextTeamRevision) so the admin
@@ -56,6 +62,7 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
     if ((others?.n ?? 0) === 0) return { outcome: "last_admin" };
   }
   await tx.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+  await dropInvitesBy(tx, teamId, userId);
   if (wasConfirmed) {
     const [t] = await tx.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
     const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
@@ -268,8 +275,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       const rows = await t
         .delete(teamInvites)
         .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.teamId, teamId)))
-        .returning({ id: teamInvites.id });
+        .returning({ id: teamInvites.id, email: teamInvites.email });
       if (rows.length === 0) throw new Stop(nf(c));
+      await auditIn(t, userId, "team_invite_revoked", auditReq(c, deps.config.preloginSecret), teamId, { detail: rows[0]!.email });
       return true;
     });
     if (out instanceof Response) return out;
@@ -341,7 +349,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ status: "confirmed", wrappedTeamKey: b.wrappedTeamKey, keyVersion: b.keyVersion, confirmedAt: now })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      await auditIn(t, userId, "team_confirmed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, "team_confirmed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
       return m.email;
     });
     if (out instanceof Response) return out;
@@ -389,12 +397,13 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (b.role === "member") await dropInvitesBy(t, teamId, target);
       // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
       // signed team leaves the chain alone: release-A compatibility while the flag is off.)
       if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
         await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
       }
-      await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target, detail: b.role });
       return true;
     });
     if (out instanceof Response) return out;
@@ -433,7 +442,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
       if (r.outcome === "gone") throw new Stop(nf(c));
       if (r.outcome === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
-      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId, self ? undefined : { targetUserId: target });
       return { email: u?.email ?? null };
     });
     if (out instanceof Response) return out;
@@ -529,15 +538,30 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (access?.role !== "admin") return nf(c);
+    const target = alias(users, "target");
     const rows = await db.orm
-      .select({ event: auditLog.event, actorEmail: users.email, createdAt: auditLog.createdAt })
+      .select({
+        event: auditLog.event,
+        actorEmail: users.email,
+        targetEmail: target.email,
+        detail: auditLog.detail,
+        createdAt: auditLog.createdAt,
+      })
       .from(auditLog)
       .leftJoin(users, eq(users.id, auditLog.userId))
+      .leftJoin(target, eq(target.id, auditLog.targetUserId))
+      // Only this team's own events: team create refuses an id a deleted team's log still has.
       .where(eq(auditLog.teamId, teamId))
       .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
       .limit(AUDIT_CAP);
     return c.json({
-      events: rows.map((r) => ({ event: r.event, actorEmail: r.actorEmail, createdAt: r.createdAt.toISOString() })),
+      events: rows.map((r) => ({
+        event: r.event,
+        actorEmail: r.actorEmail,
+        targetEmail: r.targetEmail,
+        detail: r.detail,
+        createdAt: r.createdAt.toISOString(),
+      })),
     });
   });
 }
@@ -604,8 +628,9 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
     const rows = await db.orm
       .delete(teamInvites)
       .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email))))
-      .returning({ id: teamInvites.id });
+      .returning({ id: teamInvites.id, teamId: teamInvites.teamId });
     if (rows.length === 0) return nf(c);
+    await audit(db, c.get("userId"), "team_invite_declined", auditReq(c, deps.config.preloginSecret), rows[0]!.teamId);
     return c.body(null, 204);
   });
 

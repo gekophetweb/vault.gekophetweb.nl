@@ -615,6 +615,10 @@ export const RemoveMemberResponse = Empty;
 export const TeamAuditEventDto = z.object({
   event: z.string(),
   actorEmail: z.string().nullable(),
+  /** The member the event is about, when it names one (null after their account was deleted). */
+  targetEmail: z.string().nullable().optional(),
+  /** A short detail: the new role, or the email of a revoked invite. */
+  detail: z.string().nullable().optional(),
   createdAt: Iso,
 });
 export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });

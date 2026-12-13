@@ -18,6 +18,9 @@ export type AuditEvent =
   | "team_renamed"
   | "team_deleted"
   | "team_invited"
+  | "team_invite_revoked"
+  | "team_invite_declined"
+  | "team_notes_changed"
   | "team_accepted"
   | "team_confirmed"
   | "team_role_changed"
@@ -63,9 +66,13 @@ export async function audit(
   event: AuditEvent,
   req: AuditReq | null,
   teamId?: string,
+  about?: AuditAbout,
 ): Promise<void> {
-  await auditIn(db.orm, userId, event, req, teamId);
+  await auditIn(db.orm, userId, event, req, teamId, about);
 }
+
+/** Who or what a team event is about (shown in the team's activity log). */
+export type AuditAbout = { targetUserId?: string; detail?: string };
 
 /** Same as audit, on any executor (e.g. inside a transaction). */
 export async function auditIn(
@@ -74,7 +81,16 @@ export async function auditIn(
   event: AuditEvent,
   req: AuditReq | null,
   teamId?: string,
+  about?: AuditAbout,
 ): Promise<void> {
   const ipHash = req?.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
-  await x.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req?.userAgent ?? null });
+  await x.insert(auditLog).values({
+    userId,
+    teamId: teamId ?? null,
+    event,
+    targetUserId: about?.targetUserId ?? null,
+    detail: about?.detail?.slice(0, 320) ?? null,
+    ipHash,
+    userAgent: req?.userAgent ?? null,
+  });
 }

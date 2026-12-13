@@ -271,6 +271,10 @@ export const auditLog = pgTable("audit_log", {
   /** No foreign key: the id must survive the team (team_deleted rows). */
   teamId: uuid("team_id"),
   event: text("event").notNull(),
+  /** The member a team event is about (confirmed, role changed, removed); set null when their account goes. */
+  targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
+  /** A short detail of the event: the new role, or the email of a revoked invite. */
+  detail: text("detail"),
   ipHash: text("ip_hash"),
   userAgent: text("user_agent"),
   createdAt: ts("created_at").notNull().defaultNow(),
