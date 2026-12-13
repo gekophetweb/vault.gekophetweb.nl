@@ -1,12 +1,16 @@
 import { ApiError, type TeamDto } from "@vault/api-client";
 import {
+  DecryptError,
   VaultError,
   decryptTeamName,
   decryptTeamNotes,
   decryptTeamRoster,
   encryptSignedRoster,
   fromB64url,
+  rekeyTeamFolderName,
+  rekeyTeamItem,
   rotateTeam,
+  type EncString,
   type RosterMember,
   type SignKeys,
   type SignedRoster,
@@ -82,7 +86,10 @@ export type RotateInput = {
  *    longer lists as confirmed is left out (removed). With `signed`, the roster is the signed list this
  *    device trusts (never the server's view), the members it removes in this request are left out, and
  *    the next signed list goes with the request;
- * 4. decrypt every server row of the team, live and trashed (`Vault.serverRows`);
+ * 4. take every server row of the team, live and trashed (`Vault.serverRows`). Only the current key may open one. A
+ *    row it doesn't open (a copy from before an earlier rotation that the server put back, or one a member wrote to
+ *    nobody's key) goes along as it is: it stays unreadable, is never re-encrypted as if it were genuine, and can't
+ *    stop the rotation;
  * 5. merge the pending removals into the notes, each with every live item id;
  * 6. `rotateTeam` (a fresh team key, fresh item keys, everything re-encrypted, sealed to each member,
  *    the new roster and the key chain link);
@@ -157,7 +164,7 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     }
   }
 
-  const rows = await vault.serverRows();
+  const rows = vault.serverRows();
   const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc) : "";
   const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc) : { removals: [] };
   // Deliberately over-reports: every live item, not just those the removed person opened (which
@@ -179,9 +186,28 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
     name,
     notes,
     members: recipients,
-    items: rows.items.map((r) => ({ id: r.id, payload: r.payload })),
-    folders: rows.folders,
+    items: [],
+    folders: [],
   });
+  try {
+    const next: TeamRef = { teamId, keyVersion: body.keyVersion };
+    const asIs = (e: unknown) => {
+      if (e instanceof DecryptError) return null;
+      throw e;
+    };
+    for (const r of rows.items) {
+      const { id, wrappedItemKey, payloadEnc } = r;
+      const enc = await rekeyTeamItem(key, ref, teamKey, next, id, wrappedItemKey, payloadEnc).catch(asIs);
+      body.items.push({ id, ...(enc ?? { wrappedItemKey: wrappedItemKey as EncString, payloadEnc: payloadEnc as EncString }) });
+    }
+    for (const f of rows.folders) {
+      const nameEnc = await rekeyTeamFolderName(key, ref, teamKey, next, f.id, f.nameEnc).catch(asIs);
+      body.folders.push({ id: f.id, nameEnc: nameEnc ?? (f.nameEnc as EncString) });
+    }
+  } catch (e) {
+    teamKey.fill(0);
+    throw e;
+  }
   let signedFields: { rosterSeq?: number; removeUserIds?: string[] } = {};
   if (i.signed) {
     const next = new Set(recipients.map((r) => r.userId.toLowerCase()));

@@ -510,6 +510,73 @@ describe("VaultAccount", () => {
       expect(names(c.team(teamId)!.vault.items())).toEqual(["Two"]);
     });
 
+    it("a later rotation never re-encrypts a pre-rotation row the server put back", async () => {
+      const { w, a, c, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      const before = structuredClone(space.itemRows.get(one)!);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      await c.sync();
+      space.itemRows.set(one, { ...before, revision: ++space.revision });
+      // C goes too: the stale row goes along as it is, the others move to the new key.
+      w.server.removeMember(teamId, C);
+      await a.sync();
+      expect(space.keyVersion).toBe(3);
+      expect(space.itemRows.get(one)!.payloadEnc).toBe(before.payloadEnc);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+      expect(a.team(teamId)!.lastError).toBeNull();
+    });
+
+    it("a server that loses a row after serving its pre-rotation copy can't get it uploaded again as current", async () => {
+      for (const restart of [false, true]) {
+        const { w, a, c, storageC, teamId, one } = await team3();
+        const space = w.server.team(teamId).space;
+        const before = structuredClone(space.itemRows.get(one)!);
+        w.server.removeMember(teamId, B);
+        await a.sync();
+        await c.sync();
+        space.itemRows.set(one, { ...before, revision: ++space.revision });
+        await c.sync();
+        await c.team(teamId)!.vault.idle();
+        let device = c;
+        if (restart) {
+          c.close();
+          device = await open(w, C, storageC);
+        }
+        space.itemRows.delete(one);
+        space.epoch = "epoch-other";
+        await device.sync();
+        await device.sync();
+        expect(space.itemRows.get(one)?.payloadEnc ?? before.payloadEnc).toBe(before.payloadEnc);
+        expect(names(device.team(teamId)!.vault.items())).toEqual(["Two"]);
+        device.close();
+      }
+    });
+
+    it("a row nobody can open doesn't stop the rotation", async () => {
+      const { w, a, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      const row = space.itemRows.get(one)!;
+      space.itemRows.set(one, { ...row, payloadEnc: row.wrappedItemKey, revision: ++space.revision });
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(space.keyVersion).toBe(2);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+    });
+
+    it("an item purged from the trash on the server doesn't keep the team from rotating", async () => {
+      const { w, a, teamId, two } = await team3();
+      const space = w.server.team(teamId).space;
+      // Purged: this device synced past it, so no sync tells it.
+      space.purgedRevision = space.itemRows.get(two)!.revision;
+      space.itemRows.delete(two);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(a.team(teamId)!.lastError).toBeNull();
+      expect(space.keyVersion).toBe(2);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+
     it("a rotation that gets one 409 resyncs, retries and keeps the edit that raced it", async () => {
       const { w, a, b, c, teamId, one } = await team3();
       void b;

@@ -1038,6 +1038,8 @@ export class VaultAccount {
         this.setError(s, e);
         return e;
       }
+      // The rows may differ because the server purged some from the trash, which this device only hears in a full pull.
+      s.vault.pullAllNext();
       // Resync the team list (another admin may have rotated it) before the next attempt.
       await this.refreshTeams();
     }
