@@ -3,7 +3,7 @@
 # Builds the images, starts app + db + mailpit on a throwaway project, runs Playwright (Chromium)
 # inside the Docker network, and tears everything down. Nothing is published on host ports.
 # It runs release B of signed member lists (web built with VITE_SIGNED_ROSTERS=true, server with
-# REQUIRE_SIGNED_ROSTERS=true; docker/compose.e2e.yml), which production turns on only later (docs/deploy.md).
+# REQUIRE_SIGNED_ROSTERS=true; docker/compose.e2e.yml), as production does from 0.1.23 on (docs/deploy.md).
 # Works in Git Bash on Windows and on Linux. Run from anywhere:
 #
 #   sh docker/e2e.sh
