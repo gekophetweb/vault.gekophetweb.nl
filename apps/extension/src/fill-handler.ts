@@ -1,34 +1,19 @@
 import { browser } from "wxt/browser";
-import { matchItem, siteOrigin, type ItemPayload } from "@vault/core";
+import { matchUrl, samePort, siteOrigin, type ItemPayload } from "@vault/core";
 import { fillLogin } from "./fill";
 import type { FillResult } from "./messages";
 
 /** The origin without its scheme ("example.com", "localhost:3000"). */
 const bareHost = (origin: string): string => origin.replace(/^[a-z]+:\/\//i, "");
 
-/** IPv4 loopback (127/8), private (10/8, 172.16/12, 192.168/16) or link-local (169.254/16). */
-function isLocalIPv4(host: string): boolean {
-  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
-}
-
-/** IPv6 loopback (::1), unique local (fc00::/7) or link-local (fe80::/10), as a bracketed literal. */
-function isLocalIPv6(literal: string): boolean {
-  const ip = literal.slice(1, -1).toLowerCase();
-  return ip === "::1" || /^f[cd][0-9a-f]{0,2}:/.test(ip) || /^fe[89ab][0-9a-f]?:/.test(ip);
-}
-
 /**
- * Plain http is only fine for localhost and for addresses on the local network: nothing on the way
- * can read or change the traffic there. A public IP over http is as exposed as any other http site.
+ * Plain http fills without asking only on this computer (localhost, 127/8, ::1): traffic there never leaves it. On a
+ * local network anyone on the same Wi-Fi can read or spoof http, so a LAN address asks like any other http site.
  */
-function isLocalHost(site: string): boolean {
-  if (site.startsWith("[")) return isLocalIPv6(site.slice(0, site.indexOf("]") + 1));
+function isLoopback(site: string): boolean {
+  if (site.startsWith("[")) return site.slice(1, site.indexOf("]")).toLowerCase() === "::1";
   const host = site.replace(/:\d+$/, "");
-  return host === "localhost" || isLocalIPv4(host);
+  return host === "localhost" || host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
 /**
@@ -45,8 +30,10 @@ export async function fillTab(payload: ItemPayload, req: { tabId: number; confir
     // A confirmation must name the origin the user was shown; no site or a different tab origin asks again.
     const confirmed = req.confirmed && req.site === tabSite;
     if (!confirmed) {
-      const matches = matchItem(tab.url, payload.urls) !== null;
-      const insecure = origin.startsWith("http:") && !isLocalHost(bareHost(origin));
+      // A matching URL on another port (another service on the same host) asks too.
+      const tabUrl = tab.url;
+      const matches = payload.urls.some((u) => matchUrl(tabUrl, u.url, u.match) !== null && samePort(tabUrl, u.url));
+      const insecure = origin.startsWith("http:") && !isLoopback(bareHost(origin));
       if (!matches || insecure) {
         const first = payload.urls[0]?.url;
         const itemOrigin = first ? siteOrigin(first) : null;

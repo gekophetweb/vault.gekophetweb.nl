@@ -75,7 +75,7 @@ export const KdfParamsDto = z.object({
   alg: z.literal("argon2id"),
   memoryKiB: z.number().int().positive().max(1_048_576),
   iterations: z.number().int().positive().max(20),
-  parallelism: z.number().int().positive(),
+  parallelism: z.number().int().positive().max(16),
 });
 export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
 
