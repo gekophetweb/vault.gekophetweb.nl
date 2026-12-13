@@ -233,6 +233,16 @@ describe("MobileSession", () => {
     expect(s.account()).not.toBeNull();
   });
 
+  it("online, an unlock with a password changed elsewhere signs out with a notice", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    server.state.newSalt = "c29tZSBvdGhlciBzYWx0IG9mIDE2Yg";
+    await expect(s.unlock(server.password)).rejects.toMatchObject({ code: "password_changed_elsewhere" });
+    expect(s.state()).toMatchObject({ phase: "anon", notice: expect.stringMatching(/changed on another device/) });
+    expect(s.account()).toBeNull();
+  });
+
   it("two unlocks at once open one account, and lock locks it", async () => {
     const server = await fakeServer();
     await (await signedIn(server)).lock();

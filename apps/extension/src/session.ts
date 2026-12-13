@@ -1,6 +1,6 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { USER_KEYS_CHANGED, Vault, VaultAccount } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -294,6 +294,11 @@ export class ExtensionSession {
       throw e;
     } finally {
       wrapKey.fill(0);
+    }
+    if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
+      accountKey.fill(0);
+      await this.abortLogin(PASSWORD_CHANGED_MESSAGE);
+      throw new VaultError(PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE);
     }
     try {
       await this.openAccount(userId, accountKey, rec.keys ?? null, true);

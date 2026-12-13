@@ -13,7 +13,16 @@ import {
   rewrapForNewPassword,
   createRecoveryMaterial,
 } from "@vault/core";
-import { USER_KEYS_CHANGED, Vault, VaultAccount, type AccountApi, type VaultStorage } from "@vault/vault-client";
+import {
+  PASSWORD_CHANGED_ELSEWHERE,
+  PASSWORD_CHANGED_MESSAGE,
+  USER_KEYS_CHANGED,
+  Vault,
+  VaultAccount,
+  cacheIsStale,
+  type AccountApi,
+  type VaultStorage,
+} from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
 import type { AccountCache } from "./idb-storage";
 
@@ -382,6 +391,12 @@ export class Session {
       throw e;
     } finally {
       wrapKey.fill(0);
+    }
+    if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
+      accountKey.fill(0);
+      this.notice = PASSWORD_CHANGED_MESSAGE;
+      await this.abortLogin(userId);
+      throw new VaultError(PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE);
     }
     try {
       // A cache written before keypairs existed has none: the account then creates them (or finds
