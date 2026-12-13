@@ -180,7 +180,8 @@ describe("handle", () => {
     vi.spyOn(acct, "teams").mockImplementation(() => [open] as never);
     vi.spyOn(acct, "realTeams").mockImplementation(() => [open] as never);
     vi.spyOn(acct, "teamsAwaitingCheck").mockReturnValue([{ id: "t2", trustState: "conflict" }]);
-    // Release A: nothing new.
+    // Release A (signed lists off): nothing new.
+    Object.defineProperty(acct, "signedRosters", { value: false });
     expect((await ask<PopupState>(s, { type: "state" })).teamsAwaitingCheck).toEqual([]);
     Object.defineProperty(acct, "signedRosters", { value: true });
     const st = await ask<PopupState>(s, { type: "state" });

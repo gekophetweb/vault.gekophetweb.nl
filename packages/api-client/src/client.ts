@@ -243,6 +243,19 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ChangeRecoveryKeyRequest>,
     ): Promise<Out<typeof S.ChangeRecoveryKeyResponse>> =>
       call("POST", "/api/account/recovery-key", b, S.ChangeRecoveryKeyResponse, true),
+    startKeyRotation: (): Promise<Out<typeof S.StartKeyRotationResponse>> =>
+      call("POST", "/api/account/key-rotation", {}, S.StartKeyRotationResponse, true),
+    putKeyRotationRows: (
+      rotationId: string,
+      b: In<typeof S.KeyRotationRowsRequest>,
+    ): Promise<Out<typeof S.KeyRotationRowsResponse>> =>
+      call("PUT", `/api/account/key-rotation/${enc(rotationId)}/rows`, b, S.KeyRotationRowsResponse, true),
+    /** 409 (ApiError `conflict`) when the vault changed since the rows were made: start again. */
+    commitKeyRotation: (
+      rotationId: string,
+      b: In<typeof S.CommitKeyRotationRequest>,
+    ): Promise<Out<typeof S.CommitKeyRotationResponse>> =>
+      call("POST", `/api/account/key-rotation/${enc(rotationId)}/commit`, b, S.CommitKeyRotationResponse, true),
     twoFactorSetup: (
       b: In<typeof S.TwoFactorSetupRequest>,
     ): Promise<Out<typeof S.TwoFactorSetupResponse>> =>

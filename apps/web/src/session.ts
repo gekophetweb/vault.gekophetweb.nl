@@ -20,7 +20,9 @@ import {
   Vault,
   VaultAccount,
   cacheIsStale,
+  rotateAccountKey,
   type AccountApi,
+  type RotatedAccount,
   type VaultStorage,
 } from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
@@ -114,6 +116,11 @@ export function createIdleLock(o: {
 
 export const LAST_USER_KEY = "vault.lastUser";
 export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
+/** `rotateAccountKey` refused: changes made on this device are still waiting to reach the server. */
+export const PENDING_CHANGES = "pending_changes";
+/** The notice after a rotation this device couldn't open again (see `rotateAccountKey`). */
+export const ROTATED_REOPEN_FAILED =
+  "Your vault was re-encrypted, but this device couldn't open it again. Unlock it, then save your new recovery key under Settings > Security.";
 export const SYNC_INTERVAL_MS = 60_000;
 export const WRITE_SYNC_DEBOUNCE_MS = 1_000;
 
@@ -173,18 +180,18 @@ export type SessionDeps = {
   /** Where the account's vault and team calls go (defaults to `api`; tests pass an in-memory server). */
   accountApi?: AccountApi;
   /**
-   * Signed member lists on for the account (release B, `AccountOptions.signedRosters`; design §5.7). Off by
-   * default (release A). main.tsx sets it from the build (`signedRostersFromEnv`).
+   * Signed member lists for the account (`AccountOptions.signedRosters`; design §5.7). Left out, the account's
+   * default applies: on (release B). main.tsx sets it from the build (`signedRostersFromEnv`).
    */
   signedRosters?: boolean;
 };
 
 /**
- * Whether this build turns signed member lists on: only a build with `VITE_SIGNED_ROSTERS=true` (the e2e
- * stack builds release B so). Release A builds leave it unset: off.
+ * Whether this build turns signed member lists on: yes (release B), unless it is built with
+ * `VITE_SIGNED_ROSTERS=false`, a way back to release A for a build that must work beside old apps.
  */
 export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
-  return env.VITE_SIGNED_ROSTERS === "true";
+  return env.VITE_SIGNED_ROSTERS !== "false";
 }
 
 type LastUser = { userId: string; email: string };
@@ -232,6 +239,8 @@ export class Session {
   private lastAccount: VaultAccount | null = null;
   /** Why this session sent the user back to sign in, for the login page (cleared by the next login). */
   private notice: string | null = null;
+  /** The recovery key a rotation made, until the user says they saved it (the screen showing it may remount). */
+  private rotatedRecoveryKey: string | null = null;
   private stopTriggers: (() => void) | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kdfMin: { memoryKiB: number; iterations: number };
@@ -418,6 +427,7 @@ export class Session {
    */
   lock(): void {
     if (this.st.phase !== "unlocked") return;
+    this.rotatedRecoveryKey = null;
     this.stopBackground();
     const account = this.account;
     account?.lock();
@@ -492,6 +502,82 @@ export class Session {
     await this.deps.storage.putAccount({ ...rec, kdf: m.kdf, salt: m.salt, wrappedAccountKey: m.wrappedAccountKey });
   }
 
+  /** The recovery key the last rotation made, while the user hasn't confirmed saving it; else null. */
+  unsavedRecoveryKey(): string | null {
+    return this.rotatedRecoveryKey;
+  }
+
+  /** The user saved the rotation's recovery key: forget it. */
+  recoveryKeySaved(): void {
+    this.rotatedRecoveryKey = null;
+  }
+
+  /**
+   * Re-encrypts the whole account under a new account key (Settings > Security) and returns the new recovery key,
+   * to show once: the old one stops working. Changes waiting on this device are pushed first; while any can't be,
+   * it refuses (PENDING_CHANGES) and changes nothing. The server signs out every other device. This one drops its
+   * cache, which holds rows under the old key, and opens the account again under the new key with a full sync.
+   */
+  async rotateAccountKey(password: string, totpCode?: string): Promise<{ recoveryKey: string }> {
+    const userId = this.st.userId;
+    const account = this.openAccountOrNull();
+    const rec = userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !account || !rec) throw new VaultError("not_signed_in", "Unlock the vault first");
+    const { authKey, accountKey } = await this.confirmPassword(password);
+    let rotated: RotatedAccount;
+    try {
+      await this.syncAndWait();
+      if ((await this.pendingCount()) > 0) {
+        throw new VaultError(PENDING_CHANGES, "Some changes on this device haven't reached the server yet. Try again once they have.");
+      }
+      // No sync or save of the old key may land between the upload and the commit (it would only cost a retry).
+      this.stopBackground();
+      rotated = await rotateAccountKey({
+        api: this.api,
+        userId,
+        accountKey,
+        password,
+        kdf: rec.kdf,
+        currentAuthKey: authKey,
+        ...(totpCode ? { totpCode } : {}),
+        userKeys: account.userKeysDto(),
+      });
+    } catch (e) {
+      this.resumeBackground();
+      throw e;
+    } finally {
+      accountKey.fill(0);
+    }
+    // The server holds the new key now: the old account and its cache must go, whatever happens next. The new
+    // recovery key waits here until the user saves it (the screen showing it remounts while the vault reopens).
+    this.rotatedRecoveryKey = rotated.recoveryKey;
+    this.account = null;
+    this.vault = null;
+    this.vaultUser = null;
+    this.lastAccount = null;
+    this.retire(account);
+    try {
+      await this.releasing;
+      await this.deps.storage.clear(userId);
+      await this.deps.storage.putAccount({
+        ...rec,
+        kdf: rotated.kdf,
+        salt: rotated.salt,
+        wrappedAccountKey: rotated.wrappedAccountKey,
+        keys: rotated.userKeys,
+      });
+      await this.openVault(rotated.accountKey, rotated.userKeys);
+    } catch (e) {
+      rotated.accountKey.fill(0);
+      // The vault is re-encrypted, but this device couldn't open it again: unlocking does (the cache has the new
+      // key's material), and the recovery key stays here for Settings to show after that (lock() isn't called).
+      this.notice = ROTATED_REOPEN_FAILED;
+      this.set({ ...this.st, phase: "locked" });
+      throw e;
+    }
+    return { recoveryKey: rotated.recoveryKey };
+  }
+
   /**
    * Before deleting the account: stops the sync loop and timers (a sync or refresh must not fight
    * the deletion) and returns the user id to wipe afterwards, which stays valid even if a 401 ends
@@ -527,6 +613,7 @@ export class Session {
     };
     this.stopBackground();
     this.notice = null;
+    this.rotatedRecoveryKey = null;
     await attempt(async () => {
       await this.deps.clipboard?.clearNow();
     });
@@ -692,7 +779,7 @@ export class Session {
             userId,
             accountKey,
             userKeys: keys,
-            ...(this.deps.signedRosters ? { signedRosters: true } : {}),
+            ...(this.deps.signedRosters === undefined ? {} : { signedRosters: this.deps.signedRosters }),
           });
           this.account = account;
           this.vault = account.personal;

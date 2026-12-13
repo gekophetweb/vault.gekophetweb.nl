@@ -310,3 +310,25 @@ Each phase gets its own implementation plan in `docs/superpowers/plans/`.
   above 1 GiB, 20 passes or 16 lanes; the server hashes with Argon2id at the OWASP baseline.
 - **Autofill** fills plain http without asking only on this computer (localhost, 127/8, ::1), and asks when the
   saved URL matches on another port.
+
+## Account-key rotation (2026-12-13)
+
+Settings > Security > **Re-encrypt vault** (web app) moves everything under a new account key, for when someone may
+have had the vault open or held the recovery key. The master password stays.
+
+- **What moves.** Every personal item, the trash included, gets a fresh item key wrapped under the new account key;
+  folder names and the space list are sealed again; the X25519 and Ed25519 private keys are wrapped under the new
+  key. The keypairs themselves stay, so team keys sealed to the account and safety numbers keep working (a team's
+  own key is rotated by its admins, as before). The client re-encrypts the exact plaintext bytes, so fields and
+  space-list entries a newer client wrote survive.
+- **How.** `POST /api/account/key-rotation` starts one (an unfinished one of the account is dropped). The client
+  takes a full sync, re-encrypts and uploads the rows in batches (`PUT .../rows`, under the 512 KiB account body cap;
+  a vault may hold 64 MiB), then commits (`POST .../commit`) with the password proof, the 2FA code when on, new
+  password material (same password, new salt), a new recovery key, both re-wrapped private keys and the space list.
+  The commit swaps everything in one transaction, and only when the personal revision and the space-list revision
+  are the ones the rows were made from and every personal row has a re-encrypted copy; otherwise 409 and the client
+  starts again (three tries). Rotations left over a day are dropped by the maintenance job.
+- **After.** Every other session is revoked (and an unlock elsewhere sees the new salt). This device drops its cache
+  and opens the account again under the new key. The new recovery key is shown once; the old one stops working.
+  Audited (`account_key_rotated`, `recovery_key_changed`) and mailed to the owner.
+- **Before.** Changes waiting on this device must reach the server first; while any can't, the rotation is refused.

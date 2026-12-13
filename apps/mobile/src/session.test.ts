@@ -1444,6 +1444,7 @@ describe("MobileSession: team check", () => {
     const s = await signedIn(server);
     const account = s.account()!;
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "t9", trustState: "conflict" }]);
+    Object.defineProperty(account, "signedRosters", { value: false });
     expect(s.teamsToCheck()).toEqual([]);
     Object.defineProperty(account, "signedRosters", { value: true });
     expect(s.teamsToCheck()).toEqual([{ id: "t9", name: "A team", trustState: "conflict", admin: "an admin of this team" }]);

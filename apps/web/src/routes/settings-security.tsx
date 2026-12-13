@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useReducer, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
@@ -253,6 +253,98 @@ export function RecoveryKeySection({ twoFactorEnabled = false }: { twoFactorEnab
           )}
           <button type="submit" className="btn" disabled={!pw || busy}>
             {busy ? "Working…" : "Make a new recovery key"}
+          </button>
+        </form>
+      )}
+    </Block>
+  );
+}
+
+// ---- account-key rotation ----
+
+/**
+ * Re-encrypts the whole vault under a new account key (someone may have had it unlocked, or held the old recovery
+ * key), with a new recovery key shown once afterwards. The master password stays; other devices are signed out.
+ */
+export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnabled?: boolean }) {
+  const session = useSession();
+  const { email } = useSessionState();
+  // Read from the session on every render: reopening the vault under the new key remounts this screen.
+  const recoveryKey = session.unsavedRecoveryKey();
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const [done, setDone] = useState(false);
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const showCode = twoFactorEnabled || needCode;
+  const { busy, error, run } = useAction();
+  const id = useId();
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pw || busy || (showCode && !code.trim())) return;
+    setDone(false);
+    await run(async () => {
+      try {
+        await session.rotateAccountKey(pw, showCode ? code.trim() : undefined);
+        setPw("");
+        setCode("");
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+        throw err;
+      }
+    });
+  };
+
+  return (
+    <Block title="Re-encrypt vault">
+      {recoveryKey ? (
+        <>
+          <p>Your vault is re-encrypted and your other devices are signed out. Save your new recovery key: the old one no longer works.</p>
+          <RecoveryKeyBox
+            recoveryKey={recoveryKey}
+            email={email ?? ""}
+            doneLabel="Done"
+            onDone={() => {
+              session.recoveryKeySaved();
+              rerender();
+              setDone(true);
+            }}
+          />
+        </>
+      ) : (
+        <form onSubmit={submit} noValidate>
+          <p className="hint">
+            Puts everything in your vault under a new encryption key and makes a new recovery key. Do this if someone
+            may have had your vault open, or your recovery key. Your master password stays the same; your other
+            devices are signed out.
+          </p>
+          <div className="field">
+            <label htmlFor={`${id}-pw`}>Master password</label>
+            <SecretInput id={`${id}-pw`} value={pw} onChange={setPw} autoComplete="current-password" />
+          </div>
+          {showCode && (
+            <div className="field">
+              <label htmlFor={`${id}-code`}>Code from your authenticator app</label>
+              <input
+                id={`${id}-code`}
+                className="mono code-input"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={10}
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\s/g, ""))}
+              />
+            </div>
+          )}
+          <Alert error={error} />
+          {done && (
+            <p className="notice" role="status">
+              Your vault is re-encrypted.
+            </p>
+          )}
+          <button type="submit" className="btn" disabled={!pw || busy || (showCode && !code.trim())}>
+            {busy ? "Re-encrypting…" : "Re-encrypt vault"}
           </button>
         </form>
       )}

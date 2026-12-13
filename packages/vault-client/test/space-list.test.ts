@@ -49,6 +49,8 @@ function open(w: World, userId: string, storage = new MemoryStorage(), writeTeam
     };
   }
   return VaultAccount.open({
+    // Release A: these tests write and read the list by the anchor rules alone.
+    signedRosters: false,
     writeTeamAnchors,
     api,
     storage,

@@ -24,7 +24,8 @@ export function renderAt(session: Session, path: string) {
 /** A session signed in as the fake server's account, with its IndexedDB cache. */
 export async function signedIn(server: Server) {
   const storage = new IdbStorage(`app-${Math.random()}`);
-  const session = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "" });
+  // Release A (signed member lists off), as the screens under test were written for it.
+  const session = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "", signedRosters: false });
   await session.ready;
   await session.completeLogin(await session.prepareLogin("a@example.com", server.password));
   return { session, storage };

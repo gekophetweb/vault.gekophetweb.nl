@@ -359,6 +359,45 @@ describe("settings: fingerprint failure", () => {
   });
 });
 
+describe("settings: re-encrypt vault", () => {
+  it("re-encrypts after the password, shows the new recovery key, and keeps the vault open", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Re-encrypt vault");
+    await user.type(r.getByLabelText("Master password"), "not my password at all");
+    await user.click(r.getByRole("button", { name: "Re-encrypt vault" }));
+    expect(await r.findByRole("alert")).toBeTruthy();
+    expect(calls(server, "/api/account/key-rotation")).toHaveLength(0);
+
+    await user.clear(r.getByLabelText("Master password"));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Re-encrypt vault" }));
+    const key = (await screen.findByTestId("recovery-key")).textContent!;
+    expect(key).toMatch(/^[A-Z0-9-]+$/);
+    expect(server.state.rotated).not.toBeNull();
+    expect(JSON.stringify(server.state.requests)).not.toContain(key);
+    // The section remounted while the vault reopened under the new key: look it up again.
+    const after = region("Re-encrypt vault");
+    await user.click(after.getByLabelText(/I saved my recovery key/));
+    await user.click(after.getByRole("button", { name: "Done" }));
+    expect(await after.findByText("Your vault is re-encrypted.")).toBeTruthy();
+    expect(session.state().phase).toBe("unlocked");
+    session.dispose();
+  });
+
+  it("asks for the 2FA code when it is on", async () => {
+    const { server, session, region, user } = await setup({ twoFactor: true });
+    const r = region("Re-encrypt vault");
+    await user.type(r.getByLabelText("Master password"), server.password);
+    const go = r.getByRole("button", { name: "Re-encrypt vault" }) as HTMLButtonElement;
+    expect(go.disabled).toBe(true);
+    await user.type(r.getByLabelText("Code from your authenticator app"), "123456");
+    await user.click(go);
+    expect(await screen.findByTestId("recovery-key")).toBeTruthy();
+    expect(server.state.rotated!.totpCode).toBe("123456");
+    session.dispose();
+  });
+});
+
 describe("settings: recovery key", () => {
   it("checks the password here, shows the new key, and sends it only once it is saved", async () => {
     const { server, session, region, user } = await setup();

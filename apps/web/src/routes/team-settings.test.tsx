@@ -18,6 +18,7 @@ const C_EMAIL = "c@example.com";
 async function acceptedC(w: TeamWorld, teamId: string, inviter: VaultAccount) {
   w.world.addUser(C_ID, C_EMAIL);
   const c = await VaultAccount.open({
+    signedRosters: false,
     api: w.world.client(C_ID),
     storage: new MemoryStorage(),
     userId: C_ID,

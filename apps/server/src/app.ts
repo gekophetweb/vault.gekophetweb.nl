@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
+import { keyRotationRoutes } from "./account/key-rotation.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
 import { twoFactorRoutes } from "./account/two-factor.js";
 import { feedbackAdminRoutes } from "./feedback/admin-routes.js";
@@ -58,6 +59,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.route("/api/account", twoFactorRoutes(deps));
   app.route("/api/account", accountRoutes(deps));
+  app.route("/api/account", keyRotationRoutes(deps));
 
   app.route("/api", vaultRoutes(deps));
   app.route("/api/teams", teamRoutes(deps));

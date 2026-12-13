@@ -13,7 +13,7 @@ const clipboard = new ClipboardGuard({ doc: document, win: window });
 setClipboardGuard(clipboard);
 
 const storage = new IdbStorage();
-// Signed member lists: off in release A; a build with VITE_SIGNED_ROSTERS=true turns them on (release B).
+// Signed member lists: on (release B); only a build with VITE_SIGNED_ROSTERS=false turns them off.
 const session = new Session({
   storage,
   local: localStorage,

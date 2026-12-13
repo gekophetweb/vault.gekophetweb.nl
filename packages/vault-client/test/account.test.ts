@@ -80,9 +80,13 @@ function world(): World {
   return { server, keys };
 }
 
-/** `writeTeamAnchors` left out takes the account's default (on); pass `false` to keep anchors hand-written. */
+/**
+ * A release-A device (signed member lists off; `openSigned` below has them on). `writeTeamAnchors` left out takes
+ * the account's default (on); pass `false` to keep anchors hand-written.
+ */
 function open(w: World, userId: string, storage = new MemoryStorage(), writeTeamAnchors?: boolean): Promise<VaultAccount> {
   return VaultAccount.open({
+    signedRosters: false,
     ...(writeTeamAnchors === undefined ? {} : { writeTeamAnchors }),
     api: w.server.client(userId),
     storage,
@@ -2820,7 +2824,19 @@ describe("VaultAccount", () => {
         return fromUtf8(await decrypt(w.keys[userId]!, enc, utf8(`space-list:${userId}`))).trimEnd();
       }
 
-      it("release A (the default): no device writes trust or the trust dummy; a member takes the key on confirm, as before", async () => {
+      it("release B is the default: an account opened without signedRosters has signed lists on", async () => {
+        const w = world();
+        const a = await VaultAccount.open({
+          api: w.server.client(A),
+          storage: new MemoryStorage(),
+          userId: A,
+          accountKey: w.keys[A]!,
+          userKeys: w.server.user(A).keys,
+        });
+        expect(a.signedRosters).toBe(true);
+      });
+
+      it("release A (signedRosters false): no device writes trust or the trust dummy; a member takes the key on confirm, as before", async () => {
         const w = world();
         const a = await open(w, A);
         const b = await open(w, B);
