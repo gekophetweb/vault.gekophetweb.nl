@@ -6,6 +6,8 @@ import { call, confirmBody, join, makeTeam, type Team, type U } from "./helpers/
 import { createAccount, deriveRecoveryAuth } from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, registerAndVerify } from "./helpers/auth.js";
 
+import { ROSTER_PAGE } from "../src/teams/members.js";
+
 const { db } = withTestDb();
 const json = async <T>(r: Response) => (await r.json()) as T;
 type Rosters = { rosters: { seq: number; keyVersion: number; rosterEnc: string }[] };
@@ -62,6 +64,22 @@ async function signedConfirm(s: Setup, admin: U, t: Team, u: U, seq: number) {
 }
 
 describe("signed member list chain", () => {
+  it("is handed out a page at a time; role changes are limited per account", async () => {
+    const s = setup(db, { rateLimits: { roleChange: { limit: 2, windowMs: 3_600_000 } } });
+    const { admin, t } = await signedTeam(s);
+    const list = await roster(t, 2);
+    await db.sql`insert into team_rosters (team_id, seq, key_version, roster_enc) select ${t.id}::uuid, n, 1, ${list} from generate_series(2, 60) n`;
+    type Page = Rosters & { more: boolean };
+    const one = await json<Page>(await rosters(s, admin, t, 0));
+    expect([one.rosters.length, one.more]).toEqual([ROSTER_PAGE, true]);
+    const two = await json<Page>(await rosters(s, admin, t, ROSTER_PAGE));
+    expect([two.rosters.map((r) => r.seq).at(-1), two.more]).toEqual([60, false]);
+    const patch = () => call(s, "PATCH", `/api/teams/${t.id}/members/${admin.userId}`, admin.auth, { role: "admin" });
+    await patch();
+    await patch();
+    expect((await patch()).status).toBe(429);
+  });
+
   it("create with rosterSeq 1 stores the chain; any other seq is refused", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);

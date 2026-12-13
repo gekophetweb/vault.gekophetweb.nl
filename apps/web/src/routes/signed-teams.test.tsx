@@ -98,14 +98,33 @@ describe("Teams page (member) with signed lists", () => {
     signed(account);
     const teamId = await w.b.createTeam("Ops");
     await w.b.invite(teamId, "a@example.com");
-    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
+    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL }, warning: null }));
     const user = userEvent.setup();
     renderAt(w.session, "/teams");
     await user.click(await screen.findByRole("button", { name: "Accept" }));
     await user.click(await screen.findByRole("button", { name: "Check with an admin" }));
     expect(await screen.findByText(`Check with ${B_EMAIL}`)).toBeTruthy();
+    expect(screen.getByText(/becomes the admin you trust/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
     await typeRight(user);
     expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("warns when the admin to check with wasn't an admin before", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await w.b.createTeam("Ops");
+    await w.b.invite(teamId, "a@example.com");
+    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(
+      Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL }, warning: "not_admin_before" as const }),
+    );
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await user.click(await screen.findByRole("button", { name: "Check with an admin" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(`${B_EMAIL} wasn't an admin of this team`);
     w.session.dispose();
   });
 
@@ -155,7 +174,7 @@ describe("Teams page (member) with signed lists", () => {
     // Joined under release A (key held here), then this device switched to signed lists.
     signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "waiting_check" }]);
-    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: "" } }));
+    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: "" }, warning: null }));
     const user = userEvent.setup();
     renderAt(w.session, "/teams");
     expect(await screen.findByText("Waiting for your check with an admin of Ops")).toBeTruthy();
@@ -190,7 +209,7 @@ describe("Teams page (member) with signed lists", () => {
     // Joined under release A (key held here), then this device switched to signed lists.
     signed(account);
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "conflict", admin: B_ID }]);
-    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
+    vi.spyOn(account, "checkWithAdmin").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL }, warning: null }));
     const user = userEvent.setup();
     renderAt(w.session, "/teams");
     expect(

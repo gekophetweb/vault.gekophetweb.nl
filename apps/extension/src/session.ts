@@ -1,6 +1,6 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, followKeyChange, keyChangeNotice, keyVersionOfRecord, wrapKeyForRecord } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -27,7 +27,13 @@ export type SessionDeps = {
 };
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
-type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
+type LoginAttempt = {
+  readonly email: string;
+  readonly authKey: string;
+  readonly wrapKey: Uint8Array;
+  /** The wrap key for this device's own record, when that has another salt (see `wrapKeyForRecord`). */
+  readonly oldWrapKey?: Uint8Array | undefined;
+};
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
 
@@ -73,6 +79,8 @@ export class ExtensionSession {
   private acct: VaultAccount | null = null;
   /** Whose account `acct` is (a sign-in from the lock screen may be another user). */
   private acctUser: string | null = null;
+  /** The last account being closed: its saves must land before its cache is touched. */
+  private closing: Promise<unknown> = Promise.resolve();
   private accessToken: string | null = null;
   /** The user whose login is being finished (phase still "anon"): token writes are allowed for it. */
   private signingIn: string | null = null;
@@ -176,7 +184,8 @@ export class ExtensionSession {
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, KDF_MIN);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    this.attempt = { email, authKey, wrapKey };
+    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, password, pre.salt, KDF_MIN);
+    this.attempt = { email, authKey, wrapKey, oldWrapKey };
     await this.sendAttempt();
   }
 
@@ -217,6 +226,7 @@ export class ExtensionSession {
 
   private dropAttempt(): void {
     this.attempt?.wrapKey.fill(0);
+    this.attempt?.oldWrapKey?.fill(0);
     this.attempt = null;
   }
 
@@ -247,18 +257,22 @@ export class ExtensionSession {
         throw e;
       }
       try {
+        const accountKeyVersion = keyVersionOfRecord(res);
+        const notice = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
         await this.deps.storage.putAccount({
           userId: res.userId,
           email: a.email,
           kdf: res.kdf,
           salt: res.salt,
           wrappedAccountKey: res.wrappedAccountKey,
+          accountKeyVersion,
           keys: res.keys,
         });
         // One signed-in user per browser profile: drop other users' refresh tokens.
         await this.tokenWrite(() => local.retainRefreshToken(res.userId));
         await local.setLastUser({ userId: res.userId, email: a.email });
-        await this.openAccount(res.userId, accountKey, res.keys, true);
+        await this.openAccount(res.userId, accountKey, res.keys, accountKeyVersion, true);
+        if (notice) this.set({ ...this.st, notice });
       } finally {
         accountKey.fill(0);
       }
@@ -268,7 +282,45 @@ export class ExtensionSession {
     } finally {
       this.signingIn = null;
       a.wrapKey.fill(0);
+      a.oldWrapKey?.fill(0);
     }
+  }
+
+  /**
+   * The account key was rotated since this device's record was written: its cache moves to the new key (queued
+   * changes are kept). Returns what the user must know about it, or null.
+   */
+  private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<string | null> {
+    const cached = await this.deps.storage.getAccount(userId);
+    if (!cached || keyVersionOfRecord(cached) === accountKeyVersion) return null;
+    // The account this device still holds open (locked) is under the old key: it ends here.
+    const kept = this.acct;
+    this.acct = null;
+    if (kept) {
+      kept.lock();
+      this.close(kept);
+    }
+    await this.closing;
+    const moved = await followKeyChange({
+      storage: this.deps.storage,
+      userId,
+      cached,
+      login: { accountKeyVersion },
+      wrapKeys: [a.wrapKey, a.oldWrapKey],
+      accountKey,
+    });
+    return keyChangeNotice(moved);
+  }
+
+  /** Closes an account in the background (its saves land first). */
+  private close(account: VaultAccount): void {
+    const prev = this.closing;
+    this.closing = Promise.all([prev, closeAccount(account).catch(() => undefined)]);
+  }
+
+  /** The user read the notice shown over the open vault. */
+  dismissNotice(): void {
+    if (this.st.notice !== null) this.set({ ...this.st, notice: null });
   }
 
   // ---- unlock / lock ----
@@ -301,7 +353,7 @@ export class ExtensionSession {
       throw new VaultError(PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE);
     }
     try {
-      await this.openAccount(userId, accountKey, rec.keys ?? null, true);
+      await this.openAccount(userId, accountKey, rec.keys ?? null, keyVersionOfRecord(rec), true);
     } catch (e) {
       if (e instanceof VaultError && e.code === USER_KEYS_CHANGED) {
         // These keys can't open the account any more: a fresh sign-in gets the current ones.
@@ -532,7 +584,7 @@ export class ExtensionSession {
     // The background was stopped while unlocked: reopen from the cache, no password, no login.
     this.accessToken = unlocked.accessToken;
     try {
-      await this.openAccount(last.userId, unlocked.accountKey, rec.keys ?? null, false);
+      await this.openAccount(last.userId, unlocked.accountKey, rec.keys ?? null, keyVersionOfRecord(rec), false);
     } catch {
       this.accessToken = null;
       await session.clearUnlocked().catch(() => undefined);
@@ -550,6 +602,7 @@ export class ExtensionSession {
     userId: string,
     accountKey: Uint8Array,
     keys: AccountRecord["keys"] | null,
+    accountKeyVersion: number,
     remember: boolean,
   ): Promise<void> {
     // The server may end the session while this awaits (a 401 on the keypair upload): then the
@@ -565,7 +618,7 @@ export class ExtensionSession {
     if (kept && this.acctUser !== userId) {
       // Another user signed in from the lock screen: the old account ends here.
       kept.lock();
-      void closeAccount(kept).catch(() => undefined);
+      this.close(kept);
       this.acct = null;
       kept = null;
     }
@@ -580,6 +633,7 @@ export class ExtensionSession {
           storage: this.deps.storage,
           userId,
           accountKey,
+          accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
         });
@@ -634,7 +688,7 @@ export class ExtensionSession {
     const account = this.acct;
     this.acct = null;
     account?.lock();
-    if (account) void closeAccount(account).catch(() => undefined);
+    if (account) this.close(account);
     this.accessToken = null;
     this.signingIn = null;
     this.newApi(this.st.server);
@@ -698,7 +752,7 @@ export class ExtensionSession {
     const account = this.acct;
     this.acct = null;
     account?.lock();
-    if (account) void closeAccount(account).catch(() => undefined);
+    if (account) this.close(account);
     this.accessToken = null;
     this.signingIn = null;
     this.dropAttempt();

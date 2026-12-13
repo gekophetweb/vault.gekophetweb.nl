@@ -1,6 +1,9 @@
 import { ApiError, type ApiClient, type KdfParamsDto, type UserKeysDto } from "@vault/api-client";
 import {
+  DecryptError,
+  VaultError,
   createRecoveryMaterial,
+  decryptSpaceList,
   generateKey,
   rekeyFolderName,
   rekeyItem,
@@ -9,15 +12,38 @@ import {
   rekeySpaceList,
   rewrapForNewPassword,
 } from "@vault/core";
+import { materialApplied, replyLost } from "./key-change.js";
 
 /** The part of the api client an account-key rotation needs. */
-export type KeyRotationApi = Pick<ApiClient, "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
+export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
+
+/**
+ * `VaultError` code: the server's copy of the vault is not the one this device has (rows missing, older or
+ * unreadable, or an older space list). Re-encrypting it would make that loss final, so nothing was changed.
+ */
+export const ROTATION_REFUSED = "rotation_refused";
+/** `VaultError` code: the last request got no answer, and the server couldn't be asked whether it went through. */
+export const ROTATION_UNCERTAIN = "rotation_uncertain";
+
+/** What this device holds of the personal vault after a sync: the rotation must cover all of it. */
+export type HeldVault = {
+  /** Live rows as the server last had them; `readable` when the current account key opens them. */
+  rows: { id: string; revision: number; readable: boolean }[];
+  /** The newest space list version accepted from the server (0: none yet). */
+  spaceListVersion: number;
+};
 
 export type RotateAccountKeyInput = {
   api: KeyRotationApi;
   userId: string;
+  email: string;
   /** The current account key (not wiped here). */
   accountKey: Uint8Array;
+  accountKeyVersion: number;
+  /** Read again for every attempt. */
+  held?: () => HeldVault;
+  /** Runs right before each commit: throw to stop, with nothing changed. */
+  beforeCommit?: () => void | Promise<void>;
   /** The master password: it stays, but is derived again under a new salt to wrap the new key. */
   password: string;
   kdf: KdfParamsDto;
@@ -28,6 +54,8 @@ export type RotateAccountKeyInput = {
   userKeys: UserKeysDto;
   /** Largest batch of rows in one upload, in characters (the server takes 512 KiB per request). */
   batchChars?: number;
+  /** Wait between tries to ask the server whether a commit without an answer went through (tests). */
+  askAgainMs?: number;
   /** How often to start again when the vault changes meanwhile (409) before giving up. */
   attempts?: number;
 };
@@ -35,6 +63,7 @@ export type RotateAccountKeyInput = {
 export type RotatedAccount = {
   /** The new account key: the caller opens the account with it, and wipes it. */
   accountKey: Uint8Array;
+  accountKeyVersion: number;
   /** The new recovery key, to show the user once: the old one no longer works. */
   recoveryKey: string;
   kdf: KdfParamsDto;
@@ -59,6 +88,11 @@ const ROW_OVERHEAD = 120;
  * Works from a fresh full sync, not from this device's cache. Pending local writes must be pushed first: the
  * server refuses the commit (409) when the vault moved on since the sync, and this starts over, up to
  * `attempts` times. Errors other than that 409 (a wrong password, `totp_required`) are thrown as they come.
+ *
+ * The server's answer is checked against `held` first: a row or space list it leaves out, or serves from an older
+ * state, would be lost for good (ROTATION_REFUSED). A row that this device can't open either goes along as it is:
+ * it stays unreadable, and can't block the rotation. When the commit gets no answer, the server is asked for the
+ * salt it now has: the new one means it went through. If it can't be asked: ROTATION_UNCERTAIN.
  */
 export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<RotatedAccount> {
   const newKey = generateKey();
@@ -73,13 +107,18 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
     for (let attempt = 1; ; attempt++) {
       const { rotationId } = await i.api.startKeyRotation();
       const s = await i.api.sync();
-      await uploadRows(i, newKey, rotationId, s.items, s.folders);
+      const held = i.held?.();
+      if (held) await checkHeld(i, held, s);
+      const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
+      await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
       const spaceList = s.spaceList
         ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
         : null;
+      await i.beforeCommit?.();
       try {
         await i.api.commitKeyRotation(rotationId, {
           currentAuthKey: i.currentAuthKey,
+          accountKeyVersion: i.accountKeyVersion,
           ...(i.totpCode ? { totpCode: i.totpCode } : {}),
           revision: s.revision,
           kdf: material.kdf,
@@ -93,10 +132,16 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
         });
       } catch (e) {
         if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
-        throw e;
+        if (!replyLost(e)) throw e;
+        const applied = await materialApplied(i.api, i.email, material.salt, i.askAgainMs === undefined ? {} : { delayMs: i.askAgainMs });
+        if (applied === null) {
+          throw new VaultError(ROTATION_UNCERTAIN, "The server didn't answer, so it isn't clear whether your vault was re-encrypted.");
+        }
+        if (!applied) throw e;
       }
       return {
         accountKey: newKey,
+        accountKeyVersion: i.accountKeyVersion + 1,
         recoveryKey: recovery.recoveryKey,
         kdf: material.kdf,
         salt: material.salt,
@@ -111,6 +156,20 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
   }
 }
 
+async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
+  const refuse = (what: string) =>
+    new VaultError(ROTATION_REFUSED, `The server's copy of your vault ${what}. Nothing was changed. Sync this device and try again.`);
+  const served = new Map([...s.items, ...s.folders].map((r) => [r.id, r.revision]));
+  for (const r of held.rows) {
+    const revision = served.get(r.id);
+    if (revision === undefined || revision < r.revision) throw refuse("is older than the one on this device");
+  }
+  if (held.spaceListVersion > 0) {
+    const list = s.spaceList ? await decryptSpaceList(i.accountKey, i.userId, s.spaceList.enc).catch(() => null) : null;
+    if (!list || list.version < held.spaceListVersion) throw refuse("has an older list of your teams than this device");
+  }
+}
+
 type Rows = Parameters<KeyRotationApi["putKeyRotationRows"]>[1];
 
 async function uploadRows(
@@ -119,6 +178,7 @@ async function uploadRows(
   rotationId: string,
   items: { id: string; wrappedItemKey: string; payloadEnc: string }[],
   folders: { id: string; nameEnc: string }[],
+  readable: ReadonlySet<string>,
 ): Promise<void> {
   const limit = i.batchChars ?? BATCH_CHARS;
   let batch: Rows = { items: [], folders: [] };
@@ -134,12 +194,20 @@ async function uploadRows(
     push();
     size += chars;
   };
+  // A row nothing here can open goes along unchanged.
+  const asIs = (id: string) => (e: unknown) => {
+    if (e instanceof DecryptError && i.held && !readable.has(id)) return null;
+    throw e;
+  };
   for (const f of folders) {
-    const nameEnc = await rekeyFolderName(i.accountKey, newKey, f.id, f.nameEnc);
+    const nameEnc = (await rekeyFolderName(i.accountKey, newKey, f.id, f.nameEnc).catch(asIs(f.id))) ?? f.nameEnc;
     await add(f.id.length + nameEnc.length + ROW_OVERHEAD, () => batch.folders.push({ id: f.id, nameEnc }), batch.folders);
   }
   for (const it of items) {
-    const r = await rekeyItem(i.accountKey, newKey, it.id, it.wrappedItemKey, it.payloadEnc);
+    const r = (await rekeyItem(i.accountKey, newKey, it.id, it.wrappedItemKey, it.payloadEnc).catch(asIs(it.id))) ?? {
+      wrappedItemKey: it.wrappedItemKey,
+      payloadEnc: it.payloadEnc,
+    };
     const chars = it.id.length + r.wrappedItemKey.length + r.payloadEnc.length + ROW_OVERHEAD;
     await add(chars, () => batch.items.push({ id: it.id, ...r }), batch.items);
   }

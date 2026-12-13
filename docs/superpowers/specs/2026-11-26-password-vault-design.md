@@ -332,3 +332,17 @@ have had the vault open or held the recovery key. The master password stays.
   and opens the account again under the new key. The new recovery key is shown once; the old one stops working.
   Audited (`account_key_rotated`, `recovery_key_changed`) and mailed to the owner.
 - **Before.** Changes waiting on this device must reach the server first; while any can't, the rotation is refused.
+- **Key version.** The account has a key version, one higher after every rotation. Login returns it and every personal
+  write names the version it was encrypted under; the server compares it in the same transaction. A write under an older
+  key is refused (409 `account_key_changed`), as is one that names no version once the account has rotated (426
+  `upgrade_required`: an old client). So no device can leave rows behind that the new key doesn't open.
+- **Other devices.** They sign in again. Changes still waiting there are re-encrypted under the new key and sent; one
+  on an item that the rotation also re-encrypted becomes a conflict copy, so nothing is lost. The app says that the
+  key was changed elsewhere, and fingerprint unlock on the phone must be turned on again.
+- **Old data from the server.** The rotation compares each row it is given with what this device held, and refuses
+  when the server serves an older or other copy, so it doesn't make old data current again.
+- **Lost replies and locks.** When the reply to the commit is lost, the client asks the server which salt the
+  account has now: the new one means it went through. When it can't find out it says so instead of guessing. When
+  the vault locks during the commit the new recovery key was never shown, and the user is told to make a new one.
+- **Limit.** A hostile server can still serve a device that missed the rotation, or a fresh sign-in on a new
+  device, the account as it was before it. It can read nothing, but the user sees old data.

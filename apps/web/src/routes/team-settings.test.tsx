@@ -161,6 +161,28 @@ describe("team settings as an admin", () => {
     w.session.dispose();
   });
 
+  it("shows older activity a page at a time", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.teamAuditPage = 2;
+    w.server.state.teamAudit = [3, 2, 1].map((n) => ({
+      id: `0190a0a0-0000-7000-8000-00000000000${n}`,
+      event: "team_invited",
+      actorEmail: "a@example.com",
+      detail: `m${n}@example.com`,
+      createdAt: `2026-11-2${n}T10:00:00.000Z`,
+    }));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText(/m2@example.com/)).toBeTruthy();
+    expect(screen.queryByText(/m1@example.com/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Show older" }));
+    expect(await screen.findByText(/m1@example.com/)).toBeTruthy();
+    expect(screen.getByText(/m3@example.com/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show older" })).toBeNull();
+    w.session.dispose();
+  });
+
   it("deletes the team after the master password", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount } from "@vault/core";
-import { PENDING_CHANGES, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
+import { PASSWORD_CHANGED_ELSEWHERE } from "@vault/vault-client";
+import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
@@ -12,6 +13,21 @@ type Server = Awaited<ReturnType<typeof fakeServer>>;
 
 function newSession(server: Server, storage = freshStorage()) {
   return new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "" });
+}
+
+/** Another browser profile's localStorage. */
+function otherLocal(): Storage {
+  const m = new Map<string, string>();
+  return {
+    getItem: (k) => m.get(k) ?? null,
+    setItem: (k, v) => void m.set(k, v),
+    removeItem: (k) => void m.delete(k),
+    key: (i) => [...m.keys()][i] ?? null,
+    clear: () => m.clear(),
+    get length() {
+      return m.size;
+    },
+  };
 }
 
 const pathOf = (input: unknown) => new URL(String(input), "http://x").pathname;
@@ -638,6 +654,155 @@ describe("Session.rotateAccountKey", () => {
     expect(s.state().phase).toBe("unlocked");
     expect(s.vault).not.toBeNull();
     s.dispose();
+  });
+});
+
+describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  async function signedIn() {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    await s.vault!.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await s.syncAndWait();
+    return { server, storage, s };
+  }
+  const names = (s: ReturnType<typeof newSession>) => s.vault!.items().map((i) => i.payload.name).sort();
+
+  it("a lock before the commit stops it: nothing changed", async () => {
+    const { server, s } = await signedIn();
+    const row = [...server.state.items.values()][0]!;
+    const real = s.api.putKeyRotationRows;
+    s.api.putKeyRotationRows = async (...a) => {
+      const res = await real(...a);
+      s.lock();
+      return res;
+    };
+    await expect(s.rotateAccountKey(server.password)).rejects.toMatchObject({ code: "session_ended" });
+    expect(server.state.rotated).toBeNull();
+    expect([...server.state.items.values()][0]).toEqual(row);
+    expect(s.state().phase).toBe("locked");
+    await s.unlock(server.password);
+    expect(names(s)).toEqual(["Bank"]);
+    s.dispose();
+  });
+
+  it("a lock during the commit stays locked; the same password unlocks the vault under the new key, and the user is told", async () => {
+    const { server, storage, s } = await signedIn();
+    let unlocking: Promise<void> | null = null;
+    server.state.afterCommit = () => {
+      s.lock();
+      // Typed right away: it waits for the rotation to settle.
+      unlocking = s.unlock(server.password);
+    };
+    await s.rotateAccountKey(server.password);
+    expect(s.unsavedRecoveryKey()).toBeNull();
+    expect(s.keyNotice()).toBe(ROTATED_KEY_UNSEEN);
+    expect((await storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+    await unlocking;
+    expect(s.state().phase).toBe("unlocked");
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank"]);
+    s.dismissKeyNotice();
+    expect(s.keyNotice()).toBeNull();
+    // Writes go out under the new version.
+    await s.vault!.saveItem(null, newItemPayload({ name: "After" }), null);
+    await s.syncAndWait();
+    expect(s.vault!.status()).toMatchObject({ pending: 0, lastError: null });
+    s.dispose();
+  });
+
+  it("a sign-out during the commit leaves nothing on the device", async () => {
+    const { server, storage, s } = await signedIn();
+    server.state.afterCommit = () => s.logout(() => true);
+    await s.rotateAccountKey(server.password);
+    expect(s.state().phase).toBe("anon");
+    expect(await storage.listSpaces(USER_ID)).toEqual([]);
+    expect(await storage.getAccount(USER_ID)).toBeNull();
+    expect(s.unsavedRecoveryKey()).toBeNull();
+    s.dispose();
+  });
+
+  it("keeps an item saved while the commit was on its way", async () => {
+    const { server, s } = await signedIn();
+    server.state.afterCommit = () => s.vault!.saveItem(null, newItemPayload({ name: "Typed meanwhile" }), null);
+    await s.rotateAccountKey(server.password);
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank", "Typed meanwhile"]);
+    expect(s.vault!.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    s.dispose();
+  });
+
+  it("a lost answer to the commit: the new recovery key is still shown", async () => {
+    const { server, s } = await signedIn();
+    server.state.afterCommit = () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const { recoveryKey } = await s.rotateAccountKey(server.password);
+    expect(s.unsavedRecoveryKey()).toBe(recoveryKey);
+    expect(s.state().phase).toBe("unlocked");
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank"]);
+    s.dispose();
+  });
+
+  it("a queue from before a rotation made elsewhere survives the next sign-in", async () => {
+    const { server, storage, s } = await signedIn();
+    server.state.offline = true;
+    await s.vault!.saveItem(null, newItemPayload({ name: "Made offline" }), null);
+    await s.syncAndWait();
+    s.lock();
+    server.state.offline = false;
+
+    // Another device rotates the key.
+    const other = new Session({ storage: freshStorage(), local: otherLocal(), fetch: server.fetch, baseUrl: "", locks: null });
+    await other.completeLogin(await other.prepareLogin("a@example.com", server.password));
+    await other.rotateAccountKey(server.password);
+    other.dispose();
+
+    await expect(s.unlock(server.password)).rejects.toMatchObject({ code: PASSWORD_CHANGED_ELSEWHERE });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank", "Made offline"]);
+    expect(s.vault!.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(s.keyNotice()).toBeNull();
+    expect((await storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+    s.dispose();
+  });
+});
+
+describe("recovery with a lost answer", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("still gives the new recovery key when the server has the new password", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.loseResponse = true;
+    const { recoveryKey } = await s.finishRecovery(rec, "a brand new master password");
+    const sent = server.state.requests.filter((r) => r.path === "/api/auth/recover").at(-1)!.body;
+    expect((sent.newRecovery as { recoveryAuth: string }).recoveryAuth).toBe(await deriveRecoveryAuth(recoveryKey));
+  });
+
+  it("also when the user had to send it again, and the old recovery key was refused by then", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.loseResponse = true;
+    const prelogin = s.api.prelogin;
+    s.api.prelogin = async () => {
+      throw new ApiError("network", "offline");
+    };
+    await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toMatchObject({ code: "network" });
+    s.api.prelogin = prelogin;
+    const { recoveryKey } = await s.finishRecovery(rec, "a brand new master password");
+    expect(server.state.recoveryAuth).toBe(await deriveRecoveryAuth(recoveryKey));
   });
 });
 

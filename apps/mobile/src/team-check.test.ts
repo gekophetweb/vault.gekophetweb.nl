@@ -51,9 +51,10 @@ function data(opts: {
   open?: { id: string; name: string; trustState: string; checkAdminEmail?: string }[];
   closed?: { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
   email?: string;
+  warning?: "not_admin_before" | "other_admin";
 }) {
   const checkSession = session();
-  const checkWithAdmin = vi.fn(async () => Object.assign(checkSession, { admin: { userId: "u1", email: opts.email ?? "" } }));
+  const checkWithAdmin = vi.fn(async () => Object.assign(checkSession, { admin: { userId: "u1", email: opts.email ?? "" }, warning: opts.warning ?? null }));
   const account = {
     personal: {},
     signedRosters: opts.signed,
@@ -127,6 +128,15 @@ describe("VaultData team check", () => {
   it("names the admin by email when the server gave one", async () => {
     const { d } = data({ signed: true, open: [{ id: "t1", name: "Crew", trustState: "waiting_check" }], email: "ann@example.com" });
     expect((await d.startTeamCheck("t1")).adminLabel).toBe("ann@example.com");
+  });
+
+  it("warns when the admin isn't the one trusted before", async () => {
+    const open = [{ id: "t1", name: "Crew", trustState: "waiting_check" }];
+    expect((await data({ signed: true, open }).d.startTeamCheck("t1")).warning).toBeNull();
+    const w = async (warning: "not_admin_before" | "other_admin") =>
+      (await data({ signed: true, open, email: "ann@example.com", warning }).d.startTeamCheck("t1")).warning;
+    expect(await w("not_admin_before")).toMatch(/^ann@example.com wasn't an admin of this team/);
+    expect(await w("other_admin")).toMatch(/^ann@example.com isn't the admin you checked with before/);
   });
 
   it("follows the session: a miss gives a longer ask, typed digits and a scanned QR are the only ways through", async () => {

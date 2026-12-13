@@ -89,6 +89,21 @@ export function StorageNoticeBanner({ storage }: { storage: StorageNotices }) {
   );
 }
 
+/** What the user must know after the vault's encryption key changed (Session.keyNotice), until dismissed. */
+export function KeyNoticeBanner() {
+  const session = useSession();
+  const notice = useSyncExternalStore(session.subscribe, () => session.keyNotice());
+  if (!notice) return null;
+  return (
+    <div className="notice notice-warn storage-notice" role="alert">
+      {notice}{" "}
+      <button type="button" className="btn btn-small" onClick={() => session.dismissKeyNotice()}>
+        OK
+      </button>
+    </div>
+  );
+}
+
 export function App({
   session,
   queryClient = defaultQueryClient,
@@ -105,6 +120,7 @@ export function App({
     <QueryClientProvider client={queryClient}>
       <SessionProvider session={session}>
         <StorageNoticeBanner storage={storage} />
+        <KeyNoticeBanner />
         <BrowserRouter>
           <AppRoutes />
         </BrowserRouter>

@@ -84,6 +84,12 @@ export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
 
 /** The held-key check couldn't be made (links missing, unopenable or unreachable); see `heldVerdict`. */
 const CANT_TELL = Symbol("cant-tell");
+/**
+ * The check time of a trust this account gave itself from a list it signed (`selfRoot`): the earliest there is. No one
+ * checked anything then, so it never replaces a real check made on another device (the later check wins a merge), and
+ * two devices that rooted themselves hold the same "check", compared by their place in the chain.
+ */
+export const SELF_ROOT_AT = "1970-01-01T00:00:00.000Z";
 const COULDNT_CHECK_KEY = "This team's key couldn't be checked yet";
 /**
  * Shown (TEAM_KEY_UNTRUSTED) on a team that stays open: its anchors disagreed in a merge here, and the
@@ -422,7 +428,7 @@ export class TeamSpace {
 
   /**
    * No check for the team yet. A list this account signed itself roots it (`selfRoot`): the trust it gives is
-   * recorded (`selfRooted`) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
+   * recorded (`selfRooted`, at SELF_ROOT_AT) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
    * held here stays usable, nothing new is taken, and the admin to check with signed the first list that holds
    * this user (named here only to be shown; the check itself verifies that list). When that admin would be this
    * user, there is nobody to check with: "unverifiable". Returns undefined when the team isn't rooted.
@@ -445,7 +451,7 @@ export class TeamSpace {
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
-        const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: ctx.clock().toISOString() };
+        const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
         sc.selfRooted(this.id, trust);
         rt.rootAt(self.list, trust);
         return trust;

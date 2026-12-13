@@ -510,6 +510,97 @@ describe("VaultAccount", () => {
       expect(names(c.team(teamId)!.vault.items())).toEqual(["Two"]);
     });
 
+    it("a later rotation never re-encrypts a pre-rotation row the server put back", async () => {
+      const { w, a, c, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      const before = structuredClone(space.itemRows.get(one)!);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      await c.sync();
+      space.itemRows.set(one, { ...before, revision: ++space.revision });
+      // C goes too: the stale row goes along as it is, the others move to the new key.
+      w.server.removeMember(teamId, C);
+      await a.sync();
+      expect(space.keyVersion).toBe(3);
+      expect(space.itemRows.get(one)!.payloadEnc).toBe(before.payloadEnc);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+      expect(a.team(teamId)!.lastError).toBeNull();
+    });
+
+    it("a server that loses a row after serving its pre-rotation copy can't get it uploaded again as current", async () => {
+      for (const restart of [false, true]) {
+        const { w, a, c, storageC, teamId, one } = await team3();
+        const space = w.server.team(teamId).space;
+        const before = structuredClone(space.itemRows.get(one)!);
+        w.server.removeMember(teamId, B);
+        await a.sync();
+        await c.sync();
+        space.itemRows.set(one, { ...before, revision: ++space.revision });
+        await c.sync();
+        await c.team(teamId)!.vault.idle();
+        let device = c;
+        if (restart) {
+          c.close();
+          device = await open(w, C, storageC);
+        }
+        space.itemRows.delete(one);
+        space.epoch = "epoch-other";
+        await device.sync();
+        await device.sync();
+        expect(space.itemRows.get(one)?.payloadEnc ?? before.payloadEnc).toBe(before.payloadEnc);
+        expect(names(device.team(teamId)!.vault.items())).toEqual(["Two"]);
+        device.close();
+      }
+    });
+
+    it("a lock while the rows are re-encrypted stops the rotation, and no row is sent as unreadable", async () => {
+      const { w, a, storageA, teamId } = await team3();
+      const space = w.server.team(teamId).space;
+      w.server.removeMember(teamId, B);
+      const vault = a.team(teamId)!.vault;
+      const real = vault.serverRows.bind(vault);
+      let locked = false;
+      vault.serverRows = () => {
+        const rows = real();
+        if (!locked) {
+          locked = true;
+          a.lock();
+        }
+        return rows;
+      };
+      await a.sync().catch(() => undefined);
+      expect(locked).toBe(true);
+      expect(space.keyVersion).toBe(1);
+      const again = await open(w, A, storageA);
+      await again.sync();
+      expect(space.keyVersion).toBe(2);
+      expect(names(again.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+    });
+
+    it("a row nobody can open doesn't stop the rotation", async () => {
+      const { w, a, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      const row = space.itemRows.get(one)!;
+      space.itemRows.set(one, { ...row, payloadEnc: row.wrappedItemKey, revision: ++space.revision });
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(space.keyVersion).toBe(2);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+    });
+
+    it("an item purged from the trash on the server doesn't keep the team from rotating", async () => {
+      const { w, a, teamId, two } = await team3();
+      const space = w.server.team(teamId).space;
+      // Purged: this device synced past it, so no sync tells it.
+      space.purgedRevision = space.itemRows.get(two)!.revision;
+      space.itemRows.delete(two);
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(a.team(teamId)!.lastError).toBeNull();
+      expect(space.keyVersion).toBe(2);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One"]);
+    });
+
     it("a rotation that gets one 409 resyncs, retries and keeps the edit that raced it", async () => {
       const { w, a, b, c, teamId, one } = await team3();
       void b;
@@ -1718,6 +1809,8 @@ describe("VaultAccount", () => {
 
         await a.sync();
         expect(a.team(teamId)!.trustState).toBe("trusted");
+        // Nobody was checked: it never outranks a real check made on another device.
+        expect((await serverTrust(w, A, teamId))!.at).toBe("1970-01-01T00:00:00.000Z");
         expect(a.team(teamId)!.checkAdmin).toBeUndefined();
         expect(a.team(teamId)!.role).toBe("admin");
         expect(a.teamsAwaitingCheck()).toEqual([]);
@@ -1826,6 +1919,36 @@ describe("VaultAccount", () => {
         expect(again.team(teamId)).toBeUndefined();
         expect(sealedVersions(sB, B, teamId)).toEqual([1]);
         expect(again.teamsAwaitingCheck().map((x) => x.trustState)).toEqual(["waiting_check"]);
+      });
+
+      it("a signed team this device dropped is still a signed one when it comes back, also after a reload", async () => {
+        const { w, a, b, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        await b.leave(teamId);
+        expect(sB.teamsSnapshot(B)!.teams).toEqual([]);
+        expect(sB.teamsSnapshot(B)!.signedTeams).toEqual([teamId]);
+        b.lock();
+        const again = await openSigned(w, B, sB);
+        await again.sync();
+        expect(sB.teamsSnapshot(B)!.signedTeams).toEqual([teamId]);
+      });
+
+      it("a check with someone who isn't the admin trusted before says so", async () => {
+        const { a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        const first = await b.checkWithAdmin(teamId);
+        expect(first).toMatchObject({ admin: { userId: A }, warning: null });
+        await checkBoth(a, b, teamId, B);
+        await a.setRole(teamId, B, "admin");
+        await b.sync();
+        const warn = (b as unknown as { adminCheckWarning(t: string, u: string): string | null }).adminCheckWarning.bind(b);
+        expect(warn(teamId, A)).toBeNull();
+        expect(warn(teamId, B)).toBe("other_admin");
+        expect(warn(teamId, C)).toBe("not_admin_before");
+        expect(warn(teamId, D)).toBe("not_admin_before");
       });
 
       it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {

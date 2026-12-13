@@ -13,7 +13,7 @@ import { Block } from "./settings-security";
 import { roleLabel } from "./teams";
 
 type Members = Awaited<ReturnType<VaultAccount["members"]>>;
-type AuditEvent = { event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null; createdAt: string };
+type AuditEvent = { id?: string; event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null; createdAt: string };
 
 const EVENT_LABELS: Record<string, string> = {
   team_created: "Team created",
@@ -397,17 +397,38 @@ export function RenameBlock({ account, team, vault = false }: { account: VaultAc
 function ActivityBlock({ teamId }: { teamId: string }) {
   const session = useSession();
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     session.api.teamAudit(teamId).then(
-      (r) => live && setEvents(r.events),
+      (r) => {
+        if (!live) return;
+        setEvents(r.events);
+        setMore(r.more === true);
+      },
       (e: unknown) => live && setError(describeError(e)),
     );
     return () => {
       live = false;
     };
   }, [session, teamId]);
+  const last = events?.at(-1)?.id;
+  const older = async () => {
+    if (busy || !last) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await session.api.teamAudit(teamId, last);
+      setEvents((cur) => [...(cur ?? []), ...r.events]);
+      setMore(r.more === true);
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Block title="Activity">
       <Alert error={error} />
@@ -428,6 +449,11 @@ function ActivityBlock({ teamId }: { teamId: string }) {
             </li>
           ))}
         </ul>
+      )}
+      {more && last && (
+        <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void older()}>
+          Show older
+        </button>
       )}
     </Block>
   );

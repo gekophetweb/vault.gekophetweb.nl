@@ -1,13 +1,14 @@
 import { and, asc, eq, gt, isNull, sql, type SQL } from "drizzle-orm";
 import { folders, items, spaceMoves } from "../db/schema.js";
 import { teamAccess } from "../teams/access.js";
-import { nextRevision, nextTeamRevision, type Tx } from "./revision.js";
+import { nextPersonal, nextTeamRevision, type Tx } from "./revision.js";
 
 /**
  * Where a vault row lives: a user's personal vault, or a team. For a team, `keyVersion` is the
- * team's current key version, read under the team row lock.
+ * team's current key version, read under the team row lock; for a personal vault opened for a write,
+ * `accountKeyVersion` is the account's, under the user row lock.
  */
-export type Space = { kind: "personal"; userId: string } | { kind: "team"; teamId: string; keyVersion: number };
+export type Space = { kind: "personal"; userId: string; accountKeyVersion?: number } | { kind: "team"; teamId: string; keyVersion: number };
 
 /** `items` / `folders` rows of this space (never filtered by user_id alone). */
 export const itemsOf = (s: Space): SQL => (s.kind === "personal" ? eq(items.userId, s.userId) : eq(items.teamId, s.teamId));
@@ -54,8 +55,9 @@ export type NoSpace = "unauthorized" | "not_found";
  */
 export async function openSpace(tx: Tx, userId: string, teamId: string | undefined): Promise<{ space: Space; rev: number } | NoSpace> {
   if (teamId === undefined) {
-    const rev = await nextRevision(tx, userId);
-    return rev === null ? "unauthorized" : { space: { kind: "personal", userId }, rev };
+    const next = await nextPersonal(tx, userId);
+    if (!next) return "unauthorized";
+    return { space: { kind: "personal", userId, accountKeyVersion: next.accountKeyVersion }, rev: next.revision };
   }
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
   if (!(await teamAccess(tx, userId, teamId))) return "not_found";

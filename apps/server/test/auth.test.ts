@@ -8,6 +8,7 @@ import {
   deriveRecoveryAuth,
   fromB64url,
   openAccountKey,
+  rewrapForNewPassword,
   unlockAccount,
   type KdfParams,
 } from "@vault/core";
@@ -328,6 +329,42 @@ describe("auth: register, verify, prelogin, login", () => {
     // The owner's own link and the newest MAX_PENDING_SIGNUPS later ones.
     expect(open!.n).toBe(MAX_PENDING_SIGNUPS + 1);
     expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
+  });
+});
+
+describe("auth: later sign-ups from one network", () => {
+  it("push out their own links, not those of another network", async () => {
+    const s = setup();
+    const first = await makeAccount(EMAIL, "someone who signed up first");
+    await s.post("/api/auth/register", first.body);
+    const owner = await makeAccount();
+    await s.post("/api/auth/register", owner.body, { "cf-connecting-ip": "203.0.113.9" });
+    const ownerLink = tokenFrom(s.mailer.sent.at(-1)!.text);
+    for (let i = 0; i < MAX_PENDING_SIGNUPS + 4; i++) {
+      await s.post("/api/auth/register", first.body, { "cf-connecting-ip": `198.51.100.${(i % 4) + 1}` });
+    }
+    const [open] = await db.sql`select count(*)::int as n from email_tokens where purpose = 'verify' and used_at is null`;
+    expect(open!.n).toBe(MAX_PENDING_SIGNUPS + 1);
+    expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
+  });
+});
+
+describe("auth: a sign-in racing a password change", () => {
+  it("never leaves a session of the old password behind", async () => {
+    const s = setup();
+    const { acct } = await registerAndVerify(s);
+    const old = loginBody(acct.registration.authKey);
+    const { accessToken, refreshToken } = (await (await s.post("/api/auth/login", old)).json()) as { accessToken: string; refreshToken: string };
+    expect(refreshToken).toBeTruthy();
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, "a whole new password", FAST);
+    const [change, ...logins] = await Promise.all([
+      s.post("/api/account/password", { currentAuthKey: acct.registration.authKey, ...next }, { authorization: `Bearer ${accessToken}` }),
+      ...Array.from({ length: 3 }, () => s.post("/api/auth/login", old)),
+    ]);
+    expect(change!.status).toBe(204);
+    expect(logins.every((r) => [200, 401, 409].includes(r.status))).toBe(true);
+    const [live] = await db.sql`select count(*)::int as n from sessions where revoked_at is null`;
+    expect(live!.n).toBe(1);
   });
 });
 

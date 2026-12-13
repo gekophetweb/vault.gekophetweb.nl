@@ -2,7 +2,7 @@ import { useRouter } from "expo-router";
 import { useMemo, useState } from "react";
 import { FlatList, Modal, Pressable, RefreshControl, Text, View } from "react-native";
 import { buildList, folderOutline } from "../../src/views";
-import { Button, Field, Hint } from "../../src/ui/components";
+import { Button, Field, Hint, Notice } from "../../src/ui/components";
 import { ItemRowView } from "../../src/ui/ItemRowView";
 import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
@@ -51,6 +51,12 @@ export default function VaultScreen() {
 
   const header = (
     <View style={{ gap: 12, padding: 16 }}>
+      {state.notice && (
+        <View style={{ gap: 8 }}>
+          <Notice>{state.notice}</Notice>
+          <Button title="OK" onPress={() => session.dismissNotice()} />
+        </View>
+      )}
       <ConfirmTeamsBanner />
       <TeamsToCheck />
       <VaultSwitcher />

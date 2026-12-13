@@ -55,6 +55,8 @@ export const users = pgTable(
     /** The user's encrypted space list (opaque to the server) and its optimistic-concurrency revision. */
     spaceListEnc: text("space_list_enc"),
     spaceListRevision: bigint("space_list_revision", { mode: "number" }).notNull().default(0),
+    /** Which account key everything personal is under: one more for each re-encryption (account/key-rotation.ts). */
+    accountKeyVersion: integer("account_key_version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
     /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
@@ -191,11 +193,25 @@ export const teamInvites = pgTable(
     email: text("email").notNull(),
     invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
     expiresAt: ts("expires_at").notNull(),
-    /** When the invite mail last went out: a re-invite mails again only 12 hours later. */
-    mailedAt: ts("mailed_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [uniqueIndex("team_invites_team_email_idx").on(t.teamId, t.email)],
+);
+
+/**
+ * Invite mails of the last day, by recipient (HMAC of the address). Kept apart from team_invites, so revoking an
+ * invite and sending it again, or inviting from several teams, can't flood an address.
+ */
+export const teamInviteMails = pgTable(
+  "team_invite_mails",
+  {
+    id: id(),
+    recipientHash: text("recipient_hash").notNull(),
+    /** No foreign key: deleting the team must not reset the limit. */
+    teamId: uuid("team_id").notNull(),
+    sentAt: ts("sent_at").notNull(),
+  },
+  (t) => [index("team_invite_mails_recipient_idx").on(t.recipientHash, t.sentAt)],
 );
 
 const spaceCols = () => ({
@@ -273,7 +289,7 @@ export const auditLog = pgTable("audit_log", {
   event: text("event").notNull(),
   /** The member a team event is about (confirmed, role changed, removed); set null when their account goes. */
   targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
-  /** A short detail of the event: the new role, or the email of a revoked invite. */
+  /** A short detail of the event: the new role, or the email of a sent or revoked invite. */
   detail: text("detail"),
   ipHash: text("ip_hash"),
   userAgent: text("user_agent"),

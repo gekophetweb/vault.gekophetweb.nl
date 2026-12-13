@@ -463,6 +463,41 @@ describe("ExtensionSession", () => {
     expect(s.state()).toMatchObject({ phase: "unlocked", notice: null });
   });
 
+  it("after the account key was rotated elsewhere, the next sign-in keeps what was queued here", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await s.account()!.sync();
+    server.state.offline = true;
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Queued" }), null);
+    await s.lock();
+    server.state.offline = false;
+    await server.rotateElsewhere();
+
+    // Signed in from the lock screen, with the old account still held.
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: null });
+    await s.account()!.sync();
+    expect(s.account()!.personal.items().map((i) => i.payload.name).sort()).toEqual(["Bank", "Queued"]);
+    expect(s.account()!.personal.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(server.state.items.size).toBe(2);
+    expect((await storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+  });
+
+  it("says so when the server went back to an older account key; the notice goes when read", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    await s.lock();
+    await storage.putAccount({ ...(await storage.getAccount(USER_ID))!, accountKeyVersion: 2 });
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.state().notice).toContain("before your last key change");
+    s.dismissNotice();
+    expect(s.state().notice).toBeNull();
+  });
+
   it("a refresh that finishes after lock writes no access token", async () => {
     const server = await fakeServer();
     let armed = false;

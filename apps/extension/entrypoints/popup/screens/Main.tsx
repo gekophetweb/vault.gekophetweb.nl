@@ -213,6 +213,14 @@ export function Main({
 
   return (
     <main className="screen main-screen">
+      {state.notice && (
+        <p className="notice" role="status">
+          {state.notice}{" "}
+          <button type="button" className="btn btn-small" onClick={() => void send({ type: "dismissNotice" }).catch(() => undefined)}>
+            OK
+          </button>
+        </p>
+      )}
       <header className="main-head">
         <VaultSwitcher state={state} onStateChanged={onStateChanged} />
         <button type="button" className="btn btn-small" aria-label="Add item" title="Add item" onClick={() => setScreen({ kind: "form", item: null })}>

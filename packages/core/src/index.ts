@@ -94,6 +94,8 @@ export {
   openTeamKey,
   encryptTeamItem,
   reencryptTeamItem,
+  rekeyTeamFolderName,
+  rekeyTeamItem,
   decryptTeamItem,
   encryptTeamFolderName,
   decryptTeamFolderName,

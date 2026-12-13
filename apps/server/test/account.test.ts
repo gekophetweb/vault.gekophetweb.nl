@@ -365,6 +365,23 @@ describe("2FA accounts", () => {
     expect((await s.post("/api/auth/login", loginBody(next.authKey, EMAIL, await code(x)))).status).toBe(200);
   });
 
+  it("the 2FA code after a right recovery key can't be guessed from many networks; the owner is mailed", async () => {
+    const x = await withTotp();
+    const { s, acct } = x;
+    const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
+    const body = { email: EMAIL, recoveryAuth, ...next };
+    const from = (i: number) => ({ "cf-connecting-ip": `198.51.100.${i}` });
+    for (let i = 1; i <= 5; i++) expect((await s.post("/api/auth/recover", { ...body, totpCode: "000000" }, from(i))).status).toBe(401);
+    expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to recover your vault")).toHaveLength(1);
+    // Locked for every network now, the right code included ...
+    expect((await s.post("/api/auth/recover", { ...body, totpCode: await code(x) }, from(6))).status).toBe(423);
+    // ... but not for a sign-in, and someone without the recovery key can't keep it locked.
+    expect((await s.post("/api/auth/recover", { ...body, recoveryAuth: WRONG, totpCode: "000000" }, from(7))).status).toBe(401);
+    s.now.t += 61_000;
+    expect((await s.post("/api/auth/recover", { ...body, totpCode: await code(x) }, from(8))).status).toBe(204);
+  });
+
   it("a used recover code cannot be replayed", async () => {
     const x = await withTotp();
     const { s, acct } = x;

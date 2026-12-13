@@ -59,7 +59,11 @@ export type CheckSessionLike = {
   submitQr(payload: string): Promise<boolean>;
 };
 /** A member's check with an admin, with who that admin is. `ask` follows the session (a miss asks for more groups). */
-export type TeamCheck = CheckSessionLike & { readonly adminLabel: string };
+export type TeamCheck = CheckSessionLike & { readonly adminLabel: string; readonly warning: string | null };
+const CHECK_WARNINGS = {
+  not_admin_before: "wasn't an admin of this team the last time this phone checked its member list. Only go on if another admin told you they are one now.",
+  other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
+} as const;
 export type AccountLike = {
   personal: VaultLike;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
@@ -68,7 +72,9 @@ export type AccountLike = {
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
   teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
-  checkWithAdmin(teamId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
+  checkWithAdmin(teamId: string): Promise<
+    CheckSessionLike & { admin: { userId: string; email: string }; warning: keyof typeof CHECK_WARNINGS | null }
+  >;
   createVault(name: string): Promise<string>;
   createTeam(name: string): Promise<string>;
   rename(teamId: string, name: string): Promise<void>;
@@ -250,8 +256,10 @@ export class VaultData {
       throw new VaultError("unknown_team", "That team is not waiting for a check");
     }
     const s = await account.checkWithAdmin(teamId);
+    const adminLabel = checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null);
     return {
-      adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),
+      adminLabel,
+      warning: s.warning ? `${adminLabel} ${CHECK_WARNINGS[s.warning]}` : null,
       groups: s.groups,
       get ask() {
         return s.ask;

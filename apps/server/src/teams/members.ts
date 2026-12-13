@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -7,10 +7,11 @@ import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq, type AuditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { auditLog, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { auditLog, teamInviteMails, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { emailHash } from "../security/lockout.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
@@ -18,9 +19,15 @@ import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const INVITE_TTL_MS = 7 * 24 * 3600 * 1000;
-/** A re-invite mails the address again only once this long has passed since the last mail. */
+/** A team mails the same address again only once this long has passed since its last mail. */
 const INVITE_REMAIL_MS = 12 * 3600 * 1000;
-const AUDIT_CAP = 500;
+/** Invite mails one address gets in a day, from all teams together. */
+const INVITE_MAILS_PER_DAY = 5;
+const INVITE_MAIL_WINDOW_MS = 24 * 3600 * 1000;
+/** Events per page of the team log. */
+const AUDIT_PAGE = 500;
+/** Signed member lists per page: each is up to 64 KiB, and the chain only grows. */
+export const ROSTER_PAGE = 50;
 const normEmail = (e: string): string => e.trim().toLowerCase();
 
 /** Thrown inside a transaction to roll it back and answer with `res`. */
@@ -194,19 +201,24 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(and(eq(teamInvites.teamId, teamId), ne(teamInvites.email, email)));
       if ((open?.n ?? 0) >= S.MAX_OPEN_INVITES) throw new Stop(fail(c, 400, "limit", "Too many open invites"));
       const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
-      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS, so the route
-      // cannot be used to flood an address. The answer is the same either way.
-      const [prev] = await t
-        .select({ mailedAt: teamInvites.mailedAt })
-        .from(teamInvites)
-        .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.email, email)));
-      const mail = !prev?.mailedAt || now.getTime() - prev.mailedAt.getTime() >= INVITE_REMAIL_MS;
-      const mailedAt = mail ? now : prev!.mailedAt;
+      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS and team, and at most
+      // INVITE_MAILS_PER_DAY times a day in all, so the route cannot be used to flood an address: counted apart
+      // from the invite, which can be revoked. The answer is the same either way.
+      const recipientHash = emailHash(deps.config.preloginSecret, `invite\n${email}`);
+      await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
+      const sent = await t
+        .select({ teamId: teamInviteMails.teamId, sentAt: teamInviteMails.sentAt })
+        .from(teamInviteMails)
+        .where(eq(teamInviteMails.recipientHash, recipientHash));
+      const mail =
+        sent.length < INVITE_MAILS_PER_DAY &&
+        !sent.some((m) => m.teamId === teamId && now.getTime() - m.sentAt.getTime() < INVITE_REMAIL_MS);
+      if (mail) await t.insert(teamInviteMails).values({ recipientHash, teamId, sentAt: now });
       await t
         .insert(teamInvites)
-        .values({ teamId, email, invitedBy: userId, expiresAt, mailedAt })
-        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId, mailedAt } });
-      await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId);
+        .values({ teamId, email, invitedBy: userId, expiresAt })
+        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId } });
+      await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId, { detail: email });
       return mail ? me.email : null;
     });
     if (out instanceof Response) return out;
@@ -271,6 +283,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !inviteId) return nf(c);
     const userId = c.get("userId");
     const out = await inTx(deps, async (t) => {
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      // Again under the team row lock: a demotion that committed while this waited wins.
+      await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
       if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
       const rows = await t
         .delete(teamInvites)
@@ -357,7 +372,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.body(null, 204);
   });
 
-  app.patch("/:id/members/:userId", async (c) => {
+  // Each signed role change adds a list to the team's chain for good (and setting a role again is a legitimate one:
+  // a server-side admin can still be a member in the signed list), so they are limited per account.
+  const roleLimit = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.roleChange,
+    ...deps.rateLimits?.roleChange,
+    now: deps.clock,
+  });
+  app.patch("/:id/members/:userId", roleLimit, async (c) => {
     const teamId = uuidParam(c, "id");
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
@@ -450,7 +473,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.body(null, 204);
   });
 
-  /** The signed member lists above `since`, oldest first (confirmed members). */
+  /** The signed member lists above `since`, oldest first, a page at a time (confirmed members). */
   app.get("/:id/rosters", async (c) => {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
@@ -465,13 +488,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
           .from(teamRosters)
           .where(and(eq(teamRosters.teamId, teamId), gt(teamRosters.seq, since)))
-          .orderBy(teamRosters.seq);
+          .orderBy(teamRosters.seq)
+          .limit(ROSTER_PAGE + 1);
       },
       { isolationLevel: "repeatable read", accessMode: "read only" },
     );
     if (!out) return nf(c);
     if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
-    return c.json({ rosters: out });
+    return c.json({ rosters: out.slice(0, ROSTER_PAGE), more: out.length > ROSTER_PAGE });
   });
 
   /**
@@ -538,9 +562,12 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (access?.role !== "admin") return nf(c);
+    const before = c.req.query("before");
+    if (before !== undefined && !UUID.test(before)) return fail(c, 400, "validation", "Invalid request: before");
     const target = alias(users, "target");
     const rows = await db.orm
       .select({
+        id: auditLog.id,
         event: auditLog.event,
         actorEmail: users.email,
         targetEmail: target.email,
@@ -551,11 +578,21 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       .leftJoin(users, eq(users.id, auditLog.userId))
       .leftJoin(target, eq(target.id, auditLog.targetUserId))
       // Only this team's own events: team create refuses an id a deleted team's log still has.
-      .where(eq(auditLog.teamId, teamId))
+      .where(
+        and(
+          eq(auditLog.teamId, teamId),
+          // Compared in SQL: created_at is finer than a JS Date. An id of another team's log matches nothing.
+          before
+            ? sql`(${auditLog.createdAt}, ${auditLog.id}) < (select a.created_at, a.id from ${auditLog} a where a.id = ${before} and a.team_id = ${teamId})`
+            : undefined,
+        ),
+      )
       .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
-      .limit(AUDIT_CAP);
+      .limit(AUDIT_PAGE + 1);
     return c.json({
-      events: rows.map((r) => ({
+      more: rows.length > AUDIT_PAGE,
+      events: rows.slice(0, AUDIT_PAGE).map((r) => ({
+        id: r.id,
         event: r.event,
         actorEmail: r.actorEmail,
         targetEmail: r.targetEmail,

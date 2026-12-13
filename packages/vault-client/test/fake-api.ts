@@ -419,6 +419,10 @@ type FakeUser = {
   moves: { id: string; revision: number }[];
   /** The encrypted space list (null: none yet). */
   spaceList: { enc: string; revision: number } | null;
+  /** One higher with every account-key rotation; a personal write must name the current one. */
+  accountKeyVersion: number;
+  /** The password salt (prelogin). */
+  salt: string;
 };
 
 /**
@@ -482,11 +486,15 @@ export class FakeServer {
   readonly keyRotationCommits: { userId: string; body: Parameters<KeyRotationApi["commitKeyRotation"]>[1] }[] = [];
   /** Awaited inside commitKeyRotation before its checks (to land a write between the upload and the commit). */
   keyRotationGate: (() => Promise<void>) | null = null;
+  /** The next commit's answer is lost: after it was applied, or before it arrived. */
+  keyRotationReplyLost: "applied" | "dropped" | null = null;
+  /** When true, prelogin fails with a network error. */
+  preloginFails = false;
   private ids = 0;
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
     const personal = new FakeApi();
-    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null });
+    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null, accountKeyVersion: 1, salt: "salt-1" });
     return personal;
   }
 
@@ -576,7 +584,15 @@ export class FakeServer {
   client(userId: string): AccountApi & KeyRotationApi {
     const log = (call: string) => this.calls.push(`${userId} ${call}`);
     const u = () => this.user(userId);
+    const underKey = (b: { accountKeyVersion?: number | undefined }) => {
+      if ((b.accountKeyVersion ?? 1) !== u().accountKeyVersion) throw this.verdict("account_key_changed", "The account key changed", 409);
+    };
     return {
+      prelogin: async () => {
+        log("prelogin");
+        if (this.preloginFails) throw new ApiError("network", "offline");
+        return { salt: u().salt, kdf: { alg: "argon2id" as const, memoryKiB: 1024, iterations: 1, parallelism: 1 } };
+      },
       putUserKeys: async (b) => {
         log("putUserKeys");
         if (u().keys) throw this.verdict("conflict", "Keys exist", 409);
@@ -589,6 +605,7 @@ export class FakeServer {
           this.failSignKeyPuts--;
           throw new ApiError("network", "offline");
         }
+        underKey(b);
         const keys = u().keys;
         if (!keys) this.notFound();
         if (keys.signPublicKey) throw this.verdict("conflict", "Sign key exists", 409);
@@ -625,10 +642,14 @@ export class FakeServer {
         const r = this.keyRotations.get(rotationId);
         if (!r || r.userId !== userId) this.notFound();
         if (this.keyRotationGate) await this.keyRotationGate();
+        const lost = this.keyRotationReplyLost;
+        this.keyRotationReplyLost = null;
+        if (lost === "dropped") throw new ApiError("network", "offline");
         const p = u().personal;
         const keys = u().keys;
         const list = u().spaceList;
         const stale =
+          b.accountKeyVersion !== u().accountKeyVersion ||
           b.revision !== p.revision ||
           (list === null) !== (b.spaceList === null) ||
           (b.spaceList !== null && b.spaceList.baseRevision !== list?.revision) ||
@@ -644,6 +665,9 @@ export class FakeServer {
         u().keys = { ...keys!, privateKeyEnc: b.privateKeyEnc, ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}) };
         this.keyRotationCommits.push({ userId, body: clone(b) });
         this.keyRotations.delete(rotationId);
+        u().accountKeyVersion++;
+        u().salt = b.salt;
+        if (lost === "applied") throw new ApiError("network", "offline");
         return {};
       },
       putSpaceList: async (b) => {
@@ -653,6 +677,7 @@ export class FakeServer {
           this.failSpaceListPuts--;
           throw new ApiError("network", "offline");
         }
+        underKey(b);
         const current = u().spaceList;
         if (b.baseRevision !== (current?.revision ?? 0)) {
           throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
@@ -666,6 +691,7 @@ export class FakeServer {
       },
       putItem: async (id, b) => {
         log("putItem " + id);
+        if (b.teamId === undefined) underKey(b);
         return this.spaceOf(userId, b.teamId).putItem(id, b);
       },
       deleteItem: async (id, b) => {
@@ -678,6 +704,7 @@ export class FakeServer {
       },
       putFolder: async (id, b) => {
         log("putFolder " + id);
+        if (b.teamId === undefined) underKey(b);
         return this.spaceOf(userId, b.teamId).putFolder(id, b);
       },
       deleteFolder: async (id, b) => {

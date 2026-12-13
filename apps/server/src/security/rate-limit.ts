@@ -11,13 +11,15 @@ export type RateLimits = {
   refresh: RateLimitSpec;
   /** Team invites (each may send a mail). */
   invite: RateLimitSpec;
+  /** Team role changes, per account (each signed one adds a member list that is kept). */
+  roleChange: RateLimitSpec;
   /** New feedback threads. */
   feedbackCreate: RateLimitSpec;
   /** Feedback replies (user replies only; operator routes apply no limit). */
   feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP (role changes per account, 60/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -25,6 +27,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   recover: { limit: 10, windowMs: 3_600_000 },
   refresh: { limit: 120, windowMs: 60_000 },
   invite: { limit: 30, windowMs: 3_600_000 },
+  roleChange: { limit: 60, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
 };

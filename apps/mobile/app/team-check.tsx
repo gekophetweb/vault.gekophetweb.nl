@@ -85,6 +85,8 @@ export default function TeamCheckScreen() {
       {error && <ErrorText>{error}</ErrorText>}
       {check && (
         <>
+          {check.warning && <ErrorText>{check.warning}</ErrorText>}
+          <Hint>When the number matches, {check.adminLabel} becomes the admin you trust to say who is in this team.</Hint>
           <Hint>Checking the number makes sure nobody sits between the two of you. Do it over a call or in person.</Hint>
           {(passed || step === "read") && (
             <>

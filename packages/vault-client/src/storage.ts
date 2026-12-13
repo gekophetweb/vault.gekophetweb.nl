@@ -55,6 +55,11 @@ export type CachedVault = {
   spaceId?: string;
   /** Server revision of the last pull. */
   revision: number;
+  /**
+   * Team spaces: the key version the last pull ran under (see Vault.pulledUnder). Absent in the personal vault and
+   * in caches written before it.
+   */
+  keyVersion?: number;
   /** The server's sync epoch at the last pull (absent in caches written before epochs existed). */
   epoch?: string;
   folders: FolderDto[];

@@ -18,7 +18,7 @@ import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from ".
 import { withTestDb } from "./helpers/db.js";
 import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
-import { teamInvites, teamMembers, teams } from "../src/db/schema.js";
+import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
 
 const { db } = withTestDb();
 
@@ -179,10 +179,13 @@ describe("team members", () => {
     }
     expect(answers).toEqual(Array(5).fill("204:"));
     expect(mails()).toBe(1);
+    // Revoking the invite first doesn't help.
     const [row] = await db.orm.select().from(teamInvites);
-    expect(row!.mailedAt?.getTime()).toBe(s.now.t);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${row!.id}`, admin.auth)).status).toBe(204);
+    expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
+    expect(mails()).toBe(1);
     // The last mail went out just under 12 hours ago: still no new one.
-    const ago = (ms: number) => db.orm.update(teamInvites).set({ mailedAt: new Date(s.now.t - ms) });
+    const ago = (ms: number) => db.orm.update(teamInviteMails).set({ sentAt: new Date(s.now.t - ms) });
     await ago(12 * 3600 * 1000 - 1000);
     expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
     expect(mails()).toBe(1);
@@ -192,6 +195,36 @@ describe("team members", () => {
     expect(mails()).toBe(2);
     expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
     expect(mails()).toBe(2);
+  });
+
+  it("one address gets at most five invite mails a day from all teams together", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const mails = () => s.mailer.sent.filter((m) => m.to === "target@example.com").length;
+    for (let i = 0; i < 7; i++) {
+      const t = await makeTeam(s, admin);
+      expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
+    }
+    expect(mails()).toBe(5);
+  });
+
+  it("the team log comes in pages, so a flood of events can't hide older ones; a sent invite names its address", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    await invite(s, admin, t.id, "target@example.com");
+    await db.sql`insert into audit_log (id, user_id, team_id, event) select gen_random_uuid(), ${admin.userId}::uuid, ${t.id}::uuid, 'team_renamed' from generate_series(1, 600)`;
+    type Page = { more: boolean; events: { id: string; event: string; detail: string | null }[] };
+    const page = async (q = "") => (await (await call(s, "GET", `/api/teams/${t.id}/audit${q}`, admin.auth)).json()) as Page;
+    const one = await page();
+    expect([one.events.length, one.more]).toEqual([500, true]);
+    const two = await page(`?before=${one.events.at(-1)!.id}`);
+    expect(two.more).toBe(false);
+    const all = [...one.events, ...two.events];
+    expect(new Set(all.map((e) => e.id)).size).toBe(all.length);
+    expect(all.filter((e) => e.event === "team_renamed")).toHaveLength(600);
+    expect(all.find((e) => e.event === "team_invited")!.detail).toBe("target@example.com");
+    expect((await call(s, "GET", `/api/teams/${t.id}/audit?before=nope`, admin.auth)).status).toBe(400);
   });
 
   it("the invite route is rate-limited per IP", async () => {

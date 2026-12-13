@@ -8,6 +8,7 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
+import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { teamAccess } from "../teams/access.js";
 import { myTeams } from "../teams/routes.js";
@@ -40,7 +41,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A finished response; unless `commit`, the write transaction is rolled back (and the revision bump with it). */
 class Reply {
   constructor(
-    readonly status: 200 | 201 | 400 | 401 | 404 | 409,
+    readonly status: 200 | 201 | 400 | 401 | 404 | 409 | 426,
     readonly body: unknown,
     /** False rolls the transaction back (errors and idempotent no-ops leave the revision untouched). */
     readonly commit: boolean = status < 300,
@@ -55,6 +56,17 @@ const conflict = (current?: S.ItemDto | S.FolderDto) =>
 /** A team write encrypted under another key version than the team's: the client must sync and redo it. */
 const staleKey = (space: Space, keyVersion: number | undefined): boolean =>
   space.kind === "team" && keyVersion !== space.keyVersion;
+
+/**
+ * A personal write must be under the account's current key. After a re-encryption of the vault, a write made
+ * before it (a request in flight, a device that missed it) would land under the old key and never open again.
+ * Throws the refusal, before anything about the row is compared.
+ */
+const requireAccountKey = (space: Space, version: number | undefined): void => {
+  if (space.kind !== "personal" || space.accountKeyVersion === undefined) return;
+  const bad = accountKeyRefusal(space.accountKeyVersion, version);
+  if (bad) throw new Reply(bad.status, { code: bad.code, message: bad.message });
+};
 
 const isUniqueViolation = (e: unknown): boolean => {
   for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
@@ -217,6 +229,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.PutItemRequest);
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
     return write(c, b.teamId, async (tx, rev, space, now) => {
+      requireAccountKey(space, b.accountKeyVersion);
       const cur = await getItem(tx, space, id);
       if (cur) {
         if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(itemDto(cur));
@@ -349,6 +362,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.PutFolderRequest);
     if (b.nameEnc.length > MAX_NAME_CHARS) throw new BadBody("Invalid request: nameEnc");
     return write(c, b.teamId, async (tx, rev, space, now) => {
+      requireAccountKey(space, b.accountKeyVersion);
       const cur = await getFolder(tx, space, id);
       if (cur) {
         if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(folderDto(cur));
