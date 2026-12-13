@@ -130,10 +130,9 @@ export type AccountOptions = {
    * Trust team member lists signed by their admins (release B, design §5.7): confirming a member needs the
    * safety-number check and signs the next list, `checkWithAdmin` keeps the checked admin, a signed team takes
    * keys only through the list it trusts, and personal entries in the space list carry the trust dummy (§5.5).
-   * Off (release A, the default): the signing key is still uploaded, and `trust` written by a release-B device is
-   * read, kept and merged, but nothing is signed, checked or gated, and no `trust` (nor dummy) is written; keys
-   * are taken by the old rules. Flipped to default true in a later release, once release-A builds of the
-   * extension and Android app are out.
+   * On by default (release B). Pass `false` only to test the release-A state: the signing key is still
+   * uploaded, and `trust` written by a release-B device is read, kept and merged, but nothing is signed, checked
+   * or gated, and no `trust` (nor dummy) is written; keys are taken by the old rules.
    */
   signedRosters?: boolean;
 };
@@ -384,7 +383,7 @@ export class VaultAccount {
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
-    this.signedRosters = o.signedRosters ?? false;
+    this.signedRosters = o.signedRosters ?? true;
     this.sign = sign;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;

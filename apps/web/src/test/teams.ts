@@ -22,6 +22,7 @@ export async function teamWorld() {
   world.addUser(USER_ID, "a@example.com", server.state.keys as UserKeysDto);
   world.addUser(B_ID, B_EMAIL);
   const b = await VaultAccount.open({
+    signedRosters: false,
     api: world.client(B_ID),
     storage: new MemoryStorage(),
     userId: B_ID,
@@ -36,7 +37,8 @@ export async function teamWorld() {
     const r = await listTeams();
     return { ...r, invites: r.invites.map((i) => ({ ...i, inviterEmail: B_EMAIL })) };
   };
-  const session = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "", accountApi: api });
+  // Release A (signed member lists off); signed-teams.test.tsx turns them on per test.
+  const session = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "", accountApi: api, signedRosters: false });
   await session.ready;
   await session.completeLogin(await session.prepareLogin("a@example.com", server.password));
   await session.syncAndWait();

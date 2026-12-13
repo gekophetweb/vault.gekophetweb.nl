@@ -327,6 +327,10 @@ read). The web app turns it on only in a build with `VITE_SIGNED_ROSTERS=true`, 
 the server's refusal is `REQUIRE_SIGNED_ROSTERS=true` (off by default; on in e2e). Release B flips the client
 default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in production (docs/deploy.md).
 
+**Status (2026-12-13): release B is on.** `signedRosters` defaults to `true` in `VaultAccount`; the web app turns
+it off only in a build with `VITE_SIGNED_ROSTERS=false`, and the extension and phone take the default. Production
+sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
+
 ## 6. Testing
 
 - **Core:** frozen vectors for signing keys, the canonical message, signatures, safety numbers, and the

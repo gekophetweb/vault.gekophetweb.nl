@@ -114,26 +114,25 @@ describe("Session login", () => {
     s1.dispose();
   });
 
-  it("signed member lists are off unless the build turns them on (release A; VITE_SIGNED_ROSTERS=true builds release B)", async () => {
-    expect(signedRostersFromEnv({})).toBe(false);
-    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "" })).toBe(false);
-    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "1" })).toBe(false);
-    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "false" })).toBe(false);
+  it("signed member lists are on unless the build turns them off (release B; VITE_SIGNED_ROSTERS=false builds release A)", async () => {
+    expect(signedRostersFromEnv({})).toBe(true);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "" })).toBe(true);
     expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "true" })).toBe(true);
+    expect(signedRostersFromEnv({ VITE_SIGNED_ROSTERS: "false" })).toBe(false);
     // This test run is built without it.
-    expect(signedRostersFromEnv(import.meta.env)).toBe(false);
+    expect(signedRostersFromEnv(import.meta.env)).toBe(true);
 
     const server = await fakeServer();
-    const off = newSession(server);
-    await off.ready;
-    await off.completeLogin(await off.prepareLogin("a@example.com", server.password));
-    expect(off.account!.signedRosters).toBe(false);
-    off.dispose();
-    const on = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", signedRosters: true });
+    const on = newSession(server);
     await on.ready;
     await on.completeLogin(await on.prepareLogin("a@example.com", server.password));
     expect(on.account!.signedRosters).toBe(true);
     on.dispose();
+    const off = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", signedRosters: false });
+    await off.ready;
+    await off.completeLogin(await off.prepareLogin("a@example.com", server.password));
+    expect(off.account!.signedRosters).toBe(false);
+    off.dispose();
   });
 
   it("an account without keys gets one on login; it is cached, so the next unlock uploads nothing", async () => {

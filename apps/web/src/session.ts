@@ -173,18 +173,18 @@ export type SessionDeps = {
   /** Where the account's vault and team calls go (defaults to `api`; tests pass an in-memory server). */
   accountApi?: AccountApi;
   /**
-   * Signed member lists on for the account (release B, `AccountOptions.signedRosters`; design §5.7). Off by
-   * default (release A). main.tsx sets it from the build (`signedRostersFromEnv`).
+   * Signed member lists for the account (`AccountOptions.signedRosters`; design §5.7). Left out, the account's
+   * default applies: on (release B). main.tsx sets it from the build (`signedRostersFromEnv`).
    */
   signedRosters?: boolean;
 };
 
 /**
- * Whether this build turns signed member lists on: only a build with `VITE_SIGNED_ROSTERS=true` (the e2e
- * stack builds release B so). Release A builds leave it unset: off.
+ * Whether this build turns signed member lists on: yes (release B), unless it is built with
+ * `VITE_SIGNED_ROSTERS=false`, a way back to release A for a build that must work beside old apps.
  */
 export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
-  return env.VITE_SIGNED_ROSTERS === "true";
+  return env.VITE_SIGNED_ROSTERS !== "false";
 }
 
 type LastUser = { userId: string; email: string };
@@ -692,7 +692,7 @@ export class Session {
             userId,
             accountKey,
             userKeys: keys,
-            ...(this.deps.signedRosters ? { signedRosters: true } : {}),
+            ...(this.deps.signedRosters === undefined ? {} : { signedRosters: this.deps.signedRosters }),
           });
           this.account = account;
           this.vault = account.personal;
