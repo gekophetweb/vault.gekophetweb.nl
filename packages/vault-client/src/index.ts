@@ -42,6 +42,8 @@ export {
   type AccountOptions,
   type MismatchedTeam,
   type TeamAwaitingCheck,
+  type AdminCheck,
+  type AdminCheckWarning,
   type TeamView,
 } from "./account.js";
 export { SPACE_LIST_ROLLBACK } from "./space-list-sync.js";

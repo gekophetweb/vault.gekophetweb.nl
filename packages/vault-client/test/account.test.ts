@@ -1785,6 +1785,8 @@ describe("VaultAccount", () => {
 
         await a.sync();
         expect(a.team(teamId)!.trustState).toBe("trusted");
+        // Nobody was checked: it never outranks a real check made on another device.
+        expect((await serverTrust(w, A, teamId))!.at).toBe("1970-01-01T00:00:00.000Z");
         expect(a.team(teamId)!.checkAdmin).toBeUndefined();
         expect(a.team(teamId)!.role).toBe("admin");
         expect(a.teamsAwaitingCheck()).toEqual([]);
@@ -1893,6 +1895,36 @@ describe("VaultAccount", () => {
         expect(again.team(teamId)).toBeUndefined();
         expect(sealedVersions(sB, B, teamId)).toEqual([1]);
         expect(again.teamsAwaitingCheck().map((x) => x.trustState)).toEqual(["waiting_check"]);
+      });
+
+      it("a signed team this device dropped is still a signed one when it comes back, also after a reload", async () => {
+        const { w, a, b, sB, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        expect(b.team(teamId)!.trustState).toBe("waiting_check");
+        await b.leave(teamId);
+        expect(sB.teamsSnapshot(B)!.teams).toEqual([]);
+        expect(sB.teamsSnapshot(B)!.signedTeams).toEqual([teamId]);
+        b.lock();
+        const again = await openSigned(w, B, sB);
+        await again.sync();
+        expect(sB.teamsSnapshot(B)!.signedTeams).toEqual([teamId]);
+      });
+
+      it("a check with someone who isn't the admin trusted before says so", async () => {
+        const { a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        const first = await b.checkWithAdmin(teamId);
+        expect(first).toMatchObject({ admin: { userId: A }, warning: null });
+        await checkBoth(a, b, teamId, B);
+        await a.setRole(teamId, B, "admin");
+        await b.sync();
+        const warn = (b as unknown as { adminCheckWarning(t: string, u: string): string | null }).adminCheckWarning.bind(b);
+        expect(warn(teamId, A)).toBeNull();
+        expect(warn(teamId, B)).toBe("other_admin");
+        expect(warn(teamId, C)).toBe("not_admin_before");
+        expect(warn(teamId, D)).toBe("not_admin_before");
       });
 
       it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {

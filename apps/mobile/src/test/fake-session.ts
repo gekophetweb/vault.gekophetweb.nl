@@ -43,6 +43,7 @@ export class FakeSession {
   awaiting: TeamToCheck[] = [];
   teamCheck: TeamCheck = {
     adminLabel: "an admin of Crew",
+    warning: null,
     groups: Array.from({ length: 12 }, (_, i) => String(10000 + i)),
     ask: [2, 7],
     qr: "qr-mine",

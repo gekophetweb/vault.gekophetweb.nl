@@ -206,8 +206,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     /** Awaited by the next commit before it is applied, and then after it was (before its answer). */
     beforeCommit: null as (() => unknown) | null,
     afterCommit: null as (() => unknown) | null,
-    /** What GET /api/teams/:id/audit answers. */
+    /** What GET /api/teams/:id/audit answers (newest first), in pages of `teamAuditPage`. */
     teamAudit: [] as Json[],
+    teamAuditPage: 100,
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
     feedback: {
       threads: [] as Json[],
@@ -329,7 +330,11 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           return state.isOperator ? adminFeedbackRoute(state.feedback, url, init, body) : json(404, { code: "not_found", message: "Not found" });
         }
         if (url.pathname.startsWith("/api/feedback")) return feedbackRoute(state.feedback, url, init, body);
-        if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) return json(200, { events: state.teamAudit });
+        if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) {
+          const before = url.searchParams.get("before");
+          const rest = before ? state.teamAudit.slice(state.teamAudit.findIndex((e) => e.id === before) + 1) : state.teamAudit;
+          return json(200, { events: rest.slice(0, state.teamAuditPage), more: rest.length > state.teamAuditPage });
+        }
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
         if (sm && init?.method === "DELETE") {
           state.sessions = state.sessions.filter((x) => x.id !== sm[1]);

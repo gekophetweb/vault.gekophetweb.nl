@@ -1,16 +1,22 @@
 import { useEffect, useId, useState } from "react";
-import type { CheckSession, VaultAccount } from "@vault/vault-client";
+import type { AdminCheckWarning, CheckSession, VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { SafetyCheck } from "./SafetyCheck";
 
-type Loaded = { session: CheckSession; name: string };
+/** `trusting`: passing makes the other person the admin this account trusts; `warning`: they weren't before. */
+type Loaded = { session: CheckSession; name: string; trusting?: boolean; warning?: AdminCheckWarning | null };
+
+const WARNINGS: Record<AdminCheckWarning, string> = {
+  not_admin_before: "wasn't an admin of this team the last time this device checked its member list. Only go on if another admin told you they are one now.",
+  other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
+};
 
 /** Runs `start` once, shows the check it returns, and a Done button after it passed. */
 function CheckPanel({
   start,
   onClose,
 }: {
-  start: () => Promise<{ session: CheckSession; name: string }>;
+  start: () => Promise<Loaded>;
   onClose: () => void;
 }) {
   const id = useId();
@@ -37,6 +43,14 @@ function CheckPanel({
         </p>
       )}
       {!loaded && !error && <p className="hint">Starting the check…</p>}
+      {loaded?.warning && (
+        <p className="notice notice-warn" role="alert">
+          {loaded.name} {WARNINGS[loaded.warning]}
+        </p>
+      )}
+      {loaded?.trusting && (
+        <p>When the number matches, {loaded.name} becomes the admin you trust to say who is in this team.</p>
+      )}
       {loaded && <SafetyCheck session={loaded.session} otherName={loaded.name} onPassed={() => setPassed(true)} />}
       <div className="actions">
         {passed ? (
@@ -73,7 +87,7 @@ export function MemberCheck({
       onClose={onClose}
       start={async () => {
         const s = await account.checkWithAdmin(teamId);
-        return { session: s, name: s.admin.email || `an admin of ${teamName ?? "the team"}` };
+        return { session: s, name: s.admin.email || `an admin of ${teamName ?? "the team"}`, trusting: true, warning: s.warning };
       }}
     />
   );

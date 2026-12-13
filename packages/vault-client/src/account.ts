@@ -287,6 +287,16 @@ async function ensureSignKeys(
 }
 
 /**
+ * The admin of a member's check isn't who this account trusted for the team: "not_admin_before" when the last list
+ * verified here doesn't hold them as an admin (removed, demoted or never one), "other_admin" when the account checked
+ * with someone else before.
+ */
+export type AdminCheckWarning = "not_admin_before" | "other_admin";
+
+/** A member's check with an admin (`checkWithAdmin`). */
+export type AdminCheck = CheckSession & { admin: { userId: string; email: string }; warning: AdminCheckWarning | null };
+
+/**
  * The user's account of spaces: the personal vault plus one Vault per confirmed team, the user's
  * keypair, and the team keys (sealed to it). It owns the team lifecycle on this device:
  *
@@ -355,6 +365,12 @@ export class VaultAccount {
   private readonly tombstones = new Map<string, number>();
   /** Teams the space list marks as personal vaults (persisted in CachedTeams.personal). */
   private readonly personalIds = new Set<string>();
+  /**
+   * Teams this device saw with signed member lists and has since dropped (with the ones it holds: CachedTeams
+   * .signedTeams). One that comes back stays on the signed rules, so a server can't get a team back to the old ones by
+   * leaving it out of the list once.
+   */
+  private readonly droppedSigned = new Set<string>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
@@ -871,6 +887,7 @@ export class VaultAccount {
       if (!s) {
         this.spaces.set(d.id, (s = new TeamSpace(d)));
         s.rejoin = this.tombstones.has(d.id);
+        s.seenSigned = this.droppedSigned.has(d.id);
       }
       // A status the server lists ("accepted", or an invite) never makes a team known: the server
       // could list a team it made itself. Only this user's own actions do (accepting here, the synced
@@ -887,6 +904,7 @@ export class VaultAccount {
   /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
+    if (s?.seenSigned) this.droppedSigned.add(teamId);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
@@ -1327,8 +1345,11 @@ export class VaultAccount {
    * then they keep the key they hold (and take nothing new); the admin's side is `checkMember`.
    *
    * On these two paths the admin's `email` is known only to a member who sees the admin members view (else "").
+   *
+   * A pass makes that admin the one this account trusts for the team, so `warning` says when it isn't who it was
+   * before (`AdminCheckWarning`): the right digits only prove who the person is, not that they are still an admin.
    */
-  async checkWithAdmin(teamId: string): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+  async checkWithAdmin(teamId: string): Promise<AdminCheck> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with an admin isn't on yet");
     const mine = new Uint8Array(this.signKeys().publicKey);
     const gen = this.lockGen;
@@ -1370,7 +1391,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin.userId, email: admin.email } });
+    return Object.assign(check, { admin: { userId: admin.userId, email: admin.email }, warning: this.adminCheckWarning(teamId, admin.userId) });
   }
 
   /**
@@ -1382,7 +1403,7 @@ export class VaultAccount {
     mine: Uint8Array,
     gen: number,
     pick: "newest" | "first_with_me",
-  ): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+  ): Promise<AdminCheck> {
     const s = this.spaces.get(teamId)!;
     const ctx = this.activateContext();
     if (!ctx) throw new VaultLockedError();
@@ -1438,7 +1459,15 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email } });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+  }
+
+  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
+  private adminCheckWarning(teamId: string, admin: string): AdminCheckWarning | null {
+    const last = this.spaces.get(teamId)?.roster?.current();
+    if (last && last.body.members.find((m) => m.userId === admin)?.role !== "admin") return "not_admin_before";
+    const trust = this.teamTrust(teamId);
+    return trust && trust.a !== admin ? "other_admin" : null;
   }
 
   /**
@@ -2170,6 +2199,8 @@ export class VaultAccount {
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
       const checkedAnchor = new Map((cached.checkedAnchor ?? []).map((c) => [c.teamId, c.anchor]));
       const seenSigned = new Set(cached.signedTeams ?? []);
+      const held = new Set(cached.teams.map((t) => t.id));
+      for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       for (const d of cached.teams) {
@@ -2206,7 +2237,9 @@ export class VaultAccount {
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
-      signedTeams: [...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id),
+      signedTeams: [
+        ...new Set([...this.droppedSigned, ...[...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id)]),
+      ],
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

@@ -223,7 +223,8 @@ Every change to members or roles is a new signed list, made on an admin's device
 - **The account's own lists** *(changed after final review)*: with no check stored, or a stored check with
   the account itself (`trust.a` is this user) that doesn't root on this device, a device roots on the
   earliest list holding this user that verifies under this device's own signing key (only this account can
-  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward. With a
+  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward; `at` is
+  1970-01-01 *(changed 2026-12-13)*, because nobody was checked, so a real check from another device always wins. With a
   stored check that has an `s`, the self-root counts only when the walk from it ends trusted at or past `s`,
   through the list of that `seq` with hash `h`; otherwise the device trusts no list (signed changes are
   refused, the lists shown as unavailable), and such a walk never records a conflict. So a
@@ -363,6 +364,15 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   lists, not hidden ones. A public log would be a separate project.
 - **A member leaving** still relies on an admin's device rotating afterwards; until then the person who
   left holds the current key (same as today, teams spec §6.5.3).
+- **A removed admin with a hostile server.** A device that was never shown the list that removed an admin still
+  trusts that admin's signature, so the two together can sign more lists for that device alone. It ends when
+  the device sees the real list (a conflict, and a new check). The same holds for a check: the right digits prove
+  who a person is, not that they are still an admin. The apps warn when the admin to check with wasn't an admin
+  in the last list verified on the device, or isn't the one the account checked with before.
+- **Members who never checked.** A device that never saw a signed list of a team and has no check for it can't tell
+  a team that was never switched over from one whose lists the server hides: it stays on the old rules until it sees
+  one. Once seen, the device remembers it, also after the team is dropped and comes back. Checking once
+  (§5.6) closes this for the whole account.
 - **Old data:** whatever a removed member already saw stays seen; the "passwords to change" list is
   unchanged.
 
@@ -394,6 +404,12 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 - **A rotation can't silently drop a trusted member.** In signed mode, a rotation refuses
   (`trusted_member_missing`) when members of the trusted list are missing from the server's confirmed list
   beyond the pending removals.
+- **A rotation never re-encrypts what the current key doesn't open.** It re-encrypts item keys and folder
+  names only from the current team key to the new one. A row only an older key opens (one the server put back) or
+  that no key opens goes along unchanged and stays unreadable; it doesn't stop the rotation. Rows sent again
+  after a server lost data keep the key version they were pulled under, also after a restart of the app.
+- **Purged items.** After a refused rotation the client pulls the whole team space again, so items the server has
+  purged from the trash are forgotten here and don't block the next try.
 - **No item rollback across a key change.** Once a pull ran under the current team key, rows from the server open
   only under that key; a kept older key opens only rows that were already local.
 
