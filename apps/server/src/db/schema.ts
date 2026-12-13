@@ -285,6 +285,12 @@ export const emailTokens = pgTable(
     purpose: text("purpose").notNull(),
     expiresAt: ts("expires_at").notNull(),
     usedAt: ts("used_at"),
+    /**
+     * A verify token from a later sign-up of a still unverified email: that sign-up's credentials (PendingSignup),
+     * taken over only when its own link is confirmed with its own login key. Null for the first sign-up (its
+     * credentials are on the user row). Nobody can void anyone else's link by signing up again.
+     */
+    pending: jsonb("pending"),
   },
   (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
 );
@@ -296,6 +302,16 @@ export const loginAttempts = pgTable("login_attempts", {
   lockedUntil: ts("locked_until"),
   /** Last counted attempt; the counter restarts when this is over 24 h old. */
   lastFailedAt: ts("last_failed_at"),
+});
+
+/**
+ * Networks (the HMAC of email + network, as the per-pair lockout counter) where this email signed in within
+ * KNOWN_NETWORK_DAYS: the email-wide lock never refuses them, so someone who only knows the address can't lock its
+ * owner out of the places they sign in from.
+ */
+export const loginKnownNetworks = pgTable("login_known_networks", {
+  pairHash: text("pair_hash").primaryKey(),
+  lastOkAt: ts("last_ok_at").notNull(),
 });
 
 /** A bug report or feature request; the conversation is in feedback_messages and feedback_events. */

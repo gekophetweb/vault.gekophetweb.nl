@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
@@ -9,7 +9,7 @@ import { audit, auditReq, clientIp } from "../audit.js";
 import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
-import { clearAttempts, lockKeys, releaseAttempts, reserveAttempts } from "../security/lockout.js";
+import { clearAttempts, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
 import { checkNewMaterial, normEmail } from "../account/routes.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
@@ -29,6 +29,20 @@ const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
 const isUniqueViolation = (e: unknown): boolean =>
   typeof e === "object" && e !== null && (e as { code?: unknown }).code === "23505";
 
+/** Open later sign-ups kept per unverified email (the first sign-up's own link not counted). */
+export const MAX_PENDING_SIGNUPS = 10;
+
+/** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
+type PendingSignup = {
+  kdfParams: unknown;
+  kdfSalt: string;
+  authHash: string;
+  wrappedAccountKey: string;
+  wrappedAccountKeyRecovery: string;
+  recoveryAuthHash: string;
+  keys?: S.UserKeysDto;
+};
+
 export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { config, db } = deps;
   const app = new Hono<AuthEnv>();
@@ -36,6 +50,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     prelogin: { ...DEFAULT_RATE_LIMITS.prelogin, ...deps.rateLimits?.prelogin },
     login: { ...DEFAULT_RATE_LIMITS.login, ...deps.rateLimits?.login },
     register: { ...DEFAULT_RATE_LIMITS.register, ...deps.rateLimits?.register },
+    refresh: { ...DEFAULT_RATE_LIMITS.refresh, ...deps.rateLimits?.refresh },
   };
 
   app.onError((err, c) => {
@@ -53,20 +68,42 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   }
 
-  /** Creates a 24 h single-use verification token and mails the link. */
-  async function sendVerification(userId: string, email: string): Promise<void> {
+  /**
+   * Creates a 24 h single-use verification token and mails the link. `pending`: the credentials of a later sign-up
+   * of the still unverified email, kept on the token until its own link is confirmed (see verify-email).
+   */
+  async function sendVerification(userId: string, email: string, pending?: PendingSignup): Promise<void> {
     const token = newToken();
     await db.orm.insert(emailTokens).values({
       userId,
       tokenHash: hashToken(token),
       purpose: "verify",
       expiresAt: new Date(deps.clock().getTime() + EMAIL_TOKEN_TTL_MS),
+      ...(pending ? { pending } : {}),
     });
     await sendMail(
       email,
       "Verify your email address",
       `Welcome to your vault. Confirm your email address within 24 hours:\n\n${config.appOrigin}/verify?token=${token}\n\nIf you did not create an account, ignore this message.`,
     );
+  }
+
+  /** Keeps the newest MAX_PENDING_SIGNUPS - 1 open later sign-ups of a user, so a flood of them can't pile up rows. */
+  async function dropOldPending(userId: string): Promise<void> {
+    const open = await db.orm
+      .select({ id: emailTokens.id })
+      .from(emailTokens)
+      .where(
+        and(
+          eq(emailTokens.userId, userId),
+          eq(emailTokens.purpose, "verify"),
+          isNull(emailTokens.usedAt),
+          sql`${emailTokens.pending} is not null`,
+        ),
+      )
+      .orderBy(desc(emailTokens.id));
+    const drop = open.slice(MAX_PENDING_SIGNUPS - 1).map((r) => r.id);
+    if (drop.length > 0) await db.orm.delete(emailTokens).where(inArray(emailTokens.id, drop));
   }
 
   app.post("/register", ipRateLimit("register", limits.register, deps.clock), async (c) => {
@@ -106,29 +143,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!isUniqueViolation(e)) throw e;
       }
     } else if (!existing.verified) {
-      // Whoever registered first could be a squatter, so a new attempt takes the account over and
-      // voids the old links. Nothing can be logged in yet (login needs a verified email).
-      const now = deps.clock();
-      const tookOver = await db.orm.transaction(async (tx) => {
-        const updated = await tx
-          .update(users)
-          .set(creds)
-          .where(and(eq(users.id, existing.id), isNull(users.emailVerifiedAt)))
-          .returning({ id: users.id });
-        // The victim verified after the check above: leave their keys and tokens alone.
-        if (updated.length === 0) return false;
-        // The takeover replaces the account key, so the old keypair (wrapped under it) goes too.
-        await tx.delete(userKeys).where(eq(userKeys.userId, existing.id));
-        if (b.keys) await tx.insert(userKeys).values({ userId: existing.id, ...b.keys });
-        await tx
-          .update(emailTokens)
-          .set({ usedAt: now })
-          .where(
-            and(eq(emailTokens.userId, existing.id), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)),
-          );
-        return true;
-      });
-      if (tookOver) userId = existing.id;
+      // Whoever registered first could be a squatter, and so could whoever registers next. Each sign-up gets its own
+      // link carrying its own credentials; the first link confirmed with its own login key wins and voids the rest.
+      // Nothing is replaced now, so signing up again can't void the owner's link. Nothing can be logged in yet
+      // (login needs a verified email).
+      await dropOldPending(existing.id);
+      await sendVerification(existing.id, email, { ...creds, ...(b.keys ? { keys: b.keys } : {}) });
+      return c.json({}, 201);
     }
     if (userId) {
       await sendVerification(userId, email);
@@ -150,7 +171,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const { token, authKey } = await parseBody(c, S.VerifyEmailRequest);
     const now = deps.clock();
     const [pending] = await db.orm
-      .select({ authHash: users.authHash })
+      .select({ authHash: users.authHash, signup: emailTokens.pending })
       .from(emailTokens)
       .innerJoin(users, eq(users.id, emailTokens.userId))
       .where(
@@ -164,7 +185,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       )
       .limit(1);
     if (!pending) return fail(c, 400, "validation", "Invalid or expired verification link");
-    if (!(await verifySecret(pending.authHash, authKey))) {
+    const signup = (pending.signup ?? null) as PendingSignup | null;
+    if (!(await verifySecret(signup ? signup.authHash : pending.authHash, authKey))) {
       return fail(c, 401, "invalid_credentials", "This password doesn't belong to this sign-up");
     }
     const ok = await db.orm.transaction(async (tx) => {
@@ -181,10 +203,23 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         )
         .returning({ userId: emailTokens.userId });
       if (!row) return false;
-      await tx
+      const { keys, ...creds } = signup ?? {};
+      const verified = await tx
         .update(users)
-        .set({ emailVerifiedAt: now })
-        .where(and(eq(users.id, row.userId), isNull(users.emailVerifiedAt)));
+        .set({ ...(signup ? creds : {}), emailVerifiedAt: now })
+        .where(and(eq(users.id, row.userId), isNull(users.emailVerifiedAt)))
+        .returning({ id: users.id });
+      if (verified.length === 0) return false;
+      if (signup) {
+        // This sign-up's account key replaces the first one, so the keypair wrapped under that goes too.
+        await tx.delete(userKeys).where(eq(userKeys.userId, row.userId));
+        if (keys) await tx.insert(userKeys).values({ userId: row.userId, ...keys });
+      }
+      // The other sign-ups' links are void now.
+      await tx
+        .update(emailTokens)
+        .set({ usedAt: now })
+        .where(and(eq(emailTokens.userId, row.userId), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)));
       return true;
     });
     if (!ok) return fail(c, 400, "validation", "Invalid or expired verification link");
@@ -246,6 +281,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
     }
     await clearAttempts(db, keys);
+    // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts).
+    await rememberNetwork(db, keys.pair, deps.clock());
 
     const now = deps.clock();
     const sessionId = uuidv7();
@@ -290,7 +327,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
-  app.post("/refresh", async (c) => {
+  app.post("/refresh", ipRateLimit("refresh", limits.refresh, deps.clock), async (c) => {
     const { refreshToken } = await parseBody(c, S.RefreshRequest);
     const now = deps.clock();
     const denied = () => fail(c, 401, "unauthorized", "Session expired");

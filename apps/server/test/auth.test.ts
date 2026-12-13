@@ -12,6 +12,7 @@ import {
   type KdfParams,
 } from "@vault/core";
 import { createApp } from "../src/app.js";
+import { MAX_PENDING_SIGNUPS } from "../src/auth/routes.js";
 import { MemoryMailer } from "../src/mail/mailer.js";
 import { testConfig } from "./helpers/config.js";
 import { withTestDb } from "./helpers/db.js";
@@ -189,7 +190,7 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(last.text).not.toMatch(/verify\?token=/);
   });
 
-  it("re-registering an unverified email replaces the credentials and invalidates the old link", async () => {
+  it("re-registering an unverified email gives a second link with its own credentials; the first one confirmed wins", async () => {
     const s = setup();
     const first = await makeAccount();
     expect((await s.post("/api/auth/register", first.body)).status).toBe(201);
@@ -202,8 +203,11 @@ describe("auth: register, verify, prelogin, login", () => {
     const newToken = tokenFrom(s.mailer.sent.at(-1)!.text);
     expect(newToken).not.toBe(oldToken);
     const secondKey = second.acct.registration.authKey;
-    expect((await s.post("/api/auth/verify-email", { token: oldToken, authKey: secondKey })).status).toBe(400);
+    // Each link belongs to its own sign-up: the old one doesn't take the second key, and stays usable until then.
+    expect((await s.post("/api/auth/verify-email", { token: oldToken, authKey: secondKey })).status).toBe(401);
     expect((await s.post("/api/auth/verify-email", { token: newToken, authKey: secondKey })).status).toBe(204);
+    // Confirmed: the other sign-up's link is void.
+    expect((await s.post("/api/auth/verify-email", { token: oldToken, authKey: first.acct.registration.authKey })).status).toBe(400);
     expect((await s.post("/api/auth/login", loginBody(first.acct.registration.authKey))).status).toBe(401);
     const ok = await s.post("/api/auth/login", loginBody(second.acct.registration.authKey));
     expect(ok.status).toBe(200);
@@ -304,6 +308,26 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(res.status).toBe(401);
     const [u] = await db.sql`select email_verified_at from users`;
     expect(u!.email_verified_at).toBeNull();
+    // The victim's own link still works with their own password; the squatter's is void after that.
+    const victimLink = tokenFrom(s.mailer.sent.at(-2)!.text);
+    expect((await s.post("/api/auth/verify-email", { token: victimLink, authKey: victim.acct.registration.authKey })).status).toBe(204);
+    expect((await s.post("/api/auth/verify-email", { token: squatterLink, authKey: squatter.acct.registration.authKey })).status).toBe(400);
+    expect((await s.post("/api/auth/login", loginBody(victim.acct.registration.authKey))).status).toBe(200);
+  });
+
+  it("a squatter signing up again and again can't void the owner's link (only the newest later sign-ups are kept)", async () => {
+    const s = setup();
+    const owner = await makeAccount();
+    await s.post("/api/auth/register", owner.body);
+    const ownerLink = tokenFrom(s.mailer.sent.at(-1)!.text);
+    const squatter = await makeAccount(EMAIL, "the squatter's own password");
+    for (let i = 0; i < MAX_PENDING_SIGNUPS + 2; i++) {
+      await s.post("/api/auth/register", squatter.body, { "cf-connecting-ip": `198.51.100.${i + 1}` });
+    }
+    const [open] = await db.sql`select count(*)::int as n from email_tokens where purpose = 'verify' and used_at is null`;
+    // The owner's own link and the newest MAX_PENDING_SIGNUPS later ones.
+    expect(open!.n).toBe(MAX_PENDING_SIGNUPS + 1);
+    expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
   });
 });
 

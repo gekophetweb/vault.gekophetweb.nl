@@ -100,6 +100,12 @@ export const SealedIn = z
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
+/**
+ * A key the server stores a hash of (sign-up, password change, recovery): exactly 32 bytes, base64url, as the clients
+ * derive it. The server hashes it with a cheap Argon2 only, so a short or low-entropy one would be quick to guess from
+ * a database dump; checking a key (login, re-auth) still takes any `AuthKey`.
+ */
+const NewAuthKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Expected a 32-byte base64url key");
 const Salt = z.string().min(1).max(64);
 const Uuid = z.string().uuid();
 const Iso = z.string();
@@ -193,11 +199,11 @@ export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
-  recoveryAuth: AuthKey,
+  recoveryAuth: NewAuthKey,
   /** Optional while older web builds still register without a keypair. */
   keys: UserKeysDto.optional(),
 });
@@ -244,7 +250,7 @@ export const RecoverRequest = z.object({
   recoveryAuth: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   totpCode: z.string().max(16).optional(),
 });
@@ -256,7 +262,7 @@ export const ChangePasswordRequest = z.object({
   currentAuthKey: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   /** Required when the account has two-step verification on. */
   totpCode: z.string().max(16).optional(),

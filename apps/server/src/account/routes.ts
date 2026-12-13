@@ -63,6 +63,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     return u && u.emailVerifiedAt ? u : undefined;
   };
   const denied = (c: Context) => fail(c, 401, "invalid_credentials", "Invalid recovery key");
+  // The recovery secret is 256 bits: only the per-network lock applies, so someone who knows the address can't
+  // lock its owner out of recovery from many networks (see reserveAttempts).
+  const RECOVERY_LOCK = { emailWide: false } as const;
   /** Verifies recoveryAuth; unknown and unverified accounts burn the same Argon2 work. */
   const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
     (await verifySecret(u ? u.recoveryAuthHash : await dummyHash(), recoveryAuth)) && !!u;
@@ -77,7 +80,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
         res: c.json({ wrappedAccountKeyRecovery: u.wrappedAccountKeyRecovery }),
         failed: false,
       };
-    });
+    }, RECOVERY_LOCK);
   });
 
   app.post("/recover", limit, async (c) => {
@@ -101,7 +104,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false, clear: true };
-    });
+    }, RECOVERY_LOCK);
   });
 
   return app;

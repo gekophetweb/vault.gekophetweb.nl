@@ -7,6 +7,8 @@ export type RateLimits = {
   login: RateLimitSpec;
   register: RateLimitSpec;
   recover: RateLimitSpec;
+  /** Token refresh (many tabs and devices can share one address: generous). */
+  refresh: RateLimitSpec;
   /** Team invites (each may send a mail). */
   invite: RateLimitSpec;
   /** New feedback threads. */
@@ -15,12 +17,13 @@ export type RateLimits = {
   feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
   recover: { limit: 10, windowMs: 3_600_000 },
+  refresh: { limit: 120, windowMs: 60_000 },
   invite: { limit: 30, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
