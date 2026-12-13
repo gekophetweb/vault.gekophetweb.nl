@@ -239,6 +239,10 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ChangePasswordRequest>,
     ): Promise<Out<typeof S.ChangePasswordResponse>> =>
       call("POST", "/api/account/password", b, S.ChangePasswordResponse, true),
+    changeRecoveryKey: (
+      b: In<typeof S.ChangeRecoveryKeyRequest>,
+    ): Promise<Out<typeof S.ChangeRecoveryKeyResponse>> =>
+      call("POST", "/api/account/recovery-key", b, S.ChangeRecoveryKeyResponse, true),
     twoFactorSetup: (
       b: In<typeof S.TwoFactorSetupRequest>,
     ): Promise<Out<typeof S.TwoFactorSetupResponse>> =>

@@ -52,7 +52,7 @@ describe("team settings as an admin", () => {
     // Release A: the fingerprint is never shown here; the admin types the groups C reads out, Confirm waits for them.
     const fp = (await c.myFingerprint()).split(" ");
     expect(dialog.queryByText(fp.join(" "))).toBeNull();
-    const confirmButton = dialog.getByRole("button", { name: "Confirm", exact: true });
+    const confirmButton = dialog.getByRole("button", { name: /^Confirm$/ });
     const inputs = dialog.getAllByLabelText(/^Group \d$/) as HTMLInputElement[];
     expect(inputs).toHaveLength(4);
     for (const input of inputs) await user.type(input, "0000");

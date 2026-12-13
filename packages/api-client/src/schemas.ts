@@ -253,6 +253,8 @@ export const RecoverRequest = z.object({
   authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   totpCode: z.string().max(16).optional(),
+  /** A new recovery key in the same step: the one just used stops working. */
+  newRecovery: z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn }).optional(),
 });
 export const RecoverResponse = Empty;
 
@@ -268,6 +270,17 @@ export const ChangePasswordRequest = z.object({
   totpCode: z.string().max(16).optional(),
 });
 export const ChangePasswordResponse = Empty;
+
+/** A new recovery key: what the server stores for it (the old one stops working). */
+const NewRecovery = z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn });
+
+/** `POST /api/account/recovery-key`: replaces the recovery key, after the password (and the 2FA code when on). */
+export const ChangeRecoveryKeyRequest = NewRecovery.extend({
+  currentAuthKey: AuthKey,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
+});
+export const ChangeRecoveryKeyResponse = Empty;
 
 export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
 export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });

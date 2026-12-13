@@ -26,6 +26,7 @@ export {
 export { formatRecoveryKey, parseRecoveryKey } from "./recovery-key.js";
 export {
   createAccount,
+  createRecoveryMaterial,
   unlockAccount,
   deriveAuthKey,
   deriveLoginKeys,

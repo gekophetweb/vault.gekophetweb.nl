@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { KdfParams } from "../src/index.js";
 import {
   DEFAULT_KDF,
   KDF_MIN,
@@ -8,6 +9,9 @@ import {
   fromB64url,
   generateKey,
   formatRecoveryKey,
+  createAccount,
+  createRecoveryMaterial,
+  recoverAccount,
 } from "../src/index.js";
 
 describe("deriveRecoveryAuth", () => {
@@ -46,5 +50,21 @@ describe("assertKdfParams", () => {
     const fast = { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 } as const;
     expect(() => assertKdfParams(fast, { memoryKiB: 1024, iterations: 1 })).not.toThrow();
     expect(() => assertKdfParams(fast)).toThrow(KdfParamsError);
+  });
+});
+
+const FAST_KDF: KdfParams = { ...DEFAULT_KDF, memoryKiB: 1024, iterations: 1 };
+
+describe("createRecoveryMaterial", () => {
+  it("makes a new recovery key that opens the same account key, with its own auth secret", async () => {
+    const { secrets, registration } = await createAccount("pw", FAST_KDF);
+    const fresh = await createRecoveryMaterial(secrets.accountKey);
+    expect(fresh.recoveryKey).not.toBe(secrets.recoveryKey);
+    expect(fresh.recoveryAuth).toBe(await deriveRecoveryAuth(fresh.recoveryKey));
+    expect(fresh.recoveryAuth).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(await recoverAccount(fresh.recoveryKey, fresh.wrappedAccountKeyRecovery)).toEqual(secrets.accountKey);
+    // The old key doesn't open the new wrapping.
+    await expect(recoverAccount(secrets.recoveryKey, fresh.wrappedAccountKeyRecovery)).rejects.toThrow();
+    expect(registration.wrappedAccountKeyRecovery).not.toBe(fresh.wrappedAccountKeyRecovery);
   });
 });

@@ -11,6 +11,7 @@ import {
   openAccountKey,
   recoverAccount,
   rewrapForNewPassword,
+  createRecoveryMaterial,
 } from "@vault/core";
 import { USER_KEYS_CHANGED, Vault, VaultAccount, type AccountApi, type VaultStorage } from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
@@ -121,7 +122,12 @@ export type RecoveryState = {
   readonly email: string;
   readonly recoveryAuth: string;
   readonly accountKey: Uint8Array;
-  rewrap: { password: string; material: Awaited<ReturnType<typeof rewrapForNewPassword>> } | null;
+  rewrap: {
+    password: string;
+    material: Awaited<ReturnType<typeof rewrapForNewPassword>>;
+    /** The new recovery key sent with it (the one just used stops working). */
+    recovery: Awaited<ReturnType<typeof createRecoveryMaterial>>;
+  } | null;
 };
 
 export class WrongPasswordError extends VaultError {
@@ -556,16 +562,22 @@ export class Session {
    * same password with a TOTP code (`totp_required` / `totp_invalid`); a different password, or
    * any other failure, derives them again, so the server never gets keys for a stale password.
    */
-  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<void> {
+  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<{ recoveryKey: string }> {
     if (!r.rewrap || r.rewrap.password !== newPassword) {
-      r.rewrap = { password: newPassword, material: await rewrapForNewPassword(r.accountKey, newPassword) };
+      r.rewrap = {
+        password: newPassword,
+        material: await rewrapForNewPassword(r.accountKey, newPassword),
+        recovery: await createRecoveryMaterial(r.accountKey),
+      };
     }
-    const material = r.rewrap.material;
+    const { material, recovery } = r.rewrap;
     try {
       await this.api.recover({
         email: r.email,
         recoveryAuth: r.recoveryAuth,
         ...material,
+        // The recovery key just used is replaced too: it may be how someone else got in.
+        newRecovery: { recoveryAuth: recovery.recoveryAuth, wrappedAccountKeyRecovery: recovery.wrappedAccountKeyRecovery },
         ...(totpCode ? { totpCode } : {}),
       });
     } catch (e) {
@@ -583,6 +595,7 @@ export class Session {
       const { kdf, salt, wrappedAccountKey } = material;
       await this.deps.storage.putAccount({ ...cached, kdf, salt, wrappedAccountKey });
     }
+    return { recoveryKey: recovery.recoveryKey };
   }
 
   // ---- sync ----

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   createAccount,
+  createRecoveryMaterial,
   deriveRecoveryAuth,
   generateTotp,
   recoverAccount,
@@ -155,6 +156,21 @@ describe("recovery", () => {
     expect((await challenge(s, recoveryAuth)).status).toBe(423);
   });
 
+  it("recover with newRecovery replaces the recovery key in the same step: the old one stops working", async () => {
+    const { s, acct } = await withAccount();
+    const oldAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
+    const fresh = await createRecoveryMaterial(acct.secrets.accountKey);
+    const { recoveryKey, ...newRecovery } = fresh;
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth: oldAuth, ...next, newRecovery })).status).toBe(204);
+    expect((await challenge(s, oldAuth)).status).toBe(401);
+    const ch = await challenge(s, fresh.recoveryAuth);
+    expect(ch.status).toBe(200);
+    const { wrappedAccountKeyRecovery } = (await ch.json()) as { wrappedAccountKeyRecovery: string };
+    expect(await recoverAccount(recoveryKey, wrappedAccountKeyRecovery)).toEqual(acct.secrets.accountKey);
+    expect(await db.sql`select 1 from audit_log where event = 'recovery_key_changed'`).toHaveLength(1);
+  });
+
   it("rejects a weak kdf with 400", async () => {
     const { s, acct } = await withAccount();
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
@@ -191,6 +207,34 @@ describe("recovery", () => {
       ip,
     );
     expect(rec.status).toBe(429);
+  });
+});
+
+describe("recovery key change", () => {
+  it("needs the password; replaces the recovery key (the old one stops working), audits and mails the owner", async () => {
+    const { s, acct, authKey, auth } = await withAccount();
+    const fresh = await createRecoveryMaterial(acct.secrets.accountKey);
+    const { recoveryKey, ...body } = fresh;
+    const wrong = await s.post("/api/account/recovery-key", { ...body, currentAuthKey: WRONG }, auth);
+    expect(wrong.status).toBe(401);
+    expect((await s.post("/api/account/recovery-key", { ...body, currentAuthKey: authKey })).status).toBe(401);
+    const res = await s.post("/api/account/recovery-key", { ...body, currentAuthKey: authKey }, auth);
+    expect(res.status).toBe(204);
+    const oldAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    expect((await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: oldAuth })).status).toBe(401);
+    const ch = await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: fresh.recoveryAuth });
+    expect(ch.status).toBe(200);
+    const { wrappedAccountKeyRecovery } = (await ch.json()) as { wrappedAccountKeyRecovery: string };
+    expect(await recoverAccount(recoveryKey, wrappedAccountKeyRecovery)).toEqual(acct.secrets.accountKey);
+    expect(await db.sql`select 1 from audit_log where event = 'recovery_key_changed'`).toHaveLength(1);
+    expect(s.mailer.sent.at(-1)!.subject).toBe("Your recovery key was replaced");
+  });
+
+  it("takes only a 32-byte base64url recovery auth", async () => {
+    const { s, acct, authKey, auth } = await withAccount();
+    const { recoveryKey: _k, ...body } = await createRecoveryMaterial(acct.secrets.accountKey);
+    const res = await s.post("/api/account/recovery-key", { ...body, recoveryAuth: "short", currentAuthKey: authKey }, auth);
+    expect(res.status).toBe(400);
   });
 });
 

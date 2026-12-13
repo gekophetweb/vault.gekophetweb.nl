@@ -8,6 +8,7 @@ export type AuditEvent =
   | "login"
   | "login_failed"
   | "password_changed"
+  | "recovery_key_changed"
   | "2fa_enabled"
   | "2fa_disabled"
   | "export_plain"
