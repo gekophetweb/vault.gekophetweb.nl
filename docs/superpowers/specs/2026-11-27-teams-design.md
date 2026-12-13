@@ -400,3 +400,11 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - Team export is separate and admin only. Imports can go into a team (§10).
 - Deleting a team is immediate and final, behind the master password, with no 30-day undo (§8).
 - Delivery as its own phase before the extension (§12).
+
+## Security review changes (2026-12-13)
+
+- The team activity log names the member an event is about (confirmed, role changed, removed) and the new role.
+  Withdrawn and declined invites and notes changes are logged too.
+- Creating a team with an id that a deleted team's log rows still name is refused, so a new team never shows an
+  old team's log.
+- Open invites an admin sent are deleted when they are made a member, removed, or leave.

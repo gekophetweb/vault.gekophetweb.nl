@@ -292,3 +292,21 @@ Each phase gets its own implementation plan in `docs/superpowers/plans/`.
 - Nested folders.
 - The list of import formats, including authenticator apps.
 - Optional TOTP 2FA for logging in to the vault.
+
+## Security review changes (2026-12-13)
+
+- **Sign-up can't be squatted.** Registering an email that already has an unverified account no longer overwrites
+  its credentials. The new credentials and keys wait in the verify token (at most 10 open sign-ups per account) and
+  take effect only when that link is opened with the matching password; the other links then stop working.
+- **Known networks.** A successful sign-in remembers its email-and-network pair for 30 days. Failed attempts from
+  a known network don't count toward the email-wide lockout, so someone failing from elsewhere can't lock the owner
+  out. Recovery doesn't touch the email-wide counter at all.
+- **Recovery replaces the recovery key.** A recovery sends a new recovery key with the new password, so the key
+  just used stops working; the app shows the new one to save. Settings > Security can make a new recovery key at
+  any time (master password, and the 2FA code when on). Both are audited and mailed to the owner.
+- **Stale devices.** An online unlock checks the cached salt against the server; after a password change on another
+  device the old password no longer opens this one, and it signs in again.
+- **Limits.** Refresh is rate-limited; auth and account bodies are size-capped; clients refuse Argon2id params
+  above 1 GiB, 20 passes or 16 lanes; the server hashes with Argon2id at the OWASP baseline.
+- **Autofill** fills plain http without asking only on this computer (localhost, 127/8, ::1), and asks when the
+  saved URL matches on another port.

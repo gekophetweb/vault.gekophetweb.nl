@@ -303,5 +303,8 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
 - [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
 - [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
+- [ ] The tunnel is the only way in. The server trusts the `CF-Connecting-IP` header for the client address
+  (rate limits, sign-in lockout, known networks, audit). That is only safe because Cloudflare sets it and nothing
+  else can reach the app: with a published port, anyone could send their own header and dodge the limits.
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.
