@@ -56,6 +56,8 @@ export {
   reencryptItem,
   decryptItem,
   withPasswordChange,
+  nextEditSeq,
+  olderSave,
   type ItemPayload,
   type EncryptedItem,
 } from "./item.js";

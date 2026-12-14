@@ -171,11 +171,13 @@ Every change to members or roles is a new signed list, made on an admin's device
 
 ### 5.4 The safety-number check (core, all three apps)
 
-- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, expanded with HKDF into
-  the digits (5 bytes per group, so every group is uniform), shown as 12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
-  built from both keys, as in Signal, so one comparison covers both directions.)*
-- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**
-  and asks its user to type them as the other person reads them out; it compares with what it computed.
+- **Safety number for a pair:** one half per key, in byte order of the keys: each half is
+  `PBKDF2-SHA256(signPub, salt "vault/safety/v2/half", 100 000 rounds)`, 30 bytes, shown as 6 groups of 5 digits
+  (5 bytes per group, so every group is uniform); 12 groups (60 digits) in all. Both people see the same number. The
+  QR payload is `vault-safety:2:` and the 60 digits. *(Was one hash of both keys together, `vault/safety/v1`; changed
+  in the sixth security review, 2026-12-14: see the sixth-round section.)*
+- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**, two
+  from each key's half (an odd number: the extra one from a random half), and asks its user to type them as the other person reads them out; it compares with what it computed.
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
@@ -383,7 +385,7 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 
 - Canonical JSON with sorted keys as the signed format (§5.1).
 - `keyCommit` reuses the anchor HMAC rather than a new hash (§5.2).
-- Pairwise 60-digit safety number; two random groups of 5 typed per side, or a QR scan (§5.4).
+- Pairwise 60-digit safety number, one stretched half per key; random groups of 5 from both halves typed per side, or a QR scan (§5.4).
 - Each user signs their own X25519 key (`keySig`), so the check covers both keys (§5.1).
 - One conversation: the check happens before confirm, with a new endpoint an accepted member may call
   for the confirming admin's signing key (§5.4).
@@ -462,3 +464,14 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   itself listed with keys that aren't its own, never trusts that list, and tells the user to ask an admin to remove
   and invite them again.
 - **Small-order signing keys** never verify (`zip215: false`, RFC 8032 rules).
+
+## Security review changes, sixth round (2026-12-14)
+
+- **Safety numbers per key, stretched.** The number was one hash of both keys, so a server swapping both could search
+  for a collision between two numbers it controls (about 2^50 work for a 3% chance at 4 groups). Now each half comes
+  from one key alone (§5.4) and every group asked is split over both halves: the server must match each real half on
+  its own, and each key it tries costs 100 000 PBKDF2 rounds. Matching 3 of a half's 6 groups for both keys (a 4%
+  chance at 4 groups) is now about 2^67 work. Devices on an older app compute the old number, so a check between an
+  old and a new app never passes: both update first.
+- **A list at the same key version keeps its key commit.** `verifyRosterStep` refuses a step with the same key version
+  and a different `keyCommit` (`key_commit`), even one that matches the key the caller passes.

@@ -302,6 +302,21 @@ describe("auth: register, verify, prelogin, login", () => {
     expect((await s.post("/api/auth/verify-email", { token, authKey: made.acct.registration.authKey })).status).toBe(204);
   });
 
+  it("wrong passwords for one link are counted from every network: past five it is locked for a while (sixth review)", async () => {
+    const s = setup();
+    const made = await makeAccount();
+    await s.post("/api/auth/register", made.body);
+    const token = tokenFrom(s.mailer.sent.at(-1)!.text);
+    for (let i = 0; i < 5; i++) {
+      const r = await s.post("/api/auth/verify-email", { token, authKey: "d3JvbmcK" }, { "cf-connecting-ip": `198.51.${i}.9` });
+      expect(r.status).toBe(401);
+    }
+    const locked = await s.post("/api/auth/verify-email", { token, authKey: made.acct.registration.authKey }, { "cf-connecting-ip": "198.51.20.9" });
+    expect(locked.status).toBe(423);
+    s.now.t += 3_600_000;
+    expect((await s.post("/api/auth/verify-email", { token, authKey: made.acct.registration.authKey })).status).toBe(204);
+  });
+
   it("a victim can't confirm a sign-up a squatter put over theirs", async () => {
     const s = setup();
     const victim = await makeAccount();

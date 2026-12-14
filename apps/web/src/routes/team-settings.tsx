@@ -226,7 +226,10 @@ function TeamSettings({ team }: { team: TeamView }) {
                         if ((!m.suspended || also) && !window.confirm(`${m.suspended ? "Finish removing" : "Remove"} ${m.email} from ${team.name}?${also}`)) return;
                         void act(async () => {
                           try {
-                            await account.remove(team.id, m.userId!, { alongWith: along.map((x) => x.userId!) });
+                            await account.remove(team.id, m.userId!, {
+                              alongWith: along.map((x) => x.userId!),
+                              emails: new Map([m, ...along].map((x) => [x.userId!, x.email])),
+                            });
                           } finally {
                             // Also when it failed: their access may have been stopped.
                             await load();

@@ -453,3 +453,26 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
   senders can't fill its list.
 - **A team closed on this device** (its own check conflicts, or it waits for a check after a key change) takes no
   writes either: rename, notes and confirm are refused, not only syncs.
+
+## Security review changes, sixth round (2026-12-14)
+
+- **A removal the server hides still runs.** When stopping a member's access gets `404` (an older server, or one that
+  says they're gone), the admin's device still remembers the removal and changes the key without them at once,
+  whatever the server says is owed. Someone who really left is `gone` to the server, which skips their id.
+- **The passwords to change name a hidden member too.** A member the rotation removes but the server no longer lists
+  is still added to the list, by the address the admin's screen knew (or a label when none).
+- **Invites per address.** One inviting account holds at most 5 open invites to one address over all its teams. An
+  address with 50 open invites makes room for a new one by dropping the oldest invite of whoever holds the most there,
+  so a few accounts that fill it only push out their own.
+- **Invite mails per account.** One account sends at most 50 invite mails a day, to every address together; past that
+  invites are still made, without mail.
+- **Rotation body limit per team.** A key change may be as large as what that team stores (its rows re-encrypt to the
+  same size), plus room for folder names, the notes and the members; no longer the size of a full team for every
+  team. At most 4 are read at once on the whole server (`429` with `Retry-After` past that).
+- **Team creation and renames** are audited in the same transaction as the change.
+- **Accepted limit: notes within a key version.** The list of passwords to change can be served as an older copy
+  under the same key version. Within a version it only changes by ticks, and every rotation writes the full list, so
+  an older copy can only bring back items already ticked off: more to check, never fewer.
+- **Accepted limit: a made-up departure.** A server that hides a member and records a departure for them makes the
+  next key change leave them out (they lose access; they gain nothing). The admin sees it as a removal in the
+  passwords to change list.

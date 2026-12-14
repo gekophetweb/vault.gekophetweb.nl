@@ -43,9 +43,11 @@ export const TEAM_NOT_SIGNED = "team_not_signed";
 export { ROSTER_INVALID } from "./roster-trust.js";
 
 /**
- * How many groups a check asks for, by the number of misses for the pair: 4, then 8, then all 12. A server
- * can search for a key whose number matches the real one in a couple of groups (about 2^33 work for two);
- * at two groups such a key would pass by chance now and then, at four or more it can't.
+ * How many groups a check asks for, by the number of misses for the pair: 4, then 8, then all 12, half from each
+ * key's half of the number. A server in the middle swaps both keys, so it must find a key of its own for each
+ * whose half matches the real one in the groups that will be asked, which it can't know beforehand. Matching 3 of
+ * a half's 6 groups (passing two random asks from it 1 time in 5, so both halves 1 in 25) is about 10^15 tries per
+ * key, each 100,000 PBKDF2 rounds (SAFETY_ROUNDS): around 2^67 work for a 4% chance. A miss raises the level.
  */
 export const ASK_SIZES = [4, 8, 12] as const;
 

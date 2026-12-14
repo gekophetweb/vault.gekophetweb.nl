@@ -13,7 +13,8 @@ import { guardedByEmail } from "../security/guard.js";
 import { nextRevision } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
-import { checkNewMaterial, recoverySet, totpGate } from "./routes.js";
+import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
+import { accountRateLimit } from "../security/rate-limit.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A rotation not committed within this long is dropped by the maintenance job. */
@@ -44,6 +45,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.onError(onError);
   app.use("/key-rotation", requireAuth(deps));
   app.use("/key-rotation/*", requireAuth(deps));
+  // Starting one writes and audits; a commit runs Argon2: one budget with the other account changes' size.
+  const changes = accountRateLimit("key-rotation", deps);
 
   const ownRotation = async (userId: string, id: string): Promise<boolean> => {
     if (!UUID.test(id)) return false;
@@ -56,7 +59,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   };
 
   /** Starts a rotation; an unfinished one of the account (another device, or an abandoned try) is dropped. */
-  app.post("/key-rotation", async (c) => {
+  app.post("/key-rotation", changes, async (c) => {
     const userId = c.get("userId");
     const id = await db.orm.transaction(async (tx) => {
       // The user row first, as the commit does: the two can't deadlock.
@@ -118,7 +121,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
    * personal revision or the space list moved on since the rows were made, when a personal row has no
    * re-encrypted copy, or when the signing key appeared or went meanwhile: the client starts again.
    */
-  app.post("/key-rotation/:id/commit", async (c) => {
+  app.post("/key-rotation/:id/commit", changes, async (c) => {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.CommitKeyRotationRequest);
@@ -135,7 +138,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      const gate = await totpGate(deps, c, u, b.totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       const recovery = await recoverySet(b.newRecovery);
@@ -143,7 +146,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         await db.orm.transaction(async (tx) => {
           // The row lock serializes this against every other write of the account: vault writes bump the revision,
           // credential writes check what they were verified against (lockUnchanged), as this one does.
-          await lockUnchanged(tx, u);
+          await lockUnchanged(tx, u, c.get("sessionId"));
           if (b.accountKeyVersion !== u.accountKeyVersion) throw new Stale();
           // Held too, so the daily purge can't take the staged rows from under the checks below.
           const own = await tx.select({ id: keyRotations.id }).from(keyRotations).where(eq(keyRotations.id, id)).for("update");

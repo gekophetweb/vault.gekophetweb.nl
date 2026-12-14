@@ -120,7 +120,7 @@ describe("recovery", () => {
     };
     const key = await recoverAccount(acct.secrets.recoveryKey, wrappedAccountKeyRecovery);
     const next = await rewrapForNewPassword(key, NEW_PASSWORD, FAST);
-    const res = await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next });
+    const res = await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)) });
     expect(res.status).toBe(204);
 
     expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(401);
@@ -156,6 +156,7 @@ describe("recovery", () => {
       email: "unv@example.com",
       recoveryAuth: ra2,
       ...next,
+      ...(await keep(acct2)),
     });
     expect(rec.status).toBe(401);
   });
@@ -163,7 +164,7 @@ describe("recovery", () => {
   it("recover with a wrong recoveryAuth -> 401 and the password is unchanged", async () => {
     const { s, acct, authKey } = await withAccount();
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    const res = await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth: WRONG, ...next });
+    const res = await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth: WRONG, ...next, ...(await keep(acct)) });
     expect(res.status).toBe(401);
     expect(((await res.json()) as { code: string }).code).toBe("invalid_credentials");
     expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
@@ -174,7 +175,7 @@ describe("recovery", () => {
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     for (let i = 0; i < 4; i++) expect((await challenge(s, WRONG)).status).toBe(401);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next })).status).toBe(204);
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)) })).status).toBe(204);
     expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
     for (let i = 0; i < 5; i++) expect((await challenge(s, WRONG)).status).toBe(401);
     expect((await challenge(s, recoveryAuth)).status).toBe(423);
@@ -361,6 +362,11 @@ async function withTotp() {
 }
 const code = (x: { secret: string; s: S }) => codeAt(x.secret, x.s.now.t);
 
+/** A recovery's required new recovery key, here the same one again, so a test can recover more than once. */
+async function keep(acct: { secrets: { recoveryKey: Parameters<typeof deriveRecoveryAuth>[0] }; registration: { wrappedAccountKeyRecovery: string } }) {
+  return { newRecovery: { recoveryAuth: await deriveRecoveryAuth(acct.secrets.recoveryKey), wrappedAccountKeyRecovery: acct.registration.wrappedAccountKeyRecovery } };
+}
+
 describe("2FA accounts", () => {
   it("recover needs totpCode after recoveryAuth verifies: missing -> totp_required, wrong -> totp_invalid, right -> 204", async () => {
     const x = await withTotp();
@@ -368,7 +374,7 @@ describe("2FA accounts", () => {
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     expect((await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth })).status).toBe(200);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    const body = { email: EMAIL, recoveryAuth, ...next };
+    const body = { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)) };
 
     const none = await s.post("/api/auth/recover", body);
     expect(none.status).toBe(401);
@@ -396,7 +402,7 @@ describe("2FA accounts", () => {
     const { s, acct } = x;
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    const body = { email: EMAIL, recoveryAuth, ...next };
+    const body = { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)) };
     const from = (i: number) => ({ "cf-connecting-ip": `198.51.100.${i}` });
     for (let i = 1; i <= 5; i++) expect((await s.post("/api/auth/recover", { ...body, totpCode: "000000" }, from(i))).status).toBe(401);
     expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to recover your vault")).toHaveLength(1);
@@ -413,7 +419,7 @@ describe("2FA accounts", () => {
     const { s, acct } = x;
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    const body = { email: EMAIL, recoveryAuth, ...next, totpCode: await code(x) };
+    const body = { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)), totpCode: await code(x) };
     expect((await s.post("/api/auth/recover", body)).status).toBe(204);
     const again = await s.post("/api/auth/recover", body);
     expect(((await again.json()) as { code: string }).code).toBe("totp_invalid");
@@ -460,25 +466,21 @@ describe("notifications and cleanup", () => {
 
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     const n2 = await rewrapForNewPassword(acct.secrets.accountKey, "another one 12345", FAST);
-    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...n2 })).status).toBe(204);
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...n2, ...(await keep(acct)) })).status).toBe(204);
     expect(s.mailer.sent).toHaveLength(before + 2);
     expect(s.mailer.sent.at(-1)!.subject).toMatch(/password was changed/i);
 
     s.mailer.send = () => Promise.reject(new Error("smtp down"));
     const n3 = await rewrapForNewPassword(acct.secrets.accountKey, "third one 12345", FAST);
-    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...n3 })).status).toBe(204);
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...n3, ...(await keep(acct)) })).status).toBe(204);
   });
 
-  it("recovery leaves the recovery wrap and hash intact: a second challenge still succeeds", async () => {
-    const { s, acct } = await withAccount();
+  it("a recovery without a new recovery key is refused: the one just used never keeps working by default (sixth review)", async () => {
+    const { s, acct, authKey } = await withAccount();
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
-    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next })).status).toBe(204);
-    const again = await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth });
-    expect(again.status).toBe(200);
-    expect(((await again.json()) as { wrappedAccountKeyRecovery: string }).wrappedAccountKeyRecovery).toBe(
-      acct.registration.wrappedAccountKeyRecovery,
-    );
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next })).status).toBe(400);
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
   });
 
   it("delete leaves no folders, email tokens or audit rows behind", async () => {

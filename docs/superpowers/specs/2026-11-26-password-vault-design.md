@@ -436,3 +436,29 @@ have had the vault open or held the recovery key. The master password stays.
   or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away.
 - **Accepted limit: Argon2 cost.** The client refuses settings below its floor, but within it the cost is the
   server's choice: a hostile server can keep it at the floor.
+
+## Security review changes, sixth round (2026-12-14)
+
+- **2FA codes on account changes are counted per account.** The password change, the recovery-key change, account
+  deletion, the account-key change and turning 2FA off share one per-account count of wrong codes (`account`), like
+  sign-in and recovery: after 5 they are locked for the account (`423`), from whatever network, and the owner gets one
+  mail ("Someone is trying to change your vault account").
+- **A limit per account on account changes.** Those routes, 2FA setup and starting an account-key change allow 30
+  requests an hour per account (`429`), so a stolen session can't keep the server hashing, mailing or auditing.
+- **Email confirmation links.** `/auth/verify-email` and its `/params` also have the per-/48 limit, and wrong passwords
+  for one link are counted from every network together: after 5 the link is locked for a while (`423`).
+- **A session signed out meanwhile** also stops turning 2FA on or off and the account-key commit (as the other account
+  changes already did).
+- **Recovery always makes a new recovery key.** `newRecovery` is required on `/auth/recover`: the key just used stops
+  working in the same step.
+- **Sign-out closes first.** The web app and the extension lock the vault (the extension also drops the key it keeps in
+  session storage and its timers) before they tell the server, and wait at most 5 seconds for the answer.
+- **Item rollbacks in a normal sync.** Each save of an item counts up `editSeq` inside its encrypted payload. A sync
+  that gets a copy with a lower count than the one this device holds (under a higher revision: the revision isn't
+  encrypted) keeps its own copy and sends it again, built on the served revision. Items no save counted yet (from
+  before this change) aren't checked; an older app keeps the count it got without raising it.
+- **Server text everywhere.** Server error text in the sync and team status lines, and on the phone, is shown as one
+  plain line of at most 200 characters without links or addresses (`plainServerMessage`, shared by the apps).
+- **Accepted limit: one salt for many accounts.** A hostile server can hand every new device the same salt at
+  pre-login; one password-guessing run then covers all the accounts that signed in with it. Fixing it needs a new key derivation
+  (salt bound to the address) and a migration of every account; noted for later.

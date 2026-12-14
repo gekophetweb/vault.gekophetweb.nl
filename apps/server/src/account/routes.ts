@@ -14,7 +14,7 @@ import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { clearFailures, emailHash, lockedFor, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -110,9 +110,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       const gate = await recoveryTotpGate(deps, c, u, email, b.totpCode);
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
-      // The recovery key just used is best replaced in the same step (newRecovery): it may be why the account
+      // The recovery key just used is replaced in the same step (newRecovery, required): it may be why the account
       // needed recovering.
-      const recovery = b.newRecovery ? await recoverySet(b.newRecovery) : {};
+      const recovery = await recoverySet(b.newRecovery);
       await db.orm.transaction(async (tx) => {
         await lockUnchanged(tx, u);
         await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
@@ -122,7 +122,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
           .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
-      if (b.newRecovery) await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
+      await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false, clear: true };
     }, RECOVERY_LOCK);
@@ -136,6 +136,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db, config } = deps;
   const app = new Hono<AuthEnv>();
   const auth = requireAuth(deps);
+  const changes = accountRateLimit("account", deps);
   app.onError(onError);
 
   const loadUser = async (userId: string) => {
@@ -158,7 +159,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
-  app.post("/password", auth, async (c) => {
+  app.post("/password", auth, changes, async (c) => {
     const b = await parseBody(c, S.ChangePasswordRequest);
     const bad = checkNewMaterial(deps, b);
     if (bad) return fail(c, 400, "validation", bad);
@@ -169,7 +170,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
       // A stolen session plus the password must not be enough to lock the owner out.
-      const gate = await totpGate(deps, c, u, b.totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       await db.orm.transaction(async (tx) => {
@@ -190,7 +191,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
    * Replaces the recovery key (a leaked one, or after a recovery): the old one stops working at once. Needs the
    * password, and the 2FA code when on, like a password change; the owner is told by mail.
    */
-  app.post("/recovery-key", auth, async (c) => {
+  app.post("/recovery-key", auth, changes, async (c) => {
     const b = await parseBody(c, S.ChangeRecoveryKeyRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -198,7 +199,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      const gate = await totpGate(deps, c, u, b.totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const recovery = await recoverySet(b);
       await db.orm.transaction(async (tx) => {
@@ -330,7 +331,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
-  app.delete("/", auth, async (c) => {
+  app.delete("/", auth, changes, async (c) => {
     const { authKey, totpCode } = await parseBody(c, S.DeleteAccountRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -338,7 +339,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifySecret(u.authHash, authKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      const gate = await totpGate(deps, c, u, totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, totpCode, "account");
       if (gate) return gate;
       // Team memberships go first (as removals, or the team itself when they are its only member); the
       // user row lock serializes this against that user's concurrent accepts.
@@ -411,8 +412,9 @@ function recoveryTotpGate(
 }
 
 /**
- * The 2FA code after a correct password (`login`) or recovery key (`recovery`), with a lock of its own on the whole
- * account: the per-network locks let a 6-digit code be guessed from enough networks. Only a correct code clears it
+ * The 2FA code after a correct password (`login`), recovery key (`recovery`), or password in a signed-in session
+ * (`account`: password and recovery-key change, deletion, account-key change, turning 2FA off), with a lock of its
+ * own on the whole account: the per-network locks let a 6-digit code be guessed from enough networks. Only a correct code clears it
  * (a sign-in without one, by the owner, doesn't), and the owner is mailed when it locks: the first secret is in
  * someone else's hands. Only someone who holds that secret gets this far, so nobody else can lock the owner out.
  */
@@ -422,7 +424,7 @@ export async function accountTotpGate(
   u: Totp & { email: string },
   email: string,
   code: string | undefined,
-  kind: "login" | "recovery",
+  kind: "login" | "recovery" | "account",
 ): Promise<GuardOutcome | null> {
   if (!u.totpLoginSecretEnc || code === undefined) return totpGate(deps, c, u, code);
   const key = emailHash(deps.config.preloginSecret, `${email}\n${kind}-totp`);
@@ -433,7 +435,9 @@ export async function accountTotpGate(
     await clearFailures(deps.db, key);
     return null;
   }
-  if (r.tookLock) await (kind === "login" ? notifyLoginGuessed(deps, u.email) : notifyRecoveryGuessed(deps, u.email));
+  if (r.tookLock) {
+    await (kind === "login" ? notifyLoginGuessed(deps, u.email) : kind === "recovery" ? notifyRecoveryGuessed(deps, u.email) : notifyAccountGuessed(deps, u.email));
+  }
   return gate;
 }
 
@@ -444,6 +448,19 @@ async function notifyRecoveryStarted(deps: AppDeps, email: string): Promise<void
       email,
       "Your recovery key was used",
       "Someone used your recovery key to start recovering your vault.\n\nIf this was you, you can ignore this message. If it wasn't, your recovery key has leaked: sign in and make a new one under Settings > Security, and change your master password.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Warns the owner that a signed-in session with their master password keeps missing the 2FA code. */
+async function notifyAccountGuessed(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Someone is trying to change your vault account",
+      "Someone signed in to your vault entered your correct master password several times with a wrong two-factor code, to change your account. Account changes with a code are paused for a while.\n\nIf this was not you, your master password has leaked and one of your sessions is in someone else's hands: sign in, sign out your other sessions and change your master password under Settings > Security.",
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

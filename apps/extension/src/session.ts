@@ -517,14 +517,24 @@ export class ExtensionSession {
   private async doSignOut(): Promise<void> {
     this.dropAttempt();
     const userId = this.st.userId;
-    // Closed here first: the server's answer may take long, and the vault mustn't stay open meanwhile.
+    const attempt = async (fn: () => unknown) => {
+      try {
+        await fn();
+      } catch {
+        // Best effort: every step is tried.
+      }
+    };
+    // Closed here first: the server's answer may take long, and the vault mustn't stay open meanwhile. The key in
+    // session storage goes too, or a restart of the background while waiting would open it again.
     this.acct?.lock();
-    await this.clearCopied();
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
+    await this.clearCopied();
+    await attempt(() => this.stopTimers());
+    await attempt(() => session.clearUnlocked());
     if (userId) {
       try {
-        await this.api.logout();
+        await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
       } catch {
         // Offline or already revoked: the local sign-out below still happens.
       }
@@ -534,15 +544,8 @@ export class ExtensionSession {
     this.acct = null;
     this.accessToken = null;
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
-    const attempt = async (fn: () => unknown) => {
-      try {
-        await fn();
-      } catch {
-        // Best effort: every step is tried.
-      }
-    };
     if (account) await attempt(() => closeAccount(account));
-    await attempt(() => this.stopTimers());
+    // Again: a token stored meanwhile (by the logout request's own refresh) goes too.
     await attempt(() => session.clearUnlocked());
     await attempt(() => this.tokenWrite(() => local.clearRefreshTokens()));
     if (userId) await attempt(() => this.deps.storage.wipeUser(userId));
@@ -828,4 +831,17 @@ async function closeAccount(account: VaultAccount): Promise<void> {
   await Promise.all(spaces.map((v) => v.idle()));
   account.close();
   await Promise.all(spaces.map((v) => v.idle()));
+}
+
+/** How long a sign-out waits for the server before it finishes here anyway. */
+export const LOGOUT_WAIT_MS = 5_000;
+
+/** `p`, or a quiet end after `ms`: a server that never answers can't hold the sign-out (and every queued step) up. */
+async function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([p, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
