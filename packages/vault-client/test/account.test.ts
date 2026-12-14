@@ -1124,6 +1124,37 @@ describe("VaultAccount", () => {
       expect(c2.rejoinedTeams()).toEqual([teamId]);
     });
 
+    it("a rejoined member doesn't take a key older than the one it held before the drop (seventh review)", async () => {
+      const { w, a, c, storageC, teamId } = await dropped();
+      const t = w.server.team(teamId);
+      const atOne = structuredClone(t.members.get(C)!);
+      t.rotationPending = true;
+      await a.sync();
+      await a.rotate(teamId);
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(2);
+      // Dropped, then listed again with the version-1 key it really held once.
+      const real = t.members.get(C)!;
+      t.members.delete(C);
+      await c.sync();
+      expect(c.team(teamId)).toBeUndefined();
+      t.members.set(C, atOne);
+      t.space.keyVersion = 1;
+      await c.sync();
+      await c.acknowledgeTeam(teamId);
+      expect(c.team(teamId)?.keyVersion).not.toBe(1);
+      // After a reload too.
+      c.lock();
+      const c2 = await open(w, C, storageC);
+      await c2.sync();
+      expect(c2.team(teamId)?.keyVersion).not.toBe(1);
+      // The real current key is taken.
+      t.members.set(C, real);
+      t.space.keyVersion = 2;
+      await c2.sync();
+      expect(c2.team(teamId)!.keyVersion).toBe(2);
+    });
+
     it("a genuine re-invite after a removal works once the user acknowledges the team", async () => {
       const { w, a, c, teamId } = await dropped();
       await a.remove(teamId, C);
@@ -2321,8 +2352,8 @@ describe("VaultAccount", () => {
         await b2.sync();
         const theirs2 = await a2.checkMember(teamId, B);
         const mine2 = await b2.checkWithAdmin(teamId);
-        expect(theirs2.ask).toHaveLength(8);
-        expect(mine2.ask).toHaveLength(8);
+        expect(theirs2.ask).toHaveLength(6);
+        expect(mine2.ask).toHaveLength(6);
         // A pass resets it, also after a reload.
         expect(await mine2.submit(mine2.ask.map((i) => theirs2.groups[i]!))).toBe(true);
         expect(await theirs2.submit(theirs2.ask.map((i) => mine2.groups[i]!))).toBe(true);
@@ -2419,7 +2450,7 @@ describe("VaultAccount", () => {
         await b.sync();
         // B's own device refuses a starting list that holds a signing key that isn't B's.
         await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
-        expect(theirs.groups).not.toEqual(await safetyNumber(signPub(w, A), signPub(w, B)));
+        expect(theirs.groups).not.toEqual(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) }));
 
         // The server (with a removed member's K1) signs seq 2 "as B" with the planted key, for a team key of its own.
         const forgedKey = createTeamKey();
@@ -2513,13 +2544,13 @@ describe("VaultAccount", () => {
         const forged = await createSignKeys(generateKey());
         w.server.signKeyOverride.set(B, { signPublicKey: forged.upload.signPublicKey });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.groups).toEqual(await safetyNumber(signPub(w, A), signPub(w, B)));
+        expect(theirs.groups).toEqual(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) }));
         const mine = await b.checkWithAdmin(teamId);
         expect(mine.groups).toEqual(theirs.groups);
         // A miss asks more groups in the admin's next session for that member.
         expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
-        expect((await a.checkMember(teamId, B)).ask).toHaveLength(8);
+        expect((await a.checkMember(teamId, B)).ask).toHaveLength(6);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         await b.sync();
         expect(b.team(teamId)!.trustState).toBe("trusted");
@@ -3060,15 +3091,28 @@ describe("VaultAccount", () => {
         expect(t.space.keyVersion).toBe(1);
       });
 
-      it("two removals that aren't finished are finished in one step, as the admin says", async () => {
+      it("a removal this device still owes goes along with the next one, even when the server gave access back (seventh review)", async () => {
         const { w, a, teamId } = await team3();
         const t = w.server.team(teamId);
         w.server.failRotations = 100;
         await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: "conflict" });
         w.server.failRotations = 0;
+        // The server quietly lifts B's suspension; removing C still removes B, who doesn't get the new key.
+        t.members.get(B)!.suspended = false;
+        await a.remove(teamId, C);
+        expect([t.members.has(B), t.members.has(C)]).toEqual([false, false]);
+        expect(t.space.keyVersion).toBe(2);
+      });
+
+      it("two removals that aren't finished, started elsewhere, are finished in one step, as the admin says", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        // Suspended by another admin's device: nothing remembered here.
+        t.members.get(B)!.suspended = true;
+        t.members.get(C)!.suspended = true;
+        await a.sync();
         // Each one's rotation stops at the other.
         await expect(a.remove(teamId, C)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
-        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
         expect([t.members.get(B)!.suspended, t.members.get(C)!.suspended]).toEqual([true, true]);
         await a.remove(teamId, B, { alongWith: [C] });
         expect([t.members.has(B), t.members.has(C)]).toEqual([false, false]);

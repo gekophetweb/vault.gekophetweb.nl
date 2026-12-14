@@ -11,7 +11,7 @@ import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
-import { clearFailures, emailHash, lockedFor, reserveAttempt } from "../security/lockout.js";
+import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
@@ -121,9 +121,11 @@ export function recoveryRoutes(deps: AppDeps): Hono {
           .set({ revokedAt: deps.clock() })
           .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
       });
+      // Also when the challenge step was skipped (no recovery_started): the owner hears the recovery key was used.
+      await audit(db, u.id, "recovery_completed", auditReq(c, config.preloginSecret));
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
-      await notifyPasswordChanged(deps, u.email);
+      await notifyRecovered(deps, u.email);
       return { res: c.body(null, 204), failed: false, clear: true };
     }, RECOVERY_LOCK);
   });
@@ -432,7 +434,10 @@ export async function accountTotpGate(
   if (!r) return { res: lockedResponse(c, (await lockedFor(deps.db, key, deps.clock())) ?? 1), failed: false };
   const gate = await totpGate(deps, c, u, code);
   if (!gate) {
-    await clearFailures(deps.db, key);
+    // The owner's correct code starts the count over only while no lock was reached: guesses that already reached it
+    // (someone else's) keep their doubling, and only this attempt is given back.
+    if (r.failed > LOCK_AFTER) await releaseAttempt(deps.db, key, r.tookLock);
+    else await clearFailures(deps.db, key);
     return null;
   }
   if (r.tookLock) {
@@ -448,6 +453,37 @@ async function notifyRecoveryStarted(deps: AppDeps, email: string): Promise<void
       email,
       "Your recovery key was used",
       "Someone used your recovery key to start recovering your vault.\n\nIf this was you, you can ignore this message. If it wasn't, your recovery key has leaked: sign in and make a new one under Settings > Security, and change your master password.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Tells the owner their vault was recovered with the recovery key (password and recovery key both replaced). */
+async function notifyRecovered(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your vault was recovered",
+      "Your recovery key was just used to recover your vault: your master password and your recovery key were both replaced, and all devices were signed out.\n\nIf this was not you, someone has your recovery key and now your account: contact support right away.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Tells the owner two-step verification was set up, turned on or off. Mail errors never change the answer. */
+export async function notifyTwoFactor(deps: AppDeps, email: string, what: "setup" | "enabled" | "disabled"): Promise<void> {
+  const text = {
+    setup: ["Two-step verification is being set up", "Someone signed in to your vault started setting up two-step verification with a new authenticator app."],
+    enabled: ["Two-step verification was turned on", "Two-step verification was just turned on for your vault. All other devices were signed out."],
+    disabled: ["Two-step verification was turned off", "Two-step verification was just turned off for your vault. All other devices were signed out."],
+  }[what];
+  try {
+    await deps.mailer.send(
+      email,
+      text[0]!,
+      `${text[1]}\n\nIf this was not you, someone has your master password and one of your sessions: sign in, sign out your other sessions and change your master password under Settings > Security.`,
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

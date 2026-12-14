@@ -100,6 +100,26 @@ describe("Session login", () => {
     expect(s.vault).toBeNull();
   });
 
+  it("an unlock still running when another tab signs out opens nothing (seventh review)", async () => {
+    const server = await fakeServer();
+    const events = new EventTarget();
+    const storage = freshStorage();
+    const s = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "", events });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    s.lock();
+    // The other tab signs out once this unlock has read the account, while its key derivation runs.
+    const get = storage.getAccount.bind(storage);
+    storage.getAccount = async (id: string) => {
+      const r = await get(id);
+      events.dispatchEvent(new StorageEvent("storage", { key: "vault.lastUser", newValue: null }));
+      return r;
+    };
+    const unlocking = s.unlock(server.password);
+    await expect(unlocking).rejects.toMatchObject({ code: "not_signed_in" });
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+    expect(s.vault).toBeNull();
+  });
+
   it("re-uses the same authKey on totp_required and runs Argon2 once", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server);

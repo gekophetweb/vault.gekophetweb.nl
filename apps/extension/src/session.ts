@@ -527,6 +527,8 @@ export class ExtensionSession {
     // Closed here first: the server's answer may take long, and the vault mustn't stay open meanwhile. The key in
     // session storage goes too, or a restart of the background while waiting would open it again.
     this.acct?.lock();
+    // Not "unlocked" while the server is asked: timers and alarms see a closed vault and arm nothing.
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
     await this.clearCopied();
@@ -730,14 +732,20 @@ export class ExtensionSession {
    * server session (best effort), drop the tokens and the key, and go back to anon.
    */
   private async abortLogin(notice: string | null = null): Promise<void> {
-    try {
-      await this.api.logout();
-    } catch {
-      // Offline: the tokens are dropped below; the server session expires on its own.
-    }
+    // Closed before the server is asked anything, and that wait is bounded: a server holding the logout open can't
+    // keep the vault usable (or the queue, and with it lock and sign-out, blocked).
     const account = this.acct;
     this.acct = null;
     account?.lock();
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
+    await session.clearUnlocked().catch(() => undefined);
+    // A new client first (as in sign-out): a refresh still running on the old one can no longer store tokens.
+    this.newApi(this.st.server);
+    try {
+      await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
+    } catch {
+      // Offline: the tokens are dropped below; the server session expires on its own.
+    }
     if (account) this.close(account);
     this.accessToken = null;
     this.signingIn = null;

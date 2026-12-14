@@ -654,6 +654,145 @@ describe("server purges, resets and rollbacks", () => {
     expect(byName(b, "New password")?.id).toBe(id);
   });
 
+  it("a purge reset that serves an older copy under a higher revision is caught too, and told (seventh review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    api.purgedRevision = api.revision;
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    expect(byName(a, "Old password")).toBeUndefined();
+    expect(a.status().lastError?.code).toBe("rolled_back");
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a rollback through the trash is caught: the trashed copy keeps the newer content, a restore sends it again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    // Served trashed, with the old content.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, deletedAt: new Date().toISOString(), revision: api.revision });
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)?.payload.name).toBe("New password");
+    // Then served live again, still old.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a save answered with other content than sent isn't taken: the next full pull sends the newer copy again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    const real = api.putItem.bind(api);
+    api.putItem = async (i, body) => {
+      const dto = await real(i, body);
+      // The server keeps (and answers with) the old copy.
+      const kept = { ...dto, wrappedItemKey: old.wrappedItemKey, payloadEnc: old.payloadEnc };
+      api.itemRows.set(i, kept);
+      return structuredClone(kept);
+    };
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    api.putItem = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a 409 whose current copy is an older save is built on, not made a conflict copy", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("Two"), null);
+    await a.sync();
+    // Rolled back on the server without this device pulling it yet.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.saveItem(id, login("Three"), null);
+    await a.sync();
+    expect(conflictCopies(a)).toHaveLength(0);
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "Three")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a folder rename served older than held is caught by its save count and sent again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const f = await a.saveFolder(null, "Old name", null);
+    await a.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    await a.saveFolder(f, "New name", null);
+    await a.sync();
+    api.revision += 1;
+    api.folderRows.set(f, { ...old, revision: api.revision });
+    await a.sync();
+    expect(a.folders().find((x) => x.id === f)?.name).toBe("New name");
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(b.folders().find((x) => x.id === f)?.name).toBe("New name");
+  });
+
+  it("items the server calls moved stay unless a team of this user holds them (movedTo)", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const held = new Set<string>();
+    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (ids) => new Set(ids.filter((i) => held.has(i))) });
+    const x = await a.saveItem(null, login("X"), null);
+    const y = await a.saveItem(null, login("Y"), null);
+    await a.sync();
+    const real = api.sync.bind(api);
+    api.sync = async (since, epoch) => ({ ...(await real(since, epoch)), moved: [x, y] });
+    held.add(y);
+    api.revision += 1;
+    await a.sync();
+    expect(a.items().map((i) => i.id)).toEqual([x]);
+    expect(a.status().lastError?.code).toBe("moved_unconfirmed");
+  });
+
+  it("a purge that drops a live item this device held is told", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Live"), null);
+    await a.sync();
+    api.itemRows.delete(id);
+    api.purgedRevision = ++api.revision;
+    await a.sync();
+    expect(a.items()).toEqual([]);
+    expect(a.status().lastError?.code).toBe("purged");
+    a.lock();
+    expect(a.status().lastError).toBeNull();
+  });
+
   it("an edit made elsewhere is taken as it is: its save count is higher", async () => {
     const api = new FakeApi();
     const a = await open(api);

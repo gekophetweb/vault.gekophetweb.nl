@@ -383,7 +383,7 @@ describe("space checks", () => {
 
     const v = await openTeam(api, teamCrypto(key, ref(1)), storage);
     const wrong = teamCrypto(key, { teamId: OTHER, keyVersion: 2 });
-    const probe = await wrong.encryptFolderName("0190a0a0-0000-7000-8000-0000000000f2", "n");
+    const probe = await wrong.encryptFolderName("0190a0a0-0000-7000-8000-0000000000f2", { name: "n" });
     await expect(v.unlock(wrong)).rejects.toMatchObject({ code: "invalid_argument" });
     await expect(wrong.decryptFolderName("0190a0a0-0000-7000-8000-0000000000f2", probe)).rejects.toThrow();
     await expect(v.unlock(teamCrypto(key, ref(2)), { previous: [personalCrypto(generateKey())] })).rejects.toMatchObject({

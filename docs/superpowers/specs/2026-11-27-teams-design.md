@@ -476,3 +476,20 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - **Accepted limit: a made-up departure.** A server that hides a member and records a departure for them makes the
   next key change leave them out (they lose access; they gain nothing). The admin sees it as a removal in the
   passwords to change list.
+
+## Security review changes, seventh round (2026-12-15)
+
+- **Slow uploads can't hold up key changes.** Only a team whose key change may be over 8 MiB takes one of the four
+  server-wide slots; smaller ones don't wait for them. Each body must arrive within 60 seconds (`408`). The busy check
+  runs before the per-account limits, so a `429` "busy" costs the caller nothing.
+- **The key-change size check** reads stored sizes (`octet_length`) instead of unpacking every row.
+- **Invite room per address.** A refresh of a team's invite to a full address drops nobody's invite; the sender's own
+  invite from that team counts towards who holds the most.
+- **Dropped invites are logged** in their team (`team_invite_dropped`, with the reason): one pushed out for room, and
+  ones dropped because their sender stopped being an admin (removed, left, suspended, made a member).
+- **A suspended member who deletes their account** is logged as removed (`team_removed`), not as having left.
+- **Removals still owed go along.** A removal key change also removes everyone this device still remembers removing,
+  so a server that quietly gave one of them access back doesn't get them the new key.
+- **No older key after a rejoin.** A team this device was dropped from and took back keeps, as its lowest key version,
+  the highest one it held before (`versionFloors` in the cache): a server can't hand it an older key that a member
+  removed since holds.

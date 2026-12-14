@@ -61,9 +61,12 @@ export function parsePayload(payload: ItemPayload): ItemPayload {
 /** The save count of the next save built on `prev` (none: the first). */
 export const nextEditSeq = (prev: ItemPayload | null): number => (prev?.editSeq ?? 0) + 1;
 
-/** True when `served` is an older save of the item than `held`: both counted, and `served` counted less. */
+/**
+ * True when `served` is an older save of the item than `held`: `held` counted, and `served` counted less or not
+ * at all (a copy from before the count is older than any counted save: every app writing now counts).
+ */
 export const olderSave = (held: ItemPayload, served: ItemPayload): boolean =>
-  held.editSeq !== undefined && served.editSeq !== undefined && served.editSeq < held.editSeq;
+  held.editSeq !== undefined && (served.editSeq === undefined || served.editSeq < held.editSeq);
 
 /** Internal (vector generation only): not exported from index. Changing these locks users out. */
 export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);

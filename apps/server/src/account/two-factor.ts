@@ -21,7 +21,7 @@ import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
-import { accountTotpGate } from "./routes.js";
+import { accountTotpGate, notifyTwoFactor } from "./routes.js";
 import { accountRateLimit } from "../security/rate-limit.js";
 
 const PERIOD_S = 30;
@@ -135,6 +135,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
         .where(eq(users.id, u.id));
       await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
+      await notifyTwoFactor(deps, u.email, "setup");
       const otpauthUri = toOtpauthUri({
         secret,
         issuer: "Vault",
@@ -176,6 +177,8 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: fail(c, 409, "conflict", "Setup changed, start again"), failed: false };
       }
       await audit(db, u.id, "2fa_enabled", auditReq(c, config.preloginSecret));
+      // With 2FA on, recovery needs the code too: an owner who didn't do this must hear of it.
+      await notifyTwoFactor(deps, u.email, "enabled");
       return { res: c.body(null, 204), failed: false };
     });
   });
@@ -203,6 +206,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         await revokeOtherSessions(tx, u.id, c.get("sessionId"), deps.clock());
       });
       await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
+      await notifyTwoFactor(deps, u.email, "disabled");
       return { res: c.body(null, 204), failed: false };
     });
   });

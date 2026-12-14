@@ -37,6 +37,8 @@ export const REMOVED_MEMBER_LISTED = "removed_member_listed";
 export const TRUSTED_MEMBER_MISSING = "trusted_member_missing";
 /** VaultError code: an admin stopped a member's access and the removal isn't finished (or called off) yet. */
 export const REMOVAL_UNFINISHED = "removal_unfinished";
+/** Team lastError code: someone removed here while only invited is in a list this device trusts now. */
+export const REMOVED_MEMBER_BACK = "removed_member_back";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 

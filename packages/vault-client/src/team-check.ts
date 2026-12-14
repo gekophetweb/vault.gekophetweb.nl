@@ -2,9 +2,11 @@ import {
   checkGroups,
   checkQrPayload,
   cryptoRandom,
+  halfIndex,
   pickGroups,
   safetyNumber,
   safetyQrPayload,
+  type SafetyParty,
   type RosterMember,
   type SignKeys,
   type SignedRoster,
@@ -43,13 +45,13 @@ export const TEAM_NOT_SIGNED = "team_not_signed";
 export { ROSTER_INVALID } from "./roster-trust.js";
 
 /**
- * How many groups a check asks for, by the number of misses for the pair: 4, then 8, then all 12, half from each
- * key's half of the number. A server in the middle swaps both keys, so it must find a key of its own for each
- * whose half matches the real one in the groups that will be asked, which it can't know beforehand. Matching 3 of
- * a half's 6 groups (passing two random asks from it 1 time in 5, so both halves 1 in 25) is about 10^15 tries per
- * key, each 100,000 PBKDF2 rounds (SAFETY_ROUNDS): around 2^67 work for a 4% chance. A miss raises the level.
+ * How many groups a check asks for, by the number of misses for the pair: 4, then all 6 of the other person's half
+ * (the only half that can be wrong on this device). A server swapping that key needs a key of its own whose half,
+ * salted with that very user's id, matches the real one in the groups that will be asked, which it can't know
+ * beforehand: matching 4 of the 6 (passing 1 time in 15) is about 10^20 tries, each 100,000 PBKDF2 rounds
+ * (SAFETY_ROUNDS), around 2^83 work for that one user. A miss raises the level.
  */
-export const ASK_SIZES = [4, 8, 12] as const;
+export const ASK_SIZES = [4, 6] as const;
 
 /** One pair's level: how many groups to ask, and what a miss or a pass does to it (done once it resolves). */
 export type CheckLevel = { size(): number; miss(): void | Promise<void>; pass(): void | Promise<void> };
@@ -119,13 +121,14 @@ export class CheckLevels {
  * `onPass` runs on a matching submit; `random` is for tests.
  */
 export async function startCheck(
-  mine: Uint8Array,
-  theirs: Uint8Array,
+  mine: SafetyParty,
+  theirs: SafetyParty,
   onPass: () => Promise<void>,
   level: CheckLevel,
   random: () => number = cryptoRandom,
 ): Promise<CheckSession> {
-  return checkSession(await safetyNumber(mine, theirs), onPass, level, random);
+  // Only the other person's half is asked: this device's own half comes from its own key and can't be wrong here.
+  return checkSession(await safetyNumber(mine, theirs), onPass, level, random, halfIndex(theirs, mine));
 }
 
 /** The session over a computed number (`startCheck`; exported for tests). */
@@ -134,8 +137,9 @@ export function checkSession(
   onPass: () => Promise<void>,
   level: CheckLevel,
   random: () => number = cryptoRandom,
+  theirHalf: 0 | 1 = 1,
 ): CheckSession {
-  return new Check(number, onPass, level, random);
+  return new Check(number, onPass, level, random, theirHalf);
 }
 
 class Check implements CheckSession {
@@ -148,6 +152,7 @@ class Check implements CheckSession {
     private readonly onPass: () => Promise<void>,
     private readonly level: CheckLevel,
     private readonly random: () => number,
+    private readonly theirHalf: 0 | 1,
   ) {
     this.groups = Object.freeze([...number]);
     this.qr = safetyQrPayload([...number]);
@@ -183,7 +188,7 @@ class Check implements CheckSession {
   }
 
   private pick(): readonly number[] {
-    return Object.freeze(pickGroups(this.random, this.level.size()).sort((a, b) => a - b));
+    return Object.freeze(pickGroups(this.random, this.level.size(), this.theirHalf).sort((a, b) => a - b));
   }
 }
 

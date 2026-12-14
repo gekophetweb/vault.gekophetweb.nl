@@ -27,7 +27,8 @@ export const rotateBodyLimit = (): number =>
  */
 export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<number> {
   const [i] = await tx
-    .select({ chars: sql<string>`coalesce(sum(length(${items.payloadEnc}) + length(${items.wrappedItemKey})), 0)`, n: count() })
+    // octet_length reads the stored size without unpacking each value (the columns are ASCII: the same number).
+    .select({ chars: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)`, n: count() })
     .from(items)
     .where(eq(items.teamId, teamId));
   const [f] = await tx.select({ n: count() }).from(folders).where(eq(folders.teamId, teamId));

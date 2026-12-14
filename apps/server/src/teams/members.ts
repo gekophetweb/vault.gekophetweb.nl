@@ -47,9 +47,16 @@ export class Stop {
 
 export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "last_admin" } | { outcome: "gone" };
 
-/** Open invites someone sent for a team go when they stop being its admin (removed, left or made a member). */
+/**
+ * Open invites someone sent for a team go when they stop being its admin (removed, left, suspended or made a member).
+ * Each is logged in the team (team_invite_dropped), so its admins can tell it from a revoke.
+ */
 export async function dropInvitesBy(tx: Tx, teamId: string, userId: string): Promise<void> {
-  await tx.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)));
+  const gone = await tx
+    .delete(teamInvites)
+    .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)))
+    .returning({ email: teamInvites.email });
+  for (const g of gone) await auditIn(tx, userId, "team_invite_dropped", null, teamId, { detail: `${g.email} (sender no longer an admin)` });
 }
 
 /** True when the team has an admin with access besides `userId`. */
@@ -122,8 +129,14 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
       await tx.delete(teams).where(eq(teams.id, teamId));
       continue;
     }
+    const [m] = await tx
+      .select({ suspendedAt: teamMembers.suspendedAt })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
     if ((await removeMemberIn(tx, teamId, userId, email, now)).outcome === "last_admin") return false;
-    await auditIn(tx, userId, "team_left", req, teamId);
+    // Someone an admin was removing (suspended) doesn't get to have left instead: it stays a removal, of them.
+    if (m?.suspendedAt) await auditIn(tx, userId, "team_removed", req, teamId, { targetUserId: userId, detail: "account deleted while being removed" });
+    else await auditIn(tx, userId, "team_left", req, teamId);
   }
   return true;
 }
@@ -232,12 +245,21 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       if (others.filter((o) => o.invitedBy === userId).length >= MAX_INVITES_PER_SENDER_TO_ADDRESS) {
         throw new Stop(fail(c, 400, "limit", "You have too many open invites to this address"));
       }
-      if (others.length >= MAX_INVITES_PER_ADDRESS) {
-        const held = new Map<string, number>();
+      // A refresh of this team's invite adds none: nothing to make room for. Else the new one counts as this sender's
+      // when finding who holds the most (their invite from this team included).
+      const [own] = await t
+        .select({ id: teamInvites.id })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.email, email), eq(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)));
+      if (!own && others.length >= MAX_INVITES_PER_ADDRESS) {
+        const held = new Map<string, number>([[userId, 1]]);
         for (const o of others) held.set(o.invitedBy ?? "", (held.get(o.invitedBy ?? "") ?? 0) + 1);
         const most = Math.max(...held.values());
         const drop = others.find((o) => held.get(o.invitedBy ?? "") === most)!;
-        await t.delete(teamInvites).where(eq(teamInvites.id, drop.id));
+        const [gone] = await t.delete(teamInvites).where(eq(teamInvites.id, drop.id)).returning({ teamId: teamInvites.teamId });
+        if (gone) {
+          await auditIn(t, drop.invitedBy ?? userId, "team_invite_dropped", null, gone.teamId, { detail: `${email} (too many open invites to this address)` });
+        }
       }
       await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
       const sent = await t

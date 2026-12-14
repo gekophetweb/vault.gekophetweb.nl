@@ -127,6 +127,9 @@ describe("recovery", () => {
     expect((await s.post("/api/auth/login", loginBody(next.authKey))).status).toBe(200);
     expect((await refresh(s, session.refreshToken)).status).toBe(401);
     expect(await db.sql`select 1 from audit_log where event = 'password_changed'`).toHaveLength(1);
+    // Logged and mailed as a recovery, also when the challenge step is skipped (seventh review).
+    expect(await db.sql`select 1 from audit_log where event = 'recovery_completed'`).toHaveLength(1);
+    expect(s.mailer.sent.map((m) => m.subject)).toContain("Your vault was recovered");
   });
 
   it("wrong recovery key, unknown email and unverified account all give the same 401", async () => {
@@ -468,7 +471,7 @@ describe("notifications and cleanup", () => {
     const n2 = await rewrapForNewPassword(acct.secrets.accountKey, "another one 12345", FAST);
     expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...n2, ...(await keep(acct)) })).status).toBe(204);
     expect(s.mailer.sent).toHaveLength(before + 2);
-    expect(s.mailer.sent.at(-1)!.subject).toMatch(/password was changed/i);
+    expect(s.mailer.sent.at(-1)!.subject).toMatch(/vault was recovered/i);
 
     s.mailer.send = () => Promise.reject(new Error("smtp down"));
     const n3 = await rewrapForNewPassword(acct.secrets.accountKey, "third one 12345", FAST);

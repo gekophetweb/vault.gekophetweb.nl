@@ -162,6 +162,13 @@
       "when": 1797238444130,
       "tag": "0022_security_review_4",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797281078771,
+      "tag": "0023_security_review_7",
+      "breakpoints": true
     }
   ]
 }

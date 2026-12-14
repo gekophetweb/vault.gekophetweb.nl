@@ -539,6 +539,8 @@ export class Session {
   /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
   async unlock(password: string): Promise<void> {
     await this.rotating;
+    // A sign-out (here or in another tab) while Argon2 runs ends this unlock: nothing opens afterwards.
+    const gen = this.endGen;
     const userId = this.st.userId;
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
     if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
@@ -553,8 +555,18 @@ export class Session {
     } finally {
       wrapKey.fill(0);
     }
+    const ended = () => this.endGen !== gen || this.st.userId !== userId;
+    if (ended()) {
+      accountKey.fill(0);
+      throw new VaultError("not_signed_in", "Sign in again on this device");
+    }
     await rememberKeyId(this.deps.storage, rec, accountKey);
-    if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
+    const stale = await cacheIsStale(this.api, this.st.email, rec.salt);
+    if (ended()) {
+      accountKey.fill(0);
+      throw new VaultError("not_signed_in", "Sign in again on this device");
+    }
+    if (stale) {
       accountKey.fill(0);
       this.notice = PASSWORD_CHANGED_MESSAGE;
       await this.abortLogin(userId);
@@ -1178,6 +1190,8 @@ export class Session {
   private storeTokens(t: Tokens): void {
     const userId = this.st.userId;
     if (!userId) return;
+    // A refresh answered after a sign-out in another tab (which removed the stored token) doesn't put one back.
+    if (this.deps.local.getItem(refreshKey(userId)) === null) return;
     this.accessToken = t.accessToken;
     this.deps.local.setItem(refreshKey(userId), t.refreshToken);
   }
@@ -1219,11 +1233,7 @@ export class Session {
     this.endGen++;
     this.dropRecoveryKey();
     this.stopBackground();
-    try {
-      await this.api.logout();
-    } catch {
-      // Offline: the refresh token is dropped below; the server session expires on its own.
-    }
+    // Locked before the server is asked anything: a server that holds the logout open keeps nothing open here.
     const account = this.account;
     account?.lock();
     if (account) this.retire(account);
@@ -1231,6 +1241,7 @@ export class Session {
     this.account = null;
     this.vault = null;
     this.vaultUser = null;
+    await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
     this.accessToken = null;
     this.deps.local.removeItem(refreshKey(userId));
     this.set({ phase: "anon", userId: null, email: null });

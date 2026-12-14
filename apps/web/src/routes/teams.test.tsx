@@ -329,7 +329,7 @@ describe("item actions", () => {
     await user.selectOptions(screen.getByLabelText("Team"), "Ops");
     await user.click(screen.getByRole("button", { name: "Move to team" }));
     await waitFor(() => expect(w.session.account!.team(ops)!.vault.items().map((i) => i.id)).toEqual([id]));
-    expect(w.session.account!.personal.items().map((i) => i.id)).not.toContain(id);
+    await waitFor(() => expect(w.session.account!.personal.items().map((i) => i.id)).not.toContain(id));
     // The editor now shows the item in the team, which offers no way out.
     expect(await screen.findByRole("button", { name: "Copy to my vault" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
