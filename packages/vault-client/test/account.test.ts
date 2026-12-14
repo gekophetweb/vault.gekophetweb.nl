@@ -3130,6 +3130,18 @@ describe("VaultAccount", () => {
         expect(w.server.team(teamId).members.has(B)).toBe(false);
       });
 
+      it("a server that answers 404 and hides the member doesn't skip the key change, and they are listed for the passwords", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        w.server.noSuspend = true;
+        w.server.hideFromMembers.add(B);
+        await a.remove(teamId, B, { emails: new Map([[B, "bee@example.com"]]) });
+        expect(t.space.keyVersion).toBe(2);
+        expect(t.members.has(B)).toBe(false);
+        const notes = await a.notes(teamId);
+        expect(notes.removals.map((r) => r.email)).toContain("bee@example.com");
+      });
+
       it("a lock while something is signed or sealed sends nothing, not even after a quick unlock", async () => {
         const { w, a, teamId } = await team3();
         const locked: string[] = [];

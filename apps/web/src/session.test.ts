@@ -284,6 +284,25 @@ describe("Session logout", () => {
     s.dispose();
   });
 
+  it("closes the vault before the server answers the sign-out, and doesn't wait for it forever (sixth review)", async () => {
+    const server = await fakeServer();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/auth/logout")) await held;
+      return server.fetch(input, init);
+    };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    const vault = s.vault!;
+    const out = s.logout(() => true);
+    await vi.waitFor(() => expect(() => vault.items()).toThrow());
+    release();
+    expect(await out).toBe(true);
+    expect(s.state().phase).toBe("anon");
+  });
+
   it("clears the cache and the stored tokens when confirmed", async () => {
     const { s, storage, server } = await withPending();
     expect(await s.logout(() => true)).toBe(true);
@@ -422,7 +441,7 @@ describe("fix round 1: session hardening", () => {
     s.lock();
     expect(clipboard.clearNow).toHaveBeenCalledTimes(1);
     await s.logout(() => true);
-    expect(clipboard.clearNow).toHaveBeenCalledTimes(2);
+    expect(clipboard.clearNow.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 });
 

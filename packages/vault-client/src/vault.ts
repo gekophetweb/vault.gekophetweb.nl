@@ -5,8 +5,9 @@ import {
   type ApiClient,
   type FolderDto,
   type ItemDto,
+  plainServerMessage,
 } from "@vault/api-client";
-import { VaultError, newItemPayload, withPasswordChange, type ItemPayload } from "@vault/core";
+import { VaultError, newItemPayload, nextEditSeq, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
@@ -673,7 +674,7 @@ export class Vault {
     let builtOnOld: { revision: number; json: string } | undefined;
     if (existing) {
       const prev = await this.plainPayload(key, existing);
-      next = newItemPayload(withPasswordChange(prev, next, now));
+      next = newItemPayload({ ...withPasswordChange(prev, next, now), editSeq: nextEditSeq(prev) });
       // A cached row from before a rotation has its item key wrapped by an older team key: it gets
       // a fresh item key under the current one instead, and the content of the server row it is
       // built on is remembered, so the rotated row's 409 can be told apart from a remote edit.
@@ -689,6 +690,7 @@ export class Vault {
         return key.encryptItem(itemId, next);
       });
     } else {
+      next = newItemPayload({ ...next, editSeq: nextEditSeq(null) });
       enc = await key.encryptItem(itemId, next);
     }
     // A crypto swapped by unlock() is not a lock: the body is brought to the new key before its push.
@@ -859,7 +861,8 @@ export class Vault {
 
   private errorOf(e: unknown): SyncError {
     const at = this.clock().toISOString();
-    if (e instanceof ApiError) return { code: e.code, message: e.message, at };
+    // The server's own wording is shown in the apps' status lines: one plain line, no links (plainServerMessage).
+    if (e instanceof ApiError) return { code: e.code, message: e.serverBody ? plainServerMessage(e.message) : e.message, at };
     if (e instanceof VaultError) return { code: e.code, message: e.message, at };
     return { code: "client_error", message: errMessage(e), at };
   }
@@ -1294,6 +1297,10 @@ export class Vault {
     // The key version when the request goes out: a new key taken while it runs says nothing about these rows.
     const under = this.keyVersion;
     const res = await this.api.sync(this.forceFull ? 0 : this.revision, this.epoch);
+    // A newer revision with an older save inside (editSeq): the server rolled the item back. This device's copy is
+    // sent again, built on the served revision, so the newer content wins back on the server too. Checked before
+    // anything here changes, and only for rows both held and served live under the same key.
+    const olderServed = res.reset || under !== this.keyVersion ? [] : await this.olderServed(res.items);
     if (under !== this.keyVersion) {
       // The team key changed (or the vault locked) while this was on its way: rows an older key opens could be a
       // server's, served at the last moment. Nothing of it counts; the next pull asks for everything again.
@@ -1338,6 +1345,7 @@ export class Vault {
       const keep = <T extends { id: string }>(xs: T[]) => (servedIds ? xs.filter((x) => servedIds.has(x.id)) : xs);
       this.requeueAfterRollback(keep(before.items), keep(before.folders), rowsUnder);
     }
+    if (olderServed.length > 0 && under === this.keyVersion) this.sendAgain(olderServed, under);
     const moved = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
     if (moved.length > 0) await this.dropMoved(moved);
     this.rebuildView();
@@ -1431,6 +1439,39 @@ export class Vault {
    * never gets re-encrypted under the current key as if it were ours. `under` null (an older cache): unknown, the
    * version is found before the push (resolveKey).
    */
+  /** The rows held here that `items` replaces with an older save of the same item. */
+  private async olderServed(items: readonly ItemDto[]): Promise<ItemDto[]> {
+    const pairs = items.flatMap((i) => {
+      const cur = this.srvItems.get(i.id);
+      return cur && i.revision > cur.revision && cur.deletedAt === null && i.deletedAt === null && cur.payloadEnc !== i.payloadEnc
+        ? [[cur, i] as const]
+        : [];
+    });
+    if (pairs.length === 0) return [];
+    const older = await Promise.all(pairs.map(([cur, i]) => this.olderCopy(cur, i)));
+    return pairs.flatMap(([cur], n) => (older[n] ? [cur] : []));
+  }
+
+  /** Whether `served` holds an older save than `held` (both live, both opened by the current key). Unknown: false. */
+  private async olderCopy(held: ItemDto, served: ItemDto): Promise<boolean> {
+    const key = this.key;
+    if (!key || held.deletedAt !== null || served.deletedAt !== null) return false;
+    const open = (d: ItemDto) => key.decryptItem(d.id, d.wrappedItemKey, d.payloadEnc).catch(() => null);
+    const [a, b] = await Promise.all([open(held), open(served)]);
+    return !!a && !!b && olderSave(a, b);
+  }
+
+  /** Re-queues `items` as they were held here, each built on the revision the server serves now. */
+  private sendAgain(items: ItemDto[], under: number | null): void {
+    const at = this.clock().toISOString();
+    for (const i of items) {
+      if (this.pending.some((p) => p.op === "putItem" && p.id === i.id)) continue;
+      const base = this.srvItems.get(i.id)?.revision ?? null;
+      const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc, ...(under === null ? {} : { keyVersion: under }) };
+      this.pending.push({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
+    }
+  }
+
   private requeueAfterRollback(items: ItemDto[], folders: FolderDto[], under: number | null): void {
     const version = under === null ? {} : { keyVersion: under };
     const at = this.clock().toISOString();

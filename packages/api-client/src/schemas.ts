@@ -286,8 +286,8 @@ export const RecoverRequest = z.object({
   authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   totpCode: z.string().max(16).optional(),
-  /** A new recovery key in the same step: the one just used stops working. */
-  newRecovery: z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn }).optional(),
+  /** A new recovery key in the same step, always: the one just used (it may be why the account needed recovering) stops working. */
+  newRecovery: z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn }),
 });
 export const RecoverResponse = Empty;
 

@@ -15,6 +15,8 @@ export type RateLimits = {
   roleChange: RateLimitSpec;
   /** Team key rotations, per account (each is up to a whole team in size). */
   rotate: RateLimitSpec;
+  /** Account changes, per account: password, recovery key, 2FA, deletion, account-key change (each runs Argon2, mails or audits). */
+  accountChange: RateLimitSpec;
   /** Reported exports, per account (each adds a row to the activity log). */
   exportLog: RateLimitSpec;
   /** New feedback threads. */
@@ -23,7 +25,7 @@ export type RateLimits = {
   feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP (role changes, team key changes and reported exports per account, 60/hour each): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP (role changes, team key changes and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -34,6 +36,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   roleChange: { limit: 60, windowMs: 3_600_000 },
   rotate: { limit: 60, windowMs: 3_600_000 },
   exportLog: { limit: 60, windowMs: 3_600_000 },
+  accountChange: { limit: 30, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
 };
@@ -132,6 +135,22 @@ export function networkRateLimit(route: string, spec: RateLimitSpec, now: () => 
     ...spec,
     limit: spec.limit * NETWORK_LIMIT_FACTOR,
     now,
+  });
+}
+
+/**
+ * Per signed-in account (after requireAuth): one budget for every account change `route` names, so a stolen session
+ * can't keep the server hashing, mailing or auditing for it.
+ */
+export function accountRateLimit(
+  route: string,
+  deps: { rateLimits?: Partial<RateLimits> | undefined; clock: () => Date },
+): MiddlewareHandler {
+  return rateLimit({
+    key: (c) => `${String(c.get("userId"))}|account|${route}`,
+    ...DEFAULT_RATE_LIMITS.accountChange,
+    ...deps.rateLimits?.accountChange,
+    now: deps.clock,
   });
 }
 

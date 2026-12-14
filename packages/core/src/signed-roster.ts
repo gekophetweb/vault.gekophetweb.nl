@@ -110,6 +110,8 @@ export async function verifyRosterStep(prev: SignedRoster, next: SignedRoster, n
   if (!verifySig(next, signer.signPublicKey)) return { ok: false, reason: "signature" };
   const dv = next.body.keyVersion - prev.body.keyVersion;
   if (dv !== 0 && dv !== 1) return { ok: false, reason: "key_version" };
+  // Same key version, same key: the fingerprint can't change without a key change.
+  if (dv === 0 && next.body.keyCommit !== prev.body.keyCommit) return { ok: false, reason: "key_commit" };
   const ref: TeamRef = { teamId: next.body.teamId, keyVersion: next.body.keyVersion };
   if (!(await checkTeamKeyAnchor(nextTeamKey, ref, next.body.keyCommit))) return { ok: false, reason: "key_commit" };
   if (!keySigsValid(next.body.members)) return { ok: false, reason: "key_sig" };

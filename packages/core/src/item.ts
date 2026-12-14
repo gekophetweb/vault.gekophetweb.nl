@@ -37,6 +37,12 @@ export const ItemPayloadSchema = z
       .array(z.object({ password: z.string(), changedAt: z.string() }).passthrough())
       .default([]),
     favorite: z.boolean().default(false),
+    /**
+     * Counts the saves of this item, inside the encryption: a sync that gets a copy with a lower count than the one
+     * it holds knows the server sent an older copy under a newer revision (the revision isn't encrypted). Missing in
+     * items no save has counted yet.
+     */
+    editSeq: z.number().int().nonnegative().safe().optional(),
   })
   .passthrough();
 
@@ -51,6 +57,13 @@ export function parsePayload(payload: ItemPayload): ItemPayload {
   if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
   return r.data;
 }
+
+/** The save count of the next save built on `prev` (none: the first). */
+export const nextEditSeq = (prev: ItemPayload | null): number => (prev?.editSeq ?? 0) + 1;
+
+/** True when `served` is an older save of the item than `held`: both counted, and `served` counted less. */
+export const olderSave = (held: ItemPayload, served: ItemPayload): boolean =>
+  held.editSeq !== undefined && served.editSeq !== undefined && served.editSeq < held.editSeq;
 
 /** Internal (vector generation only): not exported from index. Changing these locks users out. */
 export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);

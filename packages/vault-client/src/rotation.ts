@@ -72,7 +72,14 @@ export type RotateInput = {
    * `signer`, and removes `removeUserIds` in the same request (they are left out of it, and the "passwords to
    * change" list gets them at once).
    */
-  signed?: { roster: SignedRoster; signer: { userId: string; keys: SignKeys }; removeUserIds: readonly string[]; now: () => Date };
+  signed?: {
+    roster: SignedRoster;
+    signer: { userId: string; keys: SignKeys };
+    removeUserIds: readonly string[];
+    now: () => Date;
+    /** Addresses of members being removed, by lowercased user id, for one the server no longer lists. */
+    labels?: ReadonlyMap<string, string>;
+  };
   /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
   ready?: () => void;
   /** Called with the server's answer and the new key once the rotation is accepted. */
@@ -183,6 +190,14 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
     }
     recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
+  }
+  // Someone this request removes that the server doesn't list (it hides them, or they left) is still listed for the
+  // passwords to change: they held the key. Their address isn't known here, so a label stands in for it.
+  const seen = new Set(members.members.flatMap((m) => (m.userId && m.status === "confirmed" ? [m.userId.toLowerCase()] : [])));
+  for (const id of removing) {
+    if (!seen.has(id) && i.signed?.roster.body.members.some((m) => m.userId.toLowerCase() === id)) {
+      removingEmails.push(i.signed.labels?.get(id) ?? `a removed member (${id.slice(0, 8)})`);
+    }
   }
   // The admin must be in their own rotation, with their own key: a server that leaves them out (of
   // the members view or the roster) would otherwise get them to hand the team to the others only.

@@ -19,7 +19,7 @@ import { withTestDb } from "./helpers/db.js";
 import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
-import { MAX_INVITES_PER_ADDRESS } from "../src/teams/members.js";
+import { MAX_INVITES_PER_ADDRESS, MAX_INVITES_PER_SENDER_TO_ADDRESS } from "../src/teams/members.js";
 
 const { db } = withTestDb();
 
@@ -205,7 +205,7 @@ describe("team members", () => {
       const u = await newUser(s, email);
       for (let i = 0; i < n; i++) expect((await invite(s, u, (await makeTeam(s, u)).id, "target@example.com")).status).toBe(204);
     };
-    await inviteFrom("a@example.com", 7);
+    await inviteFrom("a@example.com", 5);
     expect(mails()).toBe(2);
     await inviteFrom("b@example.com", 1);
     expect(mails()).toBe(3);
@@ -686,20 +686,41 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
   });
 
-  it("one address holds at most MAX_INVITES_PER_ADDRESS open invites from other teams", async () => {
+  it("a full address drops the oldest invite of whoever holds the most there, so filling it blocks nobody else", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");
+    const spammer = await newUser(s, "spam@example.com");
     const t = await makeTeam(s, admin);
     const target = "target@example.com";
     const others = Array.from({ length: MAX_INVITES_PER_ADDRESS }, () => v7());
     for (const id of others) await db.orm.insert(teams).values({ id });
     const future = new Date(s.now.t + 86_400_000);
-    for (const id of others) await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future });
+    for (const [i, id] of others.entries()) {
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: spammer.userId, createdAt: new Date(s.now.t + i) });
+    }
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
+    const left = await db.sql`select team_id from team_invites where email = ${target}`;
+    expect(left).toHaveLength(MAX_INVITES_PER_ADDRESS);
+    expect(left.map((r) => r.team_id)).toContain(t.id);
+    expect(left.map((r) => r.team_id)).not.toContain(others[0]);
+  });
+
+  it("one account holds at most MAX_INVITES_PER_SENDER_TO_ADDRESS open invites to one address", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const future = new Date(s.now.t + 86_400_000);
+    for (let i = 0; i < MAX_INVITES_PER_SENDER_TO_ADDRESS; i++) {
+      const id = v7();
+      await db.orm.insert(teams).values({ id });
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: admin.userId });
+    }
     const r = await invite(s, admin, t.id, target);
     expect(r.status).toBe(400);
     expect(await code(r)).toBe("limit");
     // Expired ones don't count.
-    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where team_id = ${others[0]!}`;
+    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where email = ${target}`;
     expect((await invite(s, admin, t.id, target)).status).toBe(204);
   });
 });

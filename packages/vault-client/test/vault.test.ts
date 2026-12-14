@@ -634,6 +634,40 @@ describe("server purges, resets and rollbacks", () => {
     expect(byName(b, "New password")?.id).toBe(id);
   });
 
+  it("a normal sync that serves an older copy under a newer revision is caught by the save count: the newer copy goes back (sixth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    // No reset: the old ciphertext is served as a plain change, under a newer revision.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    expect(byName(a, "Old password")).toBeUndefined();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("an edit made elsewhere is taken as it is: its save count is higher", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const b = await open(api, new MemoryStorage());
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    await b.sync();
+    await b.saveItem(id, login("Two"), null);
+    await b.sync();
+    await a.sync();
+    expect(byName(a, "Two")?.id).toBe(id);
+    expect(a.status().pending).toBe(0);
+  });
+
   it("a server that refuses every new id doesn't keep one push saving the item under new ids for good", async () => {
     const api = new FakeApi();
     const a = await open(api);

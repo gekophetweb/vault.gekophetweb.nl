@@ -617,8 +617,14 @@ export class Session {
     if (!userId) return true;
     const pending = await this.pendingOf(userId);
     if (pending > 0 && !(await confirm(pending))) return false;
+    // The keys go first: the vault is closed while the server is told, however long that takes.
+    this.endGen++;
+    this.stopBackground();
+    this.dropRecoveryKey();
+    this.account?.lock();
+    void this.deps.clipboard?.clearNow();
     try {
-      await this.api.logout();
+      await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
     } catch {
       // Offline or already revoked: the local sign-out below still happens.
     }
@@ -1250,4 +1256,17 @@ export class Session {
 /** Every open space of an account: the personal vault, then each confirmed team's. */
 function spacesOf(a: VaultAccount): Vault[] {
   return [a.personal, ...a.teams().map((t) => t.vault)];
+}
+
+/** How long a sign-out waits for the server before it finishes here anyway. */
+export const LOGOUT_WAIT_MS = 5_000;
+
+/** `p`, or a quiet end after `ms`: a server that never answers can't hold anything open. */
+async function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([p, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

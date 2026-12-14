@@ -5,7 +5,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
 import { totpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
-import { audit, auditIn, auditReq } from "../audit.js";
+import { auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
@@ -21,11 +21,13 @@ import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
-import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
+import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
 const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
+/** Team key changes whose bodies the server reads at once, all accounts together (each can be a whole team). */
+const MAX_ROTATIONS_AT_ONCE = 4;
 
 type DtoRow = {
   id: string;
@@ -142,8 +144,24 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (access?.role !== "admin") return notFound(c);
     await next();
   };
-  // A rotation carries the whole team, so its limit is the team's storage quota (plus overhead).
-  const rotateLimit = bodyLimit({ maxSize: rotateBodyLimit(), onError: tooLarge });
+  // A rotation carries the whole team, so its limit follows from what that team stores (teamRotateBodyLimit), and
+  // only a few are read at once on the whole server: many admins of empty teams can't make it buffer gigabytes.
+  let bodiesNow = 0;
+  const rotateLimit: MiddlewareHandler<AuthEnv> = async (c, next) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    if (bodiesNow >= MAX_ROTATIONS_AT_ONCE) {
+      c.header("Retry-After", "5");
+      return c.json({ code: "rate_limited", message: "The server is busy with other key changes", retryAfter: 5 }, 429);
+    }
+    bodiesNow++;
+    try {
+      const maxSize = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
+      return await bodyLimit({ maxSize, onError: tooLarge })(c, next);
+    } finally {
+      bodiesNow--;
+    }
+  };
   // Notes up to their schema maximum must fit.
   const notesLimit = bodyLimit({ maxSize: NOTES_BODY_BYTES, onError: tooLarge });
 
@@ -252,6 +270,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
           keyVersion: 1,
           confirmedAt: deps.clock(),
         });
+        // In the same transaction: the team's log never misses how it began.
+        await auditIn(t, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
         return teamDto(t, userId, b.id);
       });
     } catch (e) {
@@ -259,7 +279,6 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       throw e;
     }
     if (out instanceof Response) return out;
-    await audit(db, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
     return c.json(out, 201);
   });
 
@@ -374,11 +393,11 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (cur?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
       return teamDto(t, userId, teamId);
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
-    await audit(db, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
     return c.json(out);
   });
 

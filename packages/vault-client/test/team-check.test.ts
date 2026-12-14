@@ -157,9 +157,9 @@ describe("startCheck", () => {
     const s = await startCheck(mine, theirs, async () => void passed++, new CheckLevels().for("t", "u"), () => 0);
     const number = await safetyNumber(theirs, mine);
     expect(s.groups).toEqual(number);
-    expect(s.ask).toEqual([0, 1, 2, 3]);
+    expect(s.ask).toEqual([0, 1, 6, 7]);
     expect(await s.submit([number[0]!, number[1]!, number[2]!, number[4]!])).toBe(false);
-    expect(s.ask).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(s.ask).toEqual([0, 1, 2, 3, 6, 7, 8, 9]);
     // Four groups right is not enough any more.
     expect(await s.submit(number.slice(0, 4))).toBe(false);
     expect(s.ask).toEqual(ALL);
@@ -174,7 +174,7 @@ describe("startCheck", () => {
     const { mine, theirs } = await pair();
     const levels = new CheckLevels();
     const s = await startCheck(mine, theirs, async () => {}, levels.for("t", "u"));
-    expect(await s.submitQr("vault-safety:1:" + "0".repeat(60))).toBe(false);
+    expect(await s.submitQr("vault-safety:2:" + "0".repeat(60))).toBe(false);
     expect(await s.submit(["0", "0", "0", "0"])).toBe(false);
     expect(s.ask).toEqual(ALL);
     expect(await s.submit(s.groups.map((g) => ` ${g.slice(0, 2)} ${g.slice(2)} `))).toBe(true);
@@ -215,7 +215,7 @@ describe("startCheck", () => {
     } catch {
       // A frozen copy: either way the session's own picks stay.
     }
-    expect(s.ask).toEqual([0, 1, 2, 3]);
+    expect(s.ask).toEqual([0, 1, 6, 7]);
   });
 
   it("a pass whose onPass throws is not a pass, nor a miss", async () => {
@@ -246,7 +246,7 @@ describe("startCheck", () => {
       expect(s.ask.length).toBeGreaterThanOrEqual(4);
       expect(await s.submit(typedReal(s))).toBe(false);
     }
-    expect(await s.submitQr("vault-safety:1:" + real.join(""))).toBe(false);
+    expect(await s.submitQr("vault-safety:2:" + real.join(""))).toBe(false);
   });
 });
 

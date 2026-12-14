@@ -12,7 +12,7 @@ import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schem
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
-import { clearAttempts, emailHash, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
+import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
@@ -208,7 +208,10 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
    * The KDF settings and salt of the sign-up a link belongs to, to derive its login key with. Not prelogin: that
    * answers by address, and several sign-ups of one address each have their own salt. Only for who holds the link.
    */
-  app.post("/verify-email/params", ipRateLimit("verify-email-params", limits.login, deps.clock), async (c) => {
+  // Per address and per network (each answer may run Argon2 or read the database): one network can't keep the
+  // server hashing for links it holds.
+  const verifyNet = networkRateLimit("verify-email", limits.login, deps.clock);
+  app.post("/verify-email/params", ipRateLimit("verify-email-params", limits.login, deps.clock), verifyNet, async (c) => {
     const { token } = await parseBody(c, S.VerifyEmailParamsRequest);
     const open = await openSignup(token);
     if (!open) return fail(c, 400, "validation", "Invalid or expired verification link");
@@ -219,15 +222,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   // and a verified account never needs another one.
   // The login key of the sign-up must come with the link: someone who re-registered a pending email
   // can't have its owner confirm their account. A wrong key leaves the link usable (typos).
-  app.post("/verify-email", ipRateLimit("verify-email", limits.login, deps.clock), async (c) => {
+  app.post("/verify-email", ipRateLimit("verify-email", limits.login, deps.clock), verifyNet, async (c) => {
     const { token, authKey } = await parseBody(c, S.VerifyEmailRequest);
     const now = deps.clock();
     const open = await openSignup(token);
     if (!open) return fail(c, 400, "validation", "Invalid or expired verification link");
     const { signup } = open;
+    // Wrong passwords per link are counted too, from every network together: a typo or two is fine, a search isn't.
+    const linkKey = emailHash(config.preloginSecret, `${hashToken(token)}\nverify-email`);
+    if (!(await reserveAttempt(db, linkKey, now))) return lockedResponse(c, (await lockedFor(db, linkKey, now)) ?? 1);
     if (!(await verifySecret(open.authHash, authKey))) {
       return fail(c, 401, "invalid_credentials", "This password doesn't belong to this sign-up");
     }
+    await clearFailures(db, linkKey);
     const ok = await db.orm.transaction(async (tx) => {
       const [row] = await tx
         .update(emailTokens)

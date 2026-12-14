@@ -324,6 +324,28 @@ describe("ExtensionSession", () => {
     expect(await browser.storage.session.get()).toEqual({});
   });
 
+  it("sign-out drops the key in session storage before the server answers (sixth review)", async () => {
+    const server = await fakeServer();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let asked = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (pathOf(input) === "/api/auth/logout") {
+        asked = true;
+        await held;
+      }
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    expect(await browser.storage.session.get()).not.toEqual({});
+    const signingOut = s.signOut();
+    await vi.waitFor(() => expect(asked).toBe(true));
+    expect(await browser.storage.session.get()).toEqual({});
+    release();
+    await signingOut;
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+  });
+
   it("a refresh finishing during sign-out puts no token back", async () => {
     const server = await fakeServer();
     let armed = false;

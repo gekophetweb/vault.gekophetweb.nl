@@ -169,6 +169,13 @@ describe("limits of a full team", () => {
     expect(rotateBodyLimit()).toBeGreaterThan(most);
   });
 
+  it("a small team's rotation body is limited by what it stores, not by the size of a full team (sixth review)", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const r = await w.rotate(w.admin, { ...body, padding: "A".repeat(8 * 1024 * 1024) });
+    expect(r.status).toBe(413);
+  });
+
   it("takes a long list of passwords to change, also on its own", async () => {
     const w = await world();
     const notesEnc = `v1.${"A".repeat(16)}.${"A".repeat(S.MAX_NOTES_CHARS - 20)}`;

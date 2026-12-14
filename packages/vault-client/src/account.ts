@@ -6,6 +6,7 @@ import {
   type TeamDto,
   type TeamRole,
   type UserKeysDto,
+  plainServerMessage,
 } from "@vault/api-client";
 import {
   VaultError,
@@ -1014,7 +1015,7 @@ export class VaultAccount {
    * nothing owed). With `removing` (signed lists on) it rotates whatever is owed and removes those members in
    * the same request.
    */
-  private async rotateNow(teamId: string, removing?: ReadonlySet<string>): Promise<SyncError | null> {
+  private async rotateNow(teamId: string, removing?: ReadonlySet<string>, labels?: ReadonlyMap<string, string>): Promise<SyncError | null> {
     for (let attempt = 1; ; attempt++) {
       const s = this.spaces.get(teamId);
       if (removing) {
@@ -1042,7 +1043,7 @@ export class VaultAccount {
           teamKey: teamKey?.key,
           removed: removing ? new Set() : removed,
           ...(list
-            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(signedRemoving ?? [])], now: this.clock } }
+            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(signedRemoving ?? [])], now: this.clock, ...(labels ? { labels } : {}) } }
             : {}),
           ready,
           apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
@@ -1665,7 +1666,11 @@ export class VaultAccount {
    * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
    * step: a rotation stops at every suspended member it doesn't remove, so two of them would block each other.
    */
-  async remove(teamId: string, userId: string, opts: { alongWith?: readonly string[] } = {}): Promise<void> {
+  async remove(
+    teamId: string,
+    userId: string,
+    opts: { alongWith?: readonly string[]; /** Their addresses by user id, for the passwords to change. */ emails?: ReadonlyMap<string, string> } = {},
+  ): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s && this.signedTeam(s)) {
       this.requireUnlocked();
@@ -1688,22 +1693,18 @@ export class VaultAccount {
           throw e;
         },
       );
-      if (!stopped) {
-        const { members } = await this.api.listMembers(teamId);
-        if (!members.some((m) => m.userId?.toLowerCase() === id)) {
-          // They left or deleted their account meanwhile: the key change they are owed comes with the next sync.
-          await this.refreshTeams();
-          if (this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
-          return;
-        }
-      }
+      // A 404 (an older server, or one that says they are gone) changes nothing below: they are in the list this
+      // device trusts, so the removal is remembered and a key change without them runs now, whatever the server says
+      // is owed. Someone who really left is "gone" to the server, which accepts their id in the removal list.
+      if (!stopped) await this.refreshTeams();
       const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
       // Remembered on this device until a key change without them succeeds (or access is given back): the server
       // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
       await this.rememberRemoval(teamId, removing);
       const before = this.rotating.get(teamId);
       if (before) await before.catch(() => undefined);
-      const err = await this.track(teamId, this.rotateNow(teamId, removing));
+      const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
+      const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
       if (err) {
         throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
       }
@@ -2389,7 +2390,8 @@ export class VaultAccount {
 
   private errorOf(e: unknown): SyncError {
     const at = this.clock().toISOString();
-    if (e instanceof ApiError || e instanceof VaultError) return { code: e.code, message: e.message, at };
+    if (e instanceof ApiError) return { code: e.code, message: e.serverBody ? plainServerMessage(e.message) : e.message, at };
+    if (e instanceof VaultError) return { code: e.code, message: e.message, at };
     return { code: "client_error", message: e instanceof Error ? e.message : String(e), at };
   }
 

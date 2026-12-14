@@ -45,6 +45,33 @@ describe("sign-in 2FA codes are counted per account (fifth review)", () => {
   });
 });
 
+/** A new session after a long wait (the old access token has expired), with this step's code; returns its headers. */
+async function signIn(s: Setup, authKey: string, secret: string) {
+  const r = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)));
+  expect(r.status).toBe(200);
+  return bearer(((await r.json()) as { accessToken: string }).accessToken);
+}
+
+describe("2FA codes on account changes are counted per account (sixth review)", () => {
+  it("wrong codes from many networks with a signed-in session lock account changes, and the owner is told once", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    const from = (i: number) => ({ ...auth, "cf-connecting-ip": `198.51.${i}.7` });
+    for (let i = 0; i < 5; i++) {
+      const res = await s.post("/api/account/2fa/disable", { authKey, code: "000000" }, from(i));
+      expect((await body(res)).code).toBe("totp_invalid");
+    }
+    expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to change your vault account")).toHaveLength(1);
+    const locked = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t) }, from(9));
+    expect(locked.status).toBe(423);
+    s.now.t += 3_600_000;
+    const again = await signIn(s, authKey, secret);
+    const ok = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t + 30_000) }, again);
+    expect(ok.status).toBe(204);
+  });
+});
+
 describe("2fa routes are lockout-guarded", () => {
   it("5 wrong disable codes -> the 6th disable attempt is 423, and the lock also blocks login", async () => {
     const { s, auth, authKey } = await withAccount();
@@ -61,8 +88,10 @@ describe("2fa routes are lockout-guarded", () => {
     await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5));
     const login = await s.post("/api/auth/login", loginBody(authKey, EMAIL, good));
     expect(login.status).toBe(423);
-    s.now.t += 61_000;
-    const ok = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t) }, auth);
+    // The per-account 2FA lock outlasts the per-network one.
+    s.now.t += 3_600_000;
+    const again = await signIn(s, authKey, secret);
+    const ok = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t + 30_000) }, again);
     expect(ok.status).toBe(204);
   });
 
