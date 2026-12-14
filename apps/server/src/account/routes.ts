@@ -14,7 +14,7 @@ import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { clearFailures, emailHash, lockedFor, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -61,7 +61,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
   const { db, config } = deps;
   const app = new Hono();
   app.onError(onError);
-  const limit = ipRateLimit("recover", { ...DEFAULT_RATE_LIMITS.recover, ...deps.rateLimits?.recover }, deps.clock);
+  const recoverSpec = { ...DEFAULT_RATE_LIMITS.recover, ...deps.rateLimits?.recover };
+  const perAddress = ipRateLimit("recover", recoverSpec, deps.clock);
+  const perNetwork = networkRateLimit("recover", recoverSpec, deps.clock);
 
   const find = async (email: string) => {
     const [u] = await db.orm
@@ -79,12 +81,17 @@ export function recoveryRoutes(deps: AppDeps): Hono {
   const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
     (await verifySecret(u ? u.recoveryAuthHash : await dummyHash(), recoveryAuth)) && !!u;
 
-  app.post("/recover/challenge", limit, async (c) => {
+  app.post("/recover/challenge", perAddress, perNetwork, async (c) => {
     const b = await parseBody(c, S.RecoverChallengeRequest);
     const email = normEmail(b.email);
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
       if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      // This hands out the recovery copy of the account key: whoever holds the recovery key can read the vault from
+      // here on, with any copy of its data. Logged, and the owner hears of it (the 2FA code comes at the next step:
+      // a code works once, so it isn't asked for twice).
+      await audit(db, u.id, "recovery_started", auditReq(c, config.preloginSecret));
+      await notifyRecoveryStarted(deps, u.email);
       return {
         res: c.json({ wrappedAccountKeyRecovery: u.wrappedAccountKeyRecovery }),
         failed: false,
@@ -92,7 +99,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     }, RECOVERY_LOCK);
   });
 
-  app.post("/recover", limit, async (c) => {
+  app.post("/recover", perAddress, perNetwork, async (c) => {
     const b = await parseBody(c, S.RecoverRequest);
     const bad = checkNewMaterial(deps, b);
     if (bad) return fail(c, 400, "validation", bad);
@@ -166,7 +173,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       await db.orm.transaction(async (tx) => {
-        await lockUnchanged(tx, u);
+        await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
         await tx
           .update(sessions)
@@ -195,7 +202,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const recovery = await recoverySet(b);
       await db.orm.transaction(async (tx) => {
-        await lockUnchanged(tx, u);
+        await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set(recovery).where(eq(users.id, u.id));
       });
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
@@ -213,8 +220,17 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       .onConflictDoNothing()
       .returning({ userId: userKeys.userId });
     if (rows.length === 0) return fail(c, 409, "conflict", "Keys already exist");
+    await keysUploaded(c, "user_keys_set");
     return c.body(null, 204);
   });
+
+  /**
+   * Keys go up with an access token alone (devices do it at unlock, without the password), and are never replaced:
+   * so each upload is logged. A key someone else planted with a stolen token shows on the owner's own devices (they
+   * can't open it: "account keys changed"), and in the safety-number check.
+   */
+  const keysUploaded = (c: Context, event: "user_keys_set" | "sign_key_set") =>
+    audit(db, c.get("userId") as string, event, auditReq(c, config.preloginSecret));
 
   /** One-time upload of the signing key; never replaced. `keySig` is stored as sent (clients verify it). */
   app.put("/sign-key", auth, async (c) => {
@@ -233,7 +249,10 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning({ userId: userKeys.userId });
     });
     if (!Array.isArray(rows)) return fail(c, rows.status, rows.code, rows.message);
-    if (rows.length > 0) return c.body(null, 204);
+    if (rows.length > 0) {
+      await keysUploaded(c, "sign_key_set");
+      return c.body(null, 204);
+    }
     const [has] = await db.orm.select({ userId: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
     if (!has) return fail(c, 409, "no_keys", "Account has no keypair yet");
     return fail(c, 409, "conflict", "Signing key already exists");
@@ -324,7 +343,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Team memberships go first (as removals, or the team itself when they are its only member); the
       // user row lock serializes this against that user's concurrent accepts.
       const dropped = await db.orm.transaction(async (tx) => {
-        await lockUnchanged(tx, u);
+        await lockUnchanged(tx, u, c.get("sessionId"));
         if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
           throw new LastAdmin();
         }
@@ -381,15 +400,32 @@ export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string 
  * someone who holds the recovery key gets this far, so it gives nobody else a way to lock the owner out. The owner
  * hears about it when the lock falls: their recovery key is in someone else's hands.
  */
-async function recoveryTotpGate(
+function recoveryTotpGate(
   deps: AppDeps,
   c: Context,
   u: Totp & { email: string },
   email: string,
   code: string | undefined,
 ): Promise<GuardOutcome | null> {
+  return accountTotpGate(deps, c, u, email, code, "recovery");
+}
+
+/**
+ * The 2FA code after a correct password (`login`) or recovery key (`recovery`), with a lock of its own on the whole
+ * account: the per-network locks let a 6-digit code be guessed from enough networks. Only a correct code clears it
+ * (a sign-in without one, by the owner, doesn't), and the owner is mailed when it locks: the first secret is in
+ * someone else's hands. Only someone who holds that secret gets this far, so nobody else can lock the owner out.
+ */
+export async function accountTotpGate(
+  deps: AppDeps,
+  c: Context,
+  u: Totp & { email: string },
+  email: string,
+  code: string | undefined,
+  kind: "login" | "recovery",
+): Promise<GuardOutcome | null> {
   if (!u.totpLoginSecretEnc || code === undefined) return totpGate(deps, c, u, code);
-  const key = emailHash(deps.config.preloginSecret, `${email}\nrecovery-totp`);
+  const key = emailHash(deps.config.preloginSecret, `${email}\n${kind}-totp`);
   const r = await reserveAttempt(deps.db, key, deps.clock());
   if (!r) return { res: lockedResponse(c, (await lockedFor(deps.db, key, deps.clock())) ?? 1), failed: false };
   const gate = await totpGate(deps, c, u, code);
@@ -397,8 +433,34 @@ async function recoveryTotpGate(
     await clearFailures(deps.db, key);
     return null;
   }
-  if (r.tookLock) await notifyRecoveryGuessed(deps, u.email);
+  if (r.tookLock) await (kind === "login" ? notifyLoginGuessed(deps, u.email) : notifyRecoveryGuessed(deps, u.email));
   return gate;
+}
+
+/** Tells the owner their recovery key was just used to fetch their account key. Mail errors never change the answer. */
+async function notifyRecoveryStarted(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your recovery key was used",
+      "Someone used your recovery key to start recovering your vault.\n\nIf this was you, you can ignore this message. If it wasn't, your recovery key has leaked: sign in and make a new one under Settings > Security, and change your master password.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Warns the owner that someone with their master password keeps missing the 2FA code. */
+async function notifyLoginGuessed(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Someone is trying to sign in to your vault",
+      "Someone entered your correct master password several times with a wrong two-factor code. Sign-in with a code is paused for a while.\n\nIf this was not you, your master password has leaked: sign in and change it under Settings > Security.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
 }
 
 /** Warns the owner that someone with their recovery key keeps missing the 2FA code. */

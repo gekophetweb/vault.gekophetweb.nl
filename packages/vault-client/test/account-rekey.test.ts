@@ -199,8 +199,8 @@ describe("rotateAccountKey", () => {
     const bad = { ...p.itemRows.get(junk)!, payloadEnc: p.itemRows.get(id)!.payloadEnc };
     p.itemRows.set(junk, bad);
     const go = () => rotateAccountKey({ ...input(server, oldKey), held: () => a.heldForRotation() });
-    // Swapped just now: this device still holds the readable one.
-    await expect(go()).rejects.toBeInstanceOf(DecryptError);
+    // Swapped just now, at the same revision: not the copy this device holds, so nothing is re-encrypted.
+    await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
     p.itemRows.set(junk, { ...bad, revision: ++p.revision });
     await a.sync();
     const r = await go();

@@ -496,7 +496,8 @@ export class VaultAccount {
             id: s.id,
             name: s.name,
             role: this.roleOf(s),
-            rotationPending: s.dto.rotationPending ?? false,
+            // The server's flag, or a removal this device started that no key change finished yet.
+            rotationPending: (s.dto.rotationPending ?? false) || (this.removedMembers.get(s.id)?.size ?? 0) > 0,
             keyVersion: s.version,
             memberCount: s.dto.memberCount ?? 0,
             vault: s.vault,
@@ -913,7 +914,7 @@ export class VaultAccount {
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
-    this.removedMembers.delete(teamId);
+    // removedMembers stays: a team the server leaves out of one list and lists again still owes the key change.
     this.tombstones.set(teamId, Math.max(this.tombstones.get(teamId) ?? 0, s?.highestVersion() ?? 0));
     this.view = null;
     await this.saveCache();
@@ -1028,6 +1029,9 @@ export class VaultAccount {
       try {
         const teamKey = s.currentKey();
         const list = teamKey ? this.signedList(s, teamKey.ref) : null;
+        // A signed removal this device started and no key change finished yet: removed with this one, whatever the
+        // server says is pending (it could have given them access back quietly).
+        const signedRemoving = removing ?? (list && removed.size > 0 ? removed : undefined);
         outcome = await rotateOnce({
           api: this.api,
           userId: this.userId,
@@ -1038,7 +1042,7 @@ export class VaultAccount {
           teamKey: teamKey?.key,
           removed: removing ? new Set() : removed,
           ...(list
-            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(removing ?? [])], now: this.clock } }
+            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(signedRemoving ?? [])], now: this.clock } }
             : {}),
           ready,
           apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
@@ -1694,6 +1698,9 @@ export class VaultAccount {
         }
       }
       const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
+      // Remembered on this device until a key change without them succeeds (or access is given back): the server
+      // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
+      await this.rememberRemoval(teamId, removing);
       const before = this.rotating.get(teamId);
       if (before) await before.catch(() => undefined);
       const err = await this.track(teamId, this.rotateNow(teamId, removing));
@@ -1703,19 +1710,31 @@ export class VaultAccount {
       return;
     }
     await this.api.removeMember(teamId, userId);
-    await this.exclusive(async () => {
-      const set = this.removedMembers.get(teamId) ?? new Set<string>();
-      set.add(userId.toLowerCase());
-      this.removedMembers.set(teamId, set);
-      await this.saveCache();
-    });
+    await this.rememberRemoval(teamId, [userId.toLowerCase()]);
     await this.refreshTeams();
     if (this.userKeys && this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  private rememberRemoval(teamId: string, userIds: Iterable<string>): Promise<void> {
+    return this.exclusive(async () => {
+      const set = this.removedMembers.get(teamId) ?? new Set<string>();
+      for (const u of userIds) set.add(u.toLowerCase());
+      this.removedMembers.set(teamId, set);
+      this.view = null;
+      await this.saveCache();
+    });
   }
 
   /** Calls off a removal that isn't finished (a `suspended` member): they can use the team again. */
   async giveAccessBack(teamId: string, userId: string): Promise<void> {
     await this.api.unsuspendMember(teamId, userId);
+    await this.exclusive(async () => {
+      const set = this.removedMembers.get(teamId);
+      if (!set?.delete(userId.toLowerCase())) return;
+      if (set.size === 0) this.removedMembers.delete(teamId);
+      this.view = null;
+      await this.saveCache();
+    });
     // The failed key change was about this removal, which is called off.
     const s = this.spaces.get(teamId);
     if (s?.lastError && s.lastError.code !== TEAM_KEY_UNTRUSTED && s.lastError.code !== TEAM_KEY_ANCHOR_MISMATCH) s.lastError = null;
@@ -2283,6 +2302,8 @@ export class VaultAccount {
     if (!s?.confirmed) throw new VaultError("not_found", "No such team");
     if (s.anchorMismatch) throw new VaultError(TEAM_KEY_ANCHOR_MISMATCH, "This team's key doesn't match the one your account trusts");
     if (s.trustState === "conflict") throw new VaultError(TEAM_TRUST_CONFLICT, "This team's member list doesn't match on your devices — check again with an admin");
+    // Closed on this device (activate): nothing is written under its key either, a rename, notes or a confirm.
+    if (s.closedHere()) throw new VaultError(TEAM_TRUST_CONFLICT, "This team is closed on this device until it is checked again");
     const current = s.currentKey();
     if (!current) throw new VaultError("team_key", "The team key is not available");
     return current;

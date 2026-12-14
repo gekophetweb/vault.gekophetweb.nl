@@ -34,8 +34,11 @@ export const FIRST_LIST_BLOCKED = "first_list_blocked";
  * The first signed list of an existing team (design §5.6.2), as this admin would sign it: every member the
  * server lists as confirmed, with the encryption key from the team's **old member list** (opened with the team
  * key, so the server can't choose it) and the signing key and `keySig` from the server's members view. The
- * `keySig` must vouch for that old key (`verifyEncryptionKey`), else the member is blocked: a key the server
- * swapped in earlier has none. This admin goes in with their own keys, as known on this device, and is the
+ * `keySig` must vouch for that old key (`verifyEncryptionKey`), else the member is blocked. That stops a swapped key
+ * only when the server didn't make a signing key of its own to vouch for it, which it can: a key the server swapped
+ * in earlier can reach seq 1 and then gets every new team key until an admin checks that member. The member's own
+ * device says so (TeamSpace: a list that holds them with keys that aren't theirs), and never trusts that list.
+ * This admin goes in with their own keys, as known on this device, and is the
  * list's **only admin**: everyone else goes in as a member, admins on the server included (`adminOnServer`).
  * Their signing key comes from the server and nobody checked it yet; `keySig` only shows that key vouches for
  * the X25519 key, so a key the server made itself would pass, and as an admin it could sign the next list. A

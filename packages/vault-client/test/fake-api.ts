@@ -407,7 +407,7 @@ export type FakeTeam = {
   confirmingAdmins: Map<string, string>;
   /** The key chain: link per key version (written by rotations). */
   keyLinks: Map<number, string>;
-  pendingRemovals: { email: string; at: string }[];
+  pendingRemovals: { email: string; userId?: string; at: string }[];
   members: Map<string, Member>;
   space: FakeApi;
 };
@@ -521,7 +521,7 @@ export class FakeServer {
     t.space.revision++;
     if (m.status === "confirmed") {
       t.rotationPending = true;
-      t.pendingRemovals.push({ email: this.user(userId).email, at: new Date(Date.UTC(2026, 10, 27)).toISOString() });
+      t.pendingRemovals.push({ email: this.user(userId).email, userId, at: new Date(Date.UTC(2026, 10, 27)).toISOString() });
     }
   }
 

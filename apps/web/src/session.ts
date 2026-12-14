@@ -14,6 +14,10 @@ import {
   createRecoveryMaterial,
 } from "@vault/core";
 import {
+  LOGIN_ATTEMPT_TTL_MS,
+  LOGIN_EXPIRED,
+  LOGIN_EXPIRED_MESSAGE,
+  assertLoginMatchesPrelogin,
   PASSWORD_CHANGED_ELSEWHERE,
   PASSWORD_CHANGED_MESSAGE,
   ROTATION_UNCERTAIN,
@@ -154,6 +158,11 @@ export type LoginAttempt = {
   readonly oldWrapKeys?: Uint8Array[] | undefined;
   /** What the user said when an earlier try stopped on a changed account key. */
   readonly answer?: KeyChangeAnswer | undefined;
+  /** What pre-login gave: the login reply must name the same (assertLoginMatchesPrelogin). */
+  readonly salt: string;
+  readonly kdf: KdfParams;
+  /** When it was made: the 2FA code is taken for LOGIN_ATTEMPT_TTL_MS at most. */
+  readonly at: number;
 };
 
 /**
@@ -194,8 +203,10 @@ export type SessionDeps = {
   /** Minimum KDF cost accepted from the server (tests may lower it). */
   kdfMin?: { memoryKiB: number; iterations: number };
   deviceName?: string;
-  /** Where `online` and `focus` fire (defaults to window). */
+  /** Where `online` and `focus` fire (defaults to window); also `storage`, for a sign-out in another tab. */
   events?: EventTarget;
+  /** The clock (tests). */
+  now?: () => number;
   /** Cleared on lock and sign-out (a copied password must not outlive the session). */
   clipboard?: { clearNow(): Promise<void> | void };
   /**
@@ -296,6 +307,14 @@ export class Session {
       onLoggedOut: (presented) => this.signedOutByServer(presented),
     });
     this.ready = this.restore();
+    // Signed out in another tab (it removed the last user): this tab closes its vault too, at once.
+    const target = deps.events ?? (typeof window !== "undefined" ? window : null);
+    target?.addEventListener("storage", (e) => {
+      const key = (e as StorageEvent).key;
+      if ((key === LAST_USER_KEY || key === null) && (e as StorageEvent).newValue === null && this.st.userId) {
+        this.signedOutByServer();
+      }
+    });
   }
 
   state(): SessionState {
@@ -421,11 +440,15 @@ export class Session {
     assertKdfParams(pre.kdf, this.kdfMin);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
     const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, this.kdfMin);
-    return { email, authKey, wrapKey, oldWrapKeys, ...(answer ? { answer } : {}) };
+    return { email, authKey, wrapKey, oldWrapKeys, salt: pre.salt, kdf: pre.kdf, at: (this.deps.now ?? Date.now)(), ...(answer ? { answer } : {}) };
   }
 
   /** Sends the attempt (again, with `totpCode` after `totp_required`) and opens the vault. */
   async completeLogin(a: LoginAttempt, totpCode?: string): Promise<void> {
+    // A 2FA step left open too long (an unattended browser): whoever has the code must not need the password.
+    if (totpCode !== undefined && (this.deps.now ?? Date.now)() - a.at > LOGIN_ATTEMPT_TTL_MS) {
+      throw new VaultError(LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE);
+    }
     await this.rotating;
     const res = await this.api.login({
       email: a.email,
@@ -443,6 +466,7 @@ export class Session {
     this.deps.local.setItem(refreshKey(res.userId), res.refreshToken);
     try {
       assertKdfParams(res.kdf, this.kdfMin);
+      assertLoginMatchesPrelogin(a, res);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);

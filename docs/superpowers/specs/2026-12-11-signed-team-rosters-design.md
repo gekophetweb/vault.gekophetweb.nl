@@ -94,8 +94,9 @@ Option 1 was picked by Jaap on 2026-12-11. The trust root is a **required, typed
   checks `keySig` against that user's checked or listed signing key. *(Added after review: the safety
   number covers the signing keys only, so without this a server could pair a genuine signing key with
   an X25519 key of its own, and every rotation would seal to it.)* This also makes the existing
-  teams' switch-over safe **for the X25519 keys**: an X25519 key the server swapped in earlier, under the
-  optional check, has no valid `keySig` and stops the first signed list (§5.6). *(changed after final
+  teams' switch-over safer **for the X25519 keys**: an X25519 key the server swapped in earlier, under the
+  optional check, has no valid `keySig` and stops the first signed list (§5.6) — unless the server also made a
+  signing key of its own to vouch for it (fifth review: see below and "fifth round"). *(changed after final
   review:)* It says nothing about the **signing** key: `keySig` only shows that a signing key vouches for
   the X25519 key, so a server can make an Ed25519 key of its own and sign a `keySig` with it over a
   member's real X25519 key. A signing key nobody checked therefore never goes into a list as an admin's
@@ -275,8 +276,10 @@ Every change to members or roles is a new signed list, made on an admin's device
    and the server's members view) and signs `seq 1` at the current `keyVersion`. Each member's keys come with
    their own `keySig`, checked on the admin's device; a member whose X25519 key in the old roster has no
    valid `keySig` (it was swapped earlier, or they haven't updated and unlocked yet) is shown and blocks
-   signing until resolved. *(after review: this is what stops a key swapped under the old optional
-   check from being carried into the signed chain.)* *(my call: an
+   signing until resolved. *(after review: this stops a key swapped under the old optional check from being
+   carried into the signed chain, unless the server swapped the member's signing key too and signed a `keySig` for
+   its X25519 key with it. That pair passes here and the member gets every new team key under it until an admin
+   checks them; the member's own device warns about it — see "fifth round".)* *(my call: an
    admin, not the client automatically, because the members come from the server and the admin is the
    one vouching for them.)*
    **Only the signing admin is an admin in `seq 1`** *(changed after final review; supersedes ruling R28)*:
@@ -446,3 +449,16 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 - **Known limit: email labels.** The email shown for a member comes from the server. The safety number and the
   fingerprint check tie a key to a user id, not to an email. A server that swaps two members' email labels is only
   caught when the admin checks the fingerprint with the person, over a call or in person.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **Lists by someone who left.** A rotation may also replace lists at or after its `seq` that were appended by
+  someone who is no longer a member at all (who left, or deleted their account): nobody could remove them any more,
+  and the chain would be stuck behind them. A list by a current member who stays is still never replaced.
+- **Known limit: a key swapped before the switch-over.** Under the old optional check a server could swap a member's
+  X25519 key. The first signed list blocks a key without a valid `keySig`, but a server that also made a signing key of
+  its own and signed a `keySig` with it passes that check. Such a member then gets every new team key under the
+  server's key until an admin checks them (the safety number covers the signing key). The member's own device sees
+  itself listed with keys that aren't its own, never trusts that list, and tells the user to ask an admin to remove
+  and invite them again.
+- **Small-order signing keys** never verify (`zip215: false`, RFC 8032 rules).

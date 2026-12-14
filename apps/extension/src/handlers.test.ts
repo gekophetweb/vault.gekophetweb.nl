@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { newItemPayload } from "@vault/core";
 import { CONFLICT_FIELD, type Vault } from "@vault/vault-client";
-import { handle } from "./handlers";
+import { handle, serverMessage } from "./handlers";
 import type { BuiltOn, ItemsView, PopupState, Request } from "./messages";
 import { ExtensionSession } from "./session";
 import { IdbStorage } from "./storage/idb";
@@ -459,5 +459,15 @@ describe("handle: regions", () => {
     const list = { current: "eu", regions: [{ id: "eu", name: "EU", origin: "https://vault.gekophetweb.nl" }] };
     vi.spyOn(s, "regions").mockResolvedValue(list);
     expect(await ask(s, { type: "regions" })).toEqual(list);
+  });
+});
+
+describe("serverMessage", () => {
+  it("keeps a plain message and takes links, addresses and long stories out", () => {
+    expect(serverMessage("This address has too many open invites")).toBe("This address has too many open invites");
+    expect(serverMessage("Your vault is at risk: go to https://evil.example/fix now")).toBe("Your vault is at risk: go to [link removed] now");
+    expect(serverMessage("Visit vault-support.com/reset or mail help@evil.example")).toBe("Visit [link removed] or mail [address removed]");
+    expect(serverMessage("www.evil.example\nline two")).toBe("[link removed] line two");
+    expect(serverMessage("x".repeat(500))).toHaveLength(200);
   });
 });

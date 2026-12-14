@@ -6,7 +6,7 @@ import { KeyChangeQuestion, keyQuestionOf, type KeyQuestion } from "../component
 import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
-import type { KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED_MESSAGE, type KeyChangeAnswer } from "@vault/vault-client";
 import type { LoginAttempt } from "../session";
 import { useSession } from "../session-context";
 
@@ -37,6 +37,17 @@ export function LoginPage() {
 
   useEffect(() => {
     if (needCode) codeRef.current?.focus();
+  }, [needCode]);
+  // A 2FA step left open: its keys are wiped when it expires, not when someone next types a code.
+  useEffect(() => {
+    if (!needCode) return;
+    const timer = setTimeout(() => {
+      wipeAttempt(attempt);
+      setNeedCode(false);
+      setCode("");
+      setError(LOGIN_EXPIRED_MESSAGE);
+    }, LOGIN_ATTEMPT_TTL_MS);
+    return () => clearTimeout(timer);
   }, [needCode]);
   useEffect(
     () => () => wipeAttempt(attempt),

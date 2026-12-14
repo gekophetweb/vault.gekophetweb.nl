@@ -111,6 +111,30 @@ export function rateLimit(opts: {
 }
 
 /** Limiter keyed by client IP (IPv6 by /64) and route. Without a known IP all requests share one bucket. */
+/** An IPv4 address, or an IPv6 /48 (a routed site, which may hold 65 536 /64s). */
+export function ipNetwork(ip: string | null | undefined): string {
+  if (!ip) return "unknown";
+  const b = ipBucket(ip);
+  return b.endsWith("::/64") ? `${b.slice(0, -5).split(":").slice(0, 3).join(":")}::/48` : b;
+}
+
+/** How many times the per-address limit a whole IPv6 /48 gets (see networkRateLimit). */
+export const NETWORK_LIMIT_FACTOR = 4;
+
+/**
+ * The same limit per IPv6 /48, NETWORK_LIMIT_FACTOR times as high, next to the per-address one: each /64 of a /48 has
+ * its own address limit, so without this one site could run Argon2 (login, sign-up, recovery) as fast as it likes and
+ * keep everyone else's sign-ins waiting. For IPv4 it is the address limit again, so it never bites first.
+ */
+export function networkRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
+  return rateLimit({
+    key: (c) => `${ipNetwork(clientIp(c))}|net|${route}`,
+    ...spec,
+    limit: spec.limit * NETWORK_LIMIT_FACTOR,
+    now,
+  });
+}
+
 export function ipRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
   return rateLimit({
     key: (c) => {

@@ -286,6 +286,31 @@ describe("signed member list chain", () => {
     expect(now!.appended_by).toBe(admin.userId);
   });
 
+  it("lists by an admin who left may be replaced too, and a removal of someone already gone doesn't stop the rotation", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    const patch = (body: unknown) => call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, body);
+    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3), keyVersion: 1 })).status).toBe(204);
+    const carol = await accepted(s, admin, t, "carol@example.com");
+    expect((await signedConfirm(s, bob, t, carol, 4)).status).toBe(204);
+    // Bob leaves after appending list 4: nobody can remove him any more.
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth)).status).toBe(204);
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    const { teamKey, body } = await rotateTeam({
+      teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] },
+      members: [admin, carol].map((u) => ({ userId: u.userId, publicKey: u.keys.publicKey })), items: [], folders: [],
+    });
+    const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
+    const r = await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, {
+      ...body, baseRevision: base, rosterEnc: await roster(next, 4), rosterSeq: 4, removeUserIds: [bob.userId],
+    });
+    expect(r.status).toBe(200);
+    const [now] = await db.sql`select appended_by from team_rosters where team_id = ${t.id} and seq = 4`;
+    expect(now!.appended_by).toBe(admin.userId);
+  });
+
   it("rotate that removes the caller is refused up front with 400", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);

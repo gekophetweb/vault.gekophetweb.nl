@@ -395,3 +395,44 @@ have had the vault open or held the recovery key. The master password stays.
 - **Locks.** The account-key change, an invite's accept and a team's creation lock the user row `FOR NO KEY UPDATE`,
   so they don't deadlock with writes that reference it.
 - **Links in items.** The extension refuses a URL with a user name or password in it, as the app does.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **2FA codes are counted per account.** Wrong sign-in codes are counted for the account, not only per network: after
+  5, sign-in with a code is locked for the account (`423`), whichever network asks, and the owner gets one mail that
+  their master password was used with wrong codes. Only a right code clears the count. Recovery codes already worked
+  this way and now share the same code path.
+- **Recovery is told to the owner.** A recovery challenge that opens the recovery material is audited
+  (`recovery_started`) and mailed to the owner ("Your recovery key was used").
+- **Limits per IPv6 /48.** Sign-up, sign-in and recovery also have a limit per /48, four times the per-address
+  limit, so one site can't use many /64s to run Argon2 as fast as it likes. For IPv4 it is the address limit again.
+- **More audit events.** `email_confirmed`, `user_keys_set`, `sign_key_set`, `2fa_setup_started` and
+  `account_key_rotation_started`.
+- **A session signed out meanwhile changes nothing.** The password change, the recovery-key change and the account
+  deletion check, under the user row lock, that the calling session is still live.
+- **A 2FA step expires.** A sign-in waiting for the code takes it for 5 minutes at most; after that its keys are wiped
+  and the password is asked again (`login_expired`). The web app ends it on a timer, the extension also at a lock, and
+  the phone when it comes back to the front after the 5 minutes. Going to the background doesn't end it on the phone:
+  that is where the authenticator app is.
+- **The login reply must match pre-login.** Its salt and KDF settings must be the ones the password was just derived
+  with; otherwise the sign-in is refused (`login_mismatch`) and its new session ended.
+- **Sign-out reaches other tabs.** A sign-out in one tab of the web app closes the vault in the others at once
+  (the `storage` event for the last-user key).
+- **The extension empties the clipboard** at a lock and a sign-out when a password copied less than 30 seconds ago
+  may still be on it.
+- **Server text in the extension.** The popup shows the server's own error message on one line, at most 200
+  characters, with links and addresses taken out.
+- **Rollbacks by a fake reset.** A full pull (`reset`) that serves an item at an older revision than this device holds
+  is a rollback: the newer copy is sent again, not dropped. Rows missing from the reset are taken as purged.
+- **A server that keeps refusing new ids.** One push gives up after 20 moves to a new id; the write is listed as
+  refused ("kept refusing").
+- **Account-key change against the held vault.** A row the server serves at the same revision as this device holds
+  must have the same ciphertext, or the change is refused (`rotation_refused`): an older copy can't be relabelled and
+  then re-encrypted as the only one.
+- **Ed25519 signatures** are verified under RFC 8032 rules (`zip215: false`): a small-order public key, which "signs"
+  every message under ZIP-215, never verifies.
+- **Accepted limit: pre-login settings.** Pre-login answers an unknown email with the default KDF settings and a
+  made-up salt that stays the same for that email. An account whose settings differ from the default (made with older
+  or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away.
+- **Accepted limit: Argon2 cost.** The client refuses settings below its floor, but within it the cost is the
+  server's choice: a hostile server can keep it at the floor.

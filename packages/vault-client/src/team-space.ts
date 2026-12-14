@@ -104,6 +104,10 @@ const UNCHECKABLE_KEY = "This team's key couldn't be checked against the one you
  * (another anchor, a reset after it was taken, or anchors that disagree). The team stays closed.
  */
 export const TEAM_KEY_ANCHOR_MISMATCH = "team_key_anchor_mismatch";
+
+/** Said when a team's list holds this user with keys that aren't theirs (warnIfListedWithOtherKeys). */
+export const LISTED_WITH_OTHER_KEYS =
+  "This team's member list has a key for you that isn't yours: someone may be reading this team in your place. Tell an admin, so they remove you and invite you again.";
 /**
  * SyncError code: the account's devices saw two histories of this team's member list (design §5.5): the
  * team is closed until a new check with an admin.
@@ -362,6 +366,11 @@ export class TeamSpace {
    * Waiting for the user's check (or unverifiable) while the team moved on to a newer key (design §5.6.4): the
    * key held here is no longer the team's, and the new one waits, so the team is closed until then.
    */
+  /** Closed on this device for a reason `activate` closes it on besides the anchor and a list conflict. */
+  closedHere(): boolean {
+    return this.selfConflict || this.closedForCheck();
+  }
+
   private closedForCheck(): boolean {
     const waiting = this.trustState === "waiting_check" || this.trustState === "unverifiable";
     return waiting && !!this.pending?.wrappedTeamKey && this.sealed.size > 0;
@@ -455,6 +464,7 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
+      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, ctx.clock().toISOString());
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
         const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
@@ -467,6 +477,27 @@ export class TeamSpace {
     const signer = await this.startingSigner(ctx, sc, lists);
     this.setWaiting(signer, ctx.userId);
     return undefined;
+  }
+
+  /**
+   * A list under a team key held here that lists this user with keys that aren't theirs: someone swapped their key
+   * (before the team's lists were signed, the server could), and whoever holds it gets the team's keys. The user is
+   * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me).
+   */
+  private async warnIfListedWithOtherKeys(
+    lists: readonly RosterListDto[],
+    me: { userId: string; publicKey: string; signPublicKey: string },
+    at: string,
+  ): Promise<void> {
+    for (const l of lists) {
+      const key = this.keys.get(l.keyVersion);
+      const list = key ? await openList(this.id, l, key) : null;
+      const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
+      if (mine && (mine.publicKey !== me.publicKey || mine.signPublicKey !== me.signPublicKey)) {
+        this.untrusted(LISTED_WITH_OTHER_KEYS, at);
+        return;
+      }
+    }
   }
 
   /** True when one of `lists` opens under a team key this device holds (not one only offered or derived). */

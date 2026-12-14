@@ -27,8 +27,11 @@ export const ROTATION_UNCERTAIN = "rotation_uncertain";
 
 /** What this device holds of the personal vault after a sync: the rotation must cover all of it. */
 export type HeldVault = {
-  /** Live rows as the server last had them; `readable` when the current account key opens them. */
-  rows: { id: string; revision: number; readable: boolean }[];
+  /**
+   * Live rows as the server last had them; `readable` when the current account key opens them. `content`: the row's
+   * ciphertext as held, so a copy served at the same revision must be this very one.
+   */
+  rows: { id: string; revision: number; readable: boolean; content?: string }[];
   /** The newest space list version accepted from the server (0: none yet). */
   spaceListVersion: number;
 };
@@ -173,13 +176,25 @@ async function settle(api: KeyRotationApi, delayMs = 1000, tries = 3): Promise<b
   }
 }
 
+/** A row's ciphertext as one string (see HeldVault.rows' `content`). */
+export function rowContent(r: { wrappedItemKey: string; payloadEnc: string } | { nameEnc: string }): string {
+  return "nameEnc" in r ? `f:${r.nameEnc}` : `i:${r.wrappedItemKey}:${r.payloadEnc}`;
+}
+
 async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
   const refuse = (what: string) =>
     new VaultError(ROTATION_REFUSED, `The server's copy of your vault ${what}. Nothing was changed. Sync this device and try again.`);
-  const served = new Map([...s.items, ...s.folders].map((r) => [r.id, r.revision]));
+  const served = new Map([
+    ...s.items.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
+    ...s.folders.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
+  ]);
   for (const r of held.rows) {
-    const revision = served.get(r.id);
-    if (revision === undefined || revision < r.revision) throw refuse("is older than the one on this device");
+    const srv = served.get(r.id);
+    if (srv === undefined || srv.revision < r.revision) throw refuse("is older than the one on this device");
+    // Same revision, other ciphertext: an older copy relabelled. Re-encrypted it would become the only copy.
+    if (srv.revision === r.revision && r.content !== undefined && srv.content !== r.content) {
+      throw refuse("doesn't match the one on this device");
+    }
   }
   if (held.spaceListVersion > 0) {
     const list = s.spaceList ? await decryptSpaceList(i.accountKey, i.userId, s.spaceList.enc).catch(() => null) : null;

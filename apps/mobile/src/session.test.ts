@@ -122,6 +122,43 @@ describe("MobileSession", () => {
     expect(logins[2]!.body.totpCode).toBe("123456");
   });
 
+  it("a 2FA step past 5 minutes takes no code, and coming back to the app after that ends it", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    let now = 1_000_000;
+    const s = newSession({ fetch: server.fetch, now: () => now });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    // Going to the authenticator app and back keeps it.
+    s.onAppState("background");
+    s.onAppState("active");
+    expect(s.state().totpRequired).toBe(true);
+    now += 5 * 60_000 + 1;
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "login_expired" });
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+
+    await s.signIn(EMAIL, server.password);
+    s.onAppState("background");
+    now += 5 * 60_000 + 1;
+    s.onAppState("active");
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    expect(s.state().notice).toContain("took too long");
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+  });
+
+  it("a login reply with another salt than pre-login gave is refused", async () => {
+    const server = await fakeServer();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (!String(input).endsWith("/api/auth/login") || res.status !== 200) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, salt: "AAAAAAAAAAAAAAAAAAAAAA" }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const s = newSession({ fetch });
+    await s.ready;
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: "login_mismatch" });
+    expect(s.state().phase).toBe("anon");
+  });
+
   it("starts over from the 2FA step", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession({ fetch: server.fetch });

@@ -122,6 +122,10 @@ export const STALE_KEY_MESSAGE = "this edit was encrypted with a team key that h
 export const unfinishedRemoval = (team: string): string =>
   `Removing someone from ${team} isn't finished: they can't open it any more, but the team's key hasn't changed yet. It is tried again at the next sync; if this stays, finish it in the web app's team settings.`;
 
+/** Saves one push may make again under a new id (a move, a conflict copy) before the rest wait, refused. */
+export const MAX_MOVES_PER_RUN = 20;
+export const KEPT_MOVING_MESSAGE = "the server kept refusing this item, so it wasn't sent again: check it before you send it";
+
 export const NO_TEAM_ACCESS_MESSAGE = "you can't save to this team any more: you may have been removed from it";
 /** A row the server lost after a team key change: only sent again when the user says so (see requeueAfterRollback). */
 export const OLDER_KEY_RESTORE_MESSAGE =
@@ -281,6 +285,8 @@ export class Vault {
   private lastError: SyncError | null = null;
   private consecutiveFailures = 0;
   private rejectedThisRun = 0;
+  /** Writes saved again under a new id (moves, conflict copies) in this run: see MAX_MOVES_PER_RUN. */
+  private movesThisRun = 0;
 
   private constructor(o: VaultOptions, cache: CachedVault) {
     this.api = o.api;
@@ -818,6 +824,7 @@ export class Vault {
   /** One push + pull. True when it completed without stopping. */
   private async runOnce(): Promise<boolean> {
     this.rejectedThisRun = 0;
+    this.movesThisRun = 0;
     let stop: Stop | null;
     try {
       stop = await this.push();
@@ -1009,7 +1016,9 @@ export class Vault {
    */
   private async onItemConflict(w: PutItemWrite, body: PutItemBody, errBody: unknown): Promise<void> {
     const parsed = ItemConflictBody.safeParse(errBody);
-    const current = parsed.success ? parsed.data.current : undefined;
+    // Only the server's copy of this very item counts: another row in its place would make a conflict copy of every
+    // save, under ever new ids.
+    const current = parsed.success && parsed.data.current?.id === w.id ? parsed.data.current : undefined;
     if (current && current.payloadEnc === body.payloadEnc && current.wrappedItemKey === body.wrappedItemKey) {
       return this.ackItem(w, current);
     }
@@ -1081,6 +1090,9 @@ export class Vault {
    * VaultLockedError and the write waits.
    */
   private moveItem(w: PutItemWrite, body: PutItemBody, lostTo: LostTo): Promise<void> {
+    // A server that refuses every new id (404) or answers every save with a conflict would keep one push saving the
+    // same item under new ids for good: past the cap the write waits, refused, and the user is told.
+    if (++this.movesThisRun > MAX_MOVES_PER_RUN) return this.reject(w, KEPT_MOVING_MESSAGE);
     return this.usingKey(() => this.moveItemNow(w, body, lostTo));
   }
 
@@ -1288,15 +1300,17 @@ export class Vault {
       this.forceFull = true;
       return;
     }
-    // The server was restored from a backup (another epoch, or a revision behind ours): it may
-    // have lost rows we hold. requeueAfterRollback re-queues only live rows the server is missing
-    // or holds older; tombstones and rows it holds at an equal or higher revision are left alone.
-    // A reset for a purge alone (same epoch, revision not behind) re-queues nothing: a row missing
-    // then was deleted and purged on the server, and must not come back.
+    // Any reset is checked against what this device held. A restore from a backup (another epoch, or a revision behind
+    // ours) may have lost rows: requeueAfterRollback re-queues live rows the server is missing or holds older. A reset
+    // for a purge alone (same epoch, revision not behind) may drop rows (one deleted elsewhere and purged must not
+    // come back), but never serves a row at an older revision than this device holds: that is a server rolling an
+    // item back to an older copy (the ciphertext doesn't bind the revision), so those are sent again too.
+    // Tombstones and rows held at an equal or higher revision are left alone.
     const epochChanged = this.epoch !== undefined && res.epoch !== this.epoch;
     const rolledBack = res.reset && (epochChanged || res.revision < this.revision);
     // Compare server rows + pending only: refused writes stay refused (and discardable).
-    const seen = rolledBack ? this.computeView(false) : null;
+    const seen = res.reset ? this.computeView(false) : null;
+    const servedIds = rolledBack ? null : new Set([...res.items.map((i) => i.id), ...res.folders.map((f) => f.id)]);
     const before = seen ? { items: [...seen.items.values()], folders: [...seen.folders.values()] } : null;
     if (res.reset) {
       this.srvItems.clear();
@@ -1319,7 +1333,11 @@ export class Vault {
       for (const k of this.openedByKept) (k.startsWith("i:") ? this.plainItems : this.plainFolders).delete(k.slice(2));
       this.openedByKept.clear();
     }
-    if (before) this.requeueAfterRollback(before.items, before.folders, rowsUnder);
+    if (before) {
+      // Same-epoch reset: only rows it still serves, at an older revision.
+      const keep = <T extends { id: string }>(xs: T[]) => (servedIds ? xs.filter((x) => servedIds.has(x.id)) : xs);
+      this.requeueAfterRollback(keep(before.items), keep(before.folders), rowsUnder);
+    }
     const moved = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
     if (moved.length > 0) await this.dropMoved(moved);
     this.rebuildView();
@@ -1389,12 +1407,16 @@ export class Vault {
   }
 
   /** The server's live rows as last pulled, and whether this device's key opens each (for an account-key rotation). */
-  heldRows(): { id: string; revision: number; readable: boolean }[] {
+  heldRows(): { id: string; revision: number; readable: boolean; content: string }[] {
     const opens = (p: PlainItem | PlainFolder | undefined) => !(p && "error" in p && p.error === "decrypt");
     const live = (r: { deletedAt: string | null }) => r.deletedAt === null;
     return [
-      ...[...this.srvItems.values()].filter(live).map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainItems.get(r.id)) })),
-      ...[...this.srvFolders.values()].filter(live).map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainFolders.get(r.id)) })),
+      ...[...this.srvItems.values()]
+        .filter(live)
+        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainItems.get(r.id)), content: `i:${r.wrappedItemKey}:${r.payloadEnc}` })),
+      ...[...this.srvFolders.values()]
+        .filter(live)
+        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainFolders.get(r.id)), content: `f:${r.nameEnc}` })),
     ];
   }
 

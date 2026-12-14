@@ -10,11 +10,10 @@ import type { Db } from "../db/client.js";
 import { lockOn } from "../db/locks.js";
 import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
-import { DEFAULT_RATE_LIMITS, ipBucket, ipRateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, ipNetwork, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
 import { clearAttempts, emailHash, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
-import { checkNewMaterial, normEmail } from "../account/routes.js";
-import { verifyLoginTotp } from "../account/two-factor.js";
+import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
@@ -45,11 +44,7 @@ export const SIGNUP_MAILS_PER_NETWORK = 5;
 export const SIGNUP_MAILS_HARD_CAP = 100;
 
 /** The network a sign-up comes from, for its mail limits: an IPv4 address, or an IPv6 /48 (a routed site). */
-function signupNetwork(ip: string | null | undefined): string {
-  if (!ip) return "unknown";
-  const b = ipBucket(ip);
-  return b.endsWith("::/64") ? `${b.slice(0, -5).split(":").slice(0, 3).join(":")}::/48` : b;
-}
+const signupNetwork = ipNetwork;
 export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
 
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
@@ -119,7 +114,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return true;
   }
 
-  app.post("/register", ipRateLimit("register", limits.register, deps.clock), async (c) => {
+  app.post("/register", ipRateLimit("register", limits.register, deps.clock), networkRateLimit("register", limits.register, deps.clock), async (c) => {
     const b = await parseBody(c, S.RegisterRequest);
     const bad = checkNewMaterial(deps, b);
     if (bad) return fail(c, 400, "validation", bad);
@@ -264,9 +259,10 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         .update(emailTokens)
         .set({ usedAt: now, pending: null })
         .where(and(eq(emailTokens.userId, row.userId), eq(emailTokens.purpose, "verify")));
-      return true;
+      return row.userId;
     });
     if (!ok) return fail(c, 400, "validation", "Invalid or expired verification link");
+    await audit(db, ok, "email_confirmed", auditReq(c, config.preloginSecret));
     return c.body(null, 204);
   });
 
@@ -286,7 +282,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ kdf: { ...DEFAULT_KDF }, salt: salt.toString("base64url") });
   });
 
-  app.post("/login", ipRateLimit("login", limits.login, deps.clock), async (c) => {
+  app.post("/login", ipRateLimit("login", limits.login, deps.clock), networkRateLimit("login", limits.login, deps.clock), async (c) => {
     const b = await parseBody(c, S.LoginRequest);
     const email = normEmail(b.email);
     const keys = lockKeys(config.preloginSecret, email, clientIp(c));
@@ -317,10 +313,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         await release(); // asking for the code is not a failed attempt
         return fail(c, 401, "totp_required", "Two-factor code required");
       }
-      const ok = await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.totpCode);
-      if (!ok) {
-        await audit(db, u.id, "login_failed", req);
-        return fail(c, 401, "totp_invalid", "Invalid two-factor code");
+      const gate = await accountTotpGate(deps, c, u, email, b.totpCode, "login");
+      if (gate) {
+        if (gate.failed) await audit(db, u.id, "login_failed", req);
+        else await release(); // locked: answered without trying the code
+        return gate.res;
       }
     }
     await clearAttempts(db, keys);

@@ -1,5 +1,5 @@
-import { eq } from "drizzle-orm";
-import { users } from "../db/schema.js";
+import { and, eq, isNull } from "drizzle-orm";
+import { sessions, users } from "../db/schema.js";
 import type { Tx } from "../vault/revision.js";
 
 /**
@@ -35,7 +35,7 @@ type Checked = Pick<
  * session, starts with this in its transaction, so two of them can't interleave: a password change can't put the
  * old account key back after a re-encryption, and a sign-in with the old password can't outlive its change.
  */
-export async function lockUnchanged(tx: Tx, u: Checked): Promise<void> {
+export async function lockUnchanged(tx: Tx, u: Checked, sessionId?: string): Promise<void> {
   const [cur] = await tx
     .select({
       authHash: users.authHash,
@@ -59,4 +59,13 @@ export async function lockUnchanged(tx: Tx, u: Checked): Promise<void> {
     cur.totpLoginSecretEnc === u.totpLoginSecretEnc &&
     cur.accountKeyVersion === u.accountKeyVersion;
   if (!same) throw new AccountChanged();
+  if (sessionId === undefined) return;
+  // The calling session, again under the user row lock: `u` may have been read after a change on another device
+  // (a re-encryption) that signed this one out, and then matches the row while the request was built against the
+  // old one, e.g. a password change wrapping the old account key.
+  const [s] = await tx
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)));
+  if (!s) throw new AccountChanged();
 }

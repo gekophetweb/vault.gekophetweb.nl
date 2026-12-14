@@ -55,6 +55,51 @@ describe("Session login", () => {
     expect(argon.n).toBe(1);
   });
 
+  it("a 2FA code more than 5 minutes after the password is refused: the password is asked again", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    let now = 1_000_000;
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", now: () => now });
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await expect(s.completeLogin(attempt)).rejects.toMatchObject({ code: "totp_required" });
+    now += 5 * 60_000 + 1;
+    const before = server.state.requests.length;
+    await expect(s.completeLogin(attempt, "123456")).rejects.toMatchObject({ code: "login_expired" });
+    expect(server.state.requests.length).toBe(before);
+    expect(s.state().phase).toBe("anon");
+  });
+
+  it("a login reply with other KDF settings than pre-login gave is refused, and its session ended", async () => {
+    const server = await fakeServer();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (pathOf(input) !== "/api/auth/login" || res.status !== 200) return res;
+      const body = (await res.json()) as { kdf: { iterations: number } };
+      return new Response(JSON.stringify({ ...body, kdf: { ...body.kdf, iterations: body.kdf.iterations + 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    const attempt = await s.prepareLogin("a@example.com", server.password);
+    await expect(s.completeLogin(attempt)).rejects.toMatchObject({ code: "login_mismatch" });
+    expect(s.state().phase).toBe("anon");
+    expect(server.state.requests.some((r) => r.path === "/api/auth/logout")).toBe(true);
+  });
+
+  it("a sign-out in another tab closes the vault in this one too", async () => {
+    const server = await fakeServer();
+    const events = new EventTarget();
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", events });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    expect(s.state().phase).toBe("unlocked");
+    // Another key changing is nothing to this tab.
+    events.dispatchEvent(new StorageEvent("storage", { key: "vault.autoLock", newValue: null }));
+    expect(s.state().phase).toBe("unlocked");
+    events.dispatchEvent(new StorageEvent("storage", { key: "vault.lastUser", newValue: null }));
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+    expect(s.vault).toBeNull();
+  });
+
   it("re-uses the same authKey on totp_required and runs Argon2 once", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server);
