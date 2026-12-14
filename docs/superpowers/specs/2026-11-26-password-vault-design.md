@@ -346,3 +346,25 @@ have had the vault open or held the recovery key. The master password stays.
   the vault locks during the commit the new recovery key was never shown, and the user is told to make a new one.
 - **Limit.** A hostile server can still serve a device that missed the rotation, or a fresh sign-in on a new
   device, the account as it was before it. It can read nothing, but the user sees old data.
+
+## Security review changes, third round (2026-12-14)
+
+- **Confirming a sign-up.** Every sign-up of an unconfirmed address waits on its own link with its own salt. The
+  confirm page gets the KDF settings and salt from the link (`POST /api/auth/verify-email/params`), not from
+  pre-login, which knows only one per address.
+- **Sign-up mails.** An address gets at most 25 sign-up mails a day, 5 of them asked for from one network. Over that the
+  answer is the same and nothing is stored. No pending sign-up is ever pushed out by another.
+- **Unconfirmed accounts don't show.** Pre-login and login answer for them as for an unknown address. The sign-in
+  error tells everyone to confirm their email first if they just signed up.
+- **Which account key is this?** A device keeps fingerprints of the account keys it has had and compares the key a
+  sign-in gives it, not only the version the server names. A key it already replaced, or another one under the same
+  version, stops the sign-in before anything is changed or sent. The user goes on only by saying the server was restored
+  from a backup. A newer key is followed, and the app says so. A device that never saw the old key can't tell.
+- **Changes waiting under an old key and an old password.** When both changed elsewhere, the sign-in asks for the
+  password last used on the device, or an explicit "delete those changes". Nothing is dropped quietly.
+- **Lost replies.** After a commit without an answer the client first ends the rotation (so the commit can't land later)
+  and then asks for the salt. A password change or recovery is asked about for a few seconds before it counts as failed.
+- **A refused write ends the session.** On `account_key_changed` the app signs out at once, keeping what is waiting.
+- **The new recovery key.** Whenever the vault closes before the user said they saved it (lock, sign-out by the server,
+  a closed tab), the web app says to make another.
+- **Activity log.** A user's own rows are kept a year; team rows stay. One account can log 60 exports an hour.

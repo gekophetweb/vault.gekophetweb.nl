@@ -413,3 +413,16 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 - **No item rollback across a key change.** Once a pull ran under the current team key, rows from the server open
   only under that key; a kept older key opens only rows that were already local.
 
+## Security review changes, third round (2026-12-14)
+
+- **Access stops before the rotation.** A rotation is refused when the team changed while it was made, so someone being
+  removed could stay in by writing all the time. The admin's device now first stops their access
+  (`POST /api/teams/:id/members/:userId/suspend`), then rotates without them. While someone is suspended the server accepts
+  only a rotation that removes them. They stay in the signed list until then, and they don't count as an admin.
+- **The server can't start a removal.** A device never removes someone because the server says they are suspended: it
+  stops (`removal_unfinished`), and an admin presses "Finish removing" or "Give access back" (`DELETE …/suspend`).
+- **Nothing is sealed under a wiped key.** Locking zeroes the keys in memory. Work that was still running now uses its own
+  copy and sends nothing after a lock, and the crypto refuses an all-zero key.
+- **No way back to an older team key.** A rename takes only the name from the answer, and a team listed at a lower key
+  version than the device holds is closed.
+- **Rows count as pulled under the key the request was made with,** not the one held when the answer arrives.

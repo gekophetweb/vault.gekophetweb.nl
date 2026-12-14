@@ -21,6 +21,8 @@ export const MAX_FOLDERS_PER_USER = 2_000;
 export const MAX_TEAM_MEMBERS = 50;
 /** Teams per user, memberships of any status. */
 export const MAX_TEAMS_PER_USER = 20;
+/** Max length of a team's encrypted "passwords to change" list: every item of a full team, once. */
+export const MAX_NOTES_CHARS = 1_500_000;
 /** Open (unaccepted) invites per team. */
 export const MAX_OPEN_INVITES = 20;
 
@@ -89,6 +91,11 @@ export const EncStringIn = z
   .string()
   .max(90_000)
   .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A team's "passwords to change" list, which may name every item of the team. */
+export const NotesEncIn = z
+  .string()
+  .max(MAX_NOTES_CHARS)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
 /** A wrapped item key: same strict v1 shape as EncStringIn but at most 512 chars. */
 export const WrappedKeyIn = z
   .string()
@@ -109,7 +116,8 @@ const AuthKey = z.string().min(1).max(64);
  */
 const NewAuthKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Expected a 32-byte base64url key");
 const Salt = z.string().min(1).max(64);
-const Uuid = z.string().uuid();
+/** Lowercase, as the server stores ids: compared as strings, so "A…" and "a…" must not be two ids. */
+const Uuid = z.string().uuid().toLowerCase();
 const Iso = z.string();
 
 export const Empty = z.object({});
@@ -233,6 +241,9 @@ export const RegisterResponse = Empty;
  */
 export const VerifyEmailRequest = z.object({ token: z.string().min(1), authKey: AuthKey });
 export const VerifyEmailResponse = Empty;
+/** `POST /api/auth/verify-email/params`: the KDF settings and salt of the sign-up a link belongs to. */
+export const VerifyEmailParamsRequest = z.object({ token: z.string().min(1).max(200) });
+export const VerifyEmailParamsResponse = PreloginResponse;
 
 export const LoginRequest = z.object({
   email: z.string().email(),
@@ -562,7 +573,7 @@ export const RotateTeamRequest = z.object({
   baseRevision: z.number().int().nonnegative(),
   keyVersion: z.number().int().positive(),
   nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
-  notesEnc: EncStringIn,
+  notesEnc: NotesEncIn,
   /** The new roster (exactly `members`), under the new key. */
   rosterEnc: EncStringIn,
   /** The `seq` of the new roster. */
@@ -586,7 +597,7 @@ export const RotateTeamRequest = z.object({
 export const RotateTeamResponse = TeamDto;
 
 /** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
-export const PutTeamNotesRequest = z.object({ notesEnc: EncStringIn, keyVersion: z.number().int().positive() });
+export const PutTeamNotesRequest = z.object({ notesEnc: NotesEncIn, keyVersion: z.number().int().positive() });
 export const PutTeamNotesResponse = Empty;
 
 export const DeleteTeamRequest = DeleteAccountRequest;
@@ -603,6 +614,8 @@ export const TeamMemberDto = z.object({
   email: z.string(),
   role: TeamRole,
   status: TeamMemberStatus.optional(),
+  /** Admin view: an admin is removing this confirmed member; their access has stopped already. */
+  suspended: z.boolean().optional(),
   /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
   publicKey: z.string().nullable().optional(),
   signPublicKey: B64url32.optional(),
@@ -681,6 +694,14 @@ export const SetMemberRoleRequest = z
 export const SetMemberRoleResponse = Empty;
 
 export const RemoveMemberResponse = Empty;
+
+/**
+ * `POST|DELETE /api/teams/:id/members/:userId/suspend` (admin): stops a confirmed member's access at once, before
+ * the key change that removes them, or gives it back. While anyone is suspended a rotation must remove them.
+ */
+export const SuspendMemberResponse = Empty;
+/** `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good. */
+export const EmptyTeamTrashResponse = z.object({ removed: z.number().int().nonnegative() });
 
 export const TeamAuditEventDto = z.object({
   /** Where the next page starts (`before`). Absent on older servers. */

@@ -145,6 +145,40 @@ describe("team settings as an admin", () => {
     w.session.dispose();
   });
 
+  it("a removal that isn't finished shows so, and can be finished or called off", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    await w.world.client(USER_ID).suspendMember(teamId, B_ID);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const members = region("Members");
+    expect(await members.findByText(/Can't open this team any more/)).toBeTruthy();
+    expect(members.queryByLabelText(`Role of ${B_EMAIL}`)).toBeNull();
+    await user.click(members.getByRole("button", { name: `Give ${B_EMAIL} access back` }));
+    await waitFor(() => expect(w.world.team(teamId).members.get(B_ID)!.suspended).toBe(false));
+    expect(await members.findByLabelText(`Role of ${B_EMAIL}`)).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("empties the trash after asking", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const vault = w.session.account!.team(teamId)!.vault;
+    const id = await vault.saveItem(null, newItemPayload({ name: "Old" }), null);
+    await vault.deleteItem(id);
+    await w.session.syncAndWait();
+    const asked = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const trash = within(await screen.findByRole("region", { name: "Trash" }));
+    await user.click(trash.getByRole("button", { name: "Empty trash" }));
+    expect(asked).toHaveBeenCalledWith(expect.stringContaining("1 item"));
+    expect(await trash.findByText("The trash is empty.")).toBeTruthy();
+    expect(w.world.team(teamId).space.itemRows.size).toBe(0);
+    w.session.dispose();
+  });
+
   it("renames the team and shows the activity log", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");

@@ -66,6 +66,7 @@ const CHECK_WARNINGS = {
 } as const;
 export type AccountLike = {
   personal: VaultLike;
+  spaceListError?(): { message: string } | null;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
   personalVaults(): readonly SpaceView[];
@@ -333,6 +334,8 @@ export class VaultData {
     for (const t of this.account()?.teams() ?? []) {
       if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
     }
+    // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
+    error ??= this.account()?.spaceListError?.()?.message ?? null;
     return { pending, error, rejected };
   }
 

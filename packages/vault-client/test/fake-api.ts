@@ -386,6 +386,8 @@ export class FakeApi implements VaultApi {
 type Member = {
   role: TeamRole;
   status: TeamMemberStatus;
+  /** An admin stopped their access (a removal under way). */
+  suspended?: boolean;
   wrappedTeamKey: string | null;
 };
 
@@ -532,6 +534,17 @@ export class FakeServer {
   private verdict(code: ApiError["code"], message: string, status: number, extra: object = {}): ApiError {
     return new ApiError(code, message, status, { code, message, ...extra }, true);
   }
+  /** As POST and DELETE /api/teams/:id/members/:userId/suspend. */
+  private suspend(userId: string, teamId: string, target: string, on: boolean): void {
+    const t = this.access(userId, teamId, true);
+    const m = t.members.get(target);
+    if (m?.status !== "confirmed") this.notFound();
+    m.suspended = on;
+  }
+  /** Changes the answer to a rename (a hostile server). */
+  renameAnswer: ((dto: TeamDto) => TeamDto) | null = null;
+  /** An older server, without the suspend route. */
+  noSuspend = false;
   private notFound(): never {
     throw this.verdict("not_found", "Not found", 404);
   }
@@ -558,14 +571,14 @@ export class FakeServer {
   }
 
   private myTeams(userId: string): TeamDto[] {
-    return [...this.teams.values()].filter((t) => t.members.has(userId)).map((t) => this.dto(t, userId));
+    return [...this.teams.values()].filter((t) => t.members.has(userId) && !t.members.get(userId)!.suspended).map((t) => this.dto(t, userId));
   }
 
   /** The team, if `userId` is a confirmed member (an admin, with `admin`); else 404. */
   private access(userId: string, teamId: string, admin = false): FakeTeam {
     const t = this.teams.get(teamId);
     const m = t?.members.get(userId);
-    if (!t || !m || m.status !== "confirmed" || (admin && m.role !== "admin")) this.notFound();
+    if (!t || !m || m.status !== "confirmed" || m.suspended || (admin && m.role !== "admin")) this.notFound();
     return t;
   }
 
@@ -775,7 +788,7 @@ export class FakeServer {
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
         t.nameEnc = b.nameEnc;
         t.space.revision++;
-        return this.dto(t, userId);
+        return this.renameAnswer ? this.renameAnswer(this.dto(t, userId)) : this.dto(t, userId);
       },
       deleteTeam: async (teamId) => {
         log("deleteTeam " + teamId);
@@ -811,6 +824,7 @@ export class FakeServer {
             b.folders.map((f) => f.id),
             [...t.space.folderRows.keys()],
           );
+        if ([...t.members].some(([id, m]) => m.suspended && !removing.has(id))) this.conflict();
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
         if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
         for (const id of removing) t.members.delete(id);
@@ -854,7 +868,7 @@ export class FakeServer {
         const rows = [...t.members].filter(([id]) => !this.hideFromMembers.has(id)).map(([id, m]) => ({ id, m, user: this.user(id) }));
         if (!admin) {
           return {
-            members: rows.filter((r) => r.m.status === "confirmed").map((r) => ({ email: r.user.email, role: r.m.role })),
+            members: rows.filter((r) => r.m.status === "confirmed" && !r.m.suspended).map((r) => ({ email: r.user.email, role: r.m.role })),
           };
         }
         return {
@@ -863,6 +877,7 @@ export class FakeServer {
             email: r.user.email,
             role: r.m.role,
             status: r.m.status,
+            ...(r.m.suspended ? { suspended: true } : {}),
             publicKey: r.m.status === "confirmed" ? (this.memberKeyOverride.get(r.id) ?? r.user.keys?.publicKey ?? null) : null,
             // As apps/server/src/teams/members.ts: a confirmed member's signing key and keySig, when they have them.
             ...(r.m.status === "confirmed" ? this.viewSignKeys(r.id, r.user.keys) : {}),
@@ -972,6 +987,27 @@ export class FakeServer {
         }
         m.role = b.role;
         return {};
+      },
+      suspendMember: async (teamId, target) => {
+        log("suspendMember " + teamId);
+        if (this.noSuspend) this.notFound();
+        this.suspend(userId, teamId, target, true);
+        return {};
+      },
+      unsuspendMember: async (teamId, target) => {
+        log("unsuspendMember " + teamId);
+        this.suspend(userId, teamId, target, false);
+        return {};
+      },
+      emptyTeamTrash: async (teamId) => {
+        log("emptyTeamTrash " + teamId);
+        const { space } = this.access(userId, teamId, true);
+        let removed = 0;
+        for (const rows of [space.itemRows, space.folderRows] as Map<string, { deletedAt: string | null }>[]) {
+          for (const [id, r] of [...rows]) if (r.deletedAt !== null && rows.delete(id)) removed++;
+        }
+        if (removed > 0) space.purgedRevision = ++space.revision;
+        return { removed };
       },
       removeMember: async (teamId, target) => {
         log("removeMember " + teamId);

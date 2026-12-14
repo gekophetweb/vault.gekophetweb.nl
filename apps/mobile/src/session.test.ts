@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KdfParamsError, newItemPayload } from "@vault/core";
-import { CONFLICT_FIELD, Vault, VaultAccount } from "@vault/vault-client";
+import { CONFLICT_FIELD, KEY_WENT_BACK, Vault, VaultAccount } from "@vault/vault-client";
 import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, PASSWORD_EVERY_MS } from "./biometric-unlock";
 import { formFromRow, newItemDefaults } from "./item-form";
 import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
@@ -439,11 +439,30 @@ describe("MobileSession", () => {
     await server.rotateElsewhere();
 
     await s.signIn(EMAIL, server.password);
-    expect(s.state()).toMatchObject({ phase: "unlocked", notice: null, biometric: "off" });
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: expect.stringContaining("re-encrypted with a new key"), biometric: "off" });
     await s.account()!.sync();
     expect(s.account()!.personal.items().map((i) => i.payload.name).sort()).toEqual(["Bank", "Queued"]);
     expect(s.account()!.personal.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
     expect((await env.storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+  });
+
+  it("stops when the server offers a key this device already replaced, until the user says it's right", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const { storage } = env;
+    const rec = (await storage.getAccount(USER_ID))!;
+    expect(rec.keyIds).toHaveLength(1);
+    await s.lock();
+    const newer = { ...rec, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] };
+    await storage.putAccount(newer);
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    expect(s.state().phase).toBe("anon");
+    expect(await storage.getAccount(USER_ID)).toEqual(newer);
+    await s.signIn(EMAIL, server.password, { olderKey: true });
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.state().notice).toContain("before your last key change");
+    s.dismissNotice();
+    expect(s.state().notice).toBeNull();
   });
 
   it("a refresh finishing during sign-out puts no token back", async () => {

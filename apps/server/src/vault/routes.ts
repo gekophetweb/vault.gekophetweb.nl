@@ -8,6 +8,8 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
+import { isUniqueViolation } from "../db/errors.js";
+import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { teamAccess } from "../teams/access.js";
@@ -66,13 +68,6 @@ const requireAccountKey = (space: Space, version: number | undefined): void => {
   if (space.kind !== "personal" || space.accountKeyVersion === undefined) return;
   const bad = accountKeyRefusal(space.accountKeyVersion, version);
   if (bad) throw new Reply(bad.status, { code: bad.code, message: bad.message });
-};
-
-const isUniqueViolation = (e: unknown): boolean => {
-  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
-    if ((x as { code?: unknown }).code === "23505") return true;
-  }
-  return false;
 };
 
 /** Item count and quota used in a space. */
@@ -164,7 +159,13 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
    * The client reports an export; the kind is part of the event name (audit_log.event is free text).
    * A team export is an admin's, recorded on the team; anyone else gets the unknown-team 404.
    */
-  app.post("/audit/export", async (c) => {
+  const exportLimit = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.exportLog,
+    ...deps.rateLimits?.exportLog,
+    now: deps.clock,
+  });
+  app.post("/audit/export", exportLimit, async (c) => {
     const { kind, teamId } = await parseBody(c, S.RecordExportRequest);
     const userId = c.get("userId");
     const req = auditReq(c, deps.config.preloginSecret);

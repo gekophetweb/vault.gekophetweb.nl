@@ -31,7 +31,7 @@ export async function liveFolder(tx: Tx, s: Space, id: string): Promise<boolean>
 
 /** True when `candidate` is `id` itself or sits below it in the space's live folder tree. */
 export async function wouldCycle(tx: Tx, s: Space, id: string, candidate: string): Promise<boolean> {
-  if (candidate === id) return true;
+  if (candidate.toLowerCase() === id.toLowerCase()) return true;
   const own = (alias: string) =>
     s.kind === "personal" ? sql`${sql.raw(alias)}.user_id = ${s.userId}` : sql`${sql.raw(alias)}.team_id = ${s.teamId}`;
   const rows = await tx.execute(sql`

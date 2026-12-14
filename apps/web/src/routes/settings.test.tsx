@@ -83,10 +83,11 @@ describe("settings: change password", () => {
     await user.type(r.getByLabelText("New master password"), NEW_PW);
     await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
     await user.click(r.getByRole("button", { name: "Change master password" }));
-    expect((await r.findByRole("alert")).textContent).toMatch(/reach the server/i);
+    // The server is asked a few times: the request may still be on its way.
+    expect((await r.findByRole("alert", {}, { timeout: 8000 })).textContent).toMatch(/reach the server/i);
     expect((await storage.getAccount(USER_ID))!.salt).toBe(before.salt);
     session.dispose();
-  });
+  }, 15_000);
 
   it("a wrong current password shows an error and makes no network call", async () => {
     const { server, session, region, user } = await setup();

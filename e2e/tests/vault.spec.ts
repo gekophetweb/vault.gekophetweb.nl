@@ -33,7 +33,7 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
   });
 
   await test.step("verify the email address from the Mailpit message", async () => {
-    await confirmEmail(page, await verificationLink(request, email), email);
+    await confirmEmail(page, await verificationLink(request, email));
   });
 
   await test.step("log in", async () => {

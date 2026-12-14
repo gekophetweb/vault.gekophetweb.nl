@@ -36,7 +36,10 @@ export function RegisterPage() {
   if (step.kind === "done") {
     return (
       <AuthShell title="Check your email" lead={`We sent a confirmation link to ${step.email}.`}>
-        <p>Open the link and enter your email and master password to activate your account.</p>
+        <p>Open the link and enter your master password to activate your account.</p>
+        <p className="hint">
+          Nothing there? Check your spam folder. You can sign up again for a new link, but an address only gets a few of these emails a day.
+        </p>
         <Link className="btn btn-primary btn-wide" to="/login">
           Go to sign in
         </Link>

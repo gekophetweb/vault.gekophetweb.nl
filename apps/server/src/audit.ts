@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { and, isNull, lt, notLike } from "drizzle-orm";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog } from "./db/schema.js";
@@ -28,6 +29,9 @@ export type AuditEvent =
   | "team_removed"
   | "team_left"
   | "team_rotated"
+  | "team_suspended"
+  | "team_restored"
+  | "team_trash_emptied"
   | "team_export_plain"
   | "team_export_encrypted"
   | "operator_granted"
@@ -74,6 +78,21 @@ export async function audit(
 
 /** Who or what a team event is about (shown in the team's activity log). */
 export type AuditAbout = { targetUserId?: string; detail?: string };
+
+/** How long an account's own events are kept. A team's log, and who was made operator, stay. */
+const PERSONAL_AUDIT_DAYS = 365;
+
+export async function purgeAudit(db: Db, now: Date): Promise<void> {
+  await db.orm
+    .delete(auditLog)
+    .where(
+      and(
+        isNull(auditLog.teamId),
+        notLike(auditLog.event, "operator_%"),
+        lt(auditLog.createdAt, new Date(now.getTime() - PERSONAL_AUDIT_DAYS * 86_400_000)),
+      ),
+    );
+}
 
 /** Same as audit, on any executor (e.g. inside a transaction). */
 export async function auditIn(

@@ -1,13 +1,19 @@
-import { describe, expect, it } from "vitest";
-import { DecryptError, decryptSpaceList, encryptSpaceList, generateKey, newItemPayload, recoverAccount, unlockAccount, type KdfParams } from "@vault/core";
+import { describe, expect, it, vi } from "vitest";
+import { DecryptError, createUserKeys, decryptSpaceList, encryptSpaceList, generateKey, newItemPayload, recoverAccount, unlockAccount, type KdfParams } from "@vault/core";
 import { ApiError } from "@vault/api-client";
 import {
   MemoryStorage,
   ROTATION_REFUSED,
   ROTATION_UNCERTAIN,
   VaultAccount,
+  KEY_WENT_BACK,
+  OLD_PASSWORD_NEEDED,
+  accountKeyId,
+  compareAccountKey,
   followKeyChange,
   keyChangeNotice,
+  materialApplied,
+  withKeyId,
   moveCacheToNewKey,
   rotateAccountKey,
 } from "../src/index.js";
@@ -128,6 +134,7 @@ describe("rotateAccountKey", () => {
   it("a commit whose answer was lost counts when the server has the new salt; unknown stays unknown", async () => {
     const { server, oldKey, a } = await seeded();
     a.close();
+    // Dropped: the rotation is ended first, so the commit can't land later, and then it is sure that nothing changed.
     server.keyRotationReplyLost = "dropped";
     await expect(rotateAccountKey(input(server, oldKey))).rejects.toMatchObject({ code: "network" });
     expect(server.keyRotationCommits).toHaveLength(0);
@@ -263,13 +270,20 @@ describe("a device that was offline during the rotation", () => {
   it("drops and counts what no key opens, and says so", async () => {
     const { storage, d, r } = await offlineDevice();
     d.close();
+    const cached = { salt: "s", wrappedAccountKey: "v1.AAAAAAAAAAAAAAAA.AAAA" };
+    const before = storage.snapshot(A);
+    // Without the old key nothing is dropped on the quiet: the user gets to type the password it was under.
+    const ask = followKeyChange({ storage, userId: A, cached, change: "newer", wrapKeys: [generateKey()], accountKey: r.accountKey });
+    await expect(ask).rejects.toMatchObject({ code: OLD_PASSWORD_NEEDED, message: expect.stringContaining("3 changes") });
+    expect(storage.snapshot(A)).toEqual(before);
     const moved = await followKeyChange({
       storage,
       userId: A,
-      cached: { salt: "s", wrappedAccountKey: "v1.AAAAAAAAAAAAAAAA.AAAA" },
-      login: { accountKeyVersion: 2 },
+      cached,
+      change: "newer",
       wrapKeys: [generateKey()],
       accountKey: r.accountKey,
+      answer: { discardChanges: true },
     });
     expect(moved).toEqual({ lost: 3, older: false });
     expect(keyChangeNotice(moved)).toContain("3 changes");
@@ -279,7 +293,7 @@ describe("a device that was offline during the rotation", () => {
       storage,
       userId: A,
       cached: { salt: "s", wrappedAccountKey: "w", accountKeyVersion: 2 },
-      login: { accountKeyVersion: 2 },
+      change: null,
       wrapKeys: [],
       accountKey: r.accountKey,
     });
@@ -288,5 +302,61 @@ describe("a device that was offline during the rotation", () => {
 
   it("warns when the server is back at an older key version", () => {
     expect(keyChangeNotice({ lost: 0, older: true })).toContain("before your last key change");
+    expect(keyChangeNotice({ lost: 0, older: false })).toContain("If you didn't do that");
+  });
+
+  describe("compareAccountKey: the key itself counts, not the version the server names", () => {
+    const rec = (accountKeyVersion: number, keyIds?: string[]) => ({ salt: "s", wrappedAccountKey: "w", accountKeyVersion, ...(keyIds ? { keyIds } : {}) });
+    const [k1, k2, k3] = [generateKey(), generateKey(), generateKey()];
+    const refused = { code: KEY_WENT_BACK };
+
+    it("takes the same key and a newer, unknown one", async () => {
+      const ids = await withKeyId(await withKeyId(undefined, k1), k2);
+      expect(await compareAccountKey({ cached: null, accountKeyVersion: 4, accountKey: k1 })).toEqual({ change: null, keyIds: [await accountKeyId(k1)] });
+      expect(await compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 2, accountKey: k2 })).toEqual({ change: null, keyIds: ids });
+      expect(await compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 3, accountKey: k3 })).toEqual({ change: "newer", keyIds: [...ids, await accountKeyId(k3)] });
+    });
+
+    it("stops on an older version, another key under the same version, and an old key sold as a new one", async () => {
+      const ids = await withKeyId(await withKeyId(undefined, k1), k2);
+      await expect(compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 1, accountKey: k1 })).rejects.toMatchObject(refused);
+      await expect(compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 2, accountKey: k3 })).rejects.toMatchObject(refused);
+      await expect(compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 9, accountKey: k1 })).rejects.toMatchObject(refused);
+      // The user says the server was restored: from then on the old key is the current one.
+      const back = await compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 1, accountKey: k1, answer: { olderKey: true } });
+      expect(back).toEqual({ change: "older", keyIds: [await accountKeyId(k2), await accountKeyId(k1)] });
+    });
+
+    it("a record from before fingerprints is compared through its own copy of the private key", async () => {
+      const { upload } = await createUserKeys(k1);
+      const old = { ...rec(2), keys: upload };
+      expect((await compareAccountKey({ cached: old, accountKeyVersion: 2, accountKey: k1 })).change).toBeNull();
+      await expect(compareAccountKey({ cached: old, accountKeyVersion: 2, accountKey: k2 })).rejects.toMatchObject(refused);
+      expect((await compareAccountKey({ cached: old, accountKeyVersion: 3, accountKey: k2 })).change).toBe("newer");
+    });
+  });
+
+  it("materialApplied: a request that is still on its way isn't called failed too early", async () => {
+    const answers = ["old", "old", "new"];
+    const api = { prelogin: async () => ({ salt: answers.shift() ?? "old" }) };
+    expect(await materialApplied(api, "a@example.com", "new", { delayMs: 0 })).toBe(true);
+    expect(await materialApplied(api, "a@example.com", "new", { delayMs: 0 })).toBe(false);
+    const down = { prelogin: () => Promise.reject(new Error("offline")) };
+    expect(await materialApplied(down, "a@example.com", "new", { delayMs: 0 })).toBeNull();
+  });
+
+  it("a write refused for its account key tells the app at once", async () => {
+    const { server, a, oldKey } = await seeded();
+    const onKeyChanged = vi.fn();
+    const b = await VaultAccount.open({ api: server.client(A), storage: new MemoryStorage(), userId: A, accountKey: oldKey, accountKeyVersion: 1, userKeys: server.user(A).keys, onKeyChanged });
+    await b.sync();
+    expect(onKeyChanged).not.toHaveBeenCalled();
+    server.user(A).accountKeyVersion = 2;
+    await b.personal.saveItem(null, newItemPayload({ name: "Late" }), null);
+    await b.sync();
+    expect(onKeyChanged).toHaveBeenCalled();
+    expect(b.personal.status().pending).toBe(1);
+    a.close();
+    b.close();
   });
 });

@@ -1,11 +1,11 @@
-import type { VaultStatus } from "@vault/vault-client";
+import type { SyncError, VaultStatus } from "@vault/vault-client";
 
 export type PillState = { tone: "ok" | "busy" | "warn" | "danger"; text: string; detail?: string };
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** What the sync pill says for a vault status. */
-export function pillState(s: VaultStatus, online: boolean): PillState {
+export function pillState(s: VaultStatus, online: boolean, listError: SyncError | null = null): PillState {
   if (s.rejected > 0) return { tone: "danger", text: `${plural(s.rejected, "change", "changes")} rejected` };
   if (s.syncing) return { tone: "busy", text: "Syncing" };
   if (!online || s.lastError?.code === "network") {
@@ -18,20 +18,24 @@ export function pillState(s: VaultStatus, online: boolean): PillState {
         : s.lastError.message;
     return { tone: "danger", text: `Sync problem (${s.lastError.code})`, detail };
   }
+  // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
+  if (listError && listError.code !== "network") return { tone: "danger", text: "Problem with your teams", detail: listError.message };
   if (s.pending > 0) return { tone: "busy", text: `${s.pending} pending` };
   return { tone: "ok", text: "Synced" };
 }
 
 export function StatusPill({
   status,
+  listError = null,
   online,
   onOpenRejected,
 }: {
   status: VaultStatus;
+  listError?: SyncError | null;
   online: boolean;
   onOpenRejected: () => void;
 }) {
-  const p = pillState(status, online);
+  const p = pillState(status, online, listError);
   const body = (
     <>
       <span className="pill-dot" aria-hidden="true" />

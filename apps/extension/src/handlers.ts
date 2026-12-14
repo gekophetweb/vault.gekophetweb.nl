@@ -101,6 +101,8 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       else lastError ??= t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
     }
   }
+  // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
+  lastError ??= account?.spaceListError()?.message ?? null;
   if (account?.signedRosters) {
     // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
     const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
@@ -152,7 +154,7 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     case "state":
       return popupState(session);
     case "signIn":
-      return session.signIn(req.email, req.password);
+      return session.signIn(req.email, req.password, req.answer);
     case "submitTotp":
       return session.submitTotp(req.code);
     case "cancelSignIn":

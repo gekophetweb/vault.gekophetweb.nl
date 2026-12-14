@@ -289,6 +289,12 @@ export class TeamSpace {
    */
   async activate(ctx: ActivateContext): Promise<void> {
     if (!this.confirmed || this.rejoin) return;
+    if (this.version < Math.max(0, ...this.sealed.keys())) {
+      // Never back to an older key than one already taken here: a removed member may still have it.
+      this.closeVault();
+      this.untrusted(`This team is listed with an older key (version ${this.version}) than the one held here`, ctx.clock().toISOString());
+      return;
+    }
     try {
       await this.openKeys(ctx);
       const trust = ctx.signed?.trust(this.id);

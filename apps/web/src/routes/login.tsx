@@ -2,9 +2,11 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { KeyChangeQuestion, keyQuestionOf, type KeyQuestion } from "../components/KeyChangeQuestion";
 import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
+import type { KeyChangeAnswer } from "@vault/vault-client";
 import type { LoginAttempt } from "../session";
 import { useSession } from "../session-context";
 
@@ -20,6 +22,9 @@ export function LoginPage() {
   // Kept between the first submit and the TOTP resubmit so Argon2 runs only once.
   const attempt = useRef<LoginAttempt | null>(null);
   const [needCode, setNeedCode] = useState(false);
+  // The vault's encryption key changed in a way the user has to say something about first.
+  const [question, setQuestion] = useState<KeyQuestion | null>(null);
+  const [answer, setAnswer] = useState<KeyChangeAnswer>({});
   const codeRef = useRef<HTMLInputElement>(null);
   const resetAttempt = () => {
     attempt.current?.wrapKey.fill(0);
@@ -44,7 +49,7 @@ export function LoginPage() {
     try {
       if (!attempt.current) {
         setBusy("keys");
-        attempt.current = await session.prepareLogin(email.trim(), pw);
+        attempt.current = await session.prepareLogin(email.trim(), pw, ...(question ? [answer] : []));
       }
       setBusy("server");
       await session.completeLogin(attempt.current, needCode ? code.trim() : undefined);
@@ -60,6 +65,8 @@ export function LoginPage() {
           resetAttempt();
           setNeedCode(false);
           setCode("");
+          const q = keyQuestionOf(err);
+          if (q) setQuestion(q);
         }
         setError(describeError(err));
       }
@@ -89,6 +96,7 @@ export function LoginPage() {
               <label htmlFor="login-pw">Master password</label>
               <SecretInput id="login-pw" value={pw} onChange={setPw} autoComplete="current-password" required />
             </div>
+            {question && <KeyChangeQuestion question={question} answer={answer} onChange={setAnswer} />}
           </>
         ) : (
           <div className="field">

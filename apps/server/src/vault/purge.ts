@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
 import type { Tx } from "./revision.js";
@@ -7,6 +7,8 @@ export const TRASH_DAYS = 30;
 const DAY_MS = 86_400_000;
 
 type Owner = { col: "userId" | "teamId"; id: string };
+/** Which trashed rows go. */
+type Expired = (t: typeof items | typeof folders) => SQL | undefined;
 
 /**
  * Hard-deletes items and folders soft-deleted more than 30 days ago, per space (each user's
@@ -19,7 +21,7 @@ type Owner = { col: "userId" | "teamId"; id: string };
  */
 export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   const cutoff = new Date(now.getTime() - TRASH_DAYS * DAY_MS);
-  const expired = (t: typeof items | typeof folders) => and(isNotNull(t.deletedAt), lt(t.deletedAt, cutoff));
+  const expired: Expired = (t) => and(isNotNull(t.deletedAt), lt(t.deletedAt, cutoff));
   const owners = (col: "userId" | "teamId") =>
     db.orm
       .selectDistinct({ id: items[col] })
@@ -31,21 +33,35 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
     ...(await owners("teamId")).flatMap((r) => (r.id ? [{ col: "teamId" as const, id: r.id }] : [])),
   ];
   let total = 0;
-  for (const o of spaces) total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired));
+  let failed: unknown;
+  for (const o of spaces) {
+    // One space that can't be purged must not keep every other one's trash around.
+    try {
+      total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired));
+    } catch (e) {
+      failed ??= e;
+    }
+  }
   // A delta from below purged_revision resets anyway, so these moves can never be asked for again.
   await db.orm
     .delete(spaceMoves)
     .where(sql`${spaceMoves.revision} <= (select ${users.purgedRevision} from ${users} where ${users.id} = ${spaceMoves.userId})`);
+  if (failed !== undefined) throw failed;
   return total;
 }
 
-async function purgeSpace(
-  tx: Tx,
-  o: Owner,
-  expired: (t: typeof items | typeof folders) => ReturnType<typeof and>,
-): Promise<number> {
+/** Hard-deletes a team's whole trash now, whatever its age. The caller holds the team's row lock. */
+export function purgeTeamTrash(tx: Tx, teamId: string): Promise<number> {
+  return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => isNotNull(t.deletedAt));
+}
+
+async function purgeSpace(tx: Tx, o: Owner, expired: Expired): Promise<number> {
   const head = o.col === "userId" ? users : teams;
   await tx.select({ id: head.id }).from(head).where(eq(head.id, o.id)).for("update");
+  // Rows that stay never keep pointing at a folder that goes (a foreign key): normally none do.
+  const going = tx.select({ id: folders.id }).from(folders).where(and(eq(folders[o.col], o.id), expired(folders)));
+  await tx.update(items).set({ folderId: null }).where(and(eq(items[o.col], o.id), inArray(items.folderId, going)));
+  await tx.update(folders).set({ parentId: null }).where(and(eq(folders[o.col], o.id), inArray(folders.parentId, going)));
   const gone = [
     ...(await tx
       .delete(items)

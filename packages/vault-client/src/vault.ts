@@ -726,8 +726,11 @@ export class Vault {
     const gen = this.lockGen;
     const now = this.clock();
     const folderId = id ?? uuidv7();
-    for (let p = parentId; p !== null; p = this.viewFolders.get(p)?.parentId ?? null) {
+    // `above`: the folders come from the server, which could send a loop.
+    const above = new Set<string>();
+    for (let p = parentId; p !== null && !above.has(p); p = this.viewFolders.get(p)?.parentId ?? null) {
       if (p === folderId) throw new VaultError("invalid_parent", "A folder can't be moved into itself");
+      above.add(p);
     }
     const existing = this.viewFolders.get(folderId);
     const b = opts.builtOn;
@@ -1264,6 +1267,8 @@ export class Vault {
   }
 
   private async pull(): Promise<void> {
+    // The key version when the request goes out: a new key taken while it runs says nothing about these rows.
+    const under = this.keyVersion;
     const res = await this.api.sync(this.forceFull ? 0 : this.revision, this.epoch);
     // The server was restored from a backup (another epoch, or a revision behind ours): it may
     // have lost rows we hold. requeueAfterRollback re-queues only live rows the server is missing
@@ -1291,8 +1296,8 @@ export class Vault {
     this.epoch = res.epoch;
     this.forceFull = false;
     const rowsUnder = this.pulledUnder;
-    if (this.keyVersion !== null) {
-      this.pulledUnder = this.keyVersion;
+    if (under !== null) this.pulledUnder = under;
+    if (under !== null && under === this.keyVersion) {
       for (const k of this.openedByKept) (k.startsWith("i:") ? this.plainItems : this.plainFolders).delete(k.slice(2));
       this.openedByKept.clear();
     }

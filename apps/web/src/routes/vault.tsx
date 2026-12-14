@@ -381,7 +381,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} listError={account?.spaceListError() ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>

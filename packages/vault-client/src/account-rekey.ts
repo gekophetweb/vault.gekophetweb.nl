@@ -91,8 +91,8 @@ const ROW_OVERHEAD = 120;
  *
  * The server's answer is checked against `held` first: a row or space list it leaves out, or serves from an older
  * state, would be lost for good (ROTATION_REFUSED). A row that this device can't open either goes along as it is:
- * it stays unreadable, and can't block the rotation. When the commit gets no answer, the server is asked for the
- * salt it now has: the new one means it went through. If it can't be asked: ROTATION_UNCERTAIN.
+ * it stays unreadable, and can't block the rotation. When the commit gets no answer, the rotation is ended and the
+ * server is asked for the salt it now has: the new one means the commit went through. If it can't be asked: ROTATION_UNCERTAIN.
  */
 export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<RotatedAccount> {
   const newKey = generateKey();
@@ -133,7 +133,11 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       } catch (e) {
         if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
         if (!replyLost(e)) throw e;
-        const applied = await materialApplied(i.api, i.email, material.salt, i.askAgainMs === undefined ? {} : { delayMs: i.askAgainMs });
+        // Starting another rotation drops this one, so a commit still on its way can't go through after this: from
+        // here on the server's salt is the final answer. Without it, that isn't known.
+        const applied = (await settle(i.api, i.askAgainMs))
+          ? await materialApplied(i.api, i.email, material.salt, { settled: true, ...(i.askAgainMs === undefined ? {} : { delayMs: i.askAgainMs }) })
+          : null;
         if (applied === null) {
           throw new VaultError(ROTATION_UNCERTAIN, "The server didn't answer, so it isn't clear whether your vault was re-encrypted.");
         }
@@ -153,6 +157,19 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
   } catch (e) {
     newKey.fill(0);
     throw e;
+  }
+}
+
+/** Ends the rotation whose commit got no answer. False when the server can't be reached. */
+async function settle(api: KeyRotationApi, delayMs = 1000, tries = 3): Promise<boolean> {
+  for (let n = 1; ; n++) {
+    try {
+      await api.startKeyRotation();
+      return true;
+    } catch {
+      if (n >= tries) return false;
+    }
+    await new Promise((r) => setTimeout(r, delayMs));
   }
 }
 

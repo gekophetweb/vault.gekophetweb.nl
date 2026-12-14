@@ -252,6 +252,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           userId: USER_ID,
           keys: state.keys,
         });
+      case "/api/auth/verify-email/params":
+        if (body.token !== "good-token") return json(400, { code: "validation", message: "Invalid or expired verification link" });
+        return json(200, { kdf: r.kdf, salt: r.salt });
       case "/api/auth/verify-email":
         if (body.token !== "good-token") return json(400, { code: "validation", message: "Invalid or expired verification link" });
         if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });

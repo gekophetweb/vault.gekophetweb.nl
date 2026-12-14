@@ -8,7 +8,7 @@ import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
-import { useAccount, useSession, useSessionState, useTeams } from "../session-context";
+import { useAccount, useSession, useSessionState, useTeams, useVaultView } from "../session-context";
 import { Block } from "./settings-security";
 import { roleLabel } from "./teams";
 
@@ -26,6 +26,9 @@ const EVENT_LABELS: Record<string, string> = {
   team_confirmed: "Member confirmed",
   team_role_changed: "Role changed",
   team_removed: "Member removed",
+  team_suspended: "Member's access stopped",
+  team_restored: "Member's access given back",
+  team_trash_emptied: "Trash emptied",
   team_left: "Member left",
   team_rotated: "Team key changed",
   team_export_encrypted: "Encrypted export",
@@ -148,6 +151,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                 <div>
                   <strong>{m.email}</strong>
                   {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
+                  {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
@@ -160,6 +164,21 @@ function TeamSettings({ team }: { team: TeamView }) {
                         onClick={() => setConfirming({ userId: m.userId!, email: m.email })}
                       >
                         Confirm
+                      </button>
+                    ) : m.suspended ? (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Give ${m.email} access back`}
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async () => {
+                            await account.giveAccessBack(team.id, m.userId!);
+                            await load();
+                          })
+                        }
+                      >
+                        Give access back
                       </button>
                     ) : (
                       <select
@@ -184,7 +203,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="admin">Admin</option>
                       </select>
                     )}
-                    {canCheck && m.status === "confirmed" && mine.includes(m.userId) && (
+                    {canCheck && m.status === "confirmed" && !m.suspended && mine.includes(m.userId) && (
                       <button
                         type="button"
                         className="btn btn-small"
@@ -198,17 +217,21 @@ function TeamSettings({ team }: { team: TeamView }) {
                     <button
                       type="button"
                       className="btn btn-small btn-quiet danger"
-                      aria-label={`Remove ${m.email}`}
+                      aria-label={m.suspended ? `Finish removing ${m.email}` : `Remove ${m.email}`}
                       disabled={busy}
                       onClick={() => {
-                        if (!window.confirm(`Remove ${m.email} from ${team.name}?`)) return;
+                        if (!m.suspended && !window.confirm(`Remove ${m.email} from ${team.name}?`)) return;
                         void act(async () => {
-                          await account.remove(team.id, m.userId!);
-                          await load();
+                          try {
+                            await account.remove(team.id, m.userId!);
+                          } finally {
+                            // Also when it failed: their access may have been stopped.
+                            await load();
+                          }
                         });
                       }}
                     >
-                      Remove
+                      {m.suspended ? "Finish removing" : "Remove"}
                     </button>
                   </div>
                 )}
@@ -242,6 +265,7 @@ function TeamSettings({ team }: { team: TeamView }) {
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
           <PasswordsToChange account={account} team={team} pending={members.pendingRemovals ?? []} />
           <RenameBlock account={account} team={team} />
+          <TrashBlock account={account} team={team} />
           <ActivityBlock teamId={team.id} />
           <DeleteTeamBlock account={account} team={team} />
         </>
@@ -390,6 +414,38 @@ export function RenameBlock({ account, team, vault = false }: { account: VaultAc
           Rename
         </button>
       </form>
+    </Block>
+  );
+}
+
+/** Deletes the team's trash for good (admins): until then every member can still read what is in it. */
+function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+  const view = useVaultView(team.id);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const count = view?.items.filter((i) => i.deletedAt !== null).length ?? 0;
+  const items = count === 1 ? "1 item" : `${count} items`;
+  const empty = async () => {
+    if (busy || !window.confirm(`Delete everything in the trash of ${team.name} (${items}) for good? This can't be undone.`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.emptyTrash(team.id);
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Trash">
+      <p className="hint">
+        {count === 0 ? "The trash is empty." : `${items} in the trash. Members can still open and restore them until they are deleted for good.`}
+      </p>
+      <Alert error={error} />
+      <button type="button" className="btn danger" disabled={busy || count === 0} onClick={() => void empty()}>
+        {busy ? "Emptying…" : "Empty trash"}
+      </button>
     </Block>
   );
 }

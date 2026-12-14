@@ -9,6 +9,8 @@ import {
   VaultError,
   fromUtf8,
   generateKey,
+  generateKeyPair,
+  sealTeamKey,
   toB64url,
   unwrapKey,
   utf8,
@@ -117,5 +119,13 @@ describe("aead", () => {
       expect(await encryptWithIv(key, hex(v.ivHex), hex(v.plaintextHex), aad)).toBe(v.enc);
       expect(await decrypt(key, v.enc, aad)).toEqual(hex(v.plaintextHex));
     }
+  });
+
+  it("refuses a wiped (all-zero) key, to encrypt with or to wrap", async () => {
+    const wiped = new Uint8Array(32);
+    const refused = { code: "key_wiped" };
+    await expect(encrypt(wiped, utf8("secret"))).rejects.toMatchObject(refused);
+    await expect(wrapKey(generateKey(), wiped, utf8("aad"))).rejects.toMatchObject(refused);
+    await expect(sealTeamKey(wiped, generateKeyPair().publicKey, { teamId: "t", keyVersion: 1 }, "u")).rejects.toMatchObject(refused);
   });
 });

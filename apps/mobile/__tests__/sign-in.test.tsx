@@ -58,7 +58,7 @@ describe("sign-in", () => {
     const { fake } = await setup();
     fake.signIn.mockRejectedValue(coded("invalid_credentials", "bad"));
     await fillAndSubmit();
-    expect(await screen.findByText("Wrong master password")).toBeTruthy();
+    expect(await screen.findByText(/^Wrong email or master password/)).toBeTruthy();
   });
 
   it("shows an unreachable server", async () => {
@@ -111,6 +111,15 @@ describe("sign-in guards", () => {
     await fireEvent(screen.getByLabelText("Master password"), "submitEditing");
     expect(fake.signIn).toHaveBeenCalledTimes(1);
     await act(async () => release());
+  });
+
+  it("asks for the password used here before when changes wait under an old key", async () => {
+    const { fake } = await setup();
+    fake.signIn.mockRejectedValueOnce(coded("old_password_needed", "1 change made on this device hasn't been synced yet"));
+    await fillAndSubmit();
+    await fireEvent.changeText(await screen.findByLabelText("Master password you used here before"), "old pw");
+    await fireEvent.press(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(fake.signIn).toHaveBeenLastCalledWith("a@b.nl", "pw", { previousPassword: "old pw" }));
   });
 
   it("starts over once", async () => {

@@ -13,7 +13,7 @@ import {
   type KdfParams,
 } from "@vault/core";
 import { createApp } from "../src/app.js";
-import { MAX_PENDING_SIGNUPS } from "../src/auth/routes.js";
+import { SIGNUP_MAILS_PER_DAY, SIGNUP_MAILS_PER_NETWORK, purgeSignups } from "../src/auth/routes.js";
 import { MemoryMailer } from "../src/mail/mailer.js";
 import { testConfig } from "./helpers/config.js";
 import { withTestDb } from "./helpers/db.js";
@@ -161,13 +161,17 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(fromB64url(a1.salt)).toHaveLength(16);
   });
 
-  it("login before email verification -> 403 email_unverified", async () => {
+  it("an unconfirmed sign-up answers like an unknown email: prelogin and login don't tell if it had an account", async () => {
     const s = setup();
+    const pre = async () => (await s.post("/api/auth/prelogin", { email: EMAIL })).json();
+    const unknown = await pre();
     const { acct, body } = await makeAccount();
     await s.post("/api/auth/register", body);
+    expect(await pre()).toEqual(unknown);
     const res = await s.post("/api/auth/login", loginBody(acct.registration.authKey));
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as { code: string }).code).toBe("email_unverified");
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ code: "invalid_credentials", message: "Invalid email or password" });
+    expect(await db.sql`select 1 from audit_log`).toHaveLength(0);
   });
 
   it("unverified account with a wrong password still gets invalid_credentials", async () => {
@@ -316,36 +320,72 @@ describe("auth: register, verify, prelogin, login", () => {
     expect((await s.post("/api/auth/login", loginBody(victim.acct.registration.authKey))).status).toBe(200);
   });
 
-  it("a squatter signing up again and again can't void the owner's link (only the newest later sign-ups are kept)", async () => {
+  it("a second sign-up can be confirmed as the app does it: with the settings its own link gives", async () => {
+    const s = setup();
+    await s.post("/api/auth/register", (await makeAccount(EMAIL, "someone who signed up first")).body);
+    const owner = await makeAccount();
+    await s.post("/api/auth/register", owner.body);
+    const token = tokenFrom(s.mailer.sent.at(-1)!.text);
+    const params = await s.post("/api/auth/verify-email/params", { token });
+    expect(params.status).toBe(200);
+    const { kdf, salt } = (await params.json()) as { kdf: KdfParams; salt: string };
+    const { authKey } = await deriveLoginKeys(PASSWORD, salt, kdf);
+    expect((await s.post("/api/auth/verify-email", { token, authKey })).status).toBe(204);
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
+    // Used: the link tells nothing any more, and neither does one that never was.
+    expect((await s.post("/api/auth/verify-email/params", { token })).status).toBe(400);
+    expect((await s.post("/api/auth/verify-email/params", { token: "bogus" })).status).toBe(400);
+    // Nobody's wrapped keys stay behind on the links.
+    expect(await db.sql`select 1 from email_tokens where pending is not null or used_at is null`).toHaveLength(0);
+  });
+
+  it("an address gets a limited number of sign-up mails a day; the owner's link keeps working", async () => {
     const s = setup();
     const owner = await makeAccount();
     await s.post("/api/auth/register", owner.body);
     const ownerLink = tokenFrom(s.mailer.sent.at(-1)!.text);
     const squatter = await makeAccount(EMAIL, "the squatter's own password");
-    for (let i = 0; i < MAX_PENDING_SIGNUPS + 2; i++) {
-      await s.post("/api/auth/register", squatter.body, { "cf-connecting-ip": `198.51.100.${i + 1}` });
-    }
-    const [open] = await db.sql`select count(*)::int as n from email_tokens where purpose = 'verify' and used_at is null`;
-    // The owner's own link and the newest MAX_PENDING_SIGNUPS later ones.
-    expect(open!.n).toBe(MAX_PENDING_SIGNUPS + 1);
+    const from = (ip: string) => s.post("/api/auth/register", squatter.body, { "cf-connecting-ip": ip });
+    // One network: its own share, then the same answer without a mail.
+    for (let i = 0; i < SIGNUP_MAILS_PER_NETWORK; i++) expect((await from("198.51.100.1")).status).toBe(201);
+    expect(s.mailer.sent).toHaveLength(1 + SIGNUP_MAILS_PER_NETWORK);
+    s.now.t += 2 * 3600_000; // past the route's own hourly limit
+    expect((await from("198.51.100.1")).status).toBe(201);
+    expect(s.mailer.sent).toHaveLength(1 + SIGNUP_MAILS_PER_NETWORK);
+    // Many networks: the address' share.
+    for (let i = 0; i < SIGNUP_MAILS_PER_DAY; i++) expect((await from(`203.0.113.${i + 1}`)).status).toBe(201);
+    expect(s.mailer.sent).toHaveLength(SIGNUP_MAILS_PER_DAY);
     expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
+    // "You already have an account" counts the same.
+    expect((await from("192.0.2.1")).status).toBe(201);
+    expect(s.mailer.sent).toHaveLength(SIGNUP_MAILS_PER_DAY);
+    s.now.t += 24 * 3600_000;
+    expect((await from("192.0.2.1")).status).toBe(201);
+    expect(s.mailer.sent.at(-1)!.text).toMatch(/already have an account/i);
   });
-});
 
-describe("auth: later sign-ups from one network", () => {
-  it("push out their own links, not those of another network", async () => {
+  it("two sign-ups of one address at the same moment both get a link", async () => {
     const s = setup();
-    const first = await makeAccount(EMAIL, "someone who signed up first");
-    await s.post("/api/auth/register", first.body);
-    const owner = await makeAccount();
-    await s.post("/api/auth/register", owner.body, { "cf-connecting-ip": "203.0.113.9" });
-    const ownerLink = tokenFrom(s.mailer.sent.at(-1)!.text);
-    for (let i = 0; i < MAX_PENDING_SIGNUPS + 4; i++) {
-      await s.post("/api/auth/register", first.body, { "cf-connecting-ip": `198.51.100.${(i % 4) + 1}` });
-    }
-    const [open] = await db.sql`select count(*)::int as n from email_tokens where purpose = 'verify' and used_at is null`;
-    expect(open!.n).toBe(MAX_PENDING_SIGNUPS + 1);
-    expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
+    const [a, b] = [await makeAccount(), await makeAccount(EMAIL, "another password entirely")];
+    const res = await Promise.all([s.post("/api/auth/register", a.body), s.post("/api/auth/register", b.body)]);
+    expect(res.map((r) => r.status)).toEqual([201, 201]);
+    expect(s.mailer.sent).toHaveLength(2);
+    expect(await db.sql`select 1 from users`).toHaveLength(1);
+  });
+
+  it("the daily clean-up drops used and expired links and sign-ups nobody confirmed, not accounts or open links", async () => {
+    const s = setup();
+    await registerAndVerify(s, "kept@example.com");
+    await s.post("/api/auth/register", (await makeAccount("gone@example.com")).body);
+    s.now.t += 23 * 3600_000;
+    const open = await makeAccount("open@example.com");
+    await s.post("/api/auth/register", open.body);
+    const link = tokenFrom(s.mailer.sent.at(-1)!.text);
+    s.now.t += 2 * 3600_000;
+    await purgeSignups(db, new Date(s.now.t));
+    expect((await db.sql`select email from users order by email`).map((u) => u.email)).toEqual(["kept@example.com", "open@example.com"]);
+    expect(await db.sql`select 1 from email_tokens`).toHaveLength(1);
+    expect((await s.post("/api/auth/verify-email", { token: link, authKey: open.acct.registration.authKey })).status).toBe(204);
   });
 });
 
