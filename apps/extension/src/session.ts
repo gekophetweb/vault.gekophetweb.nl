@@ -1,6 +1,6 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, wrapKeyForRecord, type KeyChangeAnswer } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -31,8 +31,8 @@ type LoginAttempt = {
   readonly email: string;
   readonly authKey: string;
   readonly wrapKey: Uint8Array;
-  /** The wrap key for this device's own record, when that has another salt (see `wrapKeyForRecord`). */
-  readonly oldWrapKey?: Uint8Array | undefined;
+  /** The wrap keys for this device's records of the email that have another salt (see `wrapKeysForRecords`). */
+  readonly oldWrapKeys?: Uint8Array[] | undefined;
   /** What the user said when an earlier try stopped on a changed account key. */
   readonly answer?: KeyChangeAnswer | undefined;
 };
@@ -186,8 +186,8 @@ export class ExtensionSession {
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, KDF_MIN);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
-    this.attempt = { email, authKey, wrapKey, oldWrapKey, answer };
+    const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
+    this.attempt = { email, authKey, wrapKey, oldWrapKeys, answer };
     await this.sendAttempt();
   }
 
@@ -228,7 +228,7 @@ export class ExtensionSession {
 
   private dropAttempt(): void {
     this.attempt?.wrapKey.fill(0);
-    this.attempt?.oldWrapKey?.fill(0);
+    for (const k of this.attempt?.oldWrapKeys ?? []) k.fill(0);
     this.attempt = null;
   }
 
@@ -285,7 +285,7 @@ export class ExtensionSession {
     } finally {
       this.signingIn = null;
       a.wrapKey.fill(0);
-      a.oldWrapKey?.fill(0);
+      for (const k of a.oldWrapKeys ?? []) k.fill(0);
     }
   }
 
@@ -296,7 +296,8 @@ export class ExtensionSession {
    */
   private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<{ notice: string | null; keyIds: string[] }> {
     const cached = await this.deps.storage.getAccount(userId);
-    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer });
+    const others = await otherKeyRecords(this.deps.storage, a.email, userId);
+    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer, others });
     if (!change) return { notice: null, keyIds };
     // The account this device still holds open (locked) is under the old key: it ends here.
     const kept = this.acct;
@@ -312,10 +313,11 @@ export class ExtensionSession {
       cached,
       change,
       answer: a.answer,
-      wrapKeys: [a.wrapKey, a.oldWrapKey],
+      wrapKeys: [a.wrapKey, ...(a.oldWrapKeys ?? [])],
+      keyIds,
       accountKey,
     });
-    return { notice: keyChangeNotice(moved), keyIds };
+    return { notice: keyChangeNotice(moved), keyIds: moved?.keyIds ?? keyIds };
   }
 
   /** Closes an account in the background (its saves land first). */
@@ -353,6 +355,7 @@ export class ExtensionSession {
     } finally {
       wrapKey.fill(0);
     }
+    await rememberKeyId(this.deps.storage, rec, accountKey);
     if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
       accountKey.fill(0);
       await this.abortLogin(PASSWORD_CHANGED_MESSAGE);

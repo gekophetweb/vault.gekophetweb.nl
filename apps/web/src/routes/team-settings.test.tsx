@@ -161,6 +161,29 @@ describe("team settings as an admin", () => {
     w.session.dispose();
   });
 
+  it("finishing one removal says it also finishes the others, and passes them along", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    await w.world.client(USER_ID).suspendMember(teamId, B_ID);
+    const account = w.session.account!;
+    // A second member whose removal isn't finished either (only in the list the page shows).
+    const C_ID = "0190a000-0000-7000-8000-0000000000c3";
+    const members = account.members.bind(account);
+    vi.spyOn(account, "members").mockImplementation(async (id) => {
+      const list = await members(id);
+      const b = list.members.find((m) => m.userId === B_ID)!;
+      return { ...list, members: [...list.members, { ...b, userId: C_ID, email: "c@example.com" }] };
+    });
+    const remove = vi.spyOn(account, "remove").mockResolvedValue(undefined as never);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await region("Members").findByRole("button", { name: `Finish removing ${B_EMAIL}` }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This also finishes removing c@example.com."));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID] }));
+    w.session.dispose();
+  });
+
   it("empties the trash after asking", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");

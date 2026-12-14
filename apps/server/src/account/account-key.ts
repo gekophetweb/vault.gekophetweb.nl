@@ -48,7 +48,7 @@ export async function lockUnchanged(tx: Tx, u: Checked): Promise<void> {
     })
     .from(users)
     .where(eq(users.id, u.id))
-    .for("update");
+    .for("no key update");
   const same =
     !!cur &&
     cur.deletedAt === null &&

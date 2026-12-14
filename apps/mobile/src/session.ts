@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, wrapKeyForRecord, type KeyChangeAnswer } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -22,6 +22,8 @@ import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "./views";
 
 const SYNC_SOON_MS = 1000;
 const SYNC_LOOP_MS = 60_000;
+/** How long a sign-out waits for the server (see logoutQuickly). */
+const LOGOUT_WAIT_MS = 5_000;
 const IDLE_REARM_MS = 1000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
@@ -59,8 +61,8 @@ type LoginAttempt = {
   readonly email: string;
   readonly authKey: string;
   readonly wrapKey: Uint8Array;
-  /** The wrap key for this device's own record, when that has another salt (see `wrapKeyForRecord`). */
-  readonly oldWrapKey?: Uint8Array | undefined;
+  /** The wrap keys for this device's records of the email that have another salt (see `wrapKeysForRecords`). */
+  readonly oldWrapKeys?: Uint8Array[] | undefined;
   /** What the user said when an earlier try stopped on a changed account key. */
   readonly answer?: KeyChangeAnswer | undefined;
 };
@@ -268,8 +270,8 @@ export class MobileSession {
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, KDF_MIN);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
-    this.attempt = { email, authKey, wrapKey, oldWrapKey, answer };
+    const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
+    this.attempt = { email, authKey, wrapKey, oldWrapKeys, answer };
     await this.sendAttempt();
   }
 
@@ -312,7 +314,7 @@ export class MobileSession {
 
   private dropAttempt(): void {
     this.attempt?.wrapKey.fill(0);
-    this.attempt?.oldWrapKey?.fill(0);
+    for (const k of this.attempt?.oldWrapKeys ?? []) k.fill(0);
     this.attempt = null;
   }
 
@@ -375,7 +377,7 @@ export class MobileSession {
     } finally {
       this.signingIn = null;
       a.wrapKey.fill(0);
-      a.oldWrapKey?.fill(0);
+      for (const k of a.oldWrapKeys ?? []) k.fill(0);
     }
   }
 
@@ -386,7 +388,8 @@ export class MobileSession {
    */
   private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<{ notice: string | null; keyIds: string[] }> {
     const cached = await this.deps.storage.getAccount(userId);
-    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer });
+    const others = await otherKeyRecords(this.deps.storage, a.email, userId);
+    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer, others });
     if (!change) return { notice: null, keyIds };
     // The account this device still holds open (locked) is under the old key: it ends here.
     const kept = this.acct;
@@ -404,10 +407,11 @@ export class MobileSession {
       cached,
       change,
       answer: a.answer,
-      wrapKeys: [a.wrapKey, a.oldWrapKey],
+      wrapKeys: [a.wrapKey, ...(a.oldWrapKeys ?? [])],
+      keyIds,
       accountKey,
     });
-    return { notice: keyChangeNotice(moved), keyIds };
+    return { notice: keyChangeNotice(moved), keyIds: moved?.keyIds ?? keyIds };
   }
 
   /** Closes an account in the background (its saves land first). */
@@ -466,6 +470,7 @@ export class MobileSession {
   /** Opens the cached account with `accountKey`, then wipes it. */
   private async openCached(userId: string, accountKey: Uint8Array, rec: AccountRecord): Promise<void> {
     try {
+      await rememberKeyId(this.deps.storage, rec, accountKey);
       // Also after a biometric unlock: the stored key outlives a password change made elsewhere.
       if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
         await this.abortLogin(PASSWORD_CHANGED_MESSAGE);
@@ -581,15 +586,12 @@ export class MobileSession {
     this.dropAttempt();
     this.stopTimers();
     const userId = this.st.userId;
+    // Closed here first: the server's answer may take long (or never come), and the vault mustn't stay open meanwhile.
+    this.acct?.lock();
+    this.dropKey();
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
-    if (userId) {
-      try {
-        await this.api.logout();
-      } catch {
-        // Offline or already revoked: the local sign-out below still happens.
-      }
-    }
+    if (userId) await this.logoutQuickly();
     const account = this.acct;
     this.newApi(this.st.server);
     this.acct = null;
@@ -984,12 +986,26 @@ export class MobileSession {
    * The server accepted the login (or a cached key turned stale) but finishing failed: revoke that
    * server session (best effort), drop the tokens and the key, and go back to anon.
    */
+  /**
+   * Ends the session on the server, waiting LOGOUT_WAIT_MS at most: offline, revoked or stalled, the local sign-out
+   * goes on (the server session expires on its own).
+   */
+  private async logoutQuickly(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.api.logout().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, LOGOUT_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
   private async abortLogin(notice: string | null = null): Promise<void> {
-    try {
-      await this.api.logout();
-    } catch {
-      // Offline: the tokens are dropped below; the server session expires on its own.
-    }
+    // Closed here first, as for a sign-out.
+    this.acct?.lock();
+    this.dropKey();
+    await this.logoutQuickly();
     const userId = this.st.userId;
     const account = this.acct;
     this.acct = null;

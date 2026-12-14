@@ -37,6 +37,8 @@ export const API_ERROR_CODES = [
   "conflict",
   "not_found",
   "rate_limited",
+  /** 429: the address got too many sign-up emails today. */
+  "mail_limit",
   "validation",
   "unauthorized",
   /** 409 on refresh: the presented token was rotated moments ago by a concurrent request (another tab). */

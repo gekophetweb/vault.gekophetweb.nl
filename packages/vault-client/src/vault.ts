@@ -117,6 +117,15 @@ export class StaleKeyError extends VaultError {
 
 /** Why a queued team write is refused when the key it was encrypted under is gone. */
 export const STALE_KEY_MESSAGE = "this edit was encrypted with a team key that has since been replaced";
+/** A team write the server answers 404 to, also as a create: this user can't write to the team any more. */
+/** Said by the extension and the app for a team this admin removed someone from, while its key hasn't changed yet. */
+export const unfinishedRemoval = (team: string): string =>
+  `Removing someone from ${team} isn't finished: they can't open it any more, but the team's key hasn't changed yet. It is tried again at the next sync; if this stays, finish it in the web app's team settings.`;
+
+export const NO_TEAM_ACCESS_MESSAGE = "you can't save to this team any more: you may have been removed from it";
+/** A row the server lost after a team key change: only sent again when the user says so (see requeueAfterRollback). */
+export const OLDER_KEY_RESTORE_MESSAGE =
+  "the server lost this, and it was from before the team's key changed: check it before you send it again (someone who was removed may have made it)";
 
 /** The storage adapter failed to save the cache. */
 export class VaultStorageError extends VaultError {
@@ -943,6 +952,9 @@ export class Vault {
             base = null;
             continue;
           }
+          // A team that answers 404 to a create too is one this user can't write to any more (removed, or being
+          // removed): a copy under a new id would get the same answer, over and over. It waits, refused.
+          if (this.spaceId !== PERSONAL_SPACE) return this.reject(w, NO_TEAM_ACCESS_MESSAGE);
           // The id is not ours (any more). In the personal vault, an update of a row we had means it
           // moved into a team: the edit lost to that move, so it becomes a conflict copy. A create
           // over someone else's id just keeps the item under a new id.
@@ -1270,6 +1282,12 @@ export class Vault {
     // The key version when the request goes out: a new key taken while it runs says nothing about these rows.
     const under = this.keyVersion;
     const res = await this.api.sync(this.forceFull ? 0 : this.revision, this.epoch);
+    if (under !== this.keyVersion) {
+      // The team key changed (or the vault locked) while this was on its way: rows an older key opens could be a
+      // server's, served at the last moment. Nothing of it counts; the next pull asks for everything again.
+      this.forceFull = true;
+      return;
+    }
     // The server was restored from a backup (another epoch, or a revision behind ours): it may
     // have lost rows we hold. requeueAfterRollback re-queues only live rows the server is missing
     // or holds older; tombstones and rows it holds at an equal or higher revision are left alone.
@@ -1394,6 +1412,15 @@ export class Vault {
   private requeueAfterRollback(items: ItemDto[], folders: FolderDto[], under: number | null): void {
     const version = under === null ? {} : { keyVersion: under };
     const at = this.clock().toISOString();
+    // Pulled under a key the team has replaced since: they could be anyone's who held that key, a removed member's
+    // too. Re-sent they would be re-encrypted under the new key for everyone, so the user decides (refused writes).
+    const older = under !== null && this.keyVersion !== null && under < this.keyVersion;
+    const queue = (w: PendingWrite) => {
+      if (!older) return void this.pending.push(w);
+      this.rejectedEntries.push({ id: w.id, op: w.op, message: OLDER_KEY_RESTORE_MESSAGE, at, write: w });
+      this.lastError = { code: "validation", message: OLDER_KEY_RESTORE_MESSAGE, at };
+      this.rejectedThisRun++;
+    };
     for (const f of folders) {
       if (f.deletedAt !== null) continue;
       const srv = this.srvFolders.get(f.id);
@@ -1404,7 +1431,7 @@ export class Vault {
         for (const p of queued) p.baseRevision = base;
       } else {
         const body = { parentId: f.parentId, nameEnc: f.nameEnc, ...version };
-        this.pending.push({ op: "putFolder", id: f.id, body, baseRevision: base, queuedAt: at });
+        queue({ op: "putFolder", id: f.id, body, baseRevision: base, queuedAt: at });
       }
     }
     for (const i of items) {
@@ -1417,7 +1444,7 @@ export class Vault {
         for (const p of queued) p.baseRevision = base;
       } else {
         const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc, ...version };
-        this.pending.push({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
+        queue({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
       }
     }
   }

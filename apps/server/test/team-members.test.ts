@@ -197,7 +197,7 @@ describe("team members", () => {
     expect(mails()).toBe(2);
   });
 
-  it("one address gets at most five invite mails a day, two from one sender: nobody can use up another's", async () => {
+  it("one address gets five invite mails a day, two from one sender; past that one per team that sent none: nobody can use up another's", async () => {
     const s = setup(db);
     const mails = () => s.mailer.sent.filter((m) => m.to === "target@example.com").length;
     const inviteFrom = async (email: string, n: number) => {
@@ -209,8 +209,16 @@ describe("team members", () => {
     await inviteFrom("b@example.com", 1);
     expect(mails()).toBe(3);
     await inviteFrom("c@example.com", 2);
-    await inviteFrom("d@example.com", 2);
     expect(mails()).toBe(5);
+    // A new team (a real one, or a few working together to use up the day) still gets one, to a cap.
+    await inviteFrom("d@example.com", 2);
+    expect(mails()).toBe(7);
+    const e = await newUser(s, "e@example.com");
+    const team = await makeTeam(s, e);
+    await invite(s, e, team.id, "target@example.com");
+    s.now.t += 13 * 3600_000;
+    await invite(s, e, team.id, "target@example.com");
+    expect(mails()).toBe(8);
   });
 
   it("the team log comes in pages, so a flood of events can't hide older ones; a sent invite names its address", async () => {
@@ -527,6 +535,22 @@ describe("team members", () => {
     expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${inv.id}`, admin.auth)).status).toBe(204);
     expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${inv.id}`, admin.auth)).status).toBe(404);
     expect((await listTeams(s, bob)).invites).toEqual([]);
+  });
+
+  it("a membership being removed doesn't count toward the team limit; giving it back over the limit is 400", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    const suspend = (method: "POST" | "DELETE") => call(s, method, `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth);
+    expect((await suspend("POST")).status).toBe(204);
+    // Bob can't see that team any more, so it doesn't take one of his 20 places.
+    for (let i = 0; i < 20; i++) await makeTeam(s, bob);
+    const back = await suspend("DELETE");
+    expect(back.status).toBe(400);
+    expect(await code(back)).toBe("limit");
+    const [m] = await db.sql`select suspended_at from team_members where team_id = ${t.id} and user_id = ${bob.userId}`;
+    expect(m!.suspended_at).not.toBeNull();
   });
 
   it("accepting a 21st team answers 400 limit", async () => {

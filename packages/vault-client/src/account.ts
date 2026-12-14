@@ -65,7 +65,7 @@ import {
   type CheckSession,
 } from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
-import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
+import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
@@ -1123,6 +1123,7 @@ export class VaultAccount {
    */
   private async createSpace(name: string, kind: "team" | "personal"): Promise<string> {
     const me = this.requireUnlocked();
+    const ready = this.unlockedSince();
     const id = uuidv7();
     const ref: TeamRef = { teamId: id, keyVersion: 1 };
     const sign = this.signedRosters && kind === "team" ? this.signKeys() : null;
@@ -1153,6 +1154,8 @@ export class VaultAccount {
       } else {
         rosterEnc = await encryptTeamRoster(teamKey, ref, { members: [this.selfInRoster()] });
       }
+      // Nothing signed or sealed after a lock goes out: the keys may have been wiped meanwhile.
+      ready();
       dto = await this.api.createTeam({ id, nameEnc, wrappedTeamKey: sealed, rosterEnc, ...(first ? { rosterSeq: 1 } : {}) });
     } catch (err) {
       teamKey.fill(0);
@@ -1654,7 +1657,11 @@ export class VaultAccount {
    * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
    * missing from it is refused (ROSTER_INVALID), never removed without a rotation.
    */
-  async remove(teamId: string, userId: string): Promise<void> {
+  /**
+   * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
+   * step: a rotation stops at every suspended member it doesn't remove, so two of them would block each other.
+   */
+  async remove(teamId: string, userId: string, opts: { alongWith?: readonly string[] } = {}): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s && this.signedTeam(s)) {
       this.requireUnlocked();
@@ -1672,14 +1679,24 @@ export class VaultAccount {
       const stopped = await this.api.suspendMember(teamId, userId).then(
         () => true,
         (e: unknown) => {
-          // An older server has no such step (and one who is gone is settled by the rotation).
+          // An older server has no such step, or they are no longer a member (see below).
           if (e instanceof ApiError && e.status === 404) return false;
           throw e;
         },
       );
+      if (!stopped) {
+        const { members } = await this.api.listMembers(teamId);
+        if (!members.some((m) => m.userId?.toLowerCase() === id)) {
+          // They left or deleted their account meanwhile: the key change they are owed comes with the next sync.
+          await this.refreshTeams();
+          if (this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+          return;
+        }
+      }
+      const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
       const before = this.rotating.get(teamId);
       if (before) await before.catch(() => undefined);
-      const err = await this.track(teamId, this.rotateNow(teamId, new Set([id])));
+      const err = await this.track(teamId, this.rotateNow(teamId, removing));
       if (err) {
         throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
       }
@@ -1699,6 +1716,9 @@ export class VaultAccount {
   /** Calls off a removal that isn't finished (a `suspended` member): they can use the team again. */
   async giveAccessBack(teamId: string, userId: string): Promise<void> {
     await this.api.unsuspendMember(teamId, userId);
+    // The failed key change was about this removal, which is called off.
+    const s = this.spaces.get(teamId);
+    if (s?.lastError && s.lastError.code !== TEAM_KEY_UNTRUSTED && s.lastError.code !== TEAM_KEY_ANCHOR_MISMATCH) s.lastError = null;
     await this.refreshTeams();
   }
 

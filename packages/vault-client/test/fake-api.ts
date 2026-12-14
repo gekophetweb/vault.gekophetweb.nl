@@ -402,7 +402,7 @@ export type FakeTeam = {
   /** The `seq` of the newest signed roster (null: the team has none). */
   rosterSeq: number | null;
   /** Every signed roster, oldest first (`team_rosters`). */
-  rosters: { seq: number; keyVersion: number; rosterEnc: string }[];
+  rosters: { seq: number; keyVersion: number; rosterEnc: string; by?: string }[];
   /** Accepted member -> the admin who last fetched their public key (who `confirmingAdmin` names). */
   confirmingAdmins: Map<string, string>;
   /** The key chain: link per key version (written by rotations). */
@@ -826,10 +826,15 @@ export class FakeServer {
           );
         if ([...t.members].some(([id, m]) => m.suspended && !removing.has(id))) this.conflict();
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
-        if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) {
+          // As the server: lists appended by the members this rotation removes may be replaced.
+          const tail = t.rosters.filter((r) => r.seq >= b.rosterSeq!);
+          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && removing.has(r.by.toLowerCase()))) this.conflict();
+          t.rosters = t.rosters.filter((r) => r.seq < b.rosterSeq!);
+        }
         for (const id of removing) t.members.delete(id);
         if (b.rosterSeq !== undefined) {
-          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
           t.rosterSeq = b.rosterSeq;
         }
         t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
@@ -964,7 +969,7 @@ export class FakeServer {
         if (b.rosterSeq !== undefined) {
           // A signed list: the seq compare-and-swap replaces the baseRosterEnc one (as the server does).
           if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
-          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
           t.rosterSeq = b.rosterSeq;
         } else if (b.baseRosterEnc !== t.rosterEnc) this.conflict();
         t.rosterEnc = b.rosterEnc;
@@ -981,7 +986,7 @@ export class FakeServer {
           // A signed role change: applied only together with the next list (the seq compare-and-swap), at the
           // key version it names, which must still be the team's (R27).
           if (b.rosterSeq !== (t.rosterSeq ?? 0) + 1 || b.keyVersion !== t.space.keyVersion) this.conflict();
-          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc });
+          t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
           t.rosterSeq = b.rosterSeq;
           t.rosterEnc = b.rosterEnc;
         }

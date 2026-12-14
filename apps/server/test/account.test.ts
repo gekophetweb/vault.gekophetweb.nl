@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createAccount,
   createRecoveryMaterial,
@@ -64,7 +64,7 @@ describe("password change", () => {
     }
     const locked = await s.post("/api/account/password", { currentAuthKey: authKey, ...next }, auth);
     expect(locked.status).toBe(423);
-    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5));
   });
 
   it("rejects weak kdf and bad salt with 400, requires auth", async () => {

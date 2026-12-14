@@ -26,6 +26,11 @@ const INVITE_REMAIL_MS = 12 * 3600 * 1000;
 /** Invite mails one address gets in a day: from all teams together, and from one sender whatever the team. */
 const INVITE_MAILS_PER_DAY = 5;
 const INVITE_MAILS_PER_SENDER = 2;
+/**
+ * Past INVITE_MAILS_PER_DAY a team that mailed this address nothing today still gets one, up to this many: a few
+ * accounts working together can't use up an address's day and keep a real team's invite from being mailed.
+ */
+const INVITE_MAILS_HARD_CAP = 20;
 const INVITE_MAIL_WINDOW_MS = 24 * 3600 * 1000;
 /** Events per page of the team log. */
 const AUDIT_PAGE = 500;
@@ -85,6 +90,12 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
  * member are deleted; elsewhere the membership goes as a removal. Returns false (the caller rolls
  * back) when they are the only admin of a team that has other members.
  */
+/**
+ * The memberships that count towards MAX_TEAMS_PER_USER: not ones someone is being removed from, which their apps
+ * no longer show (so they couldn't leave them to make room).
+ */
+export const activeMemberships = (userId: string) => and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt));
+
 export async function dropMembershipsIn(tx: Tx, userId: string, email: string, now: Date, req: AuditReq): Promise<boolean> {
   // Same lock order as accept (user row, then team rows), teams in id order.
   const mine = await tx
@@ -205,8 +216,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .select({ teamId: teamInviteMails.teamId, sentBy: teamInviteMails.sentBy, sentAt: teamInviteMails.sentAt })
         .from(teamInviteMails)
         .where(eq(teamInviteMails.recipientHash, recipientHash));
+      const teamHasOne = sent.some((m) => m.teamId === teamId);
       const mail =
-        sent.length < INVITE_MAILS_PER_DAY &&
+        (sent.length < INVITE_MAILS_PER_DAY || (!teamHasOne && sent.length < INVITE_MAILS_HARD_CAP)) &&
         sent.filter((m) => m.sentBy === userId).length < INVITE_MAILS_PER_SENDER &&
         !sent.some((m) => m.teamId === teamId && now.getTime() - m.sentAt.getTime() < INVITE_REMAIL_MS);
       if (mail) await t.insert(teamInviteMails).values({ recipientHash, teamId, sentBy: userId, sentAt: now });
@@ -349,7 +361,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       if (b.rosterSeq !== undefined) {
         // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
         // replaces the baseRosterEnc check, so two confirms cannot both claim the same seq.
-        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
       } else {
         // The roster is replaced only by one built on the current one, so two confirms cannot drop
         // each other's member. Release-A compatibility: on a team that already has a signed list
@@ -411,7 +423,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
       // signed team leaves the chain alone: release-A compatibility while the flag is off.)
       if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
-        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
       }
       await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target, detail: b.role });
       return true;
@@ -480,6 +492,11 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "confirmed") throw new Stop(nf(c));
       if ((m.suspendedAt !== null) === on) return true;
+      if (!on) {
+        // A suspended membership doesn't count towards the limit (they can't see it to leave it), so it may be full.
+        const [n] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(target));
+        if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "They are in too many teams already"));
+      }
       // The caller is an admin with access, so the team always keeps one.
       await t
         .update(teamMembers)
@@ -644,7 +661,7 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
           .select({ email: users.email, verified: users.emailVerifiedAt, deleted: users.deletedAt })
           .from(users)
           .where(eq(users.id, userId))
-          .for("update");
+          .for("no key update");
         if (!me || me.deleted || !me.verified) throw new Stop(nf(c));
         const [inv] = await t
           .select({ teamId: teamInvites.teamId })
@@ -662,7 +679,7 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (gone.length === 0) throw new Stop(nf(c));
         const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
-        const [mine] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        const [mine] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(userId));
         if ((mine?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
         const [members] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.teamId, inv.teamId));
         if ((members?.n ?? 0) >= S.MAX_TEAM_MEMBERS) throw new Stop(fail(c, 400, "limit", "Team is full"));

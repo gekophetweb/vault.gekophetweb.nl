@@ -41,4 +41,39 @@ describe("LoginPage", () => {
     await expect.poll(() => session.state().phase).toBe("unlocked");
     session.dispose();
   });
+
+  it("a yes to that question goes when the email changes: it was for the other account", async () => {
+    installFastArgon2();
+    const server = await fakeServer();
+    const storage = new IdbStorage(`login-${Math.random()}`);
+    const session = new Session({ storage, local: localStorage, fetch: server.fetch, baseUrl: "" });
+    await session.completeLogin(await session.prepareLogin("a@example.com", server.password));
+    const rec = (await storage.getAccount(USER_ID))!;
+    session.lock();
+    await storage.putAccount({ ...rec, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] });
+
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <SessionProvider session={session}>
+          <MemoryRouter>
+            <LoginPage />
+          </MemoryRouter>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    await user.type(screen.getByLabelText("Master password"), server.password);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await user.click(await screen.findByRole("checkbox", { name: /restored the server from a backup/ }));
+    const email = screen.getByLabelText("Email");
+    await user.clear(email);
+    await user.type(email, "a@example.com");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    // Asked again: the earlier yes doesn't carry over.
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("before your last key change");
+    expect((screen.getByRole("checkbox", { name: /restored the server from a backup/ }) as HTMLInputElement).checked).toBe(false);
+    expect(session.state().phase).toBe("anon");
+    session.dispose();
+  });
 });

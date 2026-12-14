@@ -19,7 +19,7 @@ import { removedMail } from "../mail/team-mails.js";
 import { teamAccess } from "./access.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
-import { Stop, UUID, mountMemberRoutes, sendMail } from "./members.js";
+import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
 import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
@@ -229,11 +229,11 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     try {
       out = await inTx(async (t) => {
         // Locking the user row serializes their team creations, so the membership limit cannot be raced.
-        const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+        const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("no key update");
         if (locked.length === 0) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
         const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
-        const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        const [n] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
         // A deleted team's audit rows outlive it (no foreign key): an id they still name is taken, or its new admin
         // would read the old team's log.
@@ -242,7 +242,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         // Never refused for being unsigned, even with signing required (R40a): a team made without a list has no
         // signed list yet, like any team before an admin signs one, so there is nothing to downgrade.
         await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });
-        if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc);
+        if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc, userId);
         await t.insert(teamMembers).values({
           teamId: b.id,
           userId,

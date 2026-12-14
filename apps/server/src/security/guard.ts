@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq, clientIp } from "../audit.js";
+import { auditReq, auditUnawaited, clientIp } from "../audit.js";
 import { lockedResponse } from "../http.js";
 import { clearAttempts, lockKeys, releaseAttempts, reserveAttempts } from "./lockout.js";
 
@@ -38,7 +38,7 @@ export async function guardedByEmail(
     throw e;
   }
   if (out.failed) {
-    if (userId) await audit(db, userId, "login_failed", auditReq(c, config.preloginSecret));
+    if (userId) auditUnawaited(db, userId, "login_failed", auditReq(c, config.preloginSecret));
   } else if (out.clear) await clearAttempts(db, keys);
   else await releaseAttempts(db, r.held);
   return out.res;

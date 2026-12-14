@@ -10,6 +10,13 @@ import type { KeyChangeAnswer } from "@vault/vault-client";
 import type { LoginAttempt } from "../session";
 import { useSession } from "../session-context";
 
+/** Wipes the keys of an attempt that won't be sent (again). */
+function wipeAttempt(attempt: { current: LoginAttempt | null }): void {
+  attempt.current?.wrapKey.fill(0);
+  for (const k of attempt.current?.oldWrapKeys ?? []) k.fill(0);
+  attempt.current = null;
+}
+
 export function LoginPage() {
   const session = useSession();
   const navigate = useNavigate();
@@ -26,19 +33,13 @@ export function LoginPage() {
   const [question, setQuestion] = useState<KeyQuestion | null>(null);
   const [answer, setAnswer] = useState<KeyChangeAnswer>({});
   const codeRef = useRef<HTMLInputElement>(null);
-  const resetAttempt = () => {
-    attempt.current?.wrapKey.fill(0);
-    attempt.current = null;
-  };
+  const resetAttempt = () => wipeAttempt(attempt);
 
   useEffect(() => {
     if (needCode) codeRef.current?.focus();
   }, [needCode]);
   useEffect(
-    () => () => {
-      attempt.current?.wrapKey.fill(0);
-      attempt.current = null;
-    },
+    () => () => wipeAttempt(attempt),
     [],
   );
 
@@ -88,7 +89,12 @@ export function LoginPage() {
                 type="email"
                 autoComplete="username"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  // An answer belongs to the account it was asked about.
+                  setQuestion(null);
+                  setAnswer({});
+                }}
                 required
               />
             </div>

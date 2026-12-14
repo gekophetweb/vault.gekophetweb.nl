@@ -426,3 +426,23 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 - **No way back to an older team key.** A rename takes only the name from the answer, and a team listed at a lower key
   version than the device holds is closed.
 - **Rows count as pulled under the key the request was made with,** not the one held when the answer arrives.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **Who appended a list.** `team_rosters.appended_by` records the member who appended each list. A rotation may
+  replace lists at or after its own `seq` only when every one of them was appended by someone the rotation removes;
+  otherwise it is `409`. A removed admin can't push a list that blocks the key change, and nobody else's list is
+  dropped.
+- **Several removals at once.** `remove(teamId, userId, { alongWith })` finishes every removal named in one key
+  change. If the member is already gone (`404` on suspend), the client checks the member list and still changes the
+  key when a removal is owed.
+- **Late pulls count for nothing.** A team pull that is answered after the team's key changed is dropped, and a full
+  pull follows.
+- **Restores from before a key change need the user.** When the server lost rows, ones pulled under an older team key
+  aren't sent again on their own: they are listed as refused writes, as someone who was removed may have made them.
+- **A name or notes that don't open** don't stop a rotation: the name stays empty and the notes start over.
+- **Giving access back** clears the team's last error, unless it is about the team's key.
+- **A new team** is only made while the vault is unlocked.
+- **Known limit: email labels.** The email shown for a member comes from the server. The safety number and the
+  fingerprint check tie a key to a user id, not to an email. A server that swaps two members' email labels is only
+  caught when the admin checks the fingerprint with the person, over a call or in person.

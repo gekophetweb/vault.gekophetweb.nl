@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount, rewrapForNewPassword } from "@vault/core";
 import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, type KeyChangeAnswer } from "@vault/vault-client";
-import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
+import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
@@ -834,6 +834,20 @@ describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
     s.dispose();
   });
 
+  it("also stops when the key is one this device knows for the same email under another user id", async () => {
+    const { server, storage, s } = await signedIn();
+    const rec = (await storage.getAccount(USER_ID))!;
+    s.lock();
+    // As if the server had made up a new user id for this email, and offered the key of the account this device knows.
+    const OTHER = "0190a000-0000-7000-8000-0000000000ff";
+    await storage.putAccount({ ...rec, userId: OTHER, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] });
+    await storage.save(OTHER, "personal", (await storage.load(USER_ID))!);
+    await storage.clear(USER_ID);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    expect(s.state().phase).toBe("anon");
+    s.dispose();
+  });
+
   it("signs out at once, keeping the change, when a write is refused because the key changed elsewhere", async () => {
     const { server, storage, s } = await signedIn();
     server.state.accountKeyVersion = 2;
@@ -902,6 +916,31 @@ describe("Session.rotateAccountKey: the new recovery key", () => {
     await later.ready;
     expect(later.keyNotice()).toBeNull();
     later.dispose();
+    s.dispose();
+  });
+
+  it("the warning outlives a sign-out and a tab closed while the commit is on its way", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = newSession(server, storage);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    // The commit is on its way when the tab closes: the flag is already there.
+    let flagged: string | null = null;
+    const real = server.fetch.getMockImplementation()!;
+    server.fetch.mockImplementation(async (input, init) => {
+      if (/\/key-rotation\/[^/]+\/commit$/.test(new URL(String(input), "http://x").pathname)) flagged = localStorage.getItem(unsavedRecoveryFlag(USER_ID));
+      return real(input, init);
+    });
+    await s.rotateAccountKey(server.password);
+    server.fetch.mockImplementation(real);
+    expect(flagged).toBe("1");
+    // Signed out before saving it: the next sign-in still says so.
+    await s.logout(() => true);
+    expect(s.keyNotice()).toBeNull();
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    expect(s.keyNotice()).toBe(ROTATED_KEY_UNSEEN);
+    s.dismissKeyNotice();
+    expect(localStorage.getItem(unsavedRecoveryFlag(USER_ID))).toBeNull();
     s.dispose();
   });
 });

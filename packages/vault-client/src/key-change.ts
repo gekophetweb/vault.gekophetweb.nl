@@ -137,8 +137,16 @@ export async function compareAccountKey(i: {
   accountKeyVersion: number;
   accountKey: Uint8Array;
   answer?: KeyChangeAnswer | undefined;
+  /**
+   * This device's records of the same email under other user ids (`otherKeyRecords`). The user id is the server's
+   * word too: one it made up would otherwise find no record to compare with.
+   */
+  others?: readonly KeyRecord[];
 }): Promise<{ change: "newer" | "older" | null; keyIds: string[] }> {
   const keyIds = await withKeyId(i.cached?.keyIds, i.accountKey);
+  const offered = keyIds[keyIds.length - 1]!;
+  // An account key is random: one that another account on this device had is never this account's.
+  if ((i.others ?? []).some((r) => r.keyIds?.includes(offered)) && !i.answer?.olderKey) throw wentBack();
   if (!i.cached) return { change: null, keyIds };
   const was = keyVersionOfRecord(i.cached);
   const known = i.cached.keyIds ?? [];
@@ -150,13 +158,44 @@ export async function compareAccountKey(i: {
   else same = was === i.accountKeyVersion;
   if (same) return { change: null, keyIds };
   if (i.accountKeyVersion > was && !known.includes(id)) return { change: "newer", keyIds };
-  if (!i.answer?.olderKey) {
-    throw new VaultError(
-      KEY_WENT_BACK,
-      "The server sent an encryption key from before your last key change. Nothing on this device was changed or sent. Only go on if you restored the server from a backup. If you didn't, someone may have your old key.",
-    );
-  }
+  if (!i.answer?.olderKey) throw wentBack();
   return { change: "older", keyIds };
+}
+
+const wentBack = () =>
+  new VaultError(
+    KEY_WENT_BACK,
+    "The server sent an encryption key from before your last key change. Nothing on this device was changed or sent. Only go on if you restored the server from a backup. If you didn't, someone may have your old key.",
+  );
+
+type RecordStorage<R> = { listUsers(): Promise<string[]>; getAccount(userId: string): Promise<R | null> };
+
+/** This device's account records of `email` other than `userId`'s (see `compareAccountKey`). */
+export async function otherKeyRecords<R extends KeyRecord & { email: string }>(
+  storage: RecordStorage<R>,
+  email: string,
+  userId: string,
+): Promise<R[]> {
+  const out: R[] = [];
+  for (const id of await storage.listUsers()) {
+    if (id.toLowerCase() === userId.toLowerCase()) continue;
+    const rec = await storage.getAccount(id);
+    if (rec && rec.email.toLowerCase() === email.toLowerCase()) out.push(rec);
+  }
+  return out;
+}
+
+/**
+ * After an unlock: a record from before fingerprints learns the one of the key it was written for, so that key is
+ * known as replaced once the account moves on (see `compareAccountKey`). Best effort.
+ */
+export async function rememberKeyId<R extends KeyRecord>(
+  storage: { putAccount(r: R): Promise<void> },
+  rec: R,
+  accountKey: Uint8Array,
+): Promise<void> {
+  if (rec.keyIds?.length) return;
+  await storage.putAccount({ ...rec, keyIds: await withKeyId(undefined, accountKey) }).catch(() => undefined);
 }
 
 async function opensUserKeys(accountKey: Uint8Array, keys: { publicKey: string; privateKeyEnc: string }): Promise<boolean> {
@@ -172,36 +211,45 @@ async function opensUserKeys(accountKey: Uint8Array, keys: { publicKey: string; 
 export const keyVersionOfRecord = (r: { accountKeyVersion?: number | undefined }): number => r.accountKeyVersion ?? 1;
 
 /**
- * Before a sign-in, while the password is at hand: the wrap key for this device's own record of `email`, when that
- * has another salt than the server's (the password or the account key changed since). `followKeyChange` opens the old
- * account key with it. Undefined when there is no such record; the caller wipes it.
+ * Before a sign-in, while the password is at hand: the wrap keys for this device's records of `email` that have
+ * another salt than the server's (the password or the account key changed since), one per record: the same email can
+ * have several (another region, an account made again). `followKeyChange` opens the old account key with them. The
+ * caller wipes them.
  */
-export async function wrapKeyForRecord(
-  storage: { listUsers(): Promise<string[]>; getAccount(userId: string): Promise<(KeyRecord & { email: string; kdf: KdfParams }) | null> },
+export async function wrapKeysForRecords(
+  storage: RecordStorage<KeyRecord & { email: string; kdf: KdfParams }>,
   email: string,
   password: string,
   salt: string,
   kdfMin: { memoryKiB: number; iterations: number },
-): Promise<Uint8Array | undefined> {
+): Promise<Uint8Array[]> {
+  const out: Uint8Array[] = [];
+  const done = new Set<string>();
   try {
     for (const userId of await storage.listUsers()) {
       const rec = await storage.getAccount(userId);
-      if (!rec || rec.email.toLowerCase() !== email.toLowerCase() || rec.salt === salt) continue;
-      assertKdfParams(rec.kdf, kdfMin);
-      return (await deriveLoginKeys(password, rec.salt, rec.kdf)).wrapKey;
+      if (!rec || rec.email.toLowerCase() !== email.toLowerCase() || rec.salt === salt || done.has(rec.salt)) continue;
+      try {
+        assertKdfParams(rec.kdf, kdfMin);
+        out.push((await deriveLoginKeys(password, rec.salt, rec.kdf)).wrapKey);
+        done.add(rec.salt);
+      } catch {
+        // Not this record.
+      }
     }
   } catch {
-    // Without it the sign-in still works; only writes queued under a replaced account key can't be moved.
+    // Without them the sign-in still works; only writes queued under a replaced account key can't be moved.
   }
-  return undefined;
+  return out;
 }
 
 /**
  * At sign-in: when the account key was rotated since this device's record was written, moves the cache over (see
  * `moveCacheToNewKey`). Call it before the record is replaced. `wrapKeys` are the keys derived from the password just
  * typed: under the new salt, and under the record's salt when that differs. `change` is what `compareAccountKey` said.
- * Returns null when nothing changed. When none of `wrapKeys` opens the old key while changes wait under it, it throws
- * OLD_PASSWORD_NEEDED with nothing changed, unless `answer.discardChanges`.
+ * Returns null when nothing changed, else also `keyIds` for the new record: `compareAccountKey`'s, with the old key's
+ * fingerprint when the record had none yet. When none of `wrapKeys` opens the old key while changes wait under it, it
+ * throws OLD_PASSWORD_NEEDED with nothing changed, unless `answer.discardChanges`.
  */
 export async function followKeyChange(i: {
   storage: VaultStorage;
@@ -211,7 +259,8 @@ export async function followKeyChange(i: {
   answer?: KeyChangeAnswer | undefined;
   wrapKeys: (Uint8Array | undefined)[];
   accountKey: Uint8Array;
-}): Promise<{ lost: number; older: boolean } | null> {
+  keyIds: string[];
+}): Promise<{ lost: number; older: boolean; keyIds: string[] } | null> {
   if (!i.cached || !i.change) return null;
   let oldKey: Uint8Array | null = null;
   for (const wrapKey of i.wrapKeys) {
@@ -228,7 +277,13 @@ export async function followKeyChange(i: {
           : "That isn't the master password you used here before.",
       );
     });
-    return { lost, older: i.change === "older" };
+    let keyIds = i.keyIds;
+    if (oldKey) {
+      // A record from before fingerprints: the key it replaces is known as replaced from now on.
+      const old = await accountKeyId(oldKey);
+      if (!keyIds.includes(old)) keyIds = [...keyIds.slice(0, -1), old, ...keyIds.slice(-1)].slice(-MAX_KEY_IDS);
+    }
+    return { lost, older: i.change === "older", keyIds };
   } finally {
     oldKey?.fill(0);
   }

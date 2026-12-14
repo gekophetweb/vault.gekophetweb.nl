@@ -206,11 +206,13 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   }
 
   const rows = vault.serverRows();
-  const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc) : "";
-  const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc) : { removals: [] };
-  // Deliberately over-reports: every live item, not just those the removed person opened (which
-  // can't be known), so nothing they could have seen is missed.
-  const live = rows.items.filter((r) => r.deletedAt === null).map((r) => r.id);
+  // A name or notes nobody can open (an admin could store such) must not keep the team from ever changing its key:
+  // they are written again, empty, under the new one; the server's pending removals refill the notes.
+  const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc).catch(() => "") : "";
+  const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc).catch(() => ({ removals: [] })) : { removals: [] };
+  // Deliberately over-reports: every item, those in the trash too (they could read them, and they can be restored),
+  // not just those the removed person opened (which can't be known), so nothing they could have seen is missed.
+  const live = rows.items.map((r) => r.id);
   const added = (members.pendingRemovals ?? []).filter((r) => !notes.removals.some((x) => x.email === r.email && x.at === r.at));
   if (i.signed) {
     const at = i.signed.now().toISOString();

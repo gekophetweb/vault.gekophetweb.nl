@@ -368,3 +368,30 @@ have had the vault open or held the recovery key. The master password stays.
 - **The new recovery key.** Whenever the vault closes before the user said they saved it (lock, sign-out by the server,
   a closed tab), the web app says to make another.
 - **Activity log.** A user's own rows are kept a year; team rows stay. One account can log 60 exports an hour.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **No way back to an older account key under another user id.** At sign-in the key the server offers is also checked
+  against what this device knows for the same email under any other user id. A key that device already replaced is asked
+  about as `KEY_WENT_BACK`, as for the same id. Records from before key fingerprints learn theirs at the next unlock.
+- **Every matching record moves.** A key change re-wraps the key for each cached record of this email, not only the first.
+- **An answer belongs to its email.** Changing the email on the sign-in form drops the question and any yes to it, on the
+  web, in the extension and in the app.
+- **Auto-lock counts the user, not the screen.** The extension popup's own reads (state, items, folders, pending count,
+  regions) don't move the lock deadline. The popup sends `activity` on a key press or click, at most every 10 seconds.
+  The web app's idle lock runs on every page while the vault is open, not only on the vault pages.
+- **Signing out on the phone** locks and drops the key first, then waits at most 5 seconds for the server.
+- **The new recovery key, again.** The web app stores its warning before the rotation's commit goes out, and drops it
+  only when nothing was changed. It stays stored over a sign-out, so the user sees it at their next sign-in. It isn't
+  shown to another user signing in on the same tab, and a key change found at sign-in is added to it, not put in its
+  place.
+- **Sign-up mails.** IPv6 addresses count per /48. A network at its own limit is refused. Past the daily total, mail
+  goes only to a network with none so far, up to a hard cap of 100. A refused mail is `429 mail_limit` with
+  Retry-After, not a silent success.
+- **Failed logins don't wait for the activity log.** Their audit row is written without holding up the answer, so a
+  slow log doesn't tell a timing story.
+- **Sessions are purged.** Daily maintenance deletes sessions past their lifetime, and revoked ones a day after the
+  revoke. `sessions.user_id` has an index.
+- **Locks.** The account-key change, an invite's accept and a team's creation lock the user row `FOR NO KEY UPDATE`,
+  so they don't deadlock with writes that reference it.
+- **Links in items.** The extension refuses a URL with a user name or password in it, as the app does.
