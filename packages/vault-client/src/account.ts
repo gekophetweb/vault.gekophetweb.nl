@@ -45,6 +45,8 @@ import {
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
 import { RosterTrust, nextRoster } from "./roster-trust.js";
+import type { HeldVault } from "./account-rekey.js";
+import { withAccountKeyVersion } from "./key-change.js";
 import { rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
@@ -63,7 +65,7 @@ import {
   type CheckSession,
 } from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
-import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
+import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
@@ -98,6 +100,9 @@ export type AccountApi = Pick<
   | "confirmMember"
   | "setMemberRole"
   | "removeMember"
+  | "suspendMember"
+  | "unsuspendMember"
+  | "emptyTeamTrash"
   | "teamKeyLinks"
   | "putSpaceList"
 >;
@@ -111,6 +116,10 @@ export type AccountOptions = {
    * once.
    */
   accountKey: Uint8Array;
+  /** The version of `accountKey` (login's `accountKeyVersion`; default 1): writes under it name it. */
+  accountKeyVersion?: number;
+  /** The server refused a write because the account key was changed elsewhere: end the session and sign in again. */
+  onKeyChanged?: () => void;
   /** The keypair upload from the login response; null when the account has none yet (it is created). */
   userKeys: UserKeysDto | null;
   /**
@@ -130,10 +139,9 @@ export type AccountOptions = {
    * Trust team member lists signed by their admins (release B, design §5.7): confirming a member needs the
    * safety-number check and signs the next list, `checkWithAdmin` keeps the checked admin, a signed team takes
    * keys only through the list it trusts, and personal entries in the space list carry the trust dummy (§5.5).
-   * Off (release A, the default): the signing key is still uploaded, and `trust` written by a release-B device is
-   * read, kept and merged, but nothing is signed, checked or gated, and no `trust` (nor dummy) is written; keys
-   * are taken by the old rules. Flipped to default true in a later release, once release-A builds of the
-   * extension and Android app are out.
+   * On by default (release B). Pass `false` only to test the release-A state: the signing key is still
+   * uploaded, and `trust` written by a release-B device is read, kept and merged, but nothing is signed, checked
+   * or gated, and no `trust` (nor dummy) is written; keys are taken by the old rules.
    */
   signedRosters?: boolean;
 };
@@ -231,7 +239,7 @@ type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
 type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
 
 /** Rotation attempts per `rotate()` call: the first one and two retries after a 409. */
-const MAX_ROTATE_ATTEMPTS = 3;
+const MAX_ROTATE_ATTEMPTS = 5;
 /** Space list uploads per call: the first one and two retries after a 409. */
 const MAX_LIST_ATTEMPTS = 3;
 
@@ -282,6 +290,16 @@ async function ensureSignKeys(
     return openStored(theirs);
   }
 }
+
+/**
+ * The admin of a member's check isn't who this account trusted for the team: "not_admin_before" when the last list
+ * verified here doesn't hold them as an admin (removed, demoted or never one), "other_admin" when the account checked
+ * with someone else before.
+ */
+export type AdminCheckWarning = "not_admin_before" | "other_admin";
+
+/** A member's check with an admin (`checkWithAdmin`). */
+export type AdminCheck = CheckSession & { admin: { userId: string; email: string }; warning: AdminCheckWarning | null };
 
 /**
  * The user's account of spaces: the personal vault plus one Vault per confirmed team, the user's
@@ -352,6 +370,12 @@ export class VaultAccount {
   private readonly tombstones = new Map<string, number>();
   /** Teams the space list marks as personal vaults (persisted in CachedTeams.personal). */
   private readonly personalIds = new Set<string>();
+  /**
+   * Teams this device saw with signed member lists and has since dropped (with the ones it holds: CachedTeams
+   * .signedTeams). One that comes back stays on the signed rules, so a server can't get a team back to the old ones by
+   * leaving it out of the list once.
+   */
+  private readonly droppedSigned = new Set<string>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
@@ -384,7 +408,7 @@ export class VaultAccount {
   private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
-    this.signedRosters = o.signedRosters ?? false;
+    this.signedRosters = o.signedRosters ?? true;
     this.sign = sign;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
@@ -404,7 +428,8 @@ export class VaultAccount {
    * Opens the keypair (creating and uploading one when `userKeys` is null), the personal vault and
    * every team cached on this device. Nothing is synced yet: call `sync()`.
    */
-  static async open(o: AccountOptions): Promise<VaultAccount> {
+  static async open(opts: AccountOptions): Promise<VaultAccount> {
+    const o = { ...opts, api: withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1, opts.onKeyChanged) };
     let dto = o.userKeys;
     let keys: UserKeys;
     if (dto) {
@@ -471,7 +496,8 @@ export class VaultAccount {
             id: s.id,
             name: s.name,
             role: this.roleOf(s),
-            rotationPending: s.dto.rotationPending ?? false,
+            // The server's flag, or a removal this device started that no key change finished yet.
+            rotationPending: (s.dto.rotationPending ?? false) || (this.removedMembers.get(s.id)?.size ?? 0) > 0,
             keyVersion: s.version,
             memberCount: s.dto.memberCount ?? 0,
             vault: s.vault,
@@ -671,6 +697,11 @@ export class VaultAccount {
     return { ...this.keysDto };
   }
 
+  /** What this device holds of the personal vault, for `rotateAccountKey` to check the server's copy against. */
+  heldForRotation(): HeldVault {
+    return { rows: this.personal.heldRows(), spaceListVersion: this.lists.acceptedVersion() };
+  }
+
   /** Called when the team list or a team's state changes (not for changes inside a vault). */
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
@@ -862,6 +893,7 @@ export class VaultAccount {
       if (!s) {
         this.spaces.set(d.id, (s = new TeamSpace(d)));
         s.rejoin = this.tombstones.has(d.id);
+        s.seenSigned = this.droppedSigned.has(d.id);
       }
       // A status the server lists ("accepted", or an invite) never makes a team known: the server
       // could list a team it made itself. Only this user's own actions do (accepting here, the synced
@@ -878,10 +910,11 @@ export class VaultAccount {
   /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
+    if (s?.seenSigned) this.droppedSigned.add(teamId);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
-    this.removedMembers.delete(teamId);
+    // removedMembers stays: a team the server leaves out of one list and lists again still owes the key change.
     this.tombstones.set(teamId, Math.max(this.tombstones.get(teamId) ?? 0, s?.highestVersion() ?? 0));
     this.view = null;
     await this.saveCache();
@@ -953,7 +986,7 @@ export class VaultAccount {
    * Re-keys a team this user administers that is rotation pending (see rotateOnce): syncs it,
    * re-encrypts the server's rows (trash included) under a fresh key sealed to every confirmed
    * member, adds the pending removals to the notes with every live item id, and posts it built on
-   * the synced revision. A `409` (the team changed meanwhile) resyncs and retries, 3 attempts in
+   * the synced revision. A `409` (the team changed meanwhile) resyncs and retries, 5 attempts in
    * all; then it records a SyncError (`lastError`) and leaves the team pending for the next sync.
    * Other failures are recorded the same way; `unauthorized` is rethrown. Needs the account unlocked.
    */
@@ -992,9 +1025,13 @@ export class VaultAccount {
       } else if (!this.owesRotation(s)) return null;
       const removed = removing ?? new Set(this.removedMembers.get(teamId) ?? []);
       let outcome: RotateOutcome;
+      const ready = this.unlockedSince();
       try {
         const teamKey = s.currentKey();
         const list = teamKey ? this.signedList(s, teamKey.ref) : null;
+        // A signed removal this device started and no key change finished yet: removed with this one, whatever the
+        // server says is pending (it could have given them access back quietly).
+        const signedRemoving = removing ?? (list && removed.size > 0 ? removed : undefined);
         outcome = await rotateOnce({
           api: this.api,
           userId: this.userId,
@@ -1005,8 +1042,9 @@ export class VaultAccount {
           teamKey: teamKey?.key,
           removed: removing ? new Set() : removed,
           ...(list
-            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(removing ?? [])], now: this.clock } }
+            ? { signed: { roster: list, signer: { userId: this.userId, keys: this.signKeys() }, removeUserIds: [...(signedRemoving ?? [])], now: this.clock } }
             : {}),
+          ready,
           apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
         });
       } catch (err) {
@@ -1029,6 +1067,8 @@ export class VaultAccount {
         this.setError(s, e);
         return e;
       }
+      // The rows may differ because the server purged some from the trash, which this device only hears in a full pull.
+      s.vault.pullAllNext();
       // Resync the team list (another admin may have rotated it) before the next attempt.
       await this.refreshTeams();
     }
@@ -1087,6 +1127,7 @@ export class VaultAccount {
    */
   private async createSpace(name: string, kind: "team" | "personal"): Promise<string> {
     const me = this.requireUnlocked();
+    const ready = this.unlockedSince();
     const id = uuidv7();
     const ref: TeamRef = { teamId: id, keyVersion: 1 };
     const sign = this.signedRosters && kind === "team" ? this.signKeys() : null;
@@ -1117,6 +1158,8 @@ export class VaultAccount {
       } else {
         rosterEnc = await encryptTeamRoster(teamKey, ref, { members: [this.selfInRoster()] });
       }
+      // Nothing signed or sealed after a lock goes out: the keys may have been wiped meanwhile.
+      ready();
       dto = await this.api.createTeam({ id, nameEnc, wrappedTeamKey: sealed, rosterEnc, ...(first ? { rosterSeq: 1 } : {}) });
     } catch (err) {
       teamKey.fill(0);
@@ -1251,10 +1294,12 @@ export class VaultAccount {
     build: (key: Uint8Array, ref: TeamRef) => Promise<Parameters<AccountApi["confirmMember"]>[2]>,
   ): Promise<void> {
     for (let attempt = 1; ; attempt++) {
-      const { key, ref } = this.currentKey(teamId);
-      const body = await build(key, ref);
       try {
-        await this.api.confirmMember(teamId, userId, body);
+        await this.withKey(teamId, async (key, ref, ready) => {
+          const body = await build(key, ref);
+          ready();
+          await this.api.confirmMember(teamId, userId, body);
+        });
         break;
       } catch (err) {
         if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
@@ -1316,8 +1361,11 @@ export class VaultAccount {
    * then they keep the key they hold (and take nothing new); the admin's side is `checkMember`.
    *
    * On these two paths the admin's `email` is known only to a member who sees the admin members view (else "").
+   *
+   * A pass makes that admin the one this account trusts for the team, so `warning` says when it isn't who it was
+   * before (`AdminCheckWarning`): the right digits only prove who the person is, not that they are still an admin.
    */
-  async checkWithAdmin(teamId: string): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+  async checkWithAdmin(teamId: string): Promise<AdminCheck> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with an admin isn't on yet");
     const mine = new Uint8Array(this.signKeys().publicKey);
     const gen = this.lockGen;
@@ -1359,7 +1407,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin.userId, email: admin.email } });
+    return Object.assign(check, { admin: { userId: admin.userId, email: admin.email }, warning: this.adminCheckWarning(teamId, admin.userId) });
   }
 
   /**
@@ -1371,7 +1419,7 @@ export class VaultAccount {
     mine: Uint8Array,
     gen: number,
     pick: "newest" | "first_with_me",
-  ): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+  ): Promise<AdminCheck> {
     const s = this.spaces.get(teamId)!;
     const ctx = this.activateContext();
     if (!ctx) throw new VaultLockedError();
@@ -1427,7 +1475,15 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email } });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+  }
+
+  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
+  private adminCheckWarning(teamId: string, admin: string): AdminCheckWarning | null {
+    const last = this.spaces.get(teamId)?.roster?.current();
+    if (last && last.body.members.find((m) => m.userId === admin)?.role !== "admin") return "not_admin_before";
+    const trust = this.teamTrust(teamId);
+    return trust && trust.a !== admin ? "other_admin" : null;
   }
 
   /**
@@ -1470,7 +1526,8 @@ export class VaultAccount {
    * for a team that has a signed list already (ROSTER_INVALID) or while signed lists are off.
    */
   async firstListDraft(teamId: string): Promise<FirstListDraft> {
-    return (await this.firstList(teamId)).draft;
+    if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Signed member lists aren't on yet");
+    return this.withKey(teamId, (key, ref) => this.firstList(teamId, key, ref));
   }
 
   /**
@@ -1490,7 +1547,14 @@ export class VaultAccount {
     this.requireUnlocked();
     // The newest old list and key: what the draft is worked out from.
     await this.refreshTeams();
-    const { draft, key, ref } = await this.firstList(teamId);
+    await this.withKey(teamId, (key, ref, ready) => this.signFirst(teamId, reviewed, key, ref, ready));
+    await this.refreshTeams();
+    await this.uploadSpaceList();
+  }
+
+  /** The part of `signFirstList` under the team key. */
+  private async signFirst(teamId: string, reviewed: FirstListDraft, key: Uint8Array, ref: TeamRef, ready: () => void): Promise<void> {
+    const draft = await this.firstList(teamId, key, ref);
     if (draft.blocked.length > 0) {
       throw new VaultError(FIRST_LIST_BLOCKED, "Some members' keys can't be vouched for yet; the member list can't be signed");
     }
@@ -1502,6 +1566,7 @@ export class VaultAccount {
     if (!ok.ok) throw new VaultError(ROSTER_INVALID, `This team's member list can't be signed here (${ok.reason})`);
     try {
       const rosterEnc = await encryptSignedRoster(key, ref, list);
+      ready();
       await this.api.setMemberRole(teamId, this.userId, { role: "admin", rosterEnc, rosterSeq: 1, keyVersion: ref.keyVersion });
     } catch (err) {
       if (!(err instanceof ApiError && err.code === "conflict")) throw err;
@@ -1524,14 +1589,11 @@ export class VaultAccount {
       s.roster.rootAt(list, trust);
       await this.saveCache();
     });
-    await this.refreshTeams();
-    await this.uploadSpaceList();
   }
 
-  /** `firstListDraft`, with the current key it was worked out under. */
-  private async firstList(teamId: string): Promise<{ draft: FirstListDraft; key: Uint8Array; ref: TeamRef }> {
+  /** `firstListDraft`, worked out under the current key. */
+  private async firstList(teamId: string, key: Uint8Array, ref: TeamRef): Promise<FirstListDraft> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Signed member lists aren't on yet");
-    const { key, ref } = this.currentKey(teamId);
     const s = this.spaces.get(teamId)!;
     if (this.signedTeam(s)) throw new VaultError(ROSTER_INVALID, "This team's member list is already signed");
     // Its trust goes in the space list's team entry: a personal vault (or a team the list doesn't hold) has none.
@@ -1539,8 +1601,7 @@ export class VaultAccount {
     if (e?.state !== "known" || e.kind !== "team") throw new VaultError("unknown_team", "This team isn't one your account knows");
     const { members } = await this.api.listMembers(teamId);
     const self = { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(this.signKeys().publicKey), keySig: this.keysDto.keySig ?? "" };
-    const draft = await draftFirstList({ teamKey: key, ref, rosterEnc: s.dto.rosterEnc ?? null, view: members, self });
-    return { draft, key, ref };
+    return draftFirstList({ teamKey: key, ref, rosterEnc: s.dto.rosterEnc ?? null, view: members, self });
   }
 
   /**
@@ -1559,24 +1620,22 @@ export class VaultAccount {
       return;
     }
     for (let attempt = 1; ; attempt++) {
-      const { key, ref } = this.currentKey(teamId);
-      const current = this.requireList(teamId, ref);
-      if (current.body.members.find((m) => m.userId === this.userId)?.role !== "admin") {
-        throw new VaultError(ROSTER_INVALID, "You're not an admin in this team's member list");
-      }
-      const listed = current.body.members.find((m) => m.userId === userId);
-      if (!listed) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
-      if (role === "admin" && listed.role !== "admin" && this.checkedMembers.get(`${teamId}\n${userId}`) !== listed.signPublicKey) {
-        throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you make them an admin.");
-      }
-      const members = current.body.members.map((m) => (m.userId === userId ? { ...m, role } : m));
-      const next = await nextRoster(current, members, { userId: this.userId, keys: this.signKeys() }, key, ref);
       try {
-        await this.api.setMemberRole(teamId, userId, {
-          role,
-          rosterEnc: await encryptSignedRoster(key, ref, next),
-          rosterSeq: next.body.seq,
-          keyVersion: ref.keyVersion,
+        await this.withKey(teamId, async (key, ref, ready) => {
+          const current = this.requireList(teamId, ref);
+          if (current.body.members.find((m) => m.userId === this.userId)?.role !== "admin") {
+            throw new VaultError(ROSTER_INVALID, "You're not an admin in this team's member list");
+          }
+          const listed = current.body.members.find((m) => m.userId === userId);
+          if (!listed) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
+          if (role === "admin" && listed.role !== "admin" && this.checkedMembers.get(`${teamId}\n${userId}`) !== listed.signPublicKey) {
+            throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you make them an admin.");
+          }
+          const members = current.body.members.map((m) => (m.userId === userId ? { ...m, role } : m));
+          const next = await nextRoster(current, members, { userId: this.userId, keys: this.signKeys() }, key, ref);
+          const rosterEnc = await encryptSignedRoster(key, ref, next);
+          ready();
+          await this.api.setMemberRole(teamId, userId, { role, rosterEnc, rosterSeq: next.body.seq, keyVersion: ref.keyVersion });
         });
         break;
       } catch (err) {
@@ -1594,12 +1653,19 @@ export class VaultAccount {
    *
    * With signed lists on, removing someone from a signed team needs the list this device trusts
    * (ROSTER_INVALID "sync and try again" without it). Someone in it is removed with one rotation request
-   * (design §5.3): the next signed list without them, the new key, and their removal, all or nothing.
-   * Nothing is remembered: a failed request removed nobody, and throws. Someone not in it who isn't
+   * (design §5.3): the next signed list without them, the new key, and their removal, all or nothing. Their access
+   * is stopped first, in a request of its own: the rotation is refused each time the team changes while it is made,
+   * so they could otherwise keep themselves in by writing all the time. When the rotation fails after that, they
+   * stay listed as `suspended` (no access, not removed yet) and this throws; calling it again finishes it, and
+   * `giveAccessBack` calls it off. Someone not in it who isn't
    * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
    * missing from it is refused (ROSTER_INVALID), never removed without a rotation.
    */
-  async remove(teamId: string, userId: string): Promise<void> {
+  /**
+   * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
+   * step: a rotation stops at every suspended member it doesn't remove, so two of them would block each other.
+   */
+  async remove(teamId: string, userId: string, opts: { alongWith?: readonly string[] } = {}): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s && this.signedTeam(s)) {
       this.requireUnlocked();
@@ -1614,21 +1680,74 @@ export class VaultAccount {
         await this.refreshTeams();
         return;
       }
+      const stopped = await this.api.suspendMember(teamId, userId).then(
+        () => true,
+        (e: unknown) => {
+          // An older server has no such step, or they are no longer a member (see below).
+          if (e instanceof ApiError && e.status === 404) return false;
+          throw e;
+        },
+      );
+      if (!stopped) {
+        const { members } = await this.api.listMembers(teamId);
+        if (!members.some((m) => m.userId?.toLowerCase() === id)) {
+          // They left or deleted their account meanwhile: the key change they are owed comes with the next sync.
+          await this.refreshTeams();
+          if (this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+          return;
+        }
+      }
+      const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
+      // Remembered on this device until a key change without them succeeds (or access is given back): the server
+      // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
+      await this.rememberRemoval(teamId, removing);
       const before = this.rotating.get(teamId);
       if (before) await before.catch(() => undefined);
-      const err = await this.track(teamId, this.rotateNow(teamId, new Set([id])));
-      if (err) throw new VaultError(err.code, err.message);
+      const err = await this.track(teamId, this.rotateNow(teamId, removing));
+      if (err) {
+        throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
+      }
       return;
     }
     await this.api.removeMember(teamId, userId);
-    await this.exclusive(async () => {
-      const set = this.removedMembers.get(teamId) ?? new Set<string>();
-      set.add(userId.toLowerCase());
-      this.removedMembers.set(teamId, set);
-      await this.saveCache();
-    });
+    await this.rememberRemoval(teamId, [userId.toLowerCase()]);
     await this.refreshTeams();
     if (this.userKeys && this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  private rememberRemoval(teamId: string, userIds: Iterable<string>): Promise<void> {
+    return this.exclusive(async () => {
+      const set = this.removedMembers.get(teamId) ?? new Set<string>();
+      for (const u of userIds) set.add(u.toLowerCase());
+      this.removedMembers.set(teamId, set);
+      this.view = null;
+      await this.saveCache();
+    });
+  }
+
+  /** Calls off a removal that isn't finished (a `suspended` member): they can use the team again. */
+  async giveAccessBack(teamId: string, userId: string): Promise<void> {
+    await this.api.unsuspendMember(teamId, userId);
+    await this.exclusive(async () => {
+      const set = this.removedMembers.get(teamId);
+      if (!set?.delete(userId.toLowerCase())) return;
+      if (set.size === 0) this.removedMembers.delete(teamId);
+      this.view = null;
+      await this.saveCache();
+    });
+    // The failed key change was about this removal, which is called off.
+    const s = this.spaces.get(teamId);
+    if (s?.lastError && s.lastError.code !== TEAM_KEY_UNTRUSTED && s.lastError.code !== TEAM_KEY_ANCHOR_MISMATCH) s.lastError = null;
+    await this.refreshTeams();
+  }
+
+  /** Deletes a team's trashed items and folders for good (admin); returns how many. */
+  async emptyTrash(teamId: string): Promise<number> {
+    const { removed } = await this.api.emptyTeamTrash(teamId);
+    const vault = this.spaces.get(teamId)?.vault;
+    vault?.pullAllNext();
+    await vault?.sync();
+    return removed;
   }
 
   /** A team this user administers, with an open vault, that the server or a removal made here says needs a new key. */
@@ -1648,15 +1767,17 @@ export class VaultAccount {
   }
 
   async rename(teamId: string, name: string): Promise<void> {
-    const { key, ref } = this.currentKey(teamId);
-    const dto = await this.api.renameTeam(teamId, {
-      nameEnc: await encryptTeamName(key, ref, name),
-      keyVersion: ref.keyVersion,
+    const { nameEnc, version } = await this.withKey(teamId, async (key, ref, ready) => {
+      const nameEnc = await encryptTeamName(key, ref, name);
+      ready();
+      await this.api.renameTeam(teamId, { nameEnc, keyVersion: ref.keyVersion });
+      return { nameEnc, version: ref.keyVersion };
     });
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
-      if (!s) return;
-      s.dto = dto;
+      // Only the name, as sent: the rest of the answer (the key version above all) is judged like any team entry.
+      if (!s || s.version !== version) return;
+      s.dto = { ...s.dto, nameEnc };
       s.name = name;
       await this.saveCache();
       this.emit();
@@ -1915,7 +2036,10 @@ export class VaultAccount {
    * Runs inside `exclusive`.
    */
   private async wipeTeamLocally(s: TeamSpace): Promise<void> {
+    // That it has signed lists was proven under a key held here; a fresh start doesn't make the server's word enough.
+    const signed = s.seenSigned;
     await s.wipe(this.storage, this.userId);
+    s.seenSigned = signed;
     s.vault = null;
     s.vaultVersion = null;
     s.anchorMismatch = false;
@@ -1965,19 +2089,23 @@ export class VaultAccount {
 
   /** The "passwords to change" list (admins), decrypted. */
   async notes(teamId: string): Promise<TeamNotes> {
-    const { key, ref } = this.currentKey(teamId);
-    const notesEnc = this.spaces.get(teamId)?.dto.notesEnc;
-    return notesEnc ? decryptTeamNotes(key, ref, notesEnc) : { removals: [] };
+    return this.withKey(teamId, async (key, ref) => {
+      const notesEnc = this.spaces.get(teamId)?.dto.notesEnc;
+      return notesEnc ? await decryptTeamNotes(key, ref, notesEnc) : { removals: [] };
+    });
   }
 
   /** Saves the "passwords to change" list (admins), e.g. with items ticked off. */
   async saveNotes(teamId: string, notes: TeamNotes): Promise<void> {
-    const { key, ref } = this.currentKey(teamId);
-    const notesEnc = await encryptTeamNotes(key, ref, notes);
-    await this.api.putTeamNotes(teamId, { notesEnc, keyVersion: ref.keyVersion });
+    const { notesEnc, version } = await this.withKey(teamId, async (key, ref, ready) => {
+      const notesEnc = await encryptTeamNotes(key, ref, notes);
+      ready();
+      await this.api.putTeamNotes(teamId, { notesEnc, keyVersion: ref.keyVersion });
+      return { notesEnc, version: ref.keyVersion };
+    });
     await this.exclusive(async () => {
       const s = this.spaces.get(teamId);
-      if (!s || s.dto.keyVersion !== ref.keyVersion) return;
+      if (!s || s.dto.keyVersion !== version) return;
       s.dto = { ...s.dto, notesEnc };
       await this.saveCache();
     });
@@ -2011,27 +2139,37 @@ export class VaultAccount {
    * changes is synced first; one that still has unsynced changes is refused.
    */
   async moveToTeam(itemId: string, teamId: string, folderId: string | null): Promise<void> {
-    const { key, ref } = this.currentKey(teamId);
-    const vault = this.spaces.get(teamId)?.vault;
-    if (!vault) throw new VaultError("not_found", "No such team");
-    if (!this.known.has(teamId)) {
-      throw new VaultError(TEAM_UNVERIFIED, "This team was added without an invite you accepted; confirm you know it first");
-    }
+    const openTeam = () => {
+      this.currentKey(teamId);
+      const open = this.spaces.get(teamId)?.vault;
+      if (!open) throw new VaultError("not_found", "No such team");
+      if (!this.known.has(teamId)) {
+        throw new VaultError(TEAM_UNVERIFIED, "This team was added without an invite you accepted; confirm you know it first");
+      }
+      return open;
+    };
+    openTeam();
     const hasLocal = () =>
       this.personal.pendingWrites().some((w) => w.id === itemId) || this.personal.rejected().some((r) => r.id === itemId);
     if (hasLocal()) await this.personal.sync();
     if (hasLocal()) throw new VaultError("not_synced", "This item has changes that are not synced yet");
+    // Only now: that sync may have dropped the team, closed it or changed its key.
+    const vault = openTeam();
     const item = this.personal.items().find((i) => i.id === itemId);
     if (!item) throw new VaultError("not_found", "No such item");
     if (item.deletedAt !== null) throw new VaultError("invalid_argument", "Restore the item before moving it");
-    const enc = await encryptTeamItem(key, ref, itemId, item.payload);
-    await this.api.moveItemToTeam(itemId, {
-      teamId,
-      keyVersion: ref.keyVersion,
-      folderId,
-      wrappedItemKey: enc.wrappedItemKey,
-      payloadEnc: enc.payloadEnc,
-      baseRevision: item.revision,
+    await this.withKey(teamId, async (key, ref, ready) => {
+      const enc = await encryptTeamItem(key, ref, itemId, item.payload);
+      ready();
+      if (this.spaces.get(teamId)?.vault !== vault) throw new VaultError("not_found", "No such team");
+      await this.api.moveItemToTeam(itemId, {
+        teamId,
+        keyVersion: ref.keyVersion,
+        folderId,
+        wrappedItemKey: enc.wrappedItemKey,
+        payloadEnc: enc.payloadEnc,
+        baseRevision: item.revision,
+      });
     });
     // The personal delta lists the id in `moved`, which drops the personal copy.
     await this.personal.sync();
@@ -2130,13 +2268,42 @@ export class VaultAccount {
     return { userId: this.userId, publicKey: this.keysDto.publicKey };
   }
 
-  /** The current key of a confirmed team (VaultLockedError while locked). */
+  /**
+   * Runs `fn` with the team's current key: a copy, wiped afterwards. The live key is zeroed by a lock or when the team
+   * is dropped, also while something is being encrypted under it. `ready()` throws once this unlock has ended: call it
+   * right before sending, because what was signed after a lock is signed with a wiped key.
+   */
+  private async withKey<T>(teamId: string, fn: (key: Uint8Array, ref: TeamRef, ready: () => void) => Promise<T>): Promise<T> {
+    const ready = this.unlockedSince();
+    const { key, ref } = this.currentKey(teamId);
+    const copy = new Uint8Array(key);
+    try {
+      return await fn(copy, ref, ready);
+    } finally {
+      copy.fill(0);
+    }
+  }
+
+  /** Throws VaultLockedError once the account was locked after this call, also when it is unlocked again. */
+  private unlockedSince(): () => void {
+    const gen = this.lockGen;
+    return () => {
+      if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
+    };
+  }
+
+  /**
+   * The current key of a confirmed team (VaultLockedError while locked). The live one: `withKey` for anything that
+   * awaits while it uses the key.
+   */
   private currentKey(teamId: string): { key: Uint8Array; ref: TeamRef } {
     this.requireUnlocked();
     const s = this.spaces.get(teamId);
     if (!s?.confirmed) throw new VaultError("not_found", "No such team");
     if (s.anchorMismatch) throw new VaultError(TEAM_KEY_ANCHOR_MISMATCH, "This team's key doesn't match the one your account trusts");
     if (s.trustState === "conflict") throw new VaultError(TEAM_TRUST_CONFLICT, "This team's member list doesn't match on your devices — check again with an admin");
+    // Closed on this device (activate): nothing is written under its key either, a rename, notes or a confirm.
+    if (s.closedHere()) throw new VaultError(TEAM_TRUST_CONFLICT, "This team is closed on this device until it is checked again");
     const current = s.currentKey();
     if (!current) throw new VaultError("team_key", "The team key is not available");
     return current;
@@ -2159,6 +2326,8 @@ export class VaultAccount {
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
       const checkedAnchor = new Map((cached.checkedAnchor ?? []).map((c) => [c.teamId, c.anchor]));
       const seenSigned = new Set(cached.signedTeams ?? []);
+      const held = new Set(cached.teams.map((t) => t.id));
+      for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       for (const d of cached.teams) {
@@ -2195,7 +2364,9 @@ export class VaultAccount {
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
-      signedTeams: [...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id),
+      signedTeams: [
+        ...new Set([...this.droppedSigned, ...[...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id)]),
+      ],
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

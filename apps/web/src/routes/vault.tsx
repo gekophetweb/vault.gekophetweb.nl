@@ -11,7 +11,6 @@ import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
 import { describeError, describeSpaceError } from "../errors";
-import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes } from "../session";
 import { ALL_SPACES, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
 import { confirmLogout } from "./shared";
 import { APP_VERSION } from "../version";
@@ -180,18 +179,6 @@ export function VaultLayout() {
   const unreadCount = unread.data?.count ?? 0;
   const teamSettingsMatch = useMatch("/teams/:id/settings");
   const vaultSettingsMatch = useMatch("/vaults/:id/settings");
-
-  // Auto-lock after the idle timeout (setting in localStorage; 0 = never).
-  const [lockMinutes, setLockMinutes] = useState(() => getAutoLockMinutes(localStorage));
-  useEffect(() => {
-    const changed = () => setLockMinutes(getAutoLockMinutes(localStorage));
-    window.addEventListener(AUTO_LOCK_EVENT, changed);
-    return () => window.removeEventListener(AUTO_LOCK_EVENT, changed);
-  }, []);
-  useEffect(
-    () => createIdleLock({ timeoutMs: lockMinutes * 60_000, onIdle: () => session.lock(), target: document }),
-    [session, lockMinutes],
-  );
 
   if (!spaces) return null;
   const all = spaceParam === ALL_SPACES;
@@ -381,7 +368,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} listError={account?.spaceListError() ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>

@@ -1,4 +1,5 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
+import { unfinishedRemoval } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck } from "./views";
@@ -48,6 +49,9 @@ type SpaceView = {
   trustState?: string;
   /** The admin to check with, by email, when the account knows it (R38). */
   checkAdminEmail?: string;
+  role?: "admin" | "member";
+  /** A removal this admin started isn't finished: the key hasn't changed yet. */
+  rotationPending?: boolean;
 };
 
 /** What VaultData reads of a safety-number check (vault-client's CheckSession). */
@@ -59,16 +63,23 @@ export type CheckSessionLike = {
   submitQr(payload: string): Promise<boolean>;
 };
 /** A member's check with an admin, with who that admin is. `ask` follows the session (a miss asks for more groups). */
-export type TeamCheck = CheckSessionLike & { readonly adminLabel: string };
+export type TeamCheck = CheckSessionLike & { readonly adminLabel: string; readonly warning: string | null };
+const CHECK_WARNINGS = {
+  not_admin_before: "wasn't an admin of this team the last time this phone checked its member list. Only go on if another admin told you they are one now.",
+  other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
+} as const;
 export type AccountLike = {
   personal: VaultLike;
+  spaceListError?(): { message: string } | null;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
   personalVaults(): readonly SpaceView[];
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
   teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
-  checkWithAdmin(teamId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
+  checkWithAdmin(teamId: string): Promise<
+    CheckSessionLike & { admin: { userId: string; email: string }; warning: keyof typeof CHECK_WARNINGS | null }
+  >;
   createVault(name: string): Promise<string>;
   createTeam(name: string): Promise<string>;
   rename(teamId: string, name: string): Promise<void>;
@@ -250,8 +261,10 @@ export class VaultData {
       throw new VaultError("unknown_team", "That team is not waiting for a check");
     }
     const s = await account.checkWithAdmin(teamId);
+    const adminLabel = checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null);
     return {
-      adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),
+      adminLabel,
+      warning: s.warning ? `${adminLabel} ${CHECK_WARNINGS[s.warning]}` : null,
       groups: s.groups,
       get ask() {
         return s.ask;
@@ -325,6 +338,11 @@ export class VaultData {
     for (const t of this.account()?.teams() ?? []) {
       if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
     }
+    // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
+    for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError) error ??= t.lastError.message;
+    for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);
+    // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
+    error ??= this.account()?.spaceListError?.()?.message ?? null;
     return { pending, error, rejected };
   }
 

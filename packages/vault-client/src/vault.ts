@@ -117,6 +117,19 @@ export class StaleKeyError extends VaultError {
 
 /** Why a queued team write is refused when the key it was encrypted under is gone. */
 export const STALE_KEY_MESSAGE = "this edit was encrypted with a team key that has since been replaced";
+/** A team write the server answers 404 to, also as a create: this user can't write to the team any more. */
+/** Said by the extension and the app for a team this admin removed someone from, while its key hasn't changed yet. */
+export const unfinishedRemoval = (team: string): string =>
+  `Removing someone from ${team} isn't finished: they can't open it any more, but the team's key hasn't changed yet. It is tried again at the next sync; if this stays, finish it in the web app's team settings.`;
+
+/** Saves one push may make again under a new id (a move, a conflict copy) before the rest wait, refused. */
+export const MAX_MOVES_PER_RUN = 20;
+export const KEPT_MOVING_MESSAGE = "the server kept refusing this item, so it wasn't sent again: check it before you send it";
+
+export const NO_TEAM_ACCESS_MESSAGE = "you can't save to this team any more: you may have been removed from it";
+/** A row the server lost after a team key change: only sent again when the user says so (see requeueAfterRollback). */
+export const OLDER_KEY_RESTORE_MESSAGE =
+  "the server lost this, and it was from before the team's key changed: check it before you send it again (someone who was removed may have made it)";
 
 /** The storage adapter failed to save the cache. */
 export class VaultStorageError extends VaultError {
@@ -220,6 +233,15 @@ export class Vault {
   private retired: SpaceCrypto[] = [];
   /** Cryptos of older key versions of this team, kept to open writes queued under them (see unlock). */
   private previous: SpaceCrypto[] = [];
+  /**
+   * Team spaces: the key version the last completed pull ran under. From then on a server row must open under the
+   * current key: rotation re-encrypts every row, so one that only an older key opens is a pre-rotation copy a server
+   * serves to roll an item back, and it is shown as unreadable. Before that pull, cached rows from before a rotation
+   * stay readable with the kept older keys.
+   */
+  private pulledUnder: number | null = null;
+  /** Rows (`i:id`, `f:id`) last opened with a kept older key: checked again once a pull ran under the current key. */
+  private readonly openedByKept = new Set<string>();
   /** Bumped by lock(): an operation that started before a lock must not show its result. */
   private lockGen = 0;
   /** Writes whose cached ciphertext no kept crypto opened, already given one full pull (resolveKey). */
@@ -263,6 +285,8 @@ export class Vault {
   private lastError: SyncError | null = null;
   private consecutiveFailures = 0;
   private rejectedThisRun = 0;
+  /** Writes saved again under a new id (moves, conflict copies) in this run: see MAX_MOVES_PER_RUN. */
+  private movesThisRun = 0;
 
   private constructor(o: VaultOptions, cache: CachedVault) {
     this.api = o.api;
@@ -276,6 +300,7 @@ export class Vault {
     this.keyVersion = o.crypto.putExtra?.keyVersion ?? null;
     this.revision = cache.revision;
     this.epoch = cache.epoch;
+    this.pulledUnder = cache.keyVersion ?? null;
     for (const f of cache.folders) this.srvFolders.set(f.id, f);
     for (const i of cache.items) this.srvItems.set(i.id, i);
     this.pending = cache.pending;
@@ -716,8 +741,11 @@ export class Vault {
     const gen = this.lockGen;
     const now = this.clock();
     const folderId = id ?? uuidv7();
-    for (let p = parentId; p !== null; p = this.viewFolders.get(p)?.parentId ?? null) {
+    // `above`: the folders come from the server, which could send a loop.
+    const above = new Set<string>();
+    for (let p = parentId; p !== null && !above.has(p); p = this.viewFolders.get(p)?.parentId ?? null) {
       if (p === folderId) throw new VaultError("invalid_parent", "A folder can't be moved into itself");
+      above.add(p);
     }
     const existing = this.viewFolders.get(folderId);
     const b = opts.builtOn;
@@ -796,6 +824,7 @@ export class Vault {
   /** One push + pull. True when it completed without stopping. */
   private async runOnce(): Promise<boolean> {
     this.rejectedThisRun = 0;
+    this.movesThisRun = 0;
     let stop: Stop | null;
     try {
       stop = await this.push();
@@ -930,6 +959,9 @@ export class Vault {
             base = null;
             continue;
           }
+          // A team that answers 404 to a create too is one this user can't write to any more (removed, or being
+          // removed): a copy under a new id would get the same answer, over and over. It waits, refused.
+          if (this.spaceId !== PERSONAL_SPACE) return this.reject(w, NO_TEAM_ACCESS_MESSAGE);
           // The id is not ours (any more). In the personal vault, an update of a row we had means it
           // moved into a team: the edit lost to that move, so it becomes a conflict copy. A create
           // over someone else's id just keeps the item under a new id.
@@ -984,7 +1016,9 @@ export class Vault {
    */
   private async onItemConflict(w: PutItemWrite, body: PutItemBody, errBody: unknown): Promise<void> {
     const parsed = ItemConflictBody.safeParse(errBody);
-    const current = parsed.success ? parsed.data.current : undefined;
+    // Only the server's copy of this very item counts: another row in its place would make a conflict copy of every
+    // save, under ever new ids.
+    const current = parsed.success && parsed.data.current?.id === w.id ? parsed.data.current : undefined;
     if (current && current.payloadEnc === body.payloadEnc && current.wrappedItemKey === body.wrappedItemKey) {
       return this.ackItem(w, current);
     }
@@ -1056,6 +1090,9 @@ export class Vault {
    * VaultLockedError and the write waits.
    */
   private moveItem(w: PutItemWrite, body: PutItemBody, lostTo: LostTo): Promise<void> {
+    // A server that refuses every new id (404) or answers every save with a conflict would keep one push saving the
+    // same item under new ids for good: past the cap the write waits, refused, and the user is told.
+    if (++this.movesThisRun > MAX_MOVES_PER_RUN) return this.reject(w, KEPT_MOVING_MESSAGE);
     return this.usingKey(() => this.moveItemNow(w, body, lostTo));
   }
 
@@ -1254,16 +1291,26 @@ export class Vault {
   }
 
   private async pull(): Promise<void> {
+    // The key version when the request goes out: a new key taken while it runs says nothing about these rows.
+    const under = this.keyVersion;
     const res = await this.api.sync(this.forceFull ? 0 : this.revision, this.epoch);
-    // The server was restored from a backup (another epoch, or a revision behind ours): it may
-    // have lost rows we hold. requeueAfterRollback re-queues only live rows the server is missing
-    // or holds older; tombstones and rows it holds at an equal or higher revision are left alone.
-    // A reset for a purge alone (same epoch, revision not behind) re-queues nothing: a row missing
-    // then was deleted and purged on the server, and must not come back.
+    if (under !== this.keyVersion) {
+      // The team key changed (or the vault locked) while this was on its way: rows an older key opens could be a
+      // server's, served at the last moment. Nothing of it counts; the next pull asks for everything again.
+      this.forceFull = true;
+      return;
+    }
+    // Any reset is checked against what this device held. A restore from a backup (another epoch, or a revision behind
+    // ours) may have lost rows: requeueAfterRollback re-queues live rows the server is missing or holds older. A reset
+    // for a purge alone (same epoch, revision not behind) may drop rows (one deleted elsewhere and purged must not
+    // come back), but never serves a row at an older revision than this device holds: that is a server rolling an
+    // item back to an older copy (the ciphertext doesn't bind the revision), so those are sent again too.
+    // Tombstones and rows held at an equal or higher revision are left alone.
     const epochChanged = this.epoch !== undefined && res.epoch !== this.epoch;
     const rolledBack = res.reset && (epochChanged || res.revision < this.revision);
     // Compare server rows + pending only: refused writes stay refused (and discardable).
-    const seen = rolledBack ? this.computeView(false) : null;
+    const seen = res.reset ? this.computeView(false) : null;
+    const servedIds = rolledBack ? null : new Set([...res.items.map((i) => i.id), ...res.folders.map((f) => f.id)]);
     const before = seen ? { items: [...seen.items.values()], folders: [...seen.folders.values()] } : null;
     if (res.reset) {
       this.srvItems.clear();
@@ -1280,7 +1327,17 @@ export class Vault {
     this.revision = res.revision;
     this.epoch = res.epoch;
     this.forceFull = false;
-    if (before) this.requeueAfterRollback(before.items, before.folders);
+    const rowsUnder = this.pulledUnder;
+    if (under !== null) this.pulledUnder = under;
+    if (under !== null && under === this.keyVersion) {
+      for (const k of this.openedByKept) (k.startsWith("i:") ? this.plainItems : this.plainFolders).delete(k.slice(2));
+      this.openedByKept.clear();
+    }
+    if (before) {
+      // Same-epoch reset: only rows it still serves, at an older revision.
+      const keep = <T extends { id: string }>(xs: T[]) => (servedIds ? xs.filter((x) => servedIds.has(x.id)) : xs);
+      this.requeueAfterRollback(keep(before.items), keep(before.folders), rowsUnder);
+    }
     const moved = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
     if (moved.length > 0) await this.dropMoved(moved);
     this.rebuildView();
@@ -1323,43 +1380,44 @@ export class Vault {
     }
   }
 
+  /** The next pull fetches everything: rows the server purged without this device hearing of it go. */
+  pullAllNext(): void {
+    this.forceFull = true;
+  }
+
   /**
-   * The server's copies of every row of this space, trash and deleted folders included, decrypted,
-   * and the revision they are as of: what a team key rotation re-encrypts. Local writes are left
-   * out (they are pushed on their own). Throws VaultLockedError while locked, and a row's decrypt
-   * or unsupported-payload error when a row can't be read.
+   * The server's copies of every row of this space, trash and deleted folders included, as they are
+   * (ciphertext), and the revision they are as of: what a team key rotation moves to the next key.
+   * Local writes are left out (they are pushed on their own). Throws VaultLockedError while locked, and
+   * StaleKeyError when the last pull ran under another key version than the current one: rows from
+   * before a rotation must not pass for the current ones.
    */
-  serverRows(): Promise<{
+  serverRows(): {
     revision: number;
-    items: { id: string; deletedAt: string | null; payload: ItemPayload }[];
-    folders: { id: string; name: string }[];
-  }> {
-    return this.usingKey(async () => {
-      const key = this.requireKey();
-      const revision = this.revision;
-      const srvItems = [...this.srvItems.values()];
-      const srvFolders = [...this.srvFolders.values()];
-      const items: { id: string; deletedAt: string | null; payload: ItemPayload }[] = [];
-      for (const dto of srvItems) {
-        const p = this.plainItems.get(dto.id);
-        const payload =
-          p && p.enc === dto.payloadEnc && "payload" in p
-            ? p.payload
-            : await this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc));
-        items.push({ id: dto.id, deletedAt: dto.deletedAt, payload });
-      }
-      const folders: { id: string; name: string }[] = [];
-      for (const dto of srvFolders) {
-        const p = this.plainFolders.get(dto.id);
-        const name =
-          p && p.enc === dto.nameEnc && "name" in p
-            ? p.name
-            : await this.openWithKept(key, (c) => c.decryptFolderName(dto.id, dto.nameEnc));
-        folders.push({ id: dto.id, name });
-      }
-      if (this.key !== key) throw new VaultLockedError();
-      return { revision, items, folders };
-    });
+    items: { id: string; deletedAt: string | null; wrappedItemKey: string; payloadEnc: string }[];
+    folders: { id: string; nameEnc: string }[];
+  } {
+    this.requireKey();
+    if (this.keyVersion !== null && this.pulledUnder !== this.keyVersion) throw new StaleKeyError();
+    return {
+      revision: this.revision,
+      items: [...this.srvItems.values()].map(({ id, deletedAt, wrappedItemKey, payloadEnc }) => ({ id, deletedAt, wrappedItemKey, payloadEnc })),
+      folders: [...this.srvFolders.values()].map(({ id, nameEnc }) => ({ id, nameEnc })),
+    };
+  }
+
+  /** The server's live rows as last pulled, and whether this device's key opens each (for an account-key rotation). */
+  heldRows(): { id: string; revision: number; readable: boolean; content: string }[] {
+    const opens = (p: PlainItem | PlainFolder | undefined) => !(p && "error" in p && p.error === "decrypt");
+    const live = (r: { deletedAt: string | null }) => r.deletedAt === null;
+    return [
+      ...[...this.srvItems.values()]
+        .filter(live)
+        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainItems.get(r.id)), content: `i:${r.wrappedItemKey}:${r.payloadEnc}` })),
+      ...[...this.srvFolders.values()]
+        .filter(live)
+        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainFolders.get(r.id)), content: `f:${r.nameEnc}` })),
+    ];
   }
 
   /**
@@ -1367,9 +1425,24 @@ export class Vault {
    * against the server's revision (a create when missing). Rows that changed on the server since
    * then turn into conflict copies on push; nothing is lost silently. Folders go first so items
    * can be put into them.
+   *
+   * Team spaces: the rows were the server's, pulled under key version `under`, so that is the key they are queued
+   * as written with. One that only an older key opens is a copy from before a rotation the server served since: it
+   * never gets re-encrypted under the current key as if it were ours. `under` null (an older cache): unknown, the
+   * version is found before the push (resolveKey).
    */
-  private requeueAfterRollback(items: ItemDto[], folders: FolderDto[]): void {
+  private requeueAfterRollback(items: ItemDto[], folders: FolderDto[], under: number | null): void {
+    const version = under === null ? {} : { keyVersion: under };
     const at = this.clock().toISOString();
+    // Pulled under a key the team has replaced since: they could be anyone's who held that key, a removed member's
+    // too. Re-sent they would be re-encrypted under the new key for everyone, so the user decides (refused writes).
+    const older = under !== null && this.keyVersion !== null && under < this.keyVersion;
+    const queue = (w: PendingWrite) => {
+      if (!older) return void this.pending.push(w);
+      this.rejectedEntries.push({ id: w.id, op: w.op, message: OLDER_KEY_RESTORE_MESSAGE, at, write: w });
+      this.lastError = { code: "validation", message: OLDER_KEY_RESTORE_MESSAGE, at };
+      this.rejectedThisRun++;
+    };
     for (const f of folders) {
       if (f.deletedAt !== null) continue;
       const srv = this.srvFolders.get(f.id);
@@ -1379,9 +1452,8 @@ export class Vault {
       if (queued.length) {
         for (const p of queued) p.baseRevision = base;
       } else {
-        // Team spaces: no keyVersion, the cached ciphertext's version is found before the push (resolveKey).
-        const body = { parentId: f.parentId, nameEnc: f.nameEnc };
-        this.pending.push({ op: "putFolder", id: f.id, body, baseRevision: base, queuedAt: at });
+        const body = { parentId: f.parentId, nameEnc: f.nameEnc, ...version };
+        queue({ op: "putFolder", id: f.id, body, baseRevision: base, queuedAt: at });
       }
     }
     for (const i of items) {
@@ -1393,8 +1465,8 @@ export class Vault {
       if (queued.length) {
         for (const p of queued) p.baseRevision = base;
       } else {
-        const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc };
-        this.pending.push({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
+        const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc, ...version };
+        queue({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
       }
     }
   }
@@ -1702,14 +1774,16 @@ export class Vault {
    * before a rotation stay readable until the rotated rows arrive. Throws `key`'s error if none
    * opens it. The personal vault keeps no older cryptos: one attempt, as before.
    */
-  private async openWithKept<T>(key: SpaceCrypto, open: (c: SpaceCrypto) => Promise<T>): Promise<T> {
+  private async openWithKept<T>(key: SpaceCrypto, open: (c: SpaceCrypto) => Promise<T>, onKept?: () => void): Promise<T> {
     try {
       return await open(key);
     } catch (e) {
       if (!(e instanceof VaultError && e.code === "decrypt")) throw e;
       for (const c of [...this.previous]) {
         try {
-          return await open(c);
+          const out = await open(c);
+          onKept?.();
+          return out;
         } catch {
           // not this one either
         }
@@ -1727,6 +1801,14 @@ export class Vault {
     const key = this.key;
     if (!key) return;
     let changed = false;
+    // After a pull under the current key, a server row opens under that key only (see pulledUnder). Local edits
+    // (queued or refused) are not the server's word and keep the kept keys.
+    const strict = this.keyVersion !== null && this.pulledUnder === this.keyVersion;
+    const open = <T>(fromServer: boolean, tag: string, run: (c: SpaceCrypto) => Promise<T>): Promise<T> => {
+      this.openedByKept.delete(tag);
+      if (strict && fromServer) return run(key);
+      return this.openWithKept(key, run, () => this.openedByKept.add(tag));
+    };
     for (const dto of [...this.viewItems.values()]) {
       if (this.plainItems.get(dto.id)?.enc === dto.payloadEnc) continue;
       let entry: PlainItem;
@@ -1734,7 +1816,9 @@ export class Vault {
         entry = {
           enc: dto.payloadEnc,
           payload: deepFreeze(
-            await this.openWithKept(key, (c) => c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc)),
+            await open(this.srvItems.get(dto.id)?.payloadEnc === dto.payloadEnc, `i:${dto.id}`, (c) =>
+              c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc),
+            ),
           ),
         };
       } catch (e) {
@@ -1749,7 +1833,10 @@ export class Vault {
       if (this.plainFolders.get(dto.id)?.enc === dto.nameEnc) continue;
       let entry: PlainFolder;
       try {
-        entry = { enc: dto.nameEnc, name: await this.openWithKept(key, (c) => c.decryptFolderName(dto.id, dto.nameEnc)) };
+        entry = {
+          enc: dto.nameEnc,
+          name: await open(this.srvFolders.get(dto.id)?.nameEnc === dto.nameEnc, `f:${dto.id}`, (c) => c.decryptFolderName(dto.id, dto.nameEnc)),
+        };
       } catch (e) {
         entry = { enc: dto.nameEnc, error: e instanceof VaultError ? e.code : "decrypt" };
       }
@@ -1781,6 +1868,7 @@ export class Vault {
       spaceId: this.spaceId,
       revision: this.revision,
       ...(this.epoch !== undefined ? { epoch: this.epoch } : {}),
+      ...(this.pulledUnder !== null ? { keyVersion: this.pulledUnder } : {}),
       folders: [...this.srvFolders.values()],
       items: [...this.srvItems.values()],
       pending: this.pending.map((w) => ({ ...w })),

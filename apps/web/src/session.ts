@@ -11,10 +11,39 @@ import {
   openAccountKey,
   recoverAccount,
   rewrapForNewPassword,
+  createRecoveryMaterial,
 } from "@vault/core";
-import { USER_KEYS_CHANGED, Vault, VaultAccount, type AccountApi, type VaultStorage } from "@vault/vault-client";
+import {
+  LOGIN_ATTEMPT_TTL_MS,
+  LOGIN_EXPIRED,
+  LOGIN_EXPIRED_MESSAGE,
+  assertLoginMatchesPrelogin,
+  PASSWORD_CHANGED_ELSEWHERE,
+  PASSWORD_CHANGED_MESSAGE,
+  ROTATION_UNCERTAIN,
+  USER_KEYS_CHANGED,
+  Vault,
+  VaultAccount,
+  cacheIsStale,
+  compareAccountKey,
+  followKeyChange,
+  keyChangeNotice,
+  keyVersionOfRecord,
+  materialApplied,
+  moveCacheToNewKey,
+  replyLost,
+  rotateAccountKey,
+  withKeyId,
+  otherKeyRecords,
+  rememberKeyId,
+  wrapKeysForRecords,
+  type KeyChangeAnswer,
+  type AccountApi,
+  type RotatedAccount,
+  type VaultStorage,
+} from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
-import type { AccountCache } from "./idb-storage";
+import type { AccountCache, AccountRecord } from "./idb-storage";
 
 // ---- auto-lock ----
 
@@ -103,7 +132,17 @@ export function createIdleLock(o: {
 // ---- session ----
 
 export const LAST_USER_KEY = "vault.lastUser";
+/** Set while a rotation's new recovery key isn't saved yet, so a closed tab still leaves the user a warning. */
+export const unsavedRecoveryFlag = (userId: string) => `vault.recoveryUnsaved.${userId}`;
 export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
+/** `rotateAccountKey` refused: changes made on this device are still waiting to reach the server. */
+export const PENDING_CHANGES = "pending_changes";
+/** The notice after a rotation that went through while the new recovery key couldn't be shown (see `rotateAccountKey`). */
+export const ROTATED_KEY_UNSEEN =
+  "Your vault was re-encrypted, but it closed before you said you saved your new recovery key. Your old recovery key no longer works. If you didn't save the new one, make another under Settings > Security.";
+/** The notice after a rotation whose outcome the server never told. */
+export const ROTATION_UNKNOWN =
+  "The server stopped answering while your vault was being re-encrypted, so it isn't clear whether that went through. If your recovery key no longer works, make a new one under Settings > Security.";
 export const SYNC_INTERVAL_MS = 60_000;
 export const WRITE_SYNC_DEBOUNCE_MS = 1_000;
 
@@ -111,7 +150,20 @@ export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = { phase: Phase; userId: string | null; email: string | null };
 
 /** The result of prelogin + one Argon2 run. Re-used as is when the server asks for a TOTP code. */
-export type LoginAttempt = { readonly email: string; readonly authKey: string; readonly wrapKey: Uint8Array };
+export type LoginAttempt = {
+  readonly email: string;
+  readonly authKey: string;
+  readonly wrapKey: Uint8Array;
+  /** The wrap keys for this device's records of the email that have another salt (see `wrapKeysForRecords`). */
+  readonly oldWrapKeys?: Uint8Array[] | undefined;
+  /** What the user said when an earlier try stopped on a changed account key. */
+  readonly answer?: KeyChangeAnswer | undefined;
+  /** What pre-login gave: the login reply must name the same (assertLoginMatchesPrelogin). */
+  readonly salt: string;
+  readonly kdf: KdfParams;
+  /** When it was made: the 2FA code is taken for LOGIN_ATTEMPT_TTL_MS at most. */
+  readonly at: number;
+};
 
 /**
  * Recovery after the recovery key checked out. `rewrap` (the new password's keys) is kept only to
@@ -121,7 +173,12 @@ export type RecoveryState = {
   readonly email: string;
   readonly recoveryAuth: string;
   readonly accountKey: Uint8Array;
-  rewrap: { password: string; material: Awaited<ReturnType<typeof rewrapForNewPassword>> } | null;
+  rewrap: {
+    password: string;
+    material: Awaited<ReturnType<typeof rewrapForNewPassword>>;
+    /** The new recovery key sent with it (the one just used stops working). */
+    recovery: Awaited<ReturnType<typeof createRecoveryMaterial>>;
+  } | null;
 };
 
 export class WrongPasswordError extends VaultError {
@@ -146,8 +203,10 @@ export type SessionDeps = {
   /** Minimum KDF cost accepted from the server (tests may lower it). */
   kdfMin?: { memoryKiB: number; iterations: number };
   deviceName?: string;
-  /** Where `online` and `focus` fire (defaults to window). */
+  /** Where `online` and `focus` fire (defaults to window); also `storage`, for a sign-out in another tab. */
   events?: EventTarget;
+  /** The clock (tests). */
+  now?: () => number;
   /** Cleared on lock and sign-out (a copied password must not outlive the session). */
   clipboard?: { clearNow(): Promise<void> | void };
   /**
@@ -158,18 +217,18 @@ export type SessionDeps = {
   /** Where the account's vault and team calls go (defaults to `api`; tests pass an in-memory server). */
   accountApi?: AccountApi;
   /**
-   * Signed member lists on for the account (release B, `AccountOptions.signedRosters`; design §5.7). Off by
-   * default (release A). main.tsx sets it from the build (`signedRostersFromEnv`).
+   * Signed member lists for the account (`AccountOptions.signedRosters`; design §5.7). Left out, the account's
+   * default applies: on (release B). main.tsx sets it from the build (`signedRostersFromEnv`).
    */
   signedRosters?: boolean;
 };
 
 /**
- * Whether this build turns signed member lists on: only a build with `VITE_SIGNED_ROSTERS=true` (the e2e
- * stack builds release B so). Release A builds leave it unset: off.
+ * Whether this build turns signed member lists on: yes (release B), unless it is built with
+ * `VITE_SIGNED_ROSTERS=false`, a way back to release A for a build that must work beside old apps.
  */
 export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
-  return env.VITE_SIGNED_ROSTERS === "true";
+  return env.VITE_SIGNED_ROSTERS !== "false";
 }
 
 type LastUser = { userId: string; email: string };
@@ -217,6 +276,18 @@ export class Session {
   private lastAccount: VaultAccount | null = null;
   /** Why this session sent the user back to sign in, for the login page (cleared by the next login). */
   private notice: string | null = null;
+  /** What the user must know about a change of the account key, until they dismiss it (a banner on every page). */
+  private keyNote: string | null = null;
+  /** The user `keyNote` is about: another user who signs in on this tab doesn't see it. */
+  private keyNoteFor: string | null = null;
+  /** What `followKey` found to tell about the sign-in under way. */
+  private foundKeyNote: string | null = null;
+  /** The account-key rotation that is running: unlocking and signing in wait for it. */
+  private rotating: Promise<unknown> | null = null;
+  /** Bumped by lock, sign-out and session loss: work that started before must not go on as if nothing happened. */
+  private endGen = 0;
+  /** The recovery key a rotation made, until the user says they saved it (the screen showing it may remount). */
+  private rotatedRecoveryKey: string | null = null;
   private stopTriggers: (() => void) | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kdfMin: { memoryKiB: number; iterations: number };
@@ -236,6 +307,14 @@ export class Session {
       onLoggedOut: (presented) => this.signedOutByServer(presented),
     });
     this.ready = this.restore();
+    // Signed out in another tab (it removed the last user): this tab closes its vault too, at once.
+    const target = deps.events ?? (typeof window !== "undefined" ? window : null);
+    target?.addEventListener("storage", (e) => {
+      const key = (e as StorageEvent).key;
+      if ((key === LAST_USER_KEY || key === null) && (e as StorageEvent).newValue === null && this.st.userId) {
+        this.signedOutByServer();
+      }
+    });
   }
 
   state(): SessionState {
@@ -257,6 +336,59 @@ export class Session {
   /** Why the user was sent back to sign in (for the login page), or null. A login clears it. */
   signInNotice(): string | null {
     return this.notice;
+  }
+
+  /** What the user must know about a change of the account key, or null. */
+  keyNotice(): string | null {
+    return this.keyNote;
+  }
+
+  dismissKeyNotice(): void {
+    if (this.keyNote?.includes(ROTATED_KEY_UNSEEN) && this.keyNoteFor) this.markRecoveryUnsaved(false, this.keyNoteFor);
+    this.noteKey(null);
+  }
+
+  private noteKey(text: string | null): void {
+    this.setKeyNote(text);
+    this.set(this.st);
+  }
+
+  private setKeyNote(text: string | null, userId = this.st.userId ?? this.lastUser()?.userId ?? null): void {
+    this.keyNote = text;
+    this.keyNoteFor = text === null ? null : userId;
+  }
+
+  /**
+   * At sign-in of `userId`: a note about another user goes; one about this user stays, the stored warning about an
+   * unsaved recovery key comes back, and `more` (about a key change found now) is added, not put in their place.
+   */
+  private keyNoteAtSignIn(userId: string, more: string | null): void {
+    const kept = this.keyNoteFor === userId ? this.keyNote : null;
+    let flagged = false;
+    try {
+      flagged = this.deps.local.getItem(unsavedRecoveryFlag(userId)) !== null;
+    } catch {
+      // Storage unavailable.
+    }
+    const parts = [kept ?? (flagged ? ROTATED_KEY_UNSEEN : null), more].filter((x): x is string => !!x);
+    this.setKeyNote(parts.length > 0 ? [...new Set(parts)].join(" ") : null, userId);
+  }
+
+  /** The vault closes while a new recovery key isn't saved: it can't be shown again, so the user must know. */
+  private dropRecoveryKey(): void {
+    if (this.rotatedRecoveryKey === null) return;
+    this.rotatedRecoveryKey = null;
+    this.setKeyNote(ROTATED_KEY_UNSEEN);
+  }
+
+  private markRecoveryUnsaved(on: boolean, userId = this.st.userId ?? this.lastUser()?.userId): void {
+    if (!userId) return;
+    try {
+      if (on) this.deps.local.setItem(unsavedRecoveryFlag(userId), "1");
+      else this.deps.local.removeItem(unsavedRecoveryFlag(userId));
+    } catch {
+      // Storage unavailable: only a reload forgets it.
+    }
   }
 
   /** The last signed-in user on this device (for the login form). */
@@ -289,30 +421,35 @@ export class Session {
 
   /**
    * Confirms the email of a new account. The link alone is not enough: the login key of the sign-up
-   * (one Argon2 run, as for sign-in) goes with it, so a sign-up someone else put over this one can't be
-   * confirmed by its owner clicking the newest mail.
+   * (one Argon2 run, as for sign-in) goes with it, so a sign-up someone else made for this address can't be
+   * confirmed by its owner clicking the newest mail. Each sign-up has its own salt, which the link names.
    */
-  async verifyEmail(token: string, email: string, password: string): Promise<void> {
-    const a = await this.prepareLogin(email, password);
-    try {
-      await this.api.verifyEmail({ token, authKey: a.authKey });
-    } finally {
-      a.wrapKey.fill(0);
-    }
+  async verifyEmail(token: string, password: string): Promise<void> {
+    const { kdf, salt } = await this.api.verifyEmailParams({ token });
+    assertKdfParams(kdf, this.kdfMin);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, salt, kdf);
+    wrapKey.fill(0);
+    await this.api.verifyEmail({ token, authKey });
   }
 
   // ---- login / unlock ----
 
   /** prelogin, refuse weak KDF params (a hostile server could downgrade them), one Argon2 run. */
-  async prepareLogin(email: string, password: string): Promise<LoginAttempt> {
+  async prepareLogin(email: string, password: string, answer?: KeyChangeAnswer): Promise<LoginAttempt> {
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, this.kdfMin);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    return { email, authKey, wrapKey };
+    const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, this.kdfMin);
+    return { email, authKey, wrapKey, oldWrapKeys, salt: pre.salt, kdf: pre.kdf, at: (this.deps.now ?? Date.now)(), ...(answer ? { answer } : {}) };
   }
 
   /** Sends the attempt (again, with `totpCode` after `totp_required`) and opens the vault. */
   async completeLogin(a: LoginAttempt, totpCode?: string): Promise<void> {
+    // A 2FA step left open too long (an unattended browser): whoever has the code must not need the password.
+    if (totpCode !== undefined && (this.deps.now ?? Date.now)() - a.at > LOGIN_ATTEMPT_TTL_MS) {
+      throw new VaultError(LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE);
+    }
+    await this.rotating;
     const res = await this.api.login({
       email: a.email,
       authKey: a.authKey,
@@ -329,6 +466,7 @@ export class Session {
     this.deps.local.setItem(refreshKey(res.userId), res.refreshToken);
     try {
       assertKdfParams(res.kdf, this.kdfMin);
+      assertLoginMatchesPrelogin(a, res);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -337,18 +475,27 @@ export class Session {
         throw e;
       }
       try {
-        await this.deps.storage.putAccount({
-          userId: res.userId,
-          email: a.email,
-          kdf: res.kdf,
-          salt: res.salt,
-          wrappedAccountKey: res.wrappedAccountKey,
-          keys: res.keys,
-        });
+        const accountKeyVersion = keyVersionOfRecord(res);
+        // Not when another tab writes this user's cache: that tab signs in again by itself.
+        this.foundKeyNote = null;
+        const keyIds = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
+        this.keyNoteAtSignIn(res.userId, this.foundKeyNote);
+        if (keyIds) {
+          await this.deps.storage.putAccount({
+            userId: res.userId,
+            email: a.email,
+            kdf: res.kdf,
+            salt: res.salt,
+            wrappedAccountKey: res.wrappedAccountKey,
+            accountKeyVersion,
+            keyIds,
+            keys: res.keys,
+          });
+        }
         // One signed-in user per browser profile: drop other users' refresh tokens.
         this.removeRefreshTokens(res.userId);
         this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
-        await this.openVault(accountKey, res.keys);
+        await this.openVault(accountKey, res.keys, accountKeyVersion);
       } finally {
         // openVault wipes it too; this also covers a failure before it (putAccount, storage ...).
         accountKey.fill(0);
@@ -358,11 +505,40 @@ export class Session {
       throw e;
     } finally {
       a.wrapKey.fill(0);
+      for (const k of a.oldWrapKeys ?? []) k.fill(0);
     }
+  }
+
+  /**
+   * The account key was rotated since this device's record was written: its cache moves to the new key (queued
+   * changes are kept). Returns the fingerprints for the new record; null when another tab holds the cache: nothing was
+   * written. Throws when the user has to say something about it first (see `KeyChangeAnswer`).
+   */
+  private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<string[] | null> {
+    const { storage } = this.deps;
+    const cached = await storage.getAccount(userId);
+    const others = await otherKeyRecords(this.deps.storage, a.email, userId);
+    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer, others });
+    if (!change) return keyIds;
+    await this.releasing;
+    if (!(await this.acquireWriter(userId))) return null;
+    const moved = await followKeyChange({
+      storage,
+      userId,
+      cached,
+      change,
+      answer: a.answer,
+      wrapKeys: [a.wrapKey, ...(a.oldWrapKeys ?? [])],
+      keyIds,
+      accountKey,
+    });
+    this.foundKeyNote = keyChangeNotice(moved);
+    return moved?.keyIds ?? keyIds;
   }
 
   /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
   async unlock(password: string): Promise<void> {
+    await this.rotating;
     const userId = this.st.userId;
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
     if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
@@ -377,10 +553,17 @@ export class Session {
     } finally {
       wrapKey.fill(0);
     }
+    await rememberKeyId(this.deps.storage, rec, accountKey);
+    if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
+      accountKey.fill(0);
+      this.notice = PASSWORD_CHANGED_MESSAGE;
+      await this.abortLogin(userId);
+      throw new VaultError(PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE);
+    }
     try {
       // A cache written before keypairs existed has none: the account then creates them (or finds
       // the server already has some, which is USER_KEYS_CHANGED).
-      await this.openVault(accountKey, rec.keys ?? null);
+      await this.openVault(accountKey, rec.keys ?? null, keyVersionOfRecord(rec));
     } catch (e) {
       if (e instanceof VaultError && e.code === USER_KEYS_CHANGED) {
         // These keys can't open the account any more: a fresh sign-in gets the current ones.
@@ -397,6 +580,8 @@ export class Session {
    */
   lock(): void {
     if (this.st.phase !== "unlocked") return;
+    this.endGen++;
+    this.dropRecoveryKey();
     this.stopBackground();
     const account = this.account;
     account?.lock();
@@ -471,6 +656,154 @@ export class Session {
     await this.deps.storage.putAccount({ ...rec, kdf: m.kdf, salt: m.salt, wrappedAccountKey: m.wrappedAccountKey });
   }
 
+  /** The recovery key the last rotation made, while the user hasn't confirmed saving it; else null. */
+  unsavedRecoveryKey(): string | null {
+    return this.rotatedRecoveryKey;
+  }
+
+  /** The user saved the rotation's recovery key: forget it. */
+  recoveryKeySaved(): void {
+    this.markRecoveryUnsaved(false);
+    this.rotatedRecoveryKey = null;
+  }
+
+  /**
+   * Re-encrypts the whole account under a new account key (Settings > Security) and returns the new recovery key,
+   * to show once: the old one stops working. Changes waiting on this device are pushed first; while any can't be,
+   * it refuses (PENDING_CHANGES) and changes nothing. The server signs out every other device. This one moves its
+   * cache to the new key (a change made meanwhile comes along) and opens the account again with a full sync.
+   *
+   * A lock or sign-out while it runs stops it, as long as the server wasn't asked to commit yet. After that the
+   * rotation stands: a locked vault stays locked, its cache ready for the new key, and since the new recovery key
+   * was never shown the user is told to make another.
+   */
+  async rotateAccountKey(password: string, totpCode?: string): Promise<{ recoveryKey: string }> {
+    if (this.rotating) throw new VaultError("busy", "Your vault is already being re-encrypted");
+    const run = this.rotateNow(password, totpCode);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.rotating = settled;
+    void settled.then(() => {
+      if (this.rotating === settled) this.rotating = null;
+    });
+    return run;
+  }
+
+  private async rotateNow(password: string, totpCode: string | undefined): Promise<{ recoveryKey: string }> {
+    const gen = this.endGen;
+    const ended = () => this.endGen !== gen;
+    const userId = this.st.userId;
+    const account = this.openAccountOrNull();
+    const rec = userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !account || !rec) throw new VaultError("not_signed_in", "Unlock the vault first");
+    const { authKey, accountKey } = await this.confirmPassword(password);
+    let rotated: RotatedAccount | null = null;
+    try {
+      await this.syncAndWait();
+      if (!ended() && account.personal.status().pending > 0) {
+        throw new VaultError(PENDING_CHANGES, "Some changes on this device haven't reached the server yet. Try again once they have.");
+      }
+      // No sync or save of the old key may land between the upload and the commit (it would only cost a retry).
+      this.stopBackground();
+      rotated = await rotateAccountKey({
+        api: this.api,
+        userId,
+        email: rec.email,
+        accountKey,
+        accountKeyVersion: keyVersionOfRecord(rec),
+        held: () => account.heldForRotation(),
+        beforeCommit: () => {
+          if (ended()) throw new VaultError("session_ended", "The vault was locked, so nothing was changed. Unlock it and try again.");
+          // Before the commit goes out: a tab closed while it is on its way still leaves the warning behind.
+          this.markRecoveryUnsaved(true, userId);
+        },
+        password,
+        kdf: rec.kdf,
+        currentAuthKey: authKey,
+        ...(totpCode ? { totpCode } : {}),
+        userKeys: account.userKeysDto(),
+      });
+      return await this.openRotated(userId, rec, account, accountKey, rotated, ended);
+    } catch (e) {
+      if (rotated) {
+        // The server has the new key, but this device couldn't open the vault again. Unlocking does, or signing in.
+        rotated.accountKey.fill(0);
+        this.rotatedRecoveryKey = null;
+        if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
+        this.noteKey(ROTATED_KEY_UNSEEN);
+      } else if (e instanceof VaultError && e.code === ROTATION_UNCERTAIN) {
+        // Nothing is written: signing in finds out which key the account has, and moves the cache if needed.
+        this.lock();
+        this.noteKey(ROTATION_UNKNOWN);
+      } else {
+        // Nothing was changed: there is no new recovery key to warn about.
+        this.markRecoveryUnsaved(false, userId);
+        this.resumeBackground();
+      }
+      throw e;
+    } finally {
+      accountKey.fill(0);
+    }
+  }
+
+  /** The server holds the new key: this device's cache follows, and the account opens again unless the user left. */
+  private async openRotated(
+    userId: string,
+    rec: AccountRecord,
+    account: VaultAccount,
+    oldKey: Uint8Array,
+    rotated: RotatedAccount,
+    ended: () => boolean,
+  ): Promise<{ recoveryKey: string }> {
+    const { recoveryKey } = rotated;
+    this.markRecoveryUnsaved(true, userId);
+    if (this.st.userId !== userId) {
+      // Signed out meanwhile: the cache is gone, or the next sign-in moves it.
+      rotated.accountKey.fill(0);
+      this.noteKey(ROTATED_KEY_UNSEEN);
+      return { recoveryKey };
+    }
+    if (!ended()) {
+      // Kept until the user saves it: the screen showing it remounts while the vault reopens.
+      this.rotatedRecoveryKey = recoveryKey;
+      this.account = null;
+      this.vault = null;
+      this.vaultUser = null;
+      this.lastAccount = null;
+      this.retire(account);
+    }
+    await this.releasing;
+    // Another tab that took over meanwhile owns the cache: it has to sign in again, which moves it.
+    const mine = await this.acquireWriter(userId);
+    if (mine) {
+      await moveCacheToNewKey(this.deps.storage, userId, oldKey, rotated.accountKey);
+      await this.deps.storage.putAccount({
+        ...rec,
+        kdf: rotated.kdf,
+        salt: rotated.salt,
+        wrappedAccountKey: rotated.wrappedAccountKey,
+        accountKeyVersion: rotated.accountKeyVersion,
+        keyIds: await withKeyId(await withKeyId(rec.keyIds, oldKey), rotated.accountKey),
+        keys: rotated.userKeys,
+      });
+    }
+    if (ended()) {
+      rotated.accountKey.fill(0);
+      if (mine) this.releaseWriter();
+      this.noteKey(ROTATED_KEY_UNSEEN);
+      return { recoveryKey };
+    }
+    await this.openVault(rotated.accountKey, rotated.userKeys, rotated.accountKeyVersion);
+    if (ended()) {
+      // Locked while it opened: that wins.
+      this.lock();
+      this.noteKey(ROTATED_KEY_UNSEEN);
+    }
+    return { recoveryKey };
+  }
+
   /**
    * Before deleting the account: stops the sync loop and timers (a sync or refresh must not fight
    * the deletion) and returns the user id to wipe afterwards, which stays valid even if a 401 ends
@@ -505,7 +838,12 @@ export class Session {
       }
     };
     this.stopBackground();
+    this.endGen++;
     this.notice = null;
+    // A warning about an unsaved recovery key stays stored for this user: it is shown at their next sign-in.
+    if (this.rotatedRecoveryKey !== null) this.markRecoveryUnsaved(true, userId);
+    this.setKeyNote(null);
+    this.rotatedRecoveryKey = null;
     await attempt(async () => {
       await this.deps.clipboard?.clearNow();
     });
@@ -556,33 +894,55 @@ export class Session {
    * same password with a TOTP code (`totp_required` / `totp_invalid`); a different password, or
    * any other failure, derives them again, so the server never gets keys for a stale password.
    */
-  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<void> {
+  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<{ recoveryKey: string }> {
     if (!r.rewrap || r.rewrap.password !== newPassword) {
-      r.rewrap = { password: newPassword, material: await rewrapForNewPassword(r.accountKey, newPassword) };
+      r.rewrap = {
+        password: newPassword,
+        material: await rewrapForNewPassword(r.accountKey, newPassword),
+        recovery: await createRecoveryMaterial(r.accountKey),
+      };
     }
-    const material = r.rewrap.material;
+    const { material, recovery } = r.rewrap;
     try {
       await this.api.recover({
         email: r.email,
         recoveryAuth: r.recoveryAuth,
         ...material,
+        // The recovery key just used is replaced too: it may be how someone else got in.
+        newRecovery: { recoveryAuth: recovery.recoveryAuth, wrappedAccountKeyRecovery: recovery.wrappedAccountKeyRecovery },
         ...(totpCode ? { totpCode } : {}),
       });
     } catch (e) {
-      const totp = e instanceof ApiError && (e.code === "totp_required" || e.code === "totp_invalid");
-      if (!totp) r.rewrap = null;
-      throw e;
+      const code = e instanceof ApiError ? e.code : null;
+      const totp = code === "totp_required" || code === "totp_invalid";
+      // No answer, or (sending it again after that) "wrong recovery key" because the first one went through and
+      // replaced it: the server's salt tells. Else the user would never see the new recovery key.
+      const maybeApplied = replyLost(e) || code === "invalid_credentials";
+      if (!maybeApplied || (await materialApplied(this.api, r.email, material.salt, { settled: !replyLost(e) })) !== true) {
+        // After a lost reply the same material is kept, so that sending it again can still be recognized.
+        if (!totp && !replyLost(e)) r.rewrap = null;
+        throw e;
+      }
     }
     r.rewrap = null;
-    r.accountKey.fill(0);
     // The old master password must not keep unlocking this device's cache offline.
     const last = this.lastUser();
     const cached =
       last && last.email.toLowerCase() === r.email.toLowerCase() ? await this.deps.storage.getAccount(last.userId) : null;
-    if (cached) {
+    // Not when the vault was re-encrypted since: the record's key is then another one, which changes still waiting
+    // here are under. The next sign-in sorts that out.
+    const current =
+      cached &&
+      (await compareAccountKey({ cached, accountKeyVersion: keyVersionOfRecord(cached), accountKey: r.accountKey }).then(
+        () => true,
+        () => false,
+      ));
+    r.accountKey.fill(0);
+    if (cached && current) {
       const { kdf, salt, wrappedAccountKey } = material;
       await this.deps.storage.putAccount({ ...cached, kdf, salt, wrappedAccountKey });
     }
+    return { recoveryKey: recovery.recoveryKey };
   }
 
   // ---- sync ----
@@ -630,6 +990,11 @@ export class Session {
     } catch {
       refresh = null;
     }
+    try {
+      if (last && this.deps.local.getItem(unsavedRecoveryFlag(last.userId))) this.setKeyNote(ROTATED_KEY_UNSEEN, last.userId);
+    } catch {
+      // Storage unavailable.
+    }
     const rec = last && refresh ? await this.deps.storage.getAccount(last.userId).catch(() => null) : null;
     if (last && refresh && rec) this.set({ phase: "locked", userId: last.userId, email: last.email });
     else this.set({ phase: "anon", userId: null, email: null });
@@ -640,7 +1005,7 @@ export class Session {
    * The personal Vault keeps its own copy of the account key; ours is wiped. Throws USER_KEYS_CHANGED
    * when another device created the keypair meanwhile.
    */
-  private async openVault(accountKey: Uint8Array, keys: UserKeysDto | null): Promise<void> {
+  private async openVault(accountKey: Uint8Array, keys: UserKeysDto | null, accountKeyVersion: number): Promise<void> {
     const userId = this.st.userId!;
     try {
       await this.releasing;
@@ -658,13 +1023,22 @@ export class Session {
         } else {
           // No reloadUserKeys: the api has no way to fetch the keys short of a new login, so a lost
           // keypair upload race ends in USER_KEYS_CHANGED (sign in again).
-          const account = await VaultAccount.open({
+          let told = false;
+          const account: VaultAccount = await VaultAccount.open({
+            // The account key was changed on another device: nothing more can be saved under this one.
+            onKeyChanged: () => {
+              if (told || this.rotating || this.account !== account || this.st.phase !== "unlocked") return;
+              told = true;
+              this.notice = PASSWORD_CHANGED_MESSAGE;
+              void this.abortLogin(userId);
+            },
             api: this.deps.accountApi ?? this.api,
             storage: this.deps.storage,
             userId,
             accountKey,
+            accountKeyVersion,
             userKeys: keys,
-            ...(this.deps.signedRosters ? { signedRosters: true } : {}),
+            ...(this.deps.signedRosters === undefined ? {} : { signedRosters: this.deps.signedRosters }),
           });
           this.account = account;
           this.vault = account.personal;
@@ -811,6 +1185,8 @@ export class Session {
   private signedOutByServer(presented?: string): void {
     const userId = this.st.userId;
     if (!userId) return;
+    this.endGen++;
+    this.dropRecoveryKey();
     this.stopBackground();
     const account = this.account;
     account?.lock();
@@ -834,6 +1210,8 @@ export class Session {
    * error ...): revoke that server session (best effort), drop its token and start over as anon.
    */
   private async abortLogin(userId: string): Promise<void> {
+    this.endGen++;
+    this.dropRecoveryKey();
     this.stopBackground();
     try {
       await this.api.logout();

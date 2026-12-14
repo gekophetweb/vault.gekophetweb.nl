@@ -21,6 +21,8 @@ export const MAX_FOLDERS_PER_USER = 2_000;
 export const MAX_TEAM_MEMBERS = 50;
 /** Teams per user, memberships of any status. */
 export const MAX_TEAMS_PER_USER = 20;
+/** Max length of a team's encrypted "passwords to change" list: every item of a full team, once. */
+export const MAX_NOTES_CHARS = 1_500_000;
 /** Open (unaccepted) invites per team. */
 export const MAX_OPEN_INVITES = 20;
 
@@ -35,6 +37,8 @@ export const API_ERROR_CODES = [
   "conflict",
   "not_found",
   "rate_limited",
+  /** 429: the address got too many sign-up emails today. */
+  "mail_limit",
   "validation",
   "unauthorized",
   /** 409 on refresh: the presented token was rotated moments ago by a concurrent request (another tab). */
@@ -56,6 +60,8 @@ export const API_ERROR_CODES = [
   "too_many_open",
   /** 426: the team needs signed rosters and this client is too old to make them. */
   "upgrade_required",
+  /** 409: the write was encrypted under an account key that has since been replaced (a re-encryption of the vault). */
+  "account_key_changed",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -75,7 +81,7 @@ export const KdfParamsDto = z.object({
   alg: z.literal("argon2id"),
   memoryKiB: z.number().int().positive().max(1_048_576),
   iterations: z.number().int().positive().max(20),
-  parallelism: z.number().int().positive(),
+  parallelism: z.number().int().positive().max(16),
 });
 export type KdfParamsDto = z.infer<typeof KdfParamsDto>;
 
@@ -86,6 +92,11 @@ export type DeviceType = z.infer<typeof DeviceType>;
 export const EncStringIn = z
   .string()
   .max(90_000)
+  .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
+/** A team's "passwords to change" list, which may name every item of the team. */
+export const NotesEncIn = z
+  .string()
+  .max(MAX_NOTES_CHARS)
   .regex(/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/);
 /** A wrapped item key: same strict v1 shape as EncStringIn but at most 512 chars. */
 export const WrappedKeyIn = z
@@ -100,8 +111,15 @@ export const SealedIn = z
 /** Response-side: any versioned EncString. */
 const EncString = z.string().regex(/^v\d+\./);
 const AuthKey = z.string().min(1).max(64);
+/**
+ * A key the server stores a hash of (sign-up, password change, recovery): exactly 32 bytes, base64url, as the clients
+ * derive it. The server hashes it with a cheap Argon2 only, so a short or low-entropy one would be quick to guess from
+ * a database dump; checking a key (login, re-auth) still takes any `AuthKey`.
+ */
+const NewAuthKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Expected a 32-byte base64url key");
 const Salt = z.string().min(1).max(64);
-const Uuid = z.string().uuid();
+/** Lowercase, as the server stores ids: compared as strings, so "A…" and "a…" must not be two ids. */
+const Uuid = z.string().uuid().toLowerCase();
 const Iso = z.string();
 
 export const Empty = z.object({});
@@ -166,10 +184,22 @@ export const UserKeysDto = z.object({
   keySig: B64url64.optional(),
 });
 export type UserKeysDto = z.infer<typeof UserKeysDto>;
+
+/**
+ * Counts the account's keys: 1 from registration, one more for each re-encryption of the vault. Every personal write
+ * names the version its ciphertext is under; another one than the account's answers `409 account_key_changed`, and
+ * leaving it out (an older app) is only accepted while the account is at version 1 (`426 upgrade_required` after).
+ */
+const AccountKeyVersion = z.number().int().positive();
 export const PutUserKeysRequest = UserKeysDto;
 export const PutUserKeysResponse = Empty;
 /** `PUT /api/account/sign-key`: the signing key, and `keySig` binding the encryption key to it. */
-export const PutSignKeyRequest = z.object({ signPublicKey: B64url32, signPrivateKeyEnc: EncStringIn, keySig: B64url64 });
+export const PutSignKeyRequest = z.object({
+  signPublicKey: B64url32,
+  signPrivateKeyEnc: EncStringIn,
+  keySig: B64url64,
+  accountKeyVersion: AccountKeyVersion.optional(),
+});
 export const PutSignKeyResponse = Empty;
 
 /** The encrypted space list (which spaces the user has joined): v1 EncString, at most 256 KiB. */
@@ -180,7 +210,11 @@ const SpaceListEnc = z
 export const SpaceListDto = z.object({ enc: SpaceListEnc, revision: z.number().int().nonnegative() });
 export type SpaceListDto = z.infer<typeof SpaceListDto>;
 /** `PUT /api/account/space-list`: replaces the list if `baseRevision` is the stored revision, else 409 with `current`. */
-export const PutSpaceListRequest = z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() });
+export const PutSpaceListRequest = z.object({
+  enc: SpaceListEnc,
+  baseRevision: z.number().int().nonnegative(),
+  accountKeyVersion: AccountKeyVersion.optional(),
+});
 export const PutSpaceListResponse = z.object({ revision: z.number() });
 /** Body of a `409 conflict` on the space-list PUT: the server's current list (null if it has none). */
 export const SpaceListConflictBody = z.object({
@@ -193,11 +227,11 @@ export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   wrappedAccountKeyRecovery: EncStringIn,
   /** Recovery-path auth secret derived from the recovery key; the server stores only its Argon2id hash. */
-  recoveryAuth: AuthKey,
+  recoveryAuth: NewAuthKey,
   /** Optional while older web builds still register without a keypair. */
   keys: UserKeysDto.optional(),
 });
@@ -209,6 +243,9 @@ export const RegisterResponse = Empty;
  */
 export const VerifyEmailRequest = z.object({ token: z.string().min(1), authKey: AuthKey });
 export const VerifyEmailResponse = Empty;
+/** `POST /api/auth/verify-email/params`: the KDF settings and salt of the sign-up a link belongs to. */
+export const VerifyEmailParamsRequest = z.object({ token: z.string().min(1).max(200) });
+export const VerifyEmailParamsResponse = PreloginResponse;
 
 export const LoginRequest = z.object({
   email: z.string().email(),
@@ -225,6 +262,8 @@ export const LoginResponse = z.object({
   wrappedAccountKey: EncString,
   userId: Uuid,
   keys: UserKeysDto.nullable(),
+  /** The version of the account key in `wrappedAccountKey`. Absent on older servers: 1. */
+  accountKeyVersion: AccountKeyVersion.optional(),
 });
 
 export const RefreshRequest = z.object({ refreshToken: z.string() });
@@ -244,9 +283,11 @@ export const RecoverRequest = z.object({
   recoveryAuth: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   totpCode: z.string().max(16).optional(),
+  /** A new recovery key in the same step: the one just used stops working. */
+  newRecovery: z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn }).optional(),
 });
 export const RecoverResponse = Empty;
 
@@ -256,12 +297,68 @@ export const ChangePasswordRequest = z.object({
   currentAuthKey: AuthKey,
   kdf: KdfParamsDto,
   salt: Salt,
-  authKey: AuthKey,
+  authKey: NewAuthKey,
   wrappedAccountKey: EncStringIn,
   /** Required when the account has two-step verification on. */
   totpCode: z.string().max(16).optional(),
 });
 export const ChangePasswordResponse = Empty;
+
+/** A new recovery key: what the server stores for it (the old one stops working). */
+const NewRecovery = z.object({ recoveryAuth: NewAuthKey, wrappedAccountKeyRecovery: EncStringIn });
+
+/** `POST /api/account/recovery-key`: replaces the recovery key, after the password (and the 2FA code when on). */
+export const ChangeRecoveryKeyRequest = NewRecovery.extend({
+  currentAuthKey: AuthKey,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
+});
+export const ChangeRecoveryKeyResponse = Empty;
+
+/**
+ * Account-key rotation, in three steps (`/api/account/key-rotation`): start one (an earlier unfinished one of the
+ * account is dropped), upload every personal item and folder re-encrypted under the new account key in batches,
+ * then commit, which swaps it all in at once if nothing changed meanwhile.
+ */
+export const StartKeyRotationResponse = z.object({ rotationId: Uuid });
+/** A batch of re-encrypted rows (at most 512 KiB as a whole); a row sent again replaces the earlier copy. */
+export const KeyRotationRowsRequest = z.object({
+  items: z
+    .array(
+      z.object({
+        id: Uuid,
+        wrappedItemKey: WrappedKeyIn,
+        payloadEnc: EncStringIn.refine((s) => s.length <= MAX_PAYLOAD_CHARS),
+      }),
+    )
+    .max(1000),
+  folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(1000),
+});
+export const KeyRotationRowsResponse = Empty;
+/**
+ * Swaps the new account key in. `revision` is the personal revision the uploaded rows were made from and
+ * `spaceList.baseRevision` the space list's (null: the account has none); either one stale, or a row left out,
+ * is a 409 and nothing changes. The password stays; new password material (a new salt) and a new recovery key
+ * are part of it, and every other session is signed out.
+ */
+export const CommitKeyRotationRequest = z.object({
+  currentAuthKey: AuthKey,
+  /** The version of the key being replaced: the account is at the next one afterwards. */
+  accountKeyVersion: AccountKeyVersion,
+  /** Required when the account has two-step verification on. */
+  totpCode: z.string().max(16).optional(),
+  revision: z.number().int().nonnegative(),
+  kdf: KdfParamsDto,
+  salt: Salt,
+  authKey: NewAuthKey,
+  wrappedAccountKey: EncStringIn,
+  newRecovery: NewRecovery,
+  privateKeyEnc: EncStringIn,
+  /** The signing key's private half under the new key; null for an account that has no signing key yet. */
+  signPrivateKeyEnc: EncStringIn.nullable(),
+  spaceList: z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() }).nullable(),
+});
+export const CommitKeyRotationResponse = Empty;
 
 export const TwoFactorSetupRequest = z.object({ authKey: AuthKey });
 export const TwoFactorSetupResponse = z.object({ secret: z.string(), otpauthUri: z.string() });
@@ -308,6 +405,8 @@ export const SyncResponse = z.object({
  * current one answers `409 conflict`.
  */
 const TeamTarget = { teamId: Uuid.optional(), keyVersion: z.number().int().positive().optional() };
+/** A personal write: the account-key version it is encrypted under (see AccountKeyVersion; ignored for a team). */
+const PersonalKey = { accountKeyVersion: AccountKeyVersion.optional() };
 const bothOrNeither = (b: { teamId?: string; keyVersion?: number }) => (b.teamId === undefined) === (b.keyVersion === undefined);
 /** Delete and restore name only the space (no key material is written). */
 const SpaceOnly = z.object({ teamId: Uuid.optional() });
@@ -318,6 +417,7 @@ export const PutFolderRequest = z
     nameEnc: EncStringIn,
     baseRevision: z.number().int().nullable(),
     ...TeamTarget,
+    ...PersonalKey,
   })
   .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutFolderResponse = FolderDto;
@@ -335,6 +435,7 @@ export const PutItemRequest = z
     payloadEnc: EncStringIn,
     baseRevision: z.number().int().nullable(),
     ...TeamTarget,
+    ...PersonalKey,
   })
   .refine(bothOrNeither, { path: ["keyVersion"] });
 export const PutItemResponse = ItemDto;
@@ -474,7 +575,7 @@ export const RotateTeamRequest = z.object({
   baseRevision: z.number().int().nonnegative(),
   keyVersion: z.number().int().positive(),
   nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS),
-  notesEnc: EncStringIn,
+  notesEnc: NotesEncIn,
   /** The new roster (exactly `members`), under the new key. */
   rosterEnc: EncStringIn,
   /** The `seq` of the new roster. */
@@ -498,7 +599,7 @@ export const RotateTeamRequest = z.object({
 export const RotateTeamResponse = TeamDto;
 
 /** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
-export const PutTeamNotesRequest = z.object({ notesEnc: EncStringIn, keyVersion: z.number().int().positive() });
+export const PutTeamNotesRequest = z.object({ notesEnc: NotesEncIn, keyVersion: z.number().int().positive() });
 export const PutTeamNotesResponse = Empty;
 
 export const DeleteTeamRequest = DeleteAccountRequest;
@@ -515,6 +616,8 @@ export const TeamMemberDto = z.object({
   email: z.string(),
   role: TeamRole,
   status: TeamMemberStatus.optional(),
+  /** Admin view: an admin is removing this confirmed member; their access has stopped already. */
+  suspended: z.boolean().optional(),
   /** Admin view: a confirmed member's public key (b64url), to seal a rotated team key to; null for accepted members. */
   publicKey: z.string().nullable().optional(),
   signPublicKey: B64url32.optional(),
@@ -523,7 +626,8 @@ export const TeamMemberDto = z.object({
 export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
 export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
 export type TeamInviteDto = z.infer<typeof TeamInviteDto>;
-export const PendingRemovalDto = z.object({ email: z.string(), at: Iso });
+/** `userId`: who left (absent in removals recorded before it was kept). */
+export const PendingRemovalDto = z.object({ email: z.string(), userId: Uuid.optional(), at: Iso });
 export type PendingRemovalDto = z.infer<typeof PendingRemovalDto>;
 
 export const ListMembersRequest = Empty;
@@ -546,7 +650,8 @@ export const MemberPublicKeyResponse = z.object({
 /** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
 export const TeamRosterDto = z.object({ seq: z.number().int().positive(), keyVersion: z.number().int().positive(), rosterEnc: EncString });
 export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
-export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto) });
+/** One page, oldest first. `more`: there are newer lists, ask again from the last `seq` (the api client does). */
+export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto), more: z.boolean().optional() });
 
 /** `GET /api/teams/:id/confirming-admin` (accepted member): the admin who will confirm me, to check safety numbers with. */
 export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32 });
@@ -593,12 +698,27 @@ export const SetMemberRoleResponse = Empty;
 
 export const RemoveMemberResponse = Empty;
 
+/**
+ * `POST|DELETE /api/teams/:id/members/:userId/suspend` (admin): stops a confirmed member's access at once, before
+ * the key change that removes them, or gives it back. While anyone is suspended a rotation must remove them.
+ */
+export const SuspendMemberResponse = Empty;
+/** `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good. */
+export const EmptyTeamTrashResponse = z.object({ removed: z.number().int().nonnegative() });
+
 export const TeamAuditEventDto = z.object({
+  /** Where the next page starts (`before`). Absent on older servers. */
+  id: Uuid.optional(),
   event: z.string(),
   actorEmail: z.string().nullable(),
+  /** The member the event is about, when it names one (null after their account was deleted). */
+  targetEmail: z.string().nullable().optional(),
+  /** A short detail: the new role, or the email of a sent or revoked invite. */
+  detail: z.string().nullable().optional(),
   createdAt: Iso,
 });
-export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto) });
+/** One page, newest first. `more`: older events follow (`?before=<id of the last event>`). */
+export const TeamAuditResponse = z.object({ events: z.array(TeamAuditEventDto), more: z.boolean().optional() });
 
 // ---- feedback ----
 

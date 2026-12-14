@@ -1,5 +1,5 @@
-import { eq } from "drizzle-orm";
-import { teamRosters, teams } from "../db/schema.js";
+import { and, eq, gte } from "drizzle-orm";
+import { teamMembers, teamRosters, teams } from "../db/schema.js";
 import type { Tx } from "../vault/revision.js";
 import { Stop } from "./members.js";
 
@@ -11,11 +11,42 @@ const stop = (status: 409 | 426, code: string, message: string): Stop =>
  * team row lock is held. The server never judges the content (it is ciphertext, signed by a
  * client); it only keeps `seq` gapless: anything but the next number answers 409 conflict and
  * rolls the caller's whole change back.
+ *
+ * `replacing` (rotations only): the members a rotation removes. Lists they appended themselves may be replaced by
+ * this one: an admin can store a list nobody can open (the server can't tell), and the chain would be stuck behind it
+ * for good, its removal included. So may lists by someone who is no longer a member at all (who left, or deleted
+ * their account, after appending one): nobody can remove them any more. A list by a current member who stays is
+ * never replaced, so this can't drop another admin's change. Without `replacing` (confirm, role change, create)
+ * nothing is replaced.
  */
-export async function appendRoster(tx: Tx, teamId: string, seq: number, keyVersion: number, rosterEnc: string): Promise<void> {
+export async function appendRoster(
+  tx: Tx,
+  teamId: string,
+  seq: number,
+  keyVersion: number,
+  rosterEnc: string,
+  appendedBy: string,
+  replacing?: ReadonlySet<string>,
+): Promise<void> {
   const [t] = await tx.select({ seq: teams.rosterSeq }).from(teams).where(eq(teams.id, teamId));
-  if (!t || seq !== (t.seq ?? 0) + 1) throw stop(409, "conflict", "The team's member list changed");
-  await tx.insert(teamRosters).values({ teamId, seq, keyVersion, rosterEnc });
+  const head = t?.seq ?? 0;
+  if (!t || seq < 1 || seq > head + 1) throw stop(409, "conflict", "The team's member list changed");
+  if (seq <= head) {
+    if (!replacing) throw stop(409, "conflict", "The team's member list changed");
+    const tail = await tx
+      .select({ by: teamRosters.appendedBy })
+      .from(teamRosters)
+      .where(and(eq(teamRosters.teamId, teamId), gte(teamRosters.seq, seq)));
+    const members = new Set(
+      (await tx.select({ id: teamMembers.userId }).from(teamMembers).where(eq(teamMembers.teamId, teamId))).map((m) => m.id.toLowerCase()),
+    );
+    const replaceable = (by: string | null) => by !== null && (replacing.has(by.toLowerCase()) || !members.has(by.toLowerCase()));
+    if (tail.length === 0 || !tail.every((r) => replaceable(r.by))) {
+      throw stop(409, "conflict", "The team's member list changed");
+    }
+    await tx.delete(teamRosters).where(and(eq(teamRosters.teamId, teamId), gte(teamRosters.seq, seq)));
+  }
+  await tx.insert(teamRosters).values({ teamId, seq, keyVersion, rosterEnc, appendedBy });
   await tx.update(teams).set({ rosterEnc, rosterSeq: seq }).where(eq(teams.id, teamId));
 }
 

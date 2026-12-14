@@ -7,7 +7,7 @@ export function describeError(e: unknown): string {
       case "wrong_password":
         return "Wrong master password.";
       case "invalid_credentials":
-        return "That email and master password don't match an account.";
+        return "That email and master password don't match an account. If you just signed up, confirm your email address first with the link we sent you.";
       case "email_unverified":
         return "Confirm your email address first. Use the link in the email we sent you.";
       case "totp_invalid":

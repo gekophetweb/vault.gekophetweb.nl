@@ -1,7 +1,9 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
+import { keyRotationRoutes } from "./account/key-rotation.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
 import { twoFactorRoutes } from "./account/two-factor.js";
 import { feedbackAdminRoutes } from "./feedback/admin-routes.js";
@@ -25,10 +27,21 @@ export type AppDeps = {
   webDistDir?: string | undefined;
 };
 
+/** Largest request body on /api/auth (login, register, recovery: keys and wrapped keys). */
+export const AUTH_BODY_BYTES = 64 * 1024;
+/** Largest request body on /api/account (the encrypted space list may be 256 KiB). */
+export const ACCOUNT_BODY_BYTES = 512 * 1024;
+const bodyLimitError = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
+
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));
+
+  // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
+  // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
+  app.use("/api/auth/*", bodyLimit({ maxSize: AUTH_BODY_BYTES, onError: bodyLimitError }));
+  app.use("/api/account/*", bodyLimit({ maxSize: ACCOUNT_BODY_BYTES, onError: bodyLimitError }));
 
   app.get("/api/health", async (c) => {
     try {
@@ -46,6 +59,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.route("/api/account", twoFactorRoutes(deps));
   app.route("/api/account", accountRoutes(deps));
+  app.route("/api/account", keyRotationRoutes(deps));
 
   app.route("/api", vaultRoutes(deps));
   app.route("/api/teams", teamRoutes(deps));

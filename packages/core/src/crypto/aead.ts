@@ -33,6 +33,14 @@ function assertKey(key: Uint8Array): void {
   if (key.length !== KEY_BYTES) throw new VaultError("key_length", "AES-256-GCM requires a 32-byte key");
 }
 
+/**
+ * Throws for a key that was wiped (all zeros). Locking zeroes the keys in memory, also under work that is still
+ * running: what that then encrypted or sealed would be open to anyone.
+ */
+export function assertNotWiped(key: Uint8Array): void {
+  if (key.every((b) => b === 0)) throw new VaultError("key_wiped", "The vault was locked before this was done");
+}
+
 /** Internal: deterministic encryption for test vectors only. Not exported from index. */
 export async function encryptWithIv(
   key: Uint8Array,
@@ -41,6 +49,7 @@ export async function encryptWithIv(
   aad?: Uint8Array,
 ): Promise<EncString> {
   assertKey(key);
+  assertNotWiped(key);
   const k = await globalThis.crypto.subtle.importKey("raw", buf(key), "AES-GCM", false, ["encrypt"]);
   const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt(params(iv, aad), k, buf(plaintext)));
   return `v1.${toB64url(iv)}.${toB64url(ct)}`;
@@ -65,7 +74,8 @@ export async function decrypt(key: Uint8Array, enc: string, aad?: Uint8Array): P
   }
 }
 
-export function wrapKey(wrappingKey: Uint8Array, key: Uint8Array, aad: Uint8Array): Promise<EncString> {
+export async function wrapKey(wrappingKey: Uint8Array, key: Uint8Array, aad: Uint8Array): Promise<EncString> {
+  assertNotWiped(key);
   return encrypt(wrappingKey, key, aad);
 }
 

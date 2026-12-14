@@ -247,6 +247,20 @@ describe("conflicts", () => {
     expect(byName(a, "Mail")!.version).toBe(afterAck.version);
   });
 
+  it("saving a folder under a loop the server sent ends (and a folder can't go into itself)", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const a = await v.saveFolder(null, "A", null);
+    const b = await v.saveFolder(null, "B", a);
+    await v.sync();
+    await expect(v.saveFolder(a, "A", b)).rejects.toMatchObject({ code: "invalid_parent" });
+    const rowA = api.folderRows.get(a)!;
+    api.folderRows.set(a, { ...rowA, parentId: b, revision: ++api.revision });
+    await v.sync();
+    const c = await v.saveFolder(null, "C", b);
+    expect(v.folders().find((f) => f.id === c)?.parentId).toBe(b);
+  });
+
   it("saveFolder accepts builtOn; folder names stay last-writer-wins after the 409", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -595,6 +609,43 @@ describe("server purges, resets and rollbacks", () => {
     await b.sync();
     expect(byName(b, "Keep edited")?.id).toBe(keep);
     expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a reset that serves an item at an older revision than this device holds is a rollback: the newer copy goes back", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    // The server calls it a purge (same epoch, revision not behind) and serves the old copy.
+    api.itemRows.set(id, old);
+    api.revision += 1;
+    api.purgedRevision = api.revision;
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    expect(byName(a, "Old password")).toBeUndefined();
+    // Sent again (on the next push): the server holds the newer copy, under a new revision.
+    await a.sync();
+    expect(api.itemRows.get(id)!.revision).toBeGreaterThan(old.revision);
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a server that refuses every new id doesn't keep one push saving the item under new ids for good", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    api.writeGate = async (call) => {
+      if (call.startsWith("putItem")) throw new ApiError("not_found", "Not found", 404, { code: "not_found", message: "Not found" }, true);
+    };
+    await a.saveItem(null, login("Bank"), null);
+    await a.sync();
+    expect(api.calls.filter((c) => c.startsWith("putItem")).length).toBeLessThanOrEqual(21);
+    expect(a.status().pending).toBe(0);
+    expect(a.rejected()).toHaveLength(1);
+    expect(a.status().lastError?.message).toContain("kept refusing");
   });
 
   it("merges a delta pull by revision, tombstones included", async () => {

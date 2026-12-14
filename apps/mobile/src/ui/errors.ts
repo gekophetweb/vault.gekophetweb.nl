@@ -23,6 +23,7 @@ function retryAfter(e: Error): number | null {
 }
 
 export const WRONG_PASSWORD = "Wrong master password";
+export const WRONG_SIGN_IN = "Wrong email or master password. If you just signed up, confirm your email address first with the link we sent you.";
 export const CANT_REACH = "Can't reach the server";
 
 /** A message for the person in front of the screen: what happened and what to do. */
@@ -36,8 +37,9 @@ export function describeError(e: unknown): string {
     // wrong_password: the local check (WrongPasswordError). invalid_credentials: the server's answer to a
     // wrong master password on sign-in (ApiError).
     case "wrong_password":
-    case "invalid_credentials":
       return WRONG_PASSWORD;
+    case "invalid_credentials":
+      return WRONG_SIGN_IN;
     case "network":
       return CANT_REACH;
     case "email_unverified":

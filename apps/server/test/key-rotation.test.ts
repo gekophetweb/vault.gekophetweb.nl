@@ -1,0 +1,309 @@
+import { describe, expect, it, vi } from "vitest";
+import { v7 as uuid } from "uuid";
+import { createRecoveryMaterial, deriveRecoveryAuth, generateKey, rewrapForNewPassword } from "@vault/core";
+import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
+import { withTestDb } from "./helpers/db.js";
+import { purgeKeyRotations } from "../src/account/key-rotation.js";
+
+const { db } = withTestDb();
+const HEAD = "v1.AAAAAAAAAAAAAAAA.";
+const enc = (tag: string) => HEAD + tag;
+const WRONG = "d3JvbmcK";
+
+async function world() {
+  const s = setup(db);
+  const reg = await registerAndVerify(s);
+  const session = await loginOk(s, reg.authKey);
+  const auth = bearer(session.accessToken);
+  const send = (method: string, path: string, body?: unknown, h: Record<string, string> = auth) =>
+    s.app.request(path, {
+      method,
+      headers: { "content-type": "application/json", ...h },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  return { s, reg, session, auth, send, userId: session.userId };
+}
+type W = Awaited<ReturnType<typeof world>>;
+
+/** One live item, one item in the trash and a folder, all under the old key. */
+async function seed(w: W) {
+  const live = uuid();
+  const trashed = uuid();
+  const folder = uuid();
+  expect((await w.send("PUT", `/api/folders/${folder}`, { parentId: null, nameEnc: enc("oldfolder"), baseRevision: null })).status).toBe(201);
+  for (const id of [live, trashed]) {
+    const r = await w.send("PUT", `/api/items/${id}`, { folderId: null, wrappedItemKey: enc("oldkey"), payloadEnc: enc("old"), baseRevision: null });
+    expect(r.status).toBe(201);
+  }
+  expect((await w.send("DELETE", `/api/items/${trashed}`)).status).toBe(200);
+  return { live, trashed, folder };
+}
+
+const revision = async (userId: string) => Number((await db.sql`select revision from users where id = ${userId}`)[0]!.revision);
+
+async function start(w: W): Promise<string> {
+  const r = await w.send("POST", "/api/account/key-rotation", {});
+  expect(r.status).toBe(200);
+  return ((await r.json()) as { rotationId: string }).rotationId;
+}
+
+/** A complete commit body for a fresh account key (same password, new salt, new recovery key). */
+async function commitBody(w: W, over: Record<string, unknown> = {}) {
+  const key = generateKey();
+  const material = await rewrapForNewPassword(key, PASSWORD, FAST);
+  const { recoveryKey, ...newRecovery } = await createRecoveryMaterial(key);
+  return {
+    recoveryKey,
+    material,
+    body: {
+      currentAuthKey: w.reg.authKey,
+      accountKeyVersion: 1,
+      revision: await revision(w.userId),
+      ...material,
+      newRecovery,
+      privateKeyEnc: enc("newprivate"),
+      signPrivateKeyEnc: null,
+      spaceList: null,
+      ...over,
+    },
+  };
+}
+
+const rows = (r: Awaited<ReturnType<typeof seed>>) => ({
+  items: [r.live, r.trashed].map((id) => ({ id, wrappedItemKey: enc("newkey"), payloadEnc: enc(`new${id.slice(-4)}`) })),
+  folders: [{ id: r.folder, nameEnc: enc("newfolder") }],
+});
+
+describe("account-key rotation", () => {
+  it("swaps every personal row, the keys, the password material and the recovery key at once; signs out other devices", async () => {
+    const w = await world();
+    const other = await loginOk(w.s, w.reg.authKey);
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    const before = await revision(w.userId);
+    const { body, material, recoveryKey } = await commitBody(w);
+    const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, body);
+    expect(res.status).toBe(204);
+
+    const items = await db.sql`select id, wrapped_item_key as k, payload_enc as p, revision, deleted_at from items order by id`;
+    expect(items.map((i) => i.k)).toEqual([enc("newkey"), enc("newkey")]);
+    for (const i of items) expect(i.p).toBe(enc(`new${String(i.id).slice(-4)}`));
+    expect(items.every((i) => Number(i.revision) === before + 1)).toBe(true);
+    // The trash stays the trash.
+    expect(items.filter((i) => i.deleted_at !== null)).toHaveLength(1);
+    const [f] = await db.sql`select name_enc as n, revision from folders`;
+    expect(f!.n).toBe(enc("newfolder"));
+    expect(Number(f!.revision)).toBe(before + 1);
+    const [k] = await db.sql`select private_key_enc as p from user_keys`;
+    expect(k!.p).toBe(enc("newprivate"));
+    const [u] = await db.sql`select kdf_salt as s, wrapped_account_key as w from users`;
+    expect(u).toEqual({ s: material.salt, w: material.wrappedAccountKey });
+
+    // The same password signs in with the new material; the old auth key no longer does.
+    expect((await w.s.post("/api/auth/login", loginBody(w.reg.authKey))).status).toBe(401);
+    expect((await w.s.post("/api/auth/login", loginBody(material.authKey))).status).toBe(200);
+    // Only the new recovery key works.
+    const oldAuth = await deriveRecoveryAuth(w.reg.acct.secrets.recoveryKey);
+    expect((await w.s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: oldAuth })).status).toBe(401);
+    const newAuth = await deriveRecoveryAuth(recoveryKey);
+    expect((await w.s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: newAuth })).status).toBe(200);
+
+    expect((await w.s.post("/api/auth/refresh", { refreshToken: other.refreshToken })).status).toBe(401);
+    expect((await w.s.post("/api/auth/refresh", { refreshToken: w.session.refreshToken })).status).toBe(200);
+    expect(await db.sql`select event from audit_log where event in ('account_key_rotated', 'recovery_key_changed')`).toHaveLength(2);
+    expect(w.s.mailer.sent.map((m) => m.subject)).toContain("Your vault was re-encrypted");
+    expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
+    expect(await db.sql`select 1 from key_rotation_rows`).toHaveLength(0);
+  });
+
+  it("re-encrypts the space list when it matches the stored revision, and refuses a stale or missing one", async () => {
+    const w = await world();
+    expect((await w.send("PUT", "/api/account/space-list", { enc: enc("oldlist"), baseRevision: 0 })).status).toBe(200);
+    const id = await start(w);
+    const stale = await commitBody(w, { spaceList: { enc: enc("newlist"), baseRevision: 0 } });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, stale.body)).status).toBe(409);
+    const missing = await commitBody(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, missing.body)).status).toBe(409);
+    const ok = await commitBody(w, { spaceList: { enc: enc("newlist"), baseRevision: 1 } });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, ok.body)).status).toBe(204);
+    const [u] = await db.sql`select space_list_enc as e, space_list_revision as r from users`;
+    expect(u!.e).toBe(enc("newlist"));
+    expect(Number(u!.r)).toBe(2);
+  });
+
+  it("refuses with 409 and changes nothing when a row is left out", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const id = await start(w);
+    const partial = rows(r);
+    partial.items = partial.items.slice(0, 1);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, partial)).status).toBe(204);
+    const { body } = await commitBody(w);
+    const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, body);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { code: string }).code).toBe("conflict");
+    expect((await db.sql`select wrapped_item_key as k from items`).map((i) => i.k)).toEqual([enc("oldkey"), enc("oldkey")]);
+    expect((await w.s.post("/api/auth/login", loginBody(w.reg.authKey))).status).toBe(200);
+    // Not audited as a failed password either.
+    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(0);
+  });
+
+  it("refuses with 409 when the vault changed after the rows were made (a write from another device)", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    const { body } = await commitBody(w);
+    const put = await w.send("PUT", `/api/items/${r.live}`, {
+      folderId: null,
+      wrappedItemKey: enc("oldkey"),
+      payloadEnc: enc("edited"),
+      baseRevision: Number((await db.sql`select revision from items where id = ${r.live}`)[0]!.revision),
+    });
+    expect(put.status).toBe(200);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(409);
+    expect((await db.sql`select payload_enc as p from items where id = ${r.live}`)[0]!.p).toBe(enc("edited"));
+  });
+
+  it("refuses a signing key that doesn't match what the account has", async () => {
+    const w = await world();
+    const id = await start(w);
+    const { body } = await commitBody(w, { signPrivateKeyEnc: enc("sign") });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(409);
+  });
+
+  it("takes only the account's own personal rows, and only into its own rotation", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const id = await start(w);
+    const other = await newUser(w.s, "b@example.com");
+    const theirs = uuid();
+    const put = await w.send("PUT", `/api/items/${theirs}`, { folderId: null, wrappedItemKey: enc("k"), payloadEnc: enc("p"), baseRevision: null }, other.auth);
+    expect(put.status).toBe(201);
+    const foreign = { items: [{ id: theirs, wrappedItemKey: enc("k"), payloadEnc: enc("p") }], folders: [] };
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, foreign)).status).toBe(404);
+    // B can't write into A's rotation, or commit it.
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r), other.auth)).status).toBe(404);
+    const { body } = await commitBody(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body, other.auth)).status).toBe(404);
+    expect((await w.send("PUT", "/api/account/key-rotation/not-a-uuid/rows", rows(r))).status).toBe(404);
+    const twice = rows(r);
+    twice.folders.push(twice.folders[0]!);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, twice)).status).toBe(400);
+    expect((await w.send("POST", "/api/account/key-rotation", {}, {})).status).toBe(401);
+  });
+
+  it("starting again drops the unfinished rotation and its rows", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const first = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(204);
+    const second = await start(w);
+    expect(second).not.toBe(first);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(404);
+    expect(await db.sql`select 1 from key_rotation_rows`).toHaveLength(0);
+  });
+
+  it("needs the password (counted toward the lockout), a valid kdf, and the 2FA code when on", async () => {
+    const w = await world();
+    const id = await start(w);
+    const wrong = await commitBody(w, { currentAuthKey: WRONG });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, wrong.body)).status).toBe(401);
+    // Written without holding up the answer.
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(1));
+    const weak = await commitBody(w);
+    const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, { ...weak.body, kdf: { ...FAST, memoryKiB: 8 } });
+    expect(res.status).toBe(400);
+  });
+
+  it("afterwards a personal write must name the new key version: an old one is refused before anything is compared", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    const { body, material } = await commitBody(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
+    const login = (await (await w.s.post("/api/auth/login", loginBody(material.authKey))).json()) as { accountKeyVersion: number };
+    expect(login.accountKeyVersion).toBe(2);
+
+    const item = { folderId: null, wrappedItemKey: enc("oldkey"), payloadEnc: enc("old"), baseRevision: null };
+    const folder = { parentId: null, nameEnc: enc("oldname"), baseRevision: null };
+    const list = { enc: enc("oldlist"), baseRevision: 0 };
+    const code = async (res: Response) => `${res.status} ${((await res.json()) as { code?: string }).code}`;
+    const before = await revision(w.userId);
+    for (const [path, b] of [
+      [`/api/items/${uuid()}`, item],
+      [`/api/items/${r.live}`, item],
+      [`/api/folders/${uuid()}`, folder],
+      [`/api/folders/${r.folder}`, folder],
+      ["/api/account/space-list", list],
+    ] as const) {
+      expect(await code(await w.send("PUT", path, { ...b, accountKeyVersion: 1 }))).toBe("409 account_key_changed");
+      // An app from before versions existed.
+      expect(await code(await w.send("PUT", path, b))).toBe("426 upgrade_required");
+    }
+    expect(await revision(w.userId)).toBe(before);
+    expect((await w.send("PUT", `/api/items/${uuid()}`, { ...item, accountKeyVersion: 2 })).status).toBe(201);
+    expect((await w.send("PUT", "/api/account/space-list", { ...list, accountKeyVersion: 2 })).status).toBe(200);
+  });
+
+  it("refuses a commit that replaces another key version than the account's", async () => {
+    const w = await world();
+    const id = await start(w);
+    const { body } = await commitBody(w, { accountKeyVersion: 2 });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(409);
+  });
+
+  it("a password or recovery-key change at the same moment can't put the old account key back", async () => {
+    for (const path of ["/api/account/password", "/api/account/recovery-key"]) {
+      await db.sql`truncate users cascade`;
+      const w = await world();
+      const id = await start(w);
+      const { body } = await commitBody(w);
+      const oldKey = w.reg.acct.secrets.accountKey;
+      const { recoveryKey: _k, ...recovery } = await createRecoveryMaterial(oldKey);
+      const other =
+        path === "/api/account/password"
+          ? { currentAuthKey: w.reg.authKey, ...(await rewrapForNewPassword(oldKey, "another password", FAST)) }
+          : { currentAuthKey: w.reg.authKey, ...recovery };
+      const [a, b] = await Promise.all([
+        w.send("POST", `/api/account/key-rotation/${id}/commit`, body),
+        w.send("POST", path, other),
+      ]);
+      // One of them wins; the other sees that the account is not what it was checked against.
+      expect([a!.status, b!.status].sort()).toEqual([204, 409]);
+      const [u] = await db.sql`select account_key_version as v, wrapped_account_key as k, wrapped_account_key_recovery as r from users`;
+      const rotated = a!.status === 204;
+      expect(u!.v).toBe(rotated ? 2 : 1);
+      if (rotated) expect([u!.k, u!.r]).toEqual([body.wrappedAccountKey, body.newRecovery.wrappedAccountKeyRecovery]);
+    }
+  });
+
+  it("stages no more than a vault may hold", async () => {
+    const w = await world();
+    const ids = Array.from({ length: 1100 }, () => uuid());
+    await db.sql`insert into items (id, user_id, wrapped_item_key, payload_enc, revision)
+      select x::uuid, ${w.userId}::uuid, 'k', 'p', 1 from jsonb_array_elements_text(${JSON.stringify(ids)}::text::jsonb) x`;
+    const id = await start(w);
+    // Just under the quota already staged (what many batches would add up to).
+    await db.sql`insert into key_rotation_rows (rotation_id, kind, row_id, wrapped_item_key, enc)
+      select ${id}::uuid, 'item', x::uuid, 'k', repeat('a', 64000) from jsonb_array_elements_text(${JSON.stringify(ids.slice(0, 1048))}::text::jsonb) x`;
+    const payloadEnc = enc("a".repeat(60_000));
+    const batch = (from: number) => ({ folders: [], items: ids.slice(from, from + 2).map((x) => ({ id: x, wrappedItemKey: enc("k"), payloadEnc })) });
+    const res = await w.send("PUT", `/api/account/key-rotation/${id}/rows`, batch(1050));
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { message: string }).message).toContain("quota");
+    const [n] = await db.sql`select count(*)::int as n from key_rotation_rows`;
+    expect(n!.n).toBe(1048);
+  });
+
+  it("the maintenance purge drops rotations left over a day", async () => {
+    const w = await world();
+    await start(w);
+    await purgeKeyRotations(db, new Date(Date.now() + 3_600_000));
+    expect(await db.sql`select 1 from key_rotations`).toHaveLength(1);
+    await purgeKeyRotations(db, new Date(Date.now() + 2 * 86_400_000));
+    expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
+  });
+});

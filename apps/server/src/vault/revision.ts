@@ -18,6 +18,16 @@ export async function nextRevision(tx: Tx, userId: string): Promise<number | nul
   return rows[0]?.revision ?? null;
 }
 
+/** nextRevision, with the version of the account key personal rows are under (read under the same lock). */
+export async function nextPersonal(tx: Tx, userId: string): Promise<{ revision: number; accountKeyVersion: number } | null> {
+  const [row] = await tx
+    .update(users)
+    .set({ revision: sql`${users.revision} + 1` })
+    .where(eq(users.id, userId))
+    .returning({ revision: users.revision, accountKeyVersion: users.accountKeyVersion });
+  return row ?? null;
+}
+
 /** Same as nextRevision for a team: bumps its counter, serializing writes to that team. Null when the team is gone. */
 export async function nextTeamRevision(tx: Tx, teamId: string): Promise<number | null> {
   const rows = await tx

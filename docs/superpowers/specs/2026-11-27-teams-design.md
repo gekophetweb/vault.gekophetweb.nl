@@ -400,3 +400,56 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - Team export is separate and admin only. Imports can go into a team (§10).
 - Deleting a team is immediate and final, behind the master password, with no 30-day undo (§8).
 - Delivery as its own phase before the extension (§12).
+
+## Security review changes (2026-12-13)
+
+- The team activity log names the member an event is about (confirmed, role changed, removed) and the new role.
+  Withdrawn and declined invites and notes changes are logged too.
+- Creating a team with an id that a deleted team's log rows still name is refused, so a new team never shows an
+  old team's log.
+- Open invites an admin sent are deleted when they are made a member, removed, or leave.
+
+## Security review changes, third round (2026-12-14)
+
+- **Passwords to change.** Each item is listed once, under the last removal it is due for. Finished and purged items go at
+  the next rotation, so the list is never longer than the team's items and always fits the request. A list that didn't
+  fit kept the next person from being removed.
+- **Rotation limits.** The body limit of `rotate` covers a team filled to every cap. One rotation per account is read at a
+  time, and there is a rate limit per account.
+- **Folder loops.** The server refuses a folder under itself whatever the case of the ids, the database has a check for
+  it, and clients stop at a loop in what the server sends.
+- **Emptying the trash.** `POST /api/teams/:id/empty-trash` (admin) deletes the team's trash for good, with a full pull for
+  every member after it. Logged as `team_trash_emptied`.
+- **Invite mails.** One person can send an address two invite mails a day, so nobody can use up the address's limit.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **Passwords to change include the trash.** A removed member could read trashed items too, so they are listed.
+- **Invite mails.** Past the address's daily limit, a team that hasn't mailed the address today may still mail it, up to
+  20 a day in all. One busy team can't use up the address's mails for every other team.
+- **Team limits count active memberships.** A suspended membership (a removal not finished) doesn't count toward
+  the user's team limit. Giving access back is refused (`400 limit`) when they are in too many teams already.
+- **Finishing removals.** The web app asks once and finishes every removal that isn't finished in one key change. The
+  extension and the app say so when a removal this admin started isn't finished, or when a key change failed.
+- **Saving to a team you were removed from** is refused once ("you can't save to this team any more"), not retried
+  as a new item.
+- **The vault picker** in the extension and the app groups teams apart from the user's own vaults and marks them
+  "Team:", so a team called "My vault" doesn't pass for the user's own.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **A removal names the user.** `pendingRemovals` entries carry the removed member's `userId`. A client that finds a
+  member it trusts missing from the list only accepts that when a pending removal names that very user; a count of
+  removals the server made up no longer covers it.
+- **A removal is remembered on the device.** The admin's device keeps the members it is removing until the key
+  change lands. A server that quietly gives access back can't make it forget: the next sync finishes the removal.
+  Giving access back on purpose clears it.
+- **Someone already gone doesn't block the key change.** A rotation that removes a member who has left meanwhile
+  goes ahead (that id is skipped).
+- **A member whose access is stopped can't leave instead.** Leaving is `404` for a suspended membership, so the
+  removal finishes as one (audit, mail, key change).
+- **Giving access back** takes the member's user row lock before the team lock, so it can't race their team limit.
+- **Open invites per address.** One address holds at most 50 open invites from other teams (`400 limit`), so many
+  senders can't fill its list.
+- **A team closed on this device** (its own check conflicts, or it waits for a check after a key change) takes no
+  writes either: rename, notes and confirm are refused, not only syncs.

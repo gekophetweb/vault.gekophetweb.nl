@@ -94,8 +94,9 @@ Option 1 was picked by Jaap on 2026-12-11. The trust root is a **required, typed
   checks `keySig` against that user's checked or listed signing key. *(Added after review: the safety
   number covers the signing keys only, so without this a server could pair a genuine signing key with
   an X25519 key of its own, and every rotation would seal to it.)* This also makes the existing
-  teams' switch-over safe **for the X25519 keys**: an X25519 key the server swapped in earlier, under the
-  optional check, has no valid `keySig` and stops the first signed list (§5.6). *(changed after final
+  teams' switch-over safer **for the X25519 keys**: an X25519 key the server swapped in earlier, under the
+  optional check, has no valid `keySig` and stops the first signed list (§5.6) — unless the server also made a
+  signing key of its own to vouch for it (fifth review: see below and "fifth round"). *(changed after final
   review:)* It says nothing about the **signing** key: `keySig` only shows that a signing key vouches for
   the X25519 key, so a server can make an Ed25519 key of its own and sign a `keySig` with it over a
   member's real X25519 key. A signing key nobody checked therefore never goes into a list as an admin's
@@ -170,17 +171,19 @@ Every change to members or roles is a new signed list, made on an admin's device
 
 ### 5.4 The safety-number check (core, all three apps)
 
-- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, shown as
-  12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
+- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, expanded with HKDF into
+  the digits (5 bytes per group, so every group is uniform), shown as 12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
   built from both keys, as in Signal, so one comparison covers both directions.)*
-- **Typed, not clicked.** When the check starts, each device picks **two of the 12 groups at random**
+- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**
   and asks its user to type them as the other person reads them out; it compares with what it computed.
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
   QR code, which compares the whole number. A device that computed a different number (the server
   swapped a key on either side) never matches; a wrong entry starts a new check with new groups, asking
-  more of them after each miss (2, then 4, then all 12; a pass resets it). The level is stored on the
+  more of them after each miss (4, then 8, then all 12; a pass resets it). *(Was 2/4/12; raised in the security
+  review of 2026-12-13: two groups are ~33 bits, which a forger with many tries could reach.)* The own number is
+  shown while it is read out, then hidden while the other person's groups are typed, so the user can't copy it in. The level is stored on the
   device, so restarting the app doesn't reset it *(changed after final review)*.
 - **One conversation, both sides at once.** *(my call, after review: a second call per member would
   be the friction B already costs, twice.)* The check happens while the member is still `accepted`,
@@ -221,7 +224,8 @@ Every change to members or roles is a new signed list, made on an admin's device
 - **The account's own lists** *(changed after final review)*: with no check stored, or a stored check with
   the account itself (`trust.a` is this user) that doesn't root on this device, a device roots on the
   earliest list holding this user that verifies under this device's own signing key (only this account can
-  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward. With a
+  make one). Without a stored check it then writes `trust` `{ a: me, k, s, h, at }` and walks forward; `at` is
+  1970-01-01 *(changed 2026-12-13)*, because nobody was checked, so a real check from another device always wins. With a
   stored check that has an `s`, the self-root counts only when the walk from it ends trusted at or past `s`,
   through the list of that `seq` with hash `h`; otherwise the device trusts no list (signed changes are
   refused, the lists shown as unavailable), and such a walk never records a conflict. So a
@@ -272,8 +276,10 @@ Every change to members or roles is a new signed list, made on an admin's device
    and the server's members view) and signs `seq 1` at the current `keyVersion`. Each member's keys come with
    their own `keySig`, checked on the admin's device; a member whose X25519 key in the old roster has no
    valid `keySig` (it was swapped earlier, or they haven't updated and unlocked yet) is shown and blocks
-   signing until resolved. *(after review: this is what stops a key swapped under the old optional
-   check from being carried into the signed chain.)* *(my call: an
+   signing until resolved. *(after review: this stops a key swapped under the old optional check from being
+   carried into the signed chain, unless the server swapped the member's signing key too and signed a `keySig` for
+   its X25519 key with it. That pair passes here and the member gets every new team key under it until an admin
+   checks them; the member's own device warns about it — see "fifth round".)* *(my call: an
    admin, not the client automatically, because the members come from the server and the admin is the
    one vouching for them.)*
    **Only the signing admin is an admin in `seq 1`** *(changed after final review; supersedes ruling R28)*:
@@ -325,6 +331,10 @@ read). The web app turns it on only in a build with `VITE_SIGNED_ROSTERS=true`, 
 the server's refusal is `REQUIRE_SIGNED_ROSTERS=true` (off by default; on in e2e). Release B flips the client
 default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in production (docs/deploy.md).
 
+**Status (2026-12-13): release B is on.** `signedRosters` defaults to `true` in `VaultAccount`; the web app turns
+it off only in a build with `VITE_SIGNED_ROSTERS=false`, and the extension and phone take the default. Production
+sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
+
 ## 6. Testing
 
 - **Core:** frozen vectors for signing keys, the canonical message, signatures, safety numbers, and the
@@ -357,6 +367,15 @@ default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in pr
   lists, not hidden ones. A public log would be a separate project.
 - **A member leaving** still relies on an admin's device rotating afterwards; until then the person who
   left holds the current key (same as today, teams spec §6.5.3).
+- **A removed admin with a hostile server.** A device that was never shown the list that removed an admin still
+  trusts that admin's signature, so the two together can sign more lists for that device alone. It ends when
+  the device sees the real list (a conflict, and a new check). The same holds for a check: the right digits prove
+  who a person is, not that they are still an admin. The apps warn when the admin to check with wasn't an admin
+  in the last list verified on the device, or isn't the one the account checked with before.
+- **Members who never checked.** A device that never saw a signed list of a team and has no check for it can't tell
+  a team that was never switched over from one whose lists the server hides: it stays on the old rules until it sees
+  one. Once seen, the device remembers it, also after the team is dropped and comes back. Checking once
+  (§5.6) closes this for the whole account.
 - **Old data:** whatever a removed member already saw stays seen; the "passwords to change" list is
   unchanged.
 
@@ -377,3 +396,69 @@ default to `true` in a later commit and sets `REQUIRE_SIGNED_ROSTERS=true` in pr
 - An admin, not the client automatically, signs an existing team's first list (§5.6.2).
 - Unchecked members of existing teams keep the key they hold but take no new key (§5.6.4).
 - Two-release rollout and `426` refusals for old apps (§5.6.5, §5.7).
+
+## Security review changes (2026-12-13)
+
+- **No trust on first use under release B for a device's first key.** A device with signed lists on, and no
+  anchor (or only a reset) for a team, no longer takes the first sealed key it sees: it waits for a signed list or
+  the safety-number check. Release A (flag off) keeps trust on first use.
+- **Release A confirm types the fingerprint.** The admin's confirm screen no longer shows the member's 8-group
+  key fingerprint to click through; the admin types 4 groups picked at random, read out by the member.
+- **A rotation can't silently drop a trusted member.** In signed mode, a rotation refuses
+  (`trusted_member_missing`) when members of the trusted list are missing from the server's confirmed list
+  beyond the pending removals.
+- **A rotation never re-encrypts what the current key doesn't open.** It re-encrypts item keys and folder
+  names only from the current team key to the new one. A row only an older key opens (one the server put back) or
+  that no key opens goes along unchanged and stays unreadable; it doesn't stop the rotation. Rows sent again
+  after a server lost data keep the key version they were pulled under, also after a restart of the app.
+- **Purged items.** After a refused rotation the client pulls the whole team space again, so items the server has
+  purged from the trash are forgotten here and don't block the next try.
+- **No item rollback across a key change.** Once a pull ran under the current team key, rows from the server open
+  only under that key; a kept older key opens only rows that were already local.
+
+## Security review changes, third round (2026-12-14)
+
+- **Access stops before the rotation.** A rotation is refused when the team changed while it was made, so someone being
+  removed could stay in by writing all the time. The admin's device now first stops their access
+  (`POST /api/teams/:id/members/:userId/suspend`), then rotates without them. While someone is suspended the server accepts
+  only a rotation that removes them. They stay in the signed list until then, and they don't count as an admin.
+- **The server can't start a removal.** A device never removes someone because the server says they are suspended: it
+  stops (`removal_unfinished`), and an admin presses "Finish removing" or "Give access back" (`DELETE …/suspend`).
+- **Nothing is sealed under a wiped key.** Locking zeroes the keys in memory. Work that was still running now uses its own
+  copy and sends nothing after a lock, and the crypto refuses an all-zero key.
+- **No way back to an older team key.** A rename takes only the name from the answer, and a team listed at a lower key
+  version than the device holds is closed.
+- **Rows count as pulled under the key the request was made with,** not the one held when the answer arrives.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **Who appended a list.** `team_rosters.appended_by` records the member who appended each list. A rotation may
+  replace lists at or after its own `seq` only when every one of them was appended by someone the rotation removes;
+  otherwise it is `409`. A removed admin can't push a list that blocks the key change, and nobody else's list is
+  dropped.
+- **Several removals at once.** `remove(teamId, userId, { alongWith })` finishes every removal named in one key
+  change. If the member is already gone (`404` on suspend), the client checks the member list and still changes the
+  key when a removal is owed.
+- **Late pulls count for nothing.** A team pull that is answered after the team's key changed is dropped, and a full
+  pull follows.
+- **Restores from before a key change need the user.** When the server lost rows, ones pulled under an older team key
+  aren't sent again on their own: they are listed as refused writes, as someone who was removed may have made them.
+- **A name or notes that don't open** don't stop a rotation: the name stays empty and the notes start over.
+- **Giving access back** clears the team's last error, unless it is about the team's key.
+- **A new team** is only made while the vault is unlocked.
+- **Known limit: email labels.** The email shown for a member comes from the server. The safety number and the
+  fingerprint check tie a key to a user id, not to an email. A server that swaps two members' email labels is only
+  caught when the admin checks the fingerprint with the person, over a call or in person.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **Lists by someone who left.** A rotation may also replace lists at or after its `seq` that were appended by
+  someone who is no longer a member at all (who left, or deleted their account): nobody could remove them any more,
+  and the chain would be stuck behind them. A list by a current member who stays is still never replaced.
+- **Known limit: a key swapped before the switch-over.** Under the old optional check a server could swap a member's
+  X25519 key. The first signed list blocks a key without a valid `keySig`, but a server that also made a signing key of
+  its own and signed a `keySig` with it passes that check. Such a member then gets every new team key under the
+  server's key until an admin checks them (the safety number covers the signing key). The member's own device sees
+  itself listed with keys that aren't its own, never trusts that list, and tells the user to ask an admin to remove
+  and invite them again.
+- **Small-order signing keys** never verify (`zip215: false`, RFC 8032 rules).

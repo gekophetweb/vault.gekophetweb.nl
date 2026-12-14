@@ -292,3 +292,147 @@ Each phase gets its own implementation plan in `docs/superpowers/plans/`.
 - Nested folders.
 - The list of import formats, including authenticator apps.
 - Optional TOTP 2FA for logging in to the vault.
+
+## Security review changes (2026-12-13)
+
+- **Sign-up can't be squatted.** Registering an email that already has an unverified account no longer overwrites
+  its credentials. The new credentials and keys wait in the verify token (at most 10 open sign-ups per account) and
+  take effect only when that link is opened with the matching password; the other links then stop working.
+- **Known networks.** A successful sign-in remembers its email-and-network pair for 30 days. Failed attempts from
+  a known network don't count toward the email-wide lockout, so someone failing from elsewhere can't lock the owner
+  out. Recovery doesn't touch the email-wide counter at all.
+- **Recovery replaces the recovery key.** A recovery sends a new recovery key with the new password, so the key
+  just used stops working; the app shows the new one to save. Settings > Security can make a new recovery key at
+  any time (master password, and the 2FA code when on). Both are audited and mailed to the owner.
+- **Stale devices.** An online unlock checks the cached salt against the server; after a password change on another
+  device the old password no longer opens this one, and it signs in again.
+- **Limits.** Refresh is rate-limited; auth and account bodies are size-capped; clients refuse Argon2id params
+  above 1 GiB, 20 passes or 16 lanes; the server hashes with Argon2id at the OWASP baseline.
+- **Autofill** fills plain http without asking only on this computer (localhost, 127/8, ::1), and asks when the
+  saved URL matches on another port.
+
+## Account-key rotation (2026-12-13)
+
+Settings > Security > **Re-encrypt vault** (web app) moves everything under a new account key, for when someone may
+have had the vault open or held the recovery key. The master password stays.
+
+- **What moves.** Every personal item, the trash included, gets a fresh item key wrapped under the new account key;
+  folder names and the space list are sealed again; the X25519 and Ed25519 private keys are wrapped under the new
+  key. The keypairs themselves stay, so team keys sealed to the account and safety numbers keep working (a team's
+  own key is rotated by its admins, as before). The client re-encrypts the exact plaintext bytes, so fields and
+  space-list entries a newer client wrote survive.
+- **How.** `POST /api/account/key-rotation` starts one (an unfinished one of the account is dropped). The client
+  takes a full sync, re-encrypts and uploads the rows in batches (`PUT .../rows`, under the 512 KiB account body cap;
+  a vault may hold 64 MiB), then commits (`POST .../commit`) with the password proof, the 2FA code when on, new
+  password material (same password, new salt), a new recovery key, both re-wrapped private keys and the space list.
+  The commit swaps everything in one transaction, and only when the personal revision and the space-list revision
+  are the ones the rows were made from and every personal row has a re-encrypted copy; otherwise 409 and the client
+  starts again (three tries). Rotations left over a day are dropped by the maintenance job.
+- **After.** Every other session is revoked (and an unlock elsewhere sees the new salt). This device drops its cache
+  and opens the account again under the new key. The new recovery key is shown once; the old one stops working.
+  Audited (`account_key_rotated`, `recovery_key_changed`) and mailed to the owner.
+- **Before.** Changes waiting on this device must reach the server first; while any can't, the rotation is refused.
+- **Key version.** The account has a key version, one higher after every rotation. Login returns it and every personal
+  write names the version it was encrypted under; the server compares it in the same transaction. A write under an older
+  key is refused (409 `account_key_changed`), as is one that names no version once the account has rotated (426
+  `upgrade_required`: an old client). So no device can leave rows behind that the new key doesn't open.
+- **Other devices.** They sign in again. Changes still waiting there are re-encrypted under the new key and sent; one
+  on an item that the rotation also re-encrypted becomes a conflict copy, so nothing is lost. The app says that the
+  key was changed elsewhere, and fingerprint unlock on the phone must be turned on again.
+- **Old data from the server.** The rotation compares each row it is given with what this device held, and refuses
+  when the server serves an older or other copy, so it doesn't make old data current again.
+- **Lost replies and locks.** When the reply to the commit is lost, the client asks the server which salt the
+  account has now: the new one means it went through. When it can't find out it says so instead of guessing. When
+  the vault locks during the commit the new recovery key was never shown, and the user is told to make a new one.
+- **Limit.** A hostile server can still serve a device that missed the rotation, or a fresh sign-in on a new
+  device, the account as it was before it. It can read nothing, but the user sees old data.
+
+## Security review changes, third round (2026-12-14)
+
+- **Confirming a sign-up.** Every sign-up of an unconfirmed address waits on its own link with its own salt. The
+  confirm page gets the KDF settings and salt from the link (`POST /api/auth/verify-email/params`), not from
+  pre-login, which knows only one per address.
+- **Sign-up mails.** An address gets at most 25 sign-up mails a day, 5 of them asked for from one network. Over that the
+  answer is the same and nothing is stored. No pending sign-up is ever pushed out by another.
+- **Unconfirmed accounts don't show.** Pre-login and login answer for them as for an unknown address. The sign-in
+  error tells everyone to confirm their email first if they just signed up.
+- **Which account key is this?** A device keeps fingerprints of the account keys it has had and compares the key a
+  sign-in gives it, not only the version the server names. A key it already replaced, or another one under the same
+  version, stops the sign-in before anything is changed or sent. The user goes on only by saying the server was restored
+  from a backup. A newer key is followed, and the app says so. A device that never saw the old key can't tell.
+- **Changes waiting under an old key and an old password.** When both changed elsewhere, the sign-in asks for the
+  password last used on the device, or an explicit "delete those changes". Nothing is dropped quietly.
+- **Lost replies.** After a commit without an answer the client first ends the rotation (so the commit can't land later)
+  and then asks for the salt. A password change or recovery is asked about for a few seconds before it counts as failed.
+- **A refused write ends the session.** On `account_key_changed` the app signs out at once, keeping what is waiting.
+- **The new recovery key.** Whenever the vault closes before the user said they saved it (lock, sign-out by the server,
+  a closed tab), the web app says to make another.
+- **Activity log.** A user's own rows are kept a year; team rows stay. One account can log 60 exports an hour.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **No way back to an older account key under another user id.** At sign-in the key the server offers is also checked
+  against what this device knows for the same email under any other user id. A key that device already replaced is asked
+  about as `KEY_WENT_BACK`, as for the same id. Records from before key fingerprints learn theirs at the next unlock.
+- **Every matching record moves.** A key change re-wraps the key for each cached record of this email, not only the first.
+- **An answer belongs to its email.** Changing the email on the sign-in form drops the question and any yes to it, on the
+  web, in the extension and in the app.
+- **Auto-lock counts the user, not the screen.** The extension popup's own reads (state, items, folders, pending count,
+  regions) don't move the lock deadline. The popup sends `activity` on a key press or click, at most every 10 seconds.
+  The web app's idle lock runs on every page while the vault is open, not only on the vault pages.
+- **Signing out on the phone** locks and drops the key first, then waits at most 5 seconds for the server.
+- **The new recovery key, again.** The web app stores its warning before the rotation's commit goes out, and drops it
+  only when nothing was changed. It stays stored over a sign-out, so the user sees it at their next sign-in. It isn't
+  shown to another user signing in on the same tab, and a key change found at sign-in is added to it, not put in its
+  place.
+- **Sign-up mails.** IPv6 addresses count per /48. A network at its own limit is refused. Past the daily total, mail
+  goes only to a network with none so far, up to a hard cap of 100. A refused mail is `429 mail_limit` with
+  Retry-After, not a silent success.
+- **Failed logins don't wait for the activity log.** Their audit row is written without holding up the answer, so a
+  slow log doesn't tell a timing story.
+- **Sessions are purged.** Daily maintenance deletes sessions past their lifetime, and revoked ones a day after the
+  revoke. `sessions.user_id` has an index.
+- **Locks.** The account-key change, an invite's accept and a team's creation lock the user row `FOR NO KEY UPDATE`,
+  so they don't deadlock with writes that reference it.
+- **Links in items.** The extension refuses a URL with a user name or password in it, as the app does.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **2FA codes are counted per account.** Wrong sign-in codes are counted for the account, not only per network: after
+  5, sign-in with a code is locked for the account (`423`), whichever network asks, and the owner gets one mail that
+  their master password was used with wrong codes. Only a right code clears the count. Recovery codes already worked
+  this way and now share the same code path.
+- **Recovery is told to the owner.** A recovery challenge that opens the recovery material is audited
+  (`recovery_started`) and mailed to the owner ("Your recovery key was used").
+- **Limits per IPv6 /48.** Sign-up, sign-in and recovery also have a limit per /48, four times the per-address
+  limit, so one site can't use many /64s to run Argon2 as fast as it likes. For IPv4 it is the address limit again.
+- **More audit events.** `email_confirmed`, `user_keys_set`, `sign_key_set`, `2fa_setup_started` and
+  `account_key_rotation_started`.
+- **A session signed out meanwhile changes nothing.** The password change, the recovery-key change and the account
+  deletion check, under the user row lock, that the calling session is still live.
+- **A 2FA step expires.** A sign-in waiting for the code takes it for 5 minutes at most; after that its keys are wiped
+  and the password is asked again (`login_expired`). The web app ends it on a timer, the extension also at a lock, and
+  the phone when it comes back to the front after the 5 minutes. Going to the background doesn't end it on the phone:
+  that is where the authenticator app is.
+- **The login reply must match pre-login.** Its salt and KDF settings must be the ones the password was just derived
+  with; otherwise the sign-in is refused (`login_mismatch`) and its new session ended.
+- **Sign-out reaches other tabs.** A sign-out in one tab of the web app closes the vault in the others at once
+  (the `storage` event for the last-user key).
+- **The extension empties the clipboard** at a lock and a sign-out when a password copied less than 30 seconds ago
+  may still be on it.
+- **Server text in the extension.** The popup shows the server's own error message on one line, at most 200
+  characters, with links and addresses taken out.
+- **Rollbacks by a fake reset.** A full pull (`reset`) that serves an item at an older revision than this device holds
+  is a rollback: the newer copy is sent again, not dropped. Rows missing from the reset are taken as purged.
+- **A server that keeps refusing new ids.** One push gives up after 20 moves to a new id; the write is listed as
+  refused ("kept refusing").
+- **Account-key change against the held vault.** A row the server serves at the same revision as this device holds
+  must have the same ciphertext, or the change is refused (`rotation_refused`): an older copy can't be relabelled and
+  then re-encrypted as the only one.
+- **Ed25519 signatures** are verified under RFC 8032 rules (`zip215: false`): a small-order public key, which "signs"
+  every message under ZIP-215, never verifies.
+- **Accepted limit: pre-login settings.** Pre-login answers an unknown email with the default KDF settings and a
+  made-up salt that stays the same for that email. An account whose settings differ from the default (made with older
+  or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away.
+- **Accepted limit: Argon2 cost.** The client refuses settings below its floor, but within it the cost is the
+  server's choice: a hostile server can keep it at the floor.

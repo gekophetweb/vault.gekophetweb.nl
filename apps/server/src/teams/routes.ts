@@ -1,4 +1,4 @@
-import { and, asc, count, eq, gt, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
@@ -8,7 +8,8 @@ import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { isUniqueViolation } from "../db/errors.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -16,20 +17,15 @@ import { folderDto, itemDto } from "../vault/dto.js";
 import { syncQuery, syncSpace } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { teamAccess } from "./access.js";
-import { Stop, UUID, mountMemberRoutes, sendMail } from "./members.js";
+import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
+import { purgeTeamTrash } from "../vault/purge.js";
+import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
 import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
-/** `PUT /:id/notes`: room for a notesEnc at its schema maximum (EncStringIn, 90,000 chars). */
-const NOTES_BODY_BYTES = 256 * 1024;
-
-const isUniqueViolation = (e: unknown): boolean => {
-  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
-    if ((x as { code?: unknown }).code === "23505") return true;
-  }
-  return false;
-};
+/** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
+const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
 
 type DtoRow = {
   id: string;
@@ -88,7 +84,8 @@ export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.
     .select(dtoColumns)
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
-    .where(eq(teamMembers.userId, userId))
+    // Not one they are being removed from: their devices drop it now, not only once the key changed.
+    .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
   return rows.map(toDto);
 }
@@ -163,13 +160,37 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
       return true;
     });
     if (out instanceof Response) return out;
     return c.body(null, 204);
   });
 
-  app.post("/:id/rotate", adminFirst, rotateLimit, async (c) => {
+  // A rotation is up to a whole team in memory, and each signed one adds a member list that is kept: limited per
+  // account, and one body at a time per account.
+  const rotations = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.rotate,
+    ...deps.rateLimits?.rotate,
+    now: deps.clock,
+  });
+  const rotatingNow = new Set<string>();
+  const oneAtATime: MiddlewareHandler<AuthEnv> = async (c, next) => {
+    const userId = c.get("userId");
+    if (rotatingNow.has(userId)) {
+      c.header("Retry-After", "5");
+      return c.json({ code: "rate_limited", message: "Another key change is still running", retryAfter: 5 }, 429);
+    }
+    rotatingNow.add(userId);
+    try {
+      await next();
+    } finally {
+      rotatingNow.delete(userId);
+    }
+  };
+
+  app.post("/:id/rotate", adminFirst, rotations, oneAtATime, rotateLimit, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);
@@ -178,7 +199,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if ((b.removeUserIds ?? []).some((x) => x.toLowerCase() === userId)) {
       return fail(c, 400, "validation", "Use leave to remove yourself");
     }
-    const removed: { email: string }[] = [];
+    const removed: { email: string; userId: string }[] = [];
     const out = await inTx(async (t) => {
       removed.length = 0;
       const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters, removed);
@@ -187,7 +208,9 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
       if (r === "upgrade_required") throw new Stop(fail(c, 426, "upgrade_required", "This team needs an updated app"));
       if (r === "quota") throw new Stop(fail(c, 400, "validation", "Invalid request: quota exceeded"));
-      for (let i = 0; i < removed.length; i++) await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
+      for (const r of removed) {
+        await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: r.userId });
+      }
       await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
       return teamDto(t, userId, teamId);
     });
@@ -206,16 +229,20 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     try {
       out = await inTx(async (t) => {
         // Locking the user row serializes their team creations, so the membership limit cannot be raced.
-        const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+        const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("no key update");
         if (locked.length === 0) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
         const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
-        const [n] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        const [n] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(userId));
         if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
+        // A deleted team's audit rows outlive it (no foreign key): an id they still name is taken, or its new admin
+        // would read the old team's log.
+        const [used] = await t.select({ id: auditLog.id }).from(auditLog).where(eq(auditLog.teamId, b.id)).limit(1);
+        if (used) throw new Stop(fail(c, 409, "conflict", "Team id already exists"));
         // Never refused for being unsigned, even with signing required (R40a): a team made without a list has no
         // signed list yet, like any team before an admin signs one, so there is nothing to downgrade.
         await t.insert(teams).values({ id: b.id, nameEnc: b.nameEnc, rosterEnc: b.rosterEnc });
-        if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc);
+        if (b.rosterSeq !== undefined) await appendRoster(t, b.id, b.rosterSeq, 1, b.rosterEnc, userId);
         await t.insert(teamMembers).values({
           teamId: b.id,
           userId,
@@ -256,6 +283,29 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       teams: mine,
       invites: invites.map((i) => ({ ...i, expiresAt: i.expiresAt.toISOString() })),
     });
+  });
+
+  /**
+   * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
+   * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later.
+   */
+  app.post("/:id/empty-trash", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      const revision = await nextTeamRevision(t, teamId);
+      if (revision === null) throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      const removed = await purgeTeamTrash(t, teamId);
+      // Every member's next sync is a full one, so the trash goes from their devices too.
+      if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
+      return removed;
+    });
+    if (out instanceof Response) return out;
+    return c.json({ removed: out });
   });
 
   /** One team's rows, with the personal sync's delta and reset rules on the team's own cursor. */
@@ -319,8 +369,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       // Re-read under the team row lock taken by the bump: a concurrent rotation may have changed it.
-      const [cur] = await t.select({ keyVersion: teams.keyVersion }).from(teams).where(eq(teams.id, teamId));
-      if (b.keyVersion !== cur?.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      // The role too: a demotion that committed while this waited wins.
+      const cur = await teamAccess(t, userId, teamId);
+      if (cur?.role !== "admin") throw new Stop(notFound(c));
+      if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       return teamDto(t, userId, teamId);
     });

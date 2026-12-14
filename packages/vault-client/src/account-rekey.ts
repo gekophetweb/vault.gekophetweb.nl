@@ -1,0 +1,247 @@
+import { ApiError, type ApiClient, type KdfParamsDto, type UserKeysDto } from "@vault/api-client";
+import {
+  DecryptError,
+  VaultError,
+  createRecoveryMaterial,
+  decryptSpaceList,
+  generateKey,
+  rekeyFolderName,
+  rekeyItem,
+  rekeyPrivateKey,
+  rekeySignPrivateKey,
+  rekeySpaceList,
+  rewrapForNewPassword,
+} from "@vault/core";
+import { materialApplied, replyLost } from "./key-change.js";
+
+/** The part of the api client an account-key rotation needs. */
+export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
+
+/**
+ * `VaultError` code: the server's copy of the vault is not the one this device has (rows missing, older or
+ * unreadable, or an older space list). Re-encrypting it would make that loss final, so nothing was changed.
+ */
+export const ROTATION_REFUSED = "rotation_refused";
+/** `VaultError` code: the last request got no answer, and the server couldn't be asked whether it went through. */
+export const ROTATION_UNCERTAIN = "rotation_uncertain";
+
+/** What this device holds of the personal vault after a sync: the rotation must cover all of it. */
+export type HeldVault = {
+  /**
+   * Live rows as the server last had them; `readable` when the current account key opens them. `content`: the row's
+   * ciphertext as held, so a copy served at the same revision must be this very one.
+   */
+  rows: { id: string; revision: number; readable: boolean; content?: string }[];
+  /** The newest space list version accepted from the server (0: none yet). */
+  spaceListVersion: number;
+};
+
+export type RotateAccountKeyInput = {
+  api: KeyRotationApi;
+  userId: string;
+  email: string;
+  /** The current account key (not wiped here). */
+  accountKey: Uint8Array;
+  accountKeyVersion: number;
+  /** Read again for every attempt. */
+  held?: () => HeldVault;
+  /** Runs right before each commit: throw to stop, with nothing changed. */
+  beforeCommit?: () => void | Promise<void>;
+  /** The master password: it stays, but is derived again under a new salt to wrap the new key. */
+  password: string;
+  kdf: KdfParamsDto;
+  /** Proof of the password for the server (from the current salt). */
+  currentAuthKey: string;
+  totpCode?: string;
+  /** The account's keypair upload as the server holds it. */
+  userKeys: UserKeysDto;
+  /** Largest batch of rows in one upload, in characters (the server takes 512 KiB per request). */
+  batchChars?: number;
+  /** Wait between tries to ask the server whether a commit without an answer went through (tests). */
+  askAgainMs?: number;
+  /** How often to start again when the vault changes meanwhile (409) before giving up. */
+  attempts?: number;
+};
+
+export type RotatedAccount = {
+  /** The new account key: the caller opens the account with it, and wipes it. */
+  accountKey: Uint8Array;
+  accountKeyVersion: number;
+  /** The new recovery key, to show the user once: the old one no longer works. */
+  recoveryKey: string;
+  kdf: KdfParamsDto;
+  salt: string;
+  wrappedAccountKey: string;
+  authKey: string;
+  userKeys: UserKeysDto;
+};
+
+const BATCH_CHARS = 400_000;
+const BATCH_ROWS = 1000;
+/** Per-row JSON overhead on top of the id and ciphertexts (keys, quotes, commas). */
+const ROW_OVERHEAD = 120;
+
+/**
+ * Account-key rotation (password-vault design, "Account-key rotation"): moves everything the account key
+ * encrypts under a new one. Every personal item (the trash too) gets a fresh item key, folder names and the
+ * space list are sealed again, and both private keys are wrapped under the new key (the keypairs stay, so team
+ * keys and safety numbers keep working). The rows go up in batches; the commit swaps it all in at once, with
+ * new password material (same password, new salt) and a new recovery key, and signs out the other devices.
+ *
+ * Works from a fresh full sync, not from this device's cache. Pending local writes must be pushed first: the
+ * server refuses the commit (409) when the vault moved on since the sync, and this starts over, up to
+ * `attempts` times. Errors other than that 409 (a wrong password, `totp_required`) are thrown as they come.
+ *
+ * The server's answer is checked against `held` first: a row or space list it leaves out, or serves from an older
+ * state, would be lost for good (ROTATION_REFUSED). A row that this device can't open either goes along as it is:
+ * it stays unreadable, and can't block the rotation. When the commit gets no answer, the rotation is ended and the
+ * server is asked for the salt it now has: the new one means the commit went through. If it can't be asked: ROTATION_UNCERTAIN.
+ */
+export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<RotatedAccount> {
+  const newKey = generateKey();
+  try {
+    const material = await rewrapForNewPassword(newKey, i.password, i.kdf);
+    const recovery = await createRecoveryMaterial(newKey);
+    const privateKeyEnc = await rekeyPrivateKey(i.accountKey, newKey, i.userKeys.privateKeyEnc);
+    const signPrivateKeyEnc = i.userKeys.signPrivateKeyEnc
+      ? await rekeySignPrivateKey(i.accountKey, newKey, i.userKeys.signPrivateKeyEnc)
+      : null;
+    const attempts = i.attempts ?? 3;
+    for (let attempt = 1; ; attempt++) {
+      const { rotationId } = await i.api.startKeyRotation();
+      const s = await i.api.sync();
+      const held = i.held?.();
+      if (held) await checkHeld(i, held, s);
+      const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
+      await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
+      const spaceList = s.spaceList
+        ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
+        : null;
+      await i.beforeCommit?.();
+      try {
+        await i.api.commitKeyRotation(rotationId, {
+          currentAuthKey: i.currentAuthKey,
+          accountKeyVersion: i.accountKeyVersion,
+          ...(i.totpCode ? { totpCode: i.totpCode } : {}),
+          revision: s.revision,
+          kdf: material.kdf,
+          salt: material.salt,
+          authKey: material.authKey,
+          wrappedAccountKey: material.wrappedAccountKey,
+          newRecovery: { recoveryAuth: recovery.recoveryAuth, wrappedAccountKeyRecovery: recovery.wrappedAccountKeyRecovery },
+          privateKeyEnc,
+          signPrivateKeyEnc,
+          spaceList,
+        });
+      } catch (e) {
+        if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
+        if (!replyLost(e)) throw e;
+        // Starting another rotation drops this one, so a commit still on its way can't go through after this: from
+        // here on the server's salt is the final answer. Without it, that isn't known.
+        const applied = (await settle(i.api, i.askAgainMs))
+          ? await materialApplied(i.api, i.email, material.salt, { settled: true, ...(i.askAgainMs === undefined ? {} : { delayMs: i.askAgainMs }) })
+          : null;
+        if (applied === null) {
+          throw new VaultError(ROTATION_UNCERTAIN, "The server didn't answer, so it isn't clear whether your vault was re-encrypted.");
+        }
+        if (!applied) throw e;
+      }
+      return {
+        accountKey: newKey,
+        accountKeyVersion: i.accountKeyVersion + 1,
+        recoveryKey: recovery.recoveryKey,
+        kdf: material.kdf,
+        salt: material.salt,
+        wrappedAccountKey: material.wrappedAccountKey,
+        authKey: material.authKey,
+        userKeys: { ...i.userKeys, privateKeyEnc, ...(signPrivateKeyEnc ? { signPrivateKeyEnc } : {}) },
+      };
+    }
+  } catch (e) {
+    newKey.fill(0);
+    throw e;
+  }
+}
+
+/** Ends the rotation whose commit got no answer. False when the server can't be reached. */
+async function settle(api: KeyRotationApi, delayMs = 1000, tries = 3): Promise<boolean> {
+  for (let n = 1; ; n++) {
+    try {
+      await api.startKeyRotation();
+      return true;
+    } catch {
+      if (n >= tries) return false;
+    }
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+}
+
+/** A row's ciphertext as one string (see HeldVault.rows' `content`). */
+export function rowContent(r: { wrappedItemKey: string; payloadEnc: string } | { nameEnc: string }): string {
+  return "nameEnc" in r ? `f:${r.nameEnc}` : `i:${r.wrappedItemKey}:${r.payloadEnc}`;
+}
+
+async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
+  const refuse = (what: string) =>
+    new VaultError(ROTATION_REFUSED, `The server's copy of your vault ${what}. Nothing was changed. Sync this device and try again.`);
+  const served = new Map([
+    ...s.items.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
+    ...s.folders.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
+  ]);
+  for (const r of held.rows) {
+    const srv = served.get(r.id);
+    if (srv === undefined || srv.revision < r.revision) throw refuse("is older than the one on this device");
+    // Same revision, other ciphertext: an older copy relabelled. Re-encrypted it would become the only copy.
+    if (srv.revision === r.revision && r.content !== undefined && srv.content !== r.content) {
+      throw refuse("doesn't match the one on this device");
+    }
+  }
+  if (held.spaceListVersion > 0) {
+    const list = s.spaceList ? await decryptSpaceList(i.accountKey, i.userId, s.spaceList.enc).catch(() => null) : null;
+    if (!list || list.version < held.spaceListVersion) throw refuse("has an older list of your teams than this device");
+  }
+}
+
+type Rows = Parameters<KeyRotationApi["putKeyRotationRows"]>[1];
+
+async function uploadRows(
+  i: RotateAccountKeyInput,
+  newKey: Uint8Array,
+  rotationId: string,
+  items: { id: string; wrappedItemKey: string; payloadEnc: string }[],
+  folders: { id: string; nameEnc: string }[],
+  readable: ReadonlySet<string>,
+): Promise<void> {
+  const limit = i.batchChars ?? BATCH_CHARS;
+  let batch: Rows = { items: [], folders: [] };
+  let size = 0;
+  const flush = async () => {
+    if (batch.items.length + batch.folders.length === 0) return;
+    await i.api.putKeyRotationRows(rotationId, batch);
+    batch = { items: [], folders: [] };
+    size = 0;
+  };
+  const add = async (chars: number, push: () => void, rows: unknown[]) => {
+    if (size + chars > limit || rows.length >= BATCH_ROWS) await flush();
+    push();
+    size += chars;
+  };
+  // A row nothing here can open goes along unchanged.
+  const asIs = (id: string) => (e: unknown) => {
+    if (e instanceof DecryptError && i.held && !readable.has(id)) return null;
+    throw e;
+  };
+  for (const f of folders) {
+    const nameEnc = (await rekeyFolderName(i.accountKey, newKey, f.id, f.nameEnc).catch(asIs(f.id))) ?? f.nameEnc;
+    await add(f.id.length + nameEnc.length + ROW_OVERHEAD, () => batch.folders.push({ id: f.id, nameEnc }), batch.folders);
+  }
+  for (const it of items) {
+    const r = (await rekeyItem(i.accountKey, newKey, it.id, it.wrappedItemKey, it.payloadEnc).catch(asIs(it.id))) ?? {
+      wrappedItemKey: it.wrappedItemKey,
+      payloadEnc: it.payloadEnc,
+    };
+    const chars = it.id.length + r.wrappedItemKey.length + r.payloadEnc.length + ROW_OVERHEAD;
+    await add(chars, () => batch.items.push({ id: it.id, ...r }), batch.items);
+  }
+  await flush();
+}

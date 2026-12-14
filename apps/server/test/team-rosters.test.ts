@@ -6,6 +6,8 @@ import { call, confirmBody, join, makeTeam, type Team, type U } from "./helpers/
 import { createAccount, deriveRecoveryAuth } from "@vault/core";
 import { FAST, PASSWORD, bearer, loginBody, registerAndVerify } from "./helpers/auth.js";
 
+import { ROSTER_PAGE } from "../src/teams/members.js";
+
 const { db } = withTestDb();
 const json = async <T>(r: Response) => (await r.json()) as T;
 type Rosters = { rosters: { seq: number; keyVersion: number; rosterEnc: string }[] };
@@ -62,6 +64,22 @@ async function signedConfirm(s: Setup, admin: U, t: Team, u: U, seq: number) {
 }
 
 describe("signed member list chain", () => {
+  it("is handed out a page at a time; role changes are limited per account", async () => {
+    const s = setup(db, { rateLimits: { roleChange: { limit: 2, windowMs: 3_600_000 } } });
+    const { admin, t } = await signedTeam(s);
+    const list = await roster(t, 2);
+    await db.sql`insert into team_rosters (team_id, seq, key_version, roster_enc) select ${t.id}::uuid, n, 1, ${list} from generate_series(2, 60) n`;
+    type Page = Rosters & { more: boolean };
+    const one = await json<Page>(await rosters(s, admin, t, 0));
+    expect([one.rosters.length, one.more]).toEqual([ROSTER_PAGE, true]);
+    const two = await json<Page>(await rosters(s, admin, t, ROSTER_PAGE));
+    expect([two.rosters.map((r) => r.seq).at(-1), two.more]).toEqual([60, false]);
+    const patch = () => call(s, "PATCH", `/api/teams/${t.id}/members/${admin.userId}`, admin.auth, { role: "admin" });
+    await patch();
+    await patch();
+    expect((await patch()).status).toBe(429);
+  });
+
   it("create with rosterSeq 1 stores the chain; any other seq is refused", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);
@@ -232,6 +250,65 @@ describe("signed member list chain", () => {
     expect(audit.length).toBe(1);
     expect(s.mailer.sent.filter((m) => m.to === "bob@example.com").length).toBeGreaterThan(0);
     expect(s.mailer.sent.at(-1)!.to).toBe("bob@example.com");
+  });
+
+  it("a rotation may replace the lists at its seq only when every one was appended by a member it removes", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    const patch = (body: unknown) => call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, body);
+    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3), keyVersion: 1 })).status).toBe(204);
+    // Bob, an admin now, appends list 4 (confirming carol): one nobody else could check.
+    const carol = await accepted(s, admin, t, "carol@example.com");
+    expect((await signedConfirm(s, bob, t, carol, 4)).status).toBe(204);
+    const [row] = await db.sql`select appended_by from team_rosters where team_id = ${t.id} and seq = 4`;
+    expect(row!.appended_by).toBe(bob.userId);
+    const base = async () => (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    const build = async (members: U[], removeUserIds: string[], seq: number) => {
+      const { teamKey, body } = await rotateTeam({
+        teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] },
+        members: members.map((u) => ({ userId: u.userId, publicKey: u.keys.publicKey })), items: [], folders: [],
+      });
+      const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
+      return { ...body, baseRevision: await base(), rosterEnc: await roster(next, seq), rosterSeq: seq, removeUserIds };
+    };
+    const rotate = async (body: object) => call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, body);
+    // Removing someone else: bob's list stays, so seq 4 is taken.
+    expect((await rotate(await build([admin, bob], [carol.userId], 4))).status).toBe(409);
+    // The admin's own list (3) is never replaced, even with bob removed.
+    expect((await rotate(await build([admin, carol], [bob.userId], 3))).status).toBe(409);
+    // Removing bob: his list 4 is replaced.
+    expect((await rotate(await build([admin, carol], [bob.userId], 4))).status).toBe(200);
+    const rs = await json<Rosters>(await rosters(s, admin, t, 3));
+    expect(rs.rosters.map((r) => [r.seq, r.keyVersion])).toEqual([[4, 2]]);
+    const [now] = await db.sql`select appended_by from team_rosters where team_id = ${t.id} and seq = 4`;
+    expect(now!.appended_by).toBe(admin.userId);
+  });
+
+  it("lists by an admin who left may be replaced too, and a removal of someone already gone doesn't stop the rotation", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    expect((await signedConfirm(s, admin, t, bob, 2)).status).toBe(204);
+    const patch = (body: unknown) => call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, body);
+    expect((await patch({ role: "admin", rosterSeq: 3, rosterEnc: await roster(t, 3), keyVersion: 1 })).status).toBe(204);
+    const carol = await accepted(s, admin, t, "carol@example.com");
+    expect((await signedConfirm(s, bob, t, carol, 4)).status).toBe(204);
+    // Bob leaves after appending list 4: nobody can remove him any more.
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth)).status).toBe(204);
+    const base = (await json<{ revision: number }>(await call(s, "GET", `/api/teams/${t.id}/sync`, admin.auth))).revision;
+    const { teamKey, body } = await rotateTeam({
+      teamId: t.id, fromVersion: 1, fromKey: t.key, name: "Team", notes: { removals: [] },
+      members: [admin, carol].map((u) => ({ userId: u.userId, publicKey: u.keys.publicKey })), items: [], folders: [],
+    });
+    const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: 2 } };
+    const r = await call(s, "POST", `/api/teams/${t.id}/rotate`, admin.auth, {
+      ...body, baseRevision: base, rosterEnc: await roster(next, 4), rosterSeq: 4, removeUserIds: [bob.userId],
+    });
+    expect(r.status).toBe(200);
+    const [now] = await db.sql`select appended_by from team_rosters where team_id = ${t.id} and seq = 4`;
+    expect(now!.appended_by).toBe(admin.userId);
   });
 
   it("rotate that removes the caller is refused up front with 400", async () => {

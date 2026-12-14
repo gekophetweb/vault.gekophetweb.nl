@@ -17,6 +17,9 @@ import {
   unwrapTeamKeyLink,
   type TeamNotes,
 } from "@vault/core";
+import * as S from "@vault/api-client";
+import { rotateBodyLimit } from "../src/teams/rotate.js";
+import { QUOTA_CHARS } from "../src/vault/routes.js";
 import { setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { call, confirm, teamWorld, type Team, type U } from "./helpers/team.js";
@@ -100,6 +103,97 @@ async function build(w: W, by: U, t: Team, o: { notes?: TeamNotes; skip?: string
   const next: Team = { id: t.id, key: teamKey, ref: { teamId: t.id, keyVersion: body.keyVersion } };
   return { body: { ...body, baseRevision: sync.revision }, next, before: sync };
 }
+
+describe("a member who is being removed", () => {
+  const path = (w: W, u: U) => `/api/teams/${w.team.id}/members/${u.userId}/suspend`;
+
+  it("loses all access at once, so they can't keep the rotation from landing, and never gets the new key", async () => {
+    const w = await world();
+    const id = uuid();
+    const write = async (base: number | null) => {
+      const e = await encryptTeamItem(w.team.key, w.team.ref, id, newItemPayload({ name: "noise" }));
+      return call(w.s, "PUT", `/api/items/${id}`, w.member.auth, { folderId: null, ...e, baseRevision: base, teamId: w.team.id, keyVersion: 1 });
+    };
+    expect((await write(null)).status).toBe(201);
+    expect((await call(w.s, "POST", path(w, w.member), w.admin.auth)).status).toBe(204);
+    expect((await write(null)).status).toBe(404);
+    expect((await w.sync(w.member)).status).toBe(404);
+    expect(await w.teamOf(w.member)).toBeUndefined();
+    const view = await json<{ members: { userId: string; suspended?: boolean }[] }>(await call(w.s, "GET", `/api/teams/${w.team.id}/members`, w.admin.auth));
+    expect(view.members.find((m) => m.userId === w.member.userId)?.suspended).toBe(true);
+    // A rotation that would seal the new key to them is refused; the one that removes them lands.
+    const keeping = await build(w, w.admin, w.team);
+    expect((await w.rotate(w.admin, keeping.body)).status).toBe(409);
+    const { body } = await build(w, w.admin, w.team, { skip: [w.member.userId] });
+    const r = await w.rotate(w.admin, { ...body, removeUserIds: [w.member.userId.toUpperCase()] });
+    expect(r.status).toBe(200);
+    expect(await db.sql`select 1 from team_members where user_id = ${w.member.userId}`).toHaveLength(0);
+  });
+
+  it("gets the access back when the removal is called off; only an admin can do either, never to themselves", async () => {
+    const w = await world();
+    for (const [by, target, status] of [
+      [w.member, w.admin, 404],
+      [w.outsider, w.member, 404],
+      [w.admin, w.accepted, 404],
+      [w.admin, w.admin, 400],
+    ] as const) {
+      expect((await call(w.s, "POST", path(w, target), by.auth)).status).toBe(status);
+    }
+    expect((await call(w.s, "POST", path(w, w.member), w.admin.auth)).status).toBe(204);
+    expect((await call(w.s, "DELETE", path(w, w.member), w.member.auth)).status).toBe(400);
+    expect((await w.sync(w.member)).status).toBe(404);
+    expect((await call(w.s, "DELETE", path(w, w.member), w.admin.auth)).status).toBe(204);
+    expect((await w.sync(w.member)).status).toBe(200);
+  });
+
+  it("an admin whose access is stopped doesn't count as the other admin", async () => {
+    const w = await world();
+    expect((await call(w.s, "PATCH", `/api/teams/${w.team.id}/members/${w.member.userId}`, w.admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await call(w.s, "POST", path(w, w.member), w.admin.auth)).status).toBe(204);
+    expect((await call(w.s, "PATCH", `/api/teams/${w.team.id}/members/${w.admin.userId}`, w.admin.auth, { role: "member" })).status).toBe(409);
+    expect((await call(w.s, "DELETE", `/api/teams/${w.team.id}/members/${w.admin.userId}`, w.admin.auth)).status).toBe(409);
+  });
+});
+
+describe("limits of a full team", () => {
+  it("a rotation of a team filled to every limit fits the body limit, with the longest list of passwords to change", () => {
+    const uuidJson = 36 + '{"id":"","wrappedItemKey":"","payloadEnc":""},'.length;
+    const most =
+      QUOTA_CHARS +
+      S.MAX_ITEMS_PER_USER * uuidJson +
+      S.MAX_FOLDERS_PER_USER * (S.MAX_NAME_CHARS + 36 + '{"id":"","nameEnc":""},'.length) +
+      S.MAX_NOTES_CHARS +
+      S.MAX_TEAM_MEMBERS * 700 +
+      90_000 * 2;
+    expect(rotateBodyLimit()).toBeGreaterThan(most);
+  });
+
+  it("takes a long list of passwords to change, also on its own", async () => {
+    const w = await world();
+    const notesEnc = `v1.${"A".repeat(16)}.${"A".repeat(S.MAX_NOTES_CHARS - 20)}`;
+    const { body } = await build(w, w.admin, w.team);
+    expect((await w.rotate(w.admin, { ...body, notesEnc })).status).toBe(200);
+    expect((await call(w.s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, { notesEnc, keyVersion: 2 })).status).toBe(204);
+  });
+});
+
+describe("emptying the team's trash", () => {
+  it("an admin deletes it for good; the team's other rows stay; nobody else can", async () => {
+    const w = await world();
+    const empty = (u: U) => call(w.s, "POST", `/api/teams/${w.team.id}/empty-trash`, u.auth);
+    expect((await empty(w.member)).status).toBe(404);
+    const cursor = (await json<Sync>(await w.sync(w.admin))).revision;
+    const r = await empty(w.admin);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ removed: 2 });
+    // A device that still held them hears of it: its delta can't be trusted, so it starts over.
+    const delta = await json<Sync & { reset: boolean }>(await call(w.s, "GET", `/api/teams/${w.team.id}/sync?since=${cursor}`, w.member.auth));
+    expect(delta.reset).toBe(true);
+    expect(delta.items.map((i) => i.id)).toEqual([w.ids.live]);
+    expect(delta.folders.map((f) => f.id)).toEqual([w.ids.folder]);
+  });
+});
 
 describe("team key rotation", () => {
   it("after a removal: 200, rotationPending clears, every member opens the new key, every row is re-keyed, old-version writes 409", async () => {
@@ -310,7 +404,7 @@ describe("team key rotation", () => {
   it("a non-admin's large body is never read: the unknown-team 404, while an admin's is parsed (400) or limited (413)", async () => {
     const w = await world();
     // Invalid JSON, past every normal limit: if it were read, the answer would be a 400 or a 413.
-    const junk = "{" + "x".repeat(300_000);
+    const junk = "{" + "x".repeat(2_000_000);
     const raw = (u: U, method: string, path: string) =>
       w.s.app.request(path, { method, headers: { "content-type": "application/json", ...u.auth }, body: junk });
     for (const [method, route] of [
@@ -374,8 +468,8 @@ describe("team notes", () => {
   it("notes at their schema maximum fit the notes route's own body limit", async () => {
     const w = await world();
     const prefix = "v1.AAAAAAAAAAAAAAAA.";
-    const notesEnc = prefix + "x".repeat(90_000 - prefix.length);
-    expect(notesEnc.length).toBe(90_000);
+    const notesEnc = prefix + "x".repeat(S.MAX_NOTES_CHARS - prefix.length);
+    expect(notesEnc.length).toBe(S.MAX_NOTES_CHARS);
     expect((await call(w.s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, { notesEnc, keyVersion: 1 })).status).toBe(204);
     expect((await w.teamOf(w.admin))!.notesEnc).toBe(notesEnc);
     // One character more is a validation error, not a body-limit one.

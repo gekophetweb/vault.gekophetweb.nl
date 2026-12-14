@@ -105,3 +105,21 @@ export async function rewrapForNewPassword(
 export async function deriveRecoveryAuth(recoveryKey: string): Promise<string> {
   return toB64url(await hkdf(parseRecoveryKey(recoveryKey), HKDF_INFO.recoveryAuth));
 }
+
+/**
+ * A new recovery key for an existing account key: the key to show the user once, and what the server stores for it
+ * (the account key wrapped under it, and the auth secret it checks a recovery with). Replacing these makes the old
+ * recovery key useless.
+ */
+export async function createRecoveryMaterial(
+  accountKey: Uint8Array,
+): Promise<{ recoveryKey: string; recoveryAuth: string; wrappedAccountKeyRecovery: EncString }> {
+  const recoveryBytes = randomBytes(32);
+  const recoveryKey = formatRecoveryKey(recoveryBytes);
+  const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
+  return {
+    recoveryKey,
+    recoveryAuth: await deriveRecoveryAuth(recoveryKey),
+    wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+  };
+}

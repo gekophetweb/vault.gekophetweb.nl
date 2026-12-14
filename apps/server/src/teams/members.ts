@@ -1,25 +1,41 @@
-import { and, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { auditIn, auditReq, type AuditReq } from "../audit.js";
+import { audit, auditIn, auditReq, type AuditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { auditLog, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { auditLog, teamInviteMails, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { isUniqueViolation } from "../db/errors.js";
+import { lockOn } from "../db/locks.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { emailHash } from "../security/lockout.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { teamAccess } from "./access.js";
+import { activeMember, teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const INVITE_TTL_MS = 7 * 24 * 3600 * 1000;
-/** A re-invite mails the address again only once this long has passed since the last mail. */
+/** A team mails the same address again only once this long has passed since its last mail. */
 const INVITE_REMAIL_MS = 12 * 3600 * 1000;
-const AUDIT_CAP = 500;
+/** Invite mails one address gets in a day: from all teams together, and from one sender whatever the team. */
+const INVITE_MAILS_PER_DAY = 5;
+const INVITE_MAILS_PER_SENDER = 2;
+/**
+ * Past INVITE_MAILS_PER_DAY a team that mailed this address nothing today still gets one, up to this many: a few
+ * accounts working together can't use up an address's day and keep a real team's invite from being mailed.
+ */
+const INVITE_MAILS_HARD_CAP = 20;
+const INVITE_MAIL_WINDOW_MS = 24 * 3600 * 1000;
+/** Events per page of the team log. */
+const AUDIT_PAGE = 500;
+/** Signed member lists per page: each is up to 64 KiB, and the chain only grows. */
+export const ROSTER_PAGE = 50;
 const normEmail = (e: string): string => e.trim().toLowerCase();
 
 /** Thrown inside a transaction to roll it back and answer with `res`. */
@@ -28,6 +44,20 @@ export class Stop {
 }
 
 export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "last_admin" } | { outcome: "gone" };
+
+/** Open invites someone sent for a team go when they stop being its admin (removed, left or made a member). */
+export async function dropInvitesBy(tx: Tx, teamId: string, userId: string): Promise<void> {
+  await tx.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)));
+}
+
+/** True when the team has an admin with access besides `userId`. */
+async function hasOtherAdmin(tx: Tx, teamId: string, userId: string): Promise<boolean> {
+  const [others] = await tx
+    .select({ n: count() })
+    .from(teamMembers)
+    .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.role, "admin"), activeMember, ne(teamMembers.userId, userId)));
+  return (others?.n ?? 0) > 0;
+}
 
 /**
  * Removes one membership. The caller must hold the team row lock (nextTeamRevision) so the admin
@@ -41,27 +71,16 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
   if (!m) return { outcome: "gone" };
   const wasConfirmed = m.status === "confirmed";
-  if (m.role === "admin" && wasConfirmed) {
-    const [others] = await tx
-      .select({ n: count() })
-      .from(teamMembers)
-      .where(
-        and(
-          eq(teamMembers.teamId, teamId),
-          eq(teamMembers.role, "admin"),
-          eq(teamMembers.status, "confirmed"),
-          ne(teamMembers.userId, userId),
-        ),
-      );
-    if ((others?.n ?? 0) === 0) return { outcome: "last_admin" };
-  }
+  if (m.role === "admin" && wasConfirmed && !(await hasOtherAdmin(tx, teamId, userId))) return { outcome: "last_admin" };
   await tx.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+  await dropInvitesBy(tx, teamId, userId);
   if (wasConfirmed) {
     const [t] = await tx.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
     const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
     await tx
       .update(teams)
-      .set({ rotationPending: true, pendingRemovals: [...list, { email, at: now.toISOString() }] })
+      // The user id goes with it: an admin's device matches each trusted member who is missing to one of these.
+      .set({ rotationPending: true, pendingRemovals: [...list, { email, userId, at: now.toISOString() }] })
       .where(eq(teams.id, teamId));
   }
   return { outcome: "ok", wasConfirmed };
@@ -72,6 +91,15 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
  * member are deleted; elsewhere the membership goes as a removal. Returns false (the caller rolls
  * back) when they are the only admin of a team that has other members.
  */
+/**
+ * The memberships that count towards MAX_TEAMS_PER_USER: not ones someone is being removed from, which their apps
+ * no longer show (so they couldn't leave them to make room).
+ */
+/** Open invites one address may hold, from all teams together. */
+export const MAX_INVITES_PER_ADDRESS = 50;
+
+export const activeMemberships = (userId: string) => and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt));
+
 export async function dropMembershipsIn(tx: Tx, userId: string, email: string, now: Date, req: AuditReq): Promise<boolean> {
   // Same lock order as accept (user row, then team rows), teams in id order.
   const mine = await tx
@@ -100,13 +128,6 @@ export async function sendMail(deps: AppDeps, m: TeamMail): Promise<void> {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
   }
 }
-
-const isUniqueViolation = (e: unknown): boolean => {
-  for (let x: unknown = e, i = 0; x && typeof x === "object" && i < 4; i++, x = (x as { cause?: unknown }).cause) {
-    if ((x as { code?: unknown }).code === "23505") return true;
-  }
-  return false;
-};
 
 /** Runs `fn` in a transaction; a thrown Stop rolls back and becomes the response. */
 async function inTx<T>(deps: AppDeps, fn: (tx: Tx) => Promise<T>): Promise<T | Response> {
@@ -187,19 +208,35 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .where(and(eq(teamInvites.teamId, teamId), ne(teamInvites.email, email)));
       if ((open?.n ?? 0) >= S.MAX_OPEN_INVITES) throw new Stop(fail(c, 400, "limit", "Too many open invites"));
       const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
-      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS, so the route
-      // cannot be used to flood an address. The answer is the same either way.
-      const [prev] = await t
-        .select({ mailedAt: teamInvites.mailedAt })
+      // Re-inviting refreshes the invite but mails at most once per INVITE_REMAIL_MS and team, and at most
+      // INVITE_MAILS_PER_DAY times a day in all, so the route cannot be used to flood an address: counted apart
+      // from the invite, which can be revoked. One sender gets INVITE_MAILS_PER_SENDER of those, so they can't use
+      // them all up to keep anyone else's invite from being mailed. The answer is the same either way.
+      const recipientHash = emailHash(deps.config.preloginSecret, `invite\n${email}`);
+      // Other teams' invites to this address wait: the team lock doesn't cover the counts below.
+      await lockOn(t, recipientHash);
+      // One address holds a bounded number of open invites (from every team), so many senders can't fill its list.
+      const [toAddress] = await t
+        .select({ n: count() })
         .from(teamInvites)
-        .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.email, email)));
-      const mail = !prev?.mailedAt || now.getTime() - prev.mailedAt.getTime() >= INVITE_REMAIL_MS;
-      const mailedAt = mail ? now : prev!.mailedAt;
+        .where(and(eq(teamInvites.email, email), ne(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)));
+      if ((toAddress?.n ?? 0) >= MAX_INVITES_PER_ADDRESS) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
+      await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
+      const sent = await t
+        .select({ teamId: teamInviteMails.teamId, sentBy: teamInviteMails.sentBy, sentAt: teamInviteMails.sentAt })
+        .from(teamInviteMails)
+        .where(eq(teamInviteMails.recipientHash, recipientHash));
+      const teamHasOne = sent.some((m) => m.teamId === teamId);
+      const mail =
+        (sent.length < INVITE_MAILS_PER_DAY || (!teamHasOne && sent.length < INVITE_MAILS_HARD_CAP)) &&
+        sent.filter((m) => m.sentBy === userId).length < INVITE_MAILS_PER_SENDER &&
+        !sent.some((m) => m.teamId === teamId && now.getTime() - m.sentAt.getTime() < INVITE_REMAIL_MS);
+      if (mail) await t.insert(teamInviteMails).values({ recipientHash, teamId, sentBy: userId, sentAt: now });
       await t
         .insert(teamInvites)
-        .values({ teamId, email, invitedBy: userId, expiresAt, mailedAt })
-        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId, mailedAt } });
-      await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId);
+        .values({ teamId, email, invitedBy: userId, expiresAt })
+        .onConflictDoUpdate({ target: [teamInvites.teamId, teamInvites.email], set: { expiresAt, invitedBy: userId } });
+      await auditIn(t, userId, "team_invited", auditReq(c, deps.config.preloginSecret), teamId, { detail: email });
       return mail ? me.email : null;
     });
     if (out instanceof Response) return out;
@@ -220,6 +257,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         email: users.email,
         role: teamMembers.role,
         status: teamMembers.status,
+        suspendedAt: teamMembers.suspendedAt,
         publicKey: userKeys.publicKey,
         signPublicKey: userKeys.signPublicKey,
         keySig: userKeys.keySig,
@@ -233,7 +271,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (access.role !== "admin") {
       // Plain members see who is on the team, nothing more (no ids, no pending people).
       return c.json({
-        members: rows.filter((r) => r.status === "confirmed").map((r) => ({ email: r.email, role: role(r.role) })),
+        members: rows.filter((r) => r.status === "confirmed" && r.suspendedAt === null).map((r) => ({ email: r.email, role: role(r.role) })),
       });
     }
     const invites = await db.orm
@@ -248,6 +286,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         email: r.email,
         role: role(r.role),
         status: r.status === "confirmed" ? "confirmed" : "accepted",
+        ...(r.suspendedAt !== null ? { suspended: true } : {}),
         // What a rotation seals the new team key to. An accepted member's key is fetched (and its
         // fingerprint checked) through the confirm flow's public-key endpoint instead.
         publicKey: r.status === "confirmed" ? (r.publicKey ?? null) : null,
@@ -265,11 +304,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await inTx(deps, async (t) => {
       if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      // Again under the team row lock: a demotion that committed while this waited wins.
+      await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
       const rows = await t
         .delete(teamInvites)
         .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.teamId, teamId)))
-        .returning({ id: teamInvites.id });
+        .returning({ id: teamInvites.id, email: teamInvites.email });
       if (rows.length === 0) throw new Stop(nf(c));
+      await auditIn(t, userId, "team_invite_revoked", auditReq(c, deps.config.preloginSecret), teamId, { detail: rows[0]!.email });
       return true;
     });
     if (out instanceof Response) return out;
@@ -328,7 +371,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       if (b.rosterSeq !== undefined) {
         // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
         // replaces the baseRosterEnc check, so two confirms cannot both claim the same seq.
-        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
       } else {
         // The roster is replaced only by one built on the current one, so two confirms cannot drop
         // each other's member. Release-A compatibility: on a team that already has a signed list
@@ -341,7 +384,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ status: "confirmed", wrappedTeamKey: b.wrappedTeamKey, keyVersion: b.keyVersion, confirmedAt: now })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      await auditIn(t, userId, "team_confirmed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, "team_confirmed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
       return m.email;
     });
     if (out instanceof Response) return out;
@@ -349,7 +392,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.body(null, 204);
   });
 
-  app.patch("/:id/members/:userId", async (c) => {
+  // Each signed role change adds a list to the team's chain for good (and setting a role again is a legitimate one:
+  // a server-side admin can still be a member in the signed list), so they are limited per account.
+  const roleLimit = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.roleChange,
+    ...deps.rateLimits?.roleChange,
+    now: deps.clock,
+  });
+  app.patch("/:id/members/:userId", roleLimit, async (c) => {
     const teamId = uuidParam(c, "id");
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
@@ -366,35 +417,25 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       // A signed change names the key version its list is under (the schema takes all three or none).
       if (b.keyVersion !== undefined) requireCurrentKey(team, b.keyVersion);
       const [m] = await t
-        .select({ role: teamMembers.role, status: teamMembers.status })
+        .select({ role: teamMembers.role, status: teamMembers.status, suspendedAt: teamMembers.suspendedAt })
         .from(teamMembers)
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      // Only confirmed members can hold a role that carries access.
-      if (!m || m.status !== "confirmed") throw new Stop(nf(c));
+      // Only confirmed members can hold a role that carries access, and nobody who is being removed.
+      if (!m || m.status !== "confirmed" || m.suspendedAt !== null) throw new Stop(nf(c));
       if (m.role === "admin" && b.role === "member") {
-        const [others] = await t
-          .select({ n: count() })
-          .from(teamMembers)
-          .where(
-            and(
-              eq(teamMembers.teamId, teamId),
-              eq(teamMembers.role, "admin"),
-              eq(teamMembers.status, "confirmed"),
-              ne(teamMembers.userId, target),
-            ),
-          );
-        if ((others?.n ?? 0) === 0) throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
+        if (!(await hasOtherAdmin(t, teamId, target))) throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
       }
       await t
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (b.role === "member") await dropInvitesBy(t, teamId, target);
       // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
       // signed team leaves the chain alone: release-A compatibility while the flag is off.)
       if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
-        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+        await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
       }
-      await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, "team_role_changed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target, detail: b.role });
       return true;
     });
     if (out instanceof Response) return out;
@@ -410,12 +451,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
       if (self) {
-        // Leaving needs only a membership of any status.
+        // Leaving needs a membership of any status, but not one an admin is removing: that removal finishes as a
+        // removal (audit, mail, the key change it owes), and a leaving admin can't leave a list behind that nobody
+        // could replace any more.
         const [m] = await t
-          .select({ u: teamMembers.userId })
+          .select({ u: teamMembers.userId, suspendedAt: teamMembers.suspendedAt })
           .from(teamMembers)
           .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
-        if (!m) throw new Stop(nf(c));
+        if (!m || m.suspendedAt !== null) throw new Stop(nf(c));
         if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
       } else {
         await lockAsAdmin(c, t, userId, teamId);
@@ -433,7 +476,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
       if (r.outcome === "gone") throw new Stop(nf(c));
       if (r.outcome === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
-      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId, self ? undefined : { targetUserId: target });
       return { email: u?.email ?? null };
     });
     if (out instanceof Response) return out;
@@ -441,7 +484,50 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.body(null, 204);
   });
 
-  /** The signed member lists above `since`, oldest first (confirmed members). */
+  /**
+   * The first step of removing a confirmed member: their access stops now, under the team lock, before the key
+   * change that takes them out of the team. That change is refused when the team changes while it is made, so
+   * without this they could hold on to their access for as long as they kept writing. They stay in the (signed)
+   * member list until then. DELETE gives the access back, for a removal that is called off.
+   */
+  const suspend = (on: boolean) => async (c: Context<AuthEnv>) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const userId = c.get("userId");
+    if (target === userId) return fail(c, 400, "validation", "Use leave to remove yourself");
+    const out = await inTx(deps, async (t) => {
+      // Giving access back counts their teams: under their user row lock, taken first like accept and create do
+      // (user row, then team row), so an accept racing this can't take them past the limit.
+      if (!on) await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
+      await lockAsAdmin(c, t, userId, teamId);
+      const [m] = await t
+        .select({ role: teamMembers.role, status: teamMembers.status, suspendedAt: teamMembers.suspendedAt })
+        .from(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (!m || m.status !== "confirmed") throw new Stop(nf(c));
+      if ((m.suspendedAt !== null) === on) return true;
+      if (!on) {
+        // A suspended membership doesn't count towards the limit (they can't see it to leave it), so it may be full.
+        const [n] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(target));
+        if ((n?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "They are in too many teams already"));
+      }
+      // The caller is an admin with access, so the team always keeps one.
+      await t
+        .update(teamMembers)
+        .set({ suspendedAt: on ? deps.clock() : null })
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), on ? isNull(teamMembers.suspendedAt) : isNotNull(teamMembers.suspendedAt)));
+      if (on) await dropInvitesBy(t, teamId, target);
+      await auditIn(t, userId, on ? "team_suspended" : "team_restored", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.body(null, 204);
+  };
+  app.post("/:id/members/:userId/suspend", roleLimit, suspend(true));
+  app.delete("/:id/members/:userId/suspend", roleLimit, suspend(false));
+
+  /** The signed member lists above `since`, oldest first, a page at a time (confirmed members). */
   app.get("/:id/rosters", async (c) => {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
@@ -456,13 +542,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
           .from(teamRosters)
           .where(and(eq(teamRosters.teamId, teamId), gt(teamRosters.seq, since)))
-          .orderBy(teamRosters.seq);
+          .orderBy(teamRosters.seq)
+          .limit(ROSTER_PAGE + 1);
       },
       { isolationLevel: "repeatable read", accessMode: "read only" },
     );
     if (!out) return nf(c);
     if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
-    return c.json({ rosters: out });
+    return c.json({ rosters: out.slice(0, ROSTER_PAGE), more: out.length > ROSTER_PAGE });
   });
 
   /**
@@ -490,7 +577,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           eq(teamMembers.teamId, teamId),
           eq(teamMembers.userId, me.admin),
           eq(teamMembers.role, "admin"),
-          eq(teamMembers.status, "confirmed"),
+          activeMember,
         ),
       );
     if (!a) return nf(c);
@@ -514,7 +601,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .select({ userId: teamMembers.userId, email: users.email })
           .from(teamMembers)
           .innerJoin(users, eq(users.id, teamMembers.userId))
-          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.role, "admin"), eq(teamMembers.status, "confirmed")))
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.role, "admin"), activeMember))
           .orderBy(teamMembers.createdAt, teamMembers.userId);
       },
       { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -529,15 +616,43 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
     if (access?.role !== "admin") return nf(c);
+    const before = c.req.query("before");
+    if (before !== undefined && !UUID.test(before)) return fail(c, 400, "validation", "Invalid request: before");
+    const target = alias(users, "target");
     const rows = await db.orm
-      .select({ event: auditLog.event, actorEmail: users.email, createdAt: auditLog.createdAt })
+      .select({
+        id: auditLog.id,
+        event: auditLog.event,
+        actorEmail: users.email,
+        targetEmail: target.email,
+        detail: auditLog.detail,
+        createdAt: auditLog.createdAt,
+      })
       .from(auditLog)
       .leftJoin(users, eq(users.id, auditLog.userId))
-      .where(eq(auditLog.teamId, teamId))
+      .leftJoin(target, eq(target.id, auditLog.targetUserId))
+      // Only this team's own events: team create refuses an id a deleted team's log still has.
+      .where(
+        and(
+          eq(auditLog.teamId, teamId),
+          // Compared in SQL: created_at is finer than a JS Date. An id of another team's log matches nothing.
+          before
+            ? sql`(${auditLog.createdAt}, ${auditLog.id}) < (select a.created_at, a.id from ${auditLog} a where a.id = ${before} and a.team_id = ${teamId})`
+            : undefined,
+        ),
+      )
       .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
-      .limit(AUDIT_CAP);
+      .limit(AUDIT_PAGE + 1);
     return c.json({
-      events: rows.map((r) => ({ event: r.event, actorEmail: r.actorEmail, createdAt: r.createdAt.toISOString() })),
+      more: rows.length > AUDIT_PAGE,
+      events: rows.slice(0, AUDIT_PAGE).map((r) => ({
+        id: r.id,
+        event: r.event,
+        actorEmail: r.actorEmail,
+        targetEmail: r.targetEmail,
+        detail: r.detail,
+        createdAt: r.createdAt.toISOString(),
+      })),
     });
   });
 }
@@ -561,7 +676,7 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
           .select({ email: users.email, verified: users.emailVerifiedAt, deleted: users.deletedAt })
           .from(users)
           .where(eq(users.id, userId))
-          .for("update");
+          .for("no key update");
         if (!me || me.deleted || !me.verified) throw new Stop(nf(c));
         const [inv] = await t
           .select({ teamId: teamInvites.teamId })
@@ -579,7 +694,7 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (gone.length === 0) throw new Stop(nf(c));
         const [keys] = await t.select({ id: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId));
         if (!keys) throw new Stop(fail(c, 409, "no_keys", "Account has no keypair yet"));
-        const [mine] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.userId, userId));
+        const [mine] = await t.select({ n: count() }).from(teamMembers).where(activeMemberships(userId));
         if ((mine?.n ?? 0) >= S.MAX_TEAMS_PER_USER) throw new Stop(fail(c, 400, "limit", "Team limit reached"));
         const [members] = await t.select({ n: count() }).from(teamMembers).where(eq(teamMembers.teamId, inv.teamId));
         if ((members?.n ?? 0) >= S.MAX_TEAM_MEMBERS) throw new Stop(fail(c, 400, "limit", "Team is full"));
@@ -604,8 +719,9 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
     const rows = await db.orm
       .delete(teamInvites)
       .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email))))
-      .returning({ id: teamInvites.id });
+      .returning({ id: teamInvites.id, teamId: teamInvites.teamId });
     if (rows.length === 0) return nf(c);
+    await audit(db, c.get("userId"), "team_invite_declined", auditReq(c, deps.config.preloginSecret), rows[0]!.teamId);
     return c.body(null, 204);
   });
 

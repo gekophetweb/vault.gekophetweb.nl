@@ -55,6 +55,8 @@ export const users = pgTable(
     /** The user's encrypted space list (opaque to the server) and its optimistic-concurrency revision. */
     spaceListEnc: text("space_list_enc"),
     spaceListRevision: bigint("space_list_revision", { mode: "number" }).notNull().default(0),
+    /** Which account key everything personal is under: one more for each re-encryption (account/key-rotation.ts). */
+    accountKeyVersion: integer("account_key_version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     deletedAt: ts("deleted_at"),
     /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
@@ -97,6 +99,7 @@ export const sessions = pgTable(
   (t) => [
     index("sessions_refresh_token_hash_idx").on(t.refreshTokenHash),
     index("sessions_prev_refresh_token_hash_idx").on(t.prevRefreshTokenHash),
+    index("sessions_user_idx").on(t.userId),
   ],
 );
 
@@ -135,6 +138,8 @@ export const teamRosters = pgTable(
     seq: integer("seq").notNull(),
     keyVersion: integer("key_version").notNull(),
     rosterEnc: text("roster_enc").notNull(),
+    /** Who stored it (no foreign key: it outlives their account). A rotation that removes them may replace it. */
+    appendedBy: uuid("appended_by"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.teamId, t.seq] })],
@@ -171,6 +176,11 @@ export const teamMembers = pgTable(
     confirmedAt: ts("confirmed_at"),
     /** The admin who last fetched this accepted member's public key to confirm them. */
     confirmingAdminId: uuid("confirming_admin_id").references(() => users.id, { onDelete: "set null" }),
+    /**
+     * Set while an admin is removing this confirmed member: they can read and write nothing of the team any more, so
+     * they can't get in the way of the key change that removes them. Until then they are still in the signed list.
+     */
+    suspendedAt: ts("suspended_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -191,11 +201,42 @@ export const teamInvites = pgTable(
     email: text("email").notNull(),
     invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
     expiresAt: ts("expires_at").notNull(),
-    /** When the invite mail last went out: a re-invite mails again only 12 hours later. */
-    mailedAt: ts("mailed_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [uniqueIndex("team_invites_team_email_idx").on(t.teamId, t.email)],
+);
+
+/**
+ * Invite mails of the last day, by recipient (HMAC of the address). Kept apart from team_invites, so revoking an
+ * invite and sending it again, or inviting from several teams, can't flood an address.
+ */
+export const teamInviteMails = pgTable(
+  "team_invite_mails",
+  {
+    id: id(),
+    recipientHash: text("recipient_hash").notNull(),
+    /** No foreign key: deleting the team must not reset the limit. */
+    teamId: uuid("team_id").notNull(),
+    /** Who sent it: one sender can't use up all the mails an address gets in a day. */
+    sentBy: uuid("sent_by"),
+    sentAt: ts("sent_at").notNull(),
+  },
+  (t) => [index("team_invite_mails_recipient_idx").on(t.recipientHash, t.sentAt)],
+);
+
+/**
+ * Sign-up mails of the last day, by recipient and by the network that asked (both HMACs): nobody can flood an
+ * address by signing it up over and over, and one network can't use up all the mails that address gets in a day.
+ */
+export const signupMails = pgTable(
+  "signup_mails",
+  {
+    id: id(),
+    recipientHash: text("recipient_hash").notNull(),
+    netHash: text("net_hash").notNull(),
+    sentAt: ts("sent_at").notNull(),
+  },
+  (t) => [index("signup_mails_recipient_idx").on(t.recipientHash, t.sentAt)],
 );
 
 const spaceCols = () => ({
@@ -220,6 +261,7 @@ export const folders = pgTable(
     index("folders_user_revision_idx").on(t.userId, t.revision),
     index("folders_team_revision_idx").on(t.teamId, t.revision),
     check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    check("folders_not_own_parent_check", sql`${t.parentId} <> ${t.id}`),
     // Targets of the same-space foreign keys below and on items.
     uniqueIndex("folders_id_team_idx").on(t.id, t.teamId),
     uniqueIndex("folders_id_user_idx").on(t.id, t.userId),
@@ -264,17 +306,29 @@ export const spaceMoves = pgTable(
   (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
 );
 
-export const auditLog = pgTable("audit_log", {
-  id: id(),
-  /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
-  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
-  /** No foreign key: the id must survive the team (team_deleted rows). */
-  teamId: uuid("team_id"),
-  event: text("event").notNull(),
-  ipHash: text("ip_hash"),
-  userAgent: text("user_agent"),
-  createdAt: ts("created_at").notNull().defaultNow(),
-});
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: id(),
+    /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    /** No foreign key: the id must survive the team (team_deleted rows). */
+    teamId: uuid("team_id"),
+    event: text("event").notNull(),
+    /** The member a team event is about (confirmed, role changed, removed); set null when their account goes. */
+    targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
+    /** A short detail of the event: the new role, or the email of a sent or revoked invite. */
+    detail: text("detail"),
+    ipHash: text("ip_hash"),
+    userAgent: text("user_agent"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("audit_log_team_idx").on(t.teamId, t.createdAt, t.id),
+    index("audit_log_user_idx").on(t.userId, t.createdAt),
+    index("audit_log_target_idx").on(t.targetUserId),
+  ],
+);
 
 export const emailTokens = pgTable(
   "email_tokens",
@@ -285,8 +339,14 @@ export const emailTokens = pgTable(
     purpose: text("purpose").notNull(),
     expiresAt: ts("expires_at").notNull(),
     usedAt: ts("used_at"),
+    /**
+     * A verify token from a later sign-up of a still unverified email: that sign-up's credentials (PendingSignup),
+     * taken over only when its own link is confirmed with its own login key. Null for the first sign-up (its
+     * credentials are on the user row). Nobody can void anyone else's link by signing up again.
+     */
+    pending: jsonb("pending"),
   },
-  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
+  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash), index("email_tokens_user_idx").on(t.userId)],
 );
 
 /** Failed-login counter per email (HMAC), kept for unknown emails too so lockout reveals nothing. */
@@ -297,6 +357,44 @@ export const loginAttempts = pgTable("login_attempts", {
   /** Last counted attempt; the counter restarts when this is over 24 h old. */
   lastFailedAt: ts("last_failed_at"),
 });
+
+/**
+ * Networks (the HMAC of email + network, as the per-pair lockout counter) where this email signed in within
+ * KNOWN_NETWORK_DAYS: the email-wide lock never refuses them, so someone who only knows the address can't lock its
+ * owner out of the places they sign in from.
+ */
+export const loginKnownNetworks = pgTable("login_known_networks", {
+  pairHash: text("pair_hash").primaryKey(),
+  lastOkAt: ts("last_ok_at").notNull(),
+});
+
+/**
+ * An unfinished account-key rotation: at most one per account (starting another drops it). Its re-encrypted rows
+ * wait in key_rotation_rows until the commit swaps them in; the maintenance job drops rotations left over a day.
+ */
+export const keyRotations = pgTable("key_rotations", {
+  id: id(),
+  userId: uuid("user_id")
+    .notNull()
+    .unique()
+    .references(() => users.id, { onDelete: "cascade" }),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/** A personal item (`wrappedItemKey` set) or folder (null) re-encrypted under the new account key, by row id. */
+export const keyRotationRows = pgTable(
+  "key_rotation_rows",
+  {
+    rotationId: uuid("rotation_id")
+      .notNull()
+      .references(() => keyRotations.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["item", "folder"] }).notNull(),
+    rowId: uuid("row_id").notNull(),
+    wrappedItemKey: text("wrapped_item_key"),
+    enc: text("enc").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.rotationId, t.kind, t.rowId] })],
+);
 
 /** A bug report or feature request; the conversation is in feedback_messages and feedback_events. */
 export const feedbackThreads = pgTable(

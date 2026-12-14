@@ -20,6 +20,7 @@ import { verifySecret } from "../auth/password.js";
 import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
@@ -95,6 +96,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.onError((err, c) => {
     if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
+    if (err instanceof AccountChanged) return fail(c, 409, "conflict", ACCOUNT_CHANGED);
     console.error("account route error:", err instanceof Error ? err.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -129,6 +131,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         .update(users)
         .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
         .where(eq(users.id, u.id));
+      await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
       const otpauthUri = toOtpauthUri({
         secret,
         issuer: "Vault",
@@ -157,6 +160,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
       // A session stolen before 2FA went on must not outlive it: every other session is signed out.
       const rows = await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u);
         const updated = await tx
           .update(users)
           .set({ totpLoginSecretEnc: pending, totpLoginPendingEnc: null, totpLoginLastStep: step })
@@ -188,6 +192,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: badCode(c), failed: true };
       }
       await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u);
         await tx
           .update(users)
           .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })

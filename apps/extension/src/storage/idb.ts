@@ -14,6 +14,10 @@ export type AccountRecord = {
   kdf: KdfParams;
   salt: string;
   wrappedAccountKey: string;
+  /** The account key's version (one higher with every rotation). Absent in records from before versions: 1. */
+  accountKeyVersion?: number;
+  /** Fingerprints of the account keys this device has had, the current one last (see `compareAccountKey`). */
+  keyIds?: string[];
   /** Null: the account had no keypair at login. Absent: a record written before keypairs existed. */
   keys?: UserKeysDto | null;
 };

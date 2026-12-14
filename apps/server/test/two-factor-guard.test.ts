@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { generateTotp } from "@vault/core";
 import { EMAIL, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
@@ -25,6 +25,26 @@ async function enabled(s: Setup, auth: Record<string, string>, authKey: string) 
   return { secret };
 }
 
+describe("sign-in 2FA codes are counted per account (fifth review)", () => {
+  it("wrong codes from many networks lock sign-in with a code for the account, and the owner is told once", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    const from = (i: number) => ({ "cf-connecting-ip": `198.51.${i}.7` });
+    for (let i = 0; i < 5; i++) {
+      const res = await s.post("/api/auth/login", loginBody(authKey, EMAIL, "000000"), from(i));
+      expect((await body(res)).code).toBe("totp_invalid");
+    }
+    const mails = s.mailer.sent.filter((m) => m.subject === "Someone is trying to sign in to your vault");
+    expect(mails).toHaveLength(1);
+    const locked = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(9));
+    expect(locked.status).toBe(423);
+    s.now.t += 3_600_000;
+    const ok = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(10));
+    expect(ok.status).toBe(200);
+  });
+});
+
 describe("2fa routes are lockout-guarded", () => {
   it("5 wrong disable codes -> the 6th disable attempt is 423, and the lock also blocks login", async () => {
     const { s, auth, authKey } = await withAccount();
@@ -38,7 +58,7 @@ describe("2fa routes are lockout-guarded", () => {
     const locked = await s.post("/api/account/2fa/disable", { authKey, code: good }, auth);
     expect(locked.status).toBe(423);
     expect(locked.headers.get("retry-after")).toBe("60");
-    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5));
     const login = await s.post("/api/auth/login", loginBody(authKey, EMAIL, good));
     expect(login.status).toBe(423);
     s.now.t += 61_000;

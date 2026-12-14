@@ -51,23 +51,34 @@ describe("fillTab", () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it("allows http on localhost and on IP addresses", async () => {
+  it("allows http without asking on this computer only", async () => {
     tab("http://localhost:3000/");
     expect(await fillTab(local, req())).toEqual({ filled: true });
-    const ip = newItemPayload({ name: "Nas", password: "pw", urls: [{ url: "http://192.168.1.5:8080/", match: "host" }] });
-    tab("http://192.168.1.5:8080/");
-    expect(await fillTab(ip, req())).toEqual({ filled: true });
-    const v6 = newItemPayload({ name: "v6", password: "pw", urls: [{ url: "http://[::1]:8080/", match: "host" }] });
-    tab("http://[::1]:8080/");
-    expect(await fillTab(v6, req())).toEqual({ filled: true });
-  });
-
-  it("allows http without asking only on loopback, private and link-local addresses", async () => {
-    for (const host of ["127.0.0.1", "10.0.0.2", "172.16.0.1", "172.31.255.254", "192.168.0.1", "169.254.1.1", "[::1]", "[fd12::1]", "[fe80::1]"]) {
-      const p = newItemPayload({ name: host, password: "pw", urls: [{ url: `http://${host}/`, match: "host" }] });
-      tab(`http://${host}/`);
+    for (const host of ["127.0.0.1", "127.8.9.10", "[::1]", "app.localhost"]) {
+      const p = newItemPayload({ name: host, password: "pw", urls: [{ url: `http://${host}:8080/`, match: "host" }] });
+      tab(`http://${host}:8080/`);
       expect(await fillTab(p, req()), host).toEqual({ filled: true });
     }
+  });
+
+  it("asks on http to a local-network address: others on the network can read or spoof it", async () => {
+    for (const host of ["10.0.0.2", "172.16.0.1", "192.168.1.5", "169.254.1.1", "[fd12::1]", "[fe80::1]"]) {
+      const p = newItemPayload({ name: host, password: "pw", urls: [{ url: `http://${host}/`, match: "host" }] });
+      tab(`http://${host}/`);
+      expect(await fillTab(p, req()), host).toMatchObject({ filled: false, reason: "needs_confirm" });
+    }
+  });
+
+  it("asks when the page is on another port than the saved URL", async () => {
+    const p = newItemPayload({ name: "x", password: "pw", urls: [{ url: "https://nas.example.com:5001/", match: "host" }] });
+    tab("https://nas.example.com:8443/");
+    expect(await fillTab(p, req())).toMatchObject({ filled: false, reason: "needs_confirm", tabSite: "https://nas.example.com:8443" });
+    tab("https://nas.example.com:5001/login");
+    expect(await fillTab(p, req())).toEqual({ filled: true });
+    // The default port written out is the same port.
+    const d = newItemPayload({ name: "d", password: "pw", urls: [{ url: "https://example.com/", match: "domain" }] });
+    tab("https://www.example.com:443/");
+    expect(await fillTab(d, req())).toEqual({ filled: true });
   });
 
   it("asks for confirmation on http to a public IP address", async () => {

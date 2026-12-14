@@ -56,6 +56,18 @@ describe("rate limits", () => {
   });
 });
 
+describe("per-network limits (fifth review)", () => {
+  it("one IPv6 /48 gets four times the per-address limit in all, however many /64s it uses; another /48 is apart", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 2, windowMs: 60_000 } } });
+    const at = (net: number, sub: number) => ({ "cf-connecting-ip": `2001:db8:${net}:${sub}::1` });
+    for (let sub = 1; sub <= 4; sub++) {
+      for (let k = 0; k < 2; k++) expect((await s.post("/api/auth/login", {}, at(1, sub))).status).toBe(400);
+    }
+    expect((await s.post("/api/auth/login", {}, at(1, 5))).status).toBe(429);
+    expect((await s.post("/api/auth/login", {}, at(2, 1))).status).toBe(400);
+  });
+});
+
 describe("lockout", () => {
   it("5 wrong passwords lock the account: the right password then gets 423 with retryAfter; 61 s later it works and resets", async () => {
     const s = setup(db);
@@ -141,6 +153,29 @@ describe("lockout", () => {
     }
     const res = await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" });
     expect(res.status).toBe(423);
+  });
+
+  it("the email-wide lock never refuses a network the owner signed in from lately, nor recovery", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 }, recover: { limit: 1000, windowMs: 3_600_000 } } });
+    const { authKey } = await registerAndVerify(s);
+    const owner = { "cf-connecting-ip": "203.0.113.9" };
+    expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(200);
+    // Someone who only knows the address fails from many networks, to lock it everywhere ...
+    for (let i = 0; i < 60; i++) {
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `198.51.100.${i + 1}` });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "192.0.2.1" })).status).toBe(423);
+    // ... but the owner's own network still signs in.
+    expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(200);
+    // Recovery (a 256-bit secret) answers on a new network too: a wrong key is a 401, not a lock.
+    const rec = await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: WRONG }, { "cf-connecting-ip": "192.0.2.2" });
+    expect(rec.status).toBe(401);
+    // After 30 days without a sign-in there, the network is new again.
+    s.now.t += 31 * 86_400_000;
+    for (let i = 0; i < 60; i++) {
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `198.51.101.${i + 1}` });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(423);
   });
 
   it("email case does not matter for the lock", async () => {

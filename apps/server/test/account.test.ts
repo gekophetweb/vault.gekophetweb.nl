@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createAccount,
+  createRecoveryMaterial,
   deriveRecoveryAuth,
   generateTotp,
   recoverAccount,
@@ -9,6 +10,8 @@ import {
 } from "@vault/core";
 import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
+import { users } from "../src/db/schema.js";
+import { AccountChanged, lockUnchanged } from "../src/account/account-key.js";
 
 const { db } = withTestDb();
 const NEW_PASSWORD = "a brand new passphrase 42";
@@ -63,7 +66,7 @@ describe("password change", () => {
     }
     const locked = await s.post("/api/account/password", { currentAuthKey: authKey, ...next }, auth);
     expect(locked.status).toBe(423);
-    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5));
   });
 
   it("rejects weak kdf and bad salt with 400, requires auth", async () => {
@@ -84,6 +87,28 @@ describe("password change", () => {
 describe("recovery", () => {
   const challenge = (s: S, recoveryAuth: string, email = EMAIL) =>
     s.post("/api/auth/recover/challenge", { email, recoveryAuth });
+
+  it("a challenge that opens the recovery material is audited and mailed to the owner; a wrong one is neither", async () => {
+    const { s, acct } = await withAccount();
+    const mails = s.mailer.sent.length;
+    expect((await challenge(s, "d3JvbmcK")).status).toBe(401);
+    expect(s.mailer.sent).toHaveLength(mails);
+    expect((await challenge(s, await deriveRecoveryAuth(acct.secrets.recoveryKey))).status).toBe(200);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'recovery_started'`).toHaveLength(1));
+    expect(s.mailer.sent.at(-1)).toMatchObject({ to: EMAIL.toLowerCase(), subject: "Your recovery key was used" });
+  });
+
+  it("a session signed out meanwhile can't change credentials: lockUnchanged checks it under the user row lock", async () => {
+    const { s, session } = await withAccount();
+    const [row] = await db.orm.select().from(users);
+    const [live] = await db.sql`select id from sessions where revoked_at is null`;
+    const claims = { sessionId: String(live!.id) };
+    void session;
+    await expect(db.orm.transaction((tx) => lockUnchanged(tx, row!, claims.sessionId))).resolves.toBeUndefined();
+    await db.sql`update sessions set revoked_at = now() where id = ${claims.sessionId}`;
+    await expect(db.orm.transaction((tx) => lockUnchanged(tx, row!, claims.sessionId))).rejects.toBeInstanceOf(AccountChanged);
+    void s;
+  });
 
   it("two steps: challenge -> recoverAccount -> recover; new password works, all sessions revoked", async () => {
     const { s, acct, authKey, session } = await withAccount();
@@ -155,6 +180,21 @@ describe("recovery", () => {
     expect((await challenge(s, recoveryAuth)).status).toBe(423);
   });
 
+  it("recover with newRecovery replaces the recovery key in the same step: the old one stops working", async () => {
+    const { s, acct } = await withAccount();
+    const oldAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
+    const fresh = await createRecoveryMaterial(acct.secrets.accountKey);
+    const { recoveryKey, ...newRecovery } = fresh;
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth: oldAuth, ...next, newRecovery })).status).toBe(204);
+    expect((await challenge(s, oldAuth)).status).toBe(401);
+    const ch = await challenge(s, fresh.recoveryAuth);
+    expect(ch.status).toBe(200);
+    const { wrappedAccountKeyRecovery } = (await ch.json()) as { wrappedAccountKeyRecovery: string };
+    expect(await recoverAccount(recoveryKey, wrappedAccountKeyRecovery)).toEqual(acct.secrets.accountKey);
+    expect(await db.sql`select 1 from audit_log where event = 'recovery_key_changed'`).toHaveLength(1);
+  });
+
   it("rejects a weak kdf with 400", async () => {
     const { s, acct } = await withAccount();
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
@@ -191,6 +231,36 @@ describe("recovery", () => {
       ip,
     );
     expect(rec.status).toBe(429);
+  });
+});
+
+describe("recovery key change", () => {
+  it("needs the password; replaces the recovery key (the old one stops working), audits and mails the owner", async () => {
+    const { s, acct, authKey, auth } = await withAccount();
+    const fresh = await createRecoveryMaterial(acct.secrets.accountKey);
+    const { recoveryKey, ...body } = fresh;
+    const wrong = await s.post("/api/account/recovery-key", { ...body, currentAuthKey: WRONG }, auth);
+    expect(wrong.status).toBe(401);
+    expect((await s.post("/api/account/recovery-key", { ...body, currentAuthKey: authKey })).status).toBe(401);
+    const res = await s.post("/api/account/recovery-key", { ...body, currentAuthKey: authKey }, auth);
+    expect(res.status).toBe(204);
+    const oldAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    expect((await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: oldAuth })).status).toBe(401);
+    const ch = await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: fresh.recoveryAuth });
+    expect(ch.status).toBe(200);
+    const { wrappedAccountKeyRecovery } = (await ch.json()) as { wrappedAccountKeyRecovery: string };
+    expect(await recoverAccount(recoveryKey, wrappedAccountKeyRecovery)).toEqual(acct.secrets.accountKey);
+    expect(await db.sql`select 1 from audit_log where event = 'recovery_key_changed'`).toHaveLength(1);
+    // The challenge just now mailed "Your recovery key was used"; the change mailed before it.
+    expect(s.mailer.sent.at(-2)!.subject).toBe("Your recovery key was replaced");
+    expect(s.mailer.sent.at(-1)!.subject).toBe("Your recovery key was used");
+  });
+
+  it("takes only a 32-byte base64url recovery auth", async () => {
+    const { s, acct, authKey, auth } = await withAccount();
+    const { recoveryKey: _k, ...body } = await createRecoveryMaterial(acct.secrets.accountKey);
+    const res = await s.post("/api/account/recovery-key", { ...body, recoveryAuth: "short", currentAuthKey: authKey }, auth);
+    expect(res.status).toBe(400);
   });
 });
 
@@ -319,6 +389,23 @@ describe("2FA accounts", () => {
     expect(((await login.json()) as { code: string }).code).toBe("totp_required");
     s.now.t += 30_000;
     expect((await s.post("/api/auth/login", loginBody(next.authKey, EMAIL, await code(x)))).status).toBe(200);
+  });
+
+  it("the 2FA code after a right recovery key can't be guessed from many networks; the owner is mailed", async () => {
+    const x = await withTotp();
+    const { s, acct } = x;
+    const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
+    const body = { email: EMAIL, recoveryAuth, ...next };
+    const from = (i: number) => ({ "cf-connecting-ip": `198.51.100.${i}` });
+    for (let i = 1; i <= 5; i++) expect((await s.post("/api/auth/recover", { ...body, totpCode: "000000" }, from(i))).status).toBe(401);
+    expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to recover your vault")).toHaveLength(1);
+    // Locked for every network now, the right code included ...
+    expect((await s.post("/api/auth/recover", { ...body, totpCode: await code(x) }, from(6))).status).toBe(423);
+    // ... but not for a sign-in, and someone without the recovery key can't keep it locked.
+    expect((await s.post("/api/auth/recover", { ...body, recoveryAuth: WRONG, totpCode: "000000" }, from(7))).status).toBe(401);
+    s.now.t += 61_000;
+    expect((await s.post("/api/auth/recover", { ...body, totpCode: await code(x) }, from(8))).status).toBe(204);
   });
 
   it("a used recover code cannot be replayed", async () => {

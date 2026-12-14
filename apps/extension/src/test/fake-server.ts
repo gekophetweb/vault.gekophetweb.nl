@@ -1,4 +1,4 @@
-import { createAccount, deriveRecoveryAuth, setArgon2id, type KdfParams } from "@vault/core";
+import { createAccount, deriveRecoveryAuth, generateKey, rekeyItem, rekeyPrivateKey, rewrapForNewPassword, setArgon2id, type KdfParams } from "@vault/core";
 import { vi } from "vitest";
 import type { RegionsInfo } from "@vault/api-client";
 
@@ -175,6 +175,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     setupCode: "123456",
     /** Salt the server holds after a password change (prelogin answers with it). */
     newSalt: null as string | null,
+    /** The material after an account-key rotation made elsewhere (see `rotateElsewhere`). */
+    rotated: null as Partial<typeof acct.registration> | null,
+    /** One higher with every rotation; personal writes must name the current one. */
+    accountKeyVersion: 1,
     /** Process the next password change, then fail the response (a lost answer). */
     loseResponse: false,
     /** Refuse item writes (quota). */
@@ -210,7 +214,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     if (state.failOnce.delete(url.pathname)) throw new TypeError("Failed to fetch");
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Json;
     state.requests.push({ path: url.pathname, body });
-    const r = state.acct.registration;
+    const r = { ...state.acct.registration, ...state.rotated };
     switch (url.pathname) {
       case "/api/regions":
         if (state.regions === "fail") return json(500, { code: "internal", message: "down" });
@@ -230,6 +234,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           kdf: r.kdf,
           salt: r.salt,
           wrappedAccountKey: r.wrappedAccountKey,
+          accountKeyVersion: state.accountKeyVersion,
           userId: USER_ID,
           keys: state.keys,
         });
@@ -317,6 +322,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         }
         const m = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
         if (m && init?.method === "PUT") {
+          if (Number(body.accountKeyVersion ?? 1) !== state.accountKeyVersion) {
+            return json(409, { code: "account_key_changed", message: "The account key changed" });
+          }
           if (state.rejectItems) return json(400, { code: "validation", message: "Over the storage quota" });
           // Like the server: a write built on a stale revision answers 409 with the current copy.
           const cur = state.items.get(m[1]!);
@@ -337,5 +345,17 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
       }
     }
   });
-  return { state, fetch, password, paths: () => state.requests.map((q) => q.path) };
+  /** Another device rotates the account key: same password, new salt, everything re-encrypted. */
+  const rotateElsewhere = async () => {
+    const old = state.acct.secrets.accountKey;
+    const key = generateKey();
+    state.rotated = await rewrapForNewPassword(key, password, STRONG_KDF);
+    state.accountKeyVersion++;
+    state.keys = { ...state.keys!, privateKeyEnc: await rekeyPrivateKey(old, key, String(state.keys!.privateKeyEnc)) };
+    const revision = ++state.revision;
+    for (const [id, row] of state.items) {
+      state.items.set(id, { ...row, ...(await rekeyItem(old, key, id, String(row.wrappedItemKey), String(row.payloadEnc))), revision });
+    }
+  };
+  return { state, fetch, password, rotateElsewhere, paths: () => state.requests.map((q) => q.path) };
 }

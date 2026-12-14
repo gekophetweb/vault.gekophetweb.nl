@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KdfParamsError, newItemPayload } from "@vault/core";
-import { CONFLICT_FIELD, Vault, VaultAccount } from "@vault/vault-client";
+import { CONFLICT_FIELD, KEY_WENT_BACK, Vault, VaultAccount } from "@vault/vault-client";
 import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, PASSWORD_EVERY_MS } from "./biometric-unlock";
 import { formFromRow, newItemDefaults } from "./item-form";
 import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
@@ -122,6 +122,43 @@ describe("MobileSession", () => {
     expect(logins[2]!.body.totpCode).toBe("123456");
   });
 
+  it("a 2FA step past 5 minutes takes no code, and coming back to the app after that ends it", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    let now = 1_000_000;
+    const s = newSession({ fetch: server.fetch, now: () => now });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    // Going to the authenticator app and back keeps it.
+    s.onAppState("background");
+    s.onAppState("active");
+    expect(s.state().totpRequired).toBe(true);
+    now += 5 * 60_000 + 1;
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "login_expired" });
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+
+    await s.signIn(EMAIL, server.password);
+    s.onAppState("background");
+    now += 5 * 60_000 + 1;
+    s.onAppState("active");
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    expect(s.state().notice).toContain("took too long");
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+  });
+
+  it("a login reply with another salt than pre-login gave is refused", async () => {
+    const server = await fakeServer();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (!String(input).endsWith("/api/auth/login") || res.status !== 200) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, salt: "AAAAAAAAAAAAAAAAAAAAAA" }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const s = newSession({ fetch });
+    await s.ready;
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: "login_mismatch" });
+    expect(s.state().phase).toBe("anon");
+  });
+
   it("starts over from the 2FA step", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession({ fetch: server.fetch });
@@ -233,6 +270,16 @@ describe("MobileSession", () => {
     expect(s.account()).not.toBeNull();
   });
 
+  it("online, an unlock with a password changed elsewhere signs out with a notice", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.lock();
+    server.state.newSalt = "c29tZSBvdGhlciBzYWx0IG9mIDE2Yg";
+    await expect(s.unlock(server.password)).rejects.toMatchObject({ code: "password_changed_elsewhere" });
+    expect(s.state()).toMatchObject({ phase: "anon", notice: expect.stringMatching(/changed on another device/) });
+    expect(s.account()).toBeNull();
+  });
+
   it("two unlocks at once open one account, and lock locks it", async () => {
     const server = await fakeServer();
     await (await signedIn(server)).lock();
@@ -284,7 +331,9 @@ describe("MobileSession", () => {
     const first = s.account()!;
     await s.lock();
     other = true;
-    await s.signIn(EMAIL, server.password);
+    // The same email and key under another user id is what a server that made the id up would send: asked first.
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    await s.signIn(EMAIL, server.password, { olderKey: true });
     expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER });
     expect(s.account()).not.toBe(first);
     expect(first.personal.isClosed()).toBe(true);
@@ -413,6 +462,46 @@ describe("MobileSession", () => {
     await vi.waitFor(() => expect(server.state.items.size).toBe(1));
     expect(s.account()!.personal.items().map((i) => i.payload.name)).toEqual(["Queued"]);
     await s.account()!.personal.idle();
+  });
+
+  it("after the account key was rotated elsewhere, the next sign-in keeps what was queued here; biometrics go off", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await s.account()!.sync();
+    await s.enableBiometrics();
+    expect(s.state().biometric).toBe("on");
+    server.state.offline = true;
+    await s.account()!.personal.saveItem(null, newItemPayload({ name: "Queued" }), null);
+    await s.lock();
+    server.state.offline = false;
+    await server.rotateElsewhere();
+
+    await s.signIn(EMAIL, server.password);
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: expect.stringContaining("re-encrypted with a new key"), biometric: "off" });
+    await s.account()!.sync();
+    expect(s.account()!.personal.items().map((i) => i.payload.name).sort()).toEqual(["Bank", "Queued"]);
+    expect(s.account()!.personal.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect((await env.storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+  });
+
+  it("stops when the server offers a key this device already replaced, until the user says it's right", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const { storage } = env;
+    const rec = (await storage.getAccount(USER_ID))!;
+    expect(rec.keyIds).toHaveLength(1);
+    await s.lock();
+    const newer = { ...rec, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] };
+    await storage.putAccount(newer);
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    expect(s.state().phase).toBe("anon");
+    expect(await storage.getAccount(USER_ID)).toEqual(newer);
+    await s.signIn(EMAIL, server.password, { olderKey: true });
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.state().notice).toContain("before your last key change");
+    s.dismissNotice();
+    expect(s.state().notice).toBeNull();
   });
 
   it("a refresh finishing during sign-out puts no token back", async () => {
@@ -1157,7 +1246,7 @@ describe("MobileSession: biometric unlock", () => {
     await s.enableBiometrics();
     await s.lock();
     other = true;
-    await s.signIn(EMAIL, server.password);
+    await s.signIn(EMAIL, server.password, { olderKey: true });
     expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER, biometric: "off" });
     expect(env.secrets.values.has(bioKey)).toBe(false);
     // The new user gets the one-time offer on their own sign-in.
@@ -1434,6 +1523,7 @@ describe("MobileSession: team check", () => {
     const s = await signedIn(server);
     const account = s.account()!;
     vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: "t9", trustState: "conflict" }]);
+    Object.defineProperty(account, "signedRosters", { value: false });
     expect(s.teamsToCheck()).toEqual([]);
     Object.defineProperty(account, "signedRosters", { value: true });
     expect(s.teamsToCheck()).toEqual([{ id: "t9", name: "A team", trustState: "conflict", admin: "an admin of this team" }]);

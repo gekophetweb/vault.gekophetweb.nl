@@ -120,6 +120,48 @@
       "when": 1796995999048,
       "tag": "0016_team_rosters",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797176287606,
+      "tag": "0017_security_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797177763096,
+      "tag": "0018_team_audit_targets",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797185624363,
+      "tag": "0019_key_rotation",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797200717012,
+      "tag": "0020_security_review_2",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797215933028,
+      "tag": "0021_security_review_3",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797238444130,
+      "tag": "0022_security_review_4",
+      "breakpoints": true
     }
   ]
 }

@@ -76,7 +76,8 @@ export async function rosterHash(r: SignedRoster): Promise<string> {
 
 function verifySig(r: SignedRoster, signPublicKeyB64: string): boolean {
   try {
-    return ed25519.verify(fromB64url(r.sig), signedMessage(r.body), fromB64url(signPublicKeyB64));
+    // zip215 off: RFC 8032 rules, so a small-order public key (one that "signs" every message) never verifies.
+    return ed25519.verify(fromB64url(r.sig), signedMessage(r.body), fromB64url(signPublicKeyB64), { zip215: false });
   } catch {
     return false;
   }

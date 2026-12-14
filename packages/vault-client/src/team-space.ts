@@ -84,6 +84,12 @@ export const TEAM_KEY_UNTRUSTED = "team_key_untrusted";
 
 /** The held-key check couldn't be made (links missing, unopenable or unreachable); see `heldVerdict`. */
 const CANT_TELL = Symbol("cant-tell");
+/**
+ * The check time of a trust this account gave itself from a list it signed (`selfRoot`): the earliest there is. No one
+ * checked anything then, so it never replaces a real check made on another device (the later check wins a merge), and
+ * two devices that rooted themselves hold the same "check", compared by their place in the chain.
+ */
+export const SELF_ROOT_AT = "1970-01-01T00:00:00.000Z";
 const COULDNT_CHECK_KEY = "This team's key couldn't be checked yet";
 /**
  * Shown (TEAM_KEY_UNTRUSTED) on a team that stays open: its anchors disagreed in a merge here, and the
@@ -98,6 +104,10 @@ const UNCHECKABLE_KEY = "This team's key couldn't be checked against the one you
  * (another anchor, a reset after it was taken, or anchors that disagree). The team stays closed.
  */
 export const TEAM_KEY_ANCHOR_MISMATCH = "team_key_anchor_mismatch";
+
+/** Said when a team's list holds this user with keys that aren't theirs (warnIfListedWithOtherKeys). */
+export const LISTED_WITH_OTHER_KEYS =
+  "This team's member list has a key for you that isn't yours: someone may be reading this team in your place. Tell an admin, so they remove you and invite you again.";
 /**
  * SyncError code: the account's devices saw two histories of this team's member list (design §5.5): the
  * team is closed until a new check with an admin.
@@ -283,10 +293,16 @@ export class TeamSpace {
    */
   async activate(ctx: ActivateContext): Promise<void> {
     if (!this.confirmed || this.rejoin) return;
+    if (this.version < Math.max(0, ...this.sealed.keys())) {
+      // Never back to an older key than one already taken here: a removed member may still have it.
+      this.closeVault();
+      this.untrusted(`This team is listed with an older key (version ${this.version}) than the one held here`, ctx.clock().toISOString());
+      return;
+    }
     try {
       await this.openKeys(ctx);
       const trust = ctx.signed?.trust(this.id);
-      if (ctx.signed && this.isSigned(trust)) {
+      if (ctx.signed && (this.isSigned(trust) || this.unanchoredFirstKey(ctx))) {
         await this.syncRoster(ctx, ctx.signed);
         // Remembered only on evidence a server without the team key can't fake (R42): a check, a verified list,
         // or a served list that opened under a key held here (`rootWithoutCheck`).
@@ -350,6 +366,11 @@ export class TeamSpace {
    * Waiting for the user's check (or unverifiable) while the team moved on to a newer key (design §5.6.4): the
    * key held here is no longer the team's, and the new one waits, so the team is closed until then.
    */
+  /** Closed on this device for a reason `activate` closes it on besides the anchor and a list conflict. */
+  closedHere(): boolean {
+    return this.selfConflict || this.closedForCheck();
+  }
+
   private closedForCheck(): boolean {
     const waiting = this.trustState === "waiting_check" || this.trustState === "unverifiable";
     return waiting && !!this.pending?.wrappedTeamKey && this.sealed.size > 0;
@@ -362,6 +383,18 @@ export class TeamSpace {
    */
   isSigned(trust: TeamTrust | undefined): boolean {
     return this.seenSigned || (this.dto.rosterSeq ?? null) !== null || trust !== undefined || this.roster?.current() != null;
+  }
+
+  /**
+   * Signed lists on and no team key held here, with no real anchor to check a first key against: the old rules
+   * would take the server's first key on trust (`trustFirst`). Whether a team is signed rests partly on the
+   * server's word (`rosterSeq`, the space list), which a new device or a new member can't check, so such a team
+   * goes the signed way and waits for a trusted list (design §2: no device trusts a team before its user checked).
+   */
+  private unanchoredFirstKey(ctx: ActivateContext): boolean {
+    if (this.keys.size > 0) return false;
+    const anchor = ctx.anchor(this.id);
+    return !anchor || "reset" in anchor;
   }
 
   /**
@@ -410,7 +443,7 @@ export class TeamSpace {
 
   /**
    * No check for the team yet. A list this account signed itself roots it (`selfRoot`): the trust it gives is
-   * recorded (`selfRooted`) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
+   * recorded (`selfRooted`, at SELF_ROOT_AT) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
    * held here stays usable, nothing new is taken, and the admin to check with signed the first list that holds
    * this user (named here only to be shown; the check itself verifies that list). When that admin would be this
    * user, there is nobody to check with: "unverifiable". Returns undefined when the team isn't rooted.
@@ -431,9 +464,10 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
+      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, ctx.clock().toISOString());
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
-        const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: ctx.clock().toISOString() };
+        const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
         sc.selfRooted(this.id, trust);
         rt.rootAt(self.list, trust);
         return trust;
@@ -443,6 +477,27 @@ export class TeamSpace {
     const signer = await this.startingSigner(ctx, sc, lists);
     this.setWaiting(signer, ctx.userId);
     return undefined;
+  }
+
+  /**
+   * A list under a team key held here that lists this user with keys that aren't theirs: someone swapped their key
+   * (before the team's lists were signed, the server could), and whoever holds it gets the team's keys. The user is
+   * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me).
+   */
+  private async warnIfListedWithOtherKeys(
+    lists: readonly RosterListDto[],
+    me: { userId: string; publicKey: string; signPublicKey: string },
+    at: string,
+  ): Promise<void> {
+    for (const l of lists) {
+      const key = this.keys.get(l.keyVersion);
+      const list = key ? await openList(this.id, l, key) : null;
+      const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
+      if (mine && (mine.publicKey !== me.publicKey || mine.signPublicKey !== me.signPublicKey)) {
+        this.untrusted(LISTED_WITH_OTHER_KEYS, at);
+        return;
+      }
+    }
   }
 
   /** True when one of `lists` opens under a team key this device holds (not one only offered or derived). */

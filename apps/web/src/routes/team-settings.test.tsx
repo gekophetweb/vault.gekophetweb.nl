@@ -18,6 +18,7 @@ const C_EMAIL = "c@example.com";
 async function acceptedC(w: TeamWorld, teamId: string, inviter: VaultAccount) {
   w.world.addUser(C_ID, C_EMAIL);
   const c = await VaultAccount.open({
+    signedRosters: false,
     api: w.world.client(C_ID),
     storage: new MemoryStorage(),
     userId: C_ID,
@@ -33,7 +34,7 @@ async function acceptedC(w: TeamWorld, teamId: string, inviter: VaultAccount) {
 const region = (name: string) => within(screen.getByRole("region", { name }));
 
 describe("team settings as an admin", () => {
-  it("lists members and invites; Confirm shows the fingerprint and the exact text, then confirms", async () => {
+  it("lists members and invites; Confirm asks for typed fingerprint groups (never shown), then confirms", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");
     const c = await acceptedC(w, teamId, w.session.account!);
@@ -49,13 +50,22 @@ describe("team settings as an admin", () => {
 
     await user.click(members.getByRole("button", { name: `Confirm ${C_EMAIL}` }));
     const dialog = within(await screen.findByRole("dialog"));
-    expect(
-      dialog.getByText(
-        `Compare this code with the one ${C_EMAIL} sees under Settings → Security. If they match, nobody can read the team's items in their place.`,
-      ),
-    ).toBeTruthy();
-    expect(await dialog.findByText(await c.myFingerprint())).toBeTruthy();
-    await user.click(dialog.getByRole("button", { name: "They match, confirm" }));
+    // Release A: the fingerprint is never shown here; the admin types the groups C reads out, Confirm waits for them.
+    const fp = (await c.myFingerprint()).split(" ");
+    expect(dialog.queryByText(fp.join(" "))).toBeNull();
+    const confirmButton = dialog.getByRole("button", { name: /^Confirm$/ });
+    const inputs = dialog.getAllByLabelText(/^Group \d$/) as HTMLInputElement[];
+    expect(inputs).toHaveLength(4);
+    for (const input of inputs) await user.type(input, "0000");
+    expect(await dialog.findByText(/Those groups don't match/)).toBeTruthy();
+    expect((confirmButton as HTMLButtonElement).disabled).toBe(true);
+    for (const input of inputs) {
+      const n = Number(/^Group (\d)$/.exec(input.labels![0]!.textContent!)![1]);
+      await user.clear(input);
+      await user.type(input, fp[n - 1]!.toUpperCase());
+    }
+    await waitFor(() => expect((confirmButton as HTMLButtonElement).disabled).toBe(false));
+    await user.click(confirmButton);
     await waitFor(() => expect(w.world.team(teamId).members.get(C_ID)?.status).toBe("confirmed"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await c.sync();
@@ -135,6 +145,63 @@ describe("team settings as an admin", () => {
     w.session.dispose();
   });
 
+  it("a removal that isn't finished shows so, and can be finished or called off", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    await w.world.client(USER_ID).suspendMember(teamId, B_ID);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const members = region("Members");
+    expect(await members.findByText(/Can't open this team any more/)).toBeTruthy();
+    expect(members.queryByLabelText(`Role of ${B_EMAIL}`)).toBeNull();
+    await user.click(members.getByRole("button", { name: `Give ${B_EMAIL} access back` }));
+    await waitFor(() => expect(w.world.team(teamId).members.get(B_ID)!.suspended).toBe(false));
+    expect(await members.findByLabelText(`Role of ${B_EMAIL}`)).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("finishing one removal says it also finishes the others, and passes them along", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    await w.world.client(USER_ID).suspendMember(teamId, B_ID);
+    const account = w.session.account!;
+    // A second member whose removal isn't finished either (only in the list the page shows).
+    const C_ID = "0190a000-0000-7000-8000-0000000000c3";
+    const members = account.members.bind(account);
+    vi.spyOn(account, "members").mockImplementation(async (id) => {
+      const list = await members(id);
+      const b = list.members.find((m) => m.userId === B_ID)!;
+      return { ...list, members: [...list.members, { ...b, userId: C_ID, email: "c@example.com" }] };
+    });
+    const remove = vi.spyOn(account, "remove").mockResolvedValue(undefined as never);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await region("Members").findByRole("button", { name: `Finish removing ${B_EMAIL}` }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This also finishes removing c@example.com."));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID] }));
+    w.session.dispose();
+  });
+
+  it("empties the trash after asking", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const vault = w.session.account!.team(teamId)!.vault;
+    const id = await vault.saveItem(null, newItemPayload({ name: "Old" }), null);
+    await vault.deleteItem(id);
+    await w.session.syncAndWait();
+    const asked = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const trash = within(await screen.findByRole("region", { name: "Trash" }));
+    await user.click(trash.getByRole("button", { name: "Empty trash" }));
+    expect(asked).toHaveBeenCalledWith(expect.stringContaining("1 item"));
+    expect(await trash.findByText("The trash is empty.")).toBeTruthy();
+    expect(w.world.team(teamId).space.itemRows.size).toBe(0);
+    w.session.dispose();
+  });
+
   it("renames the team and shows the activity log", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");
@@ -148,6 +215,28 @@ describe("team settings as an admin", () => {
     await user.click(screen.getByRole("button", { name: "Rename" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Platform" })).toBeTruthy();
     expect(w.session.account!.team(teamId)!.name).toBe("Platform");
+    w.session.dispose();
+  });
+
+  it("shows older activity a page at a time", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.teamAuditPage = 2;
+    w.server.state.teamAudit = [3, 2, 1].map((n) => ({
+      id: `0190a0a0-0000-7000-8000-00000000000${n}`,
+      event: "team_invited",
+      actorEmail: "a@example.com",
+      detail: `m${n}@example.com`,
+      createdAt: `2026-11-2${n}T10:00:00.000Z`,
+    }));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText(/m2@example.com/)).toBeTruthy();
+    expect(screen.queryByText(/m1@example.com/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Show older" }));
+    expect(await screen.findByText(/m1@example.com/)).toBeTruthy();
+    expect(screen.getByText(/m3@example.com/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show older" })).toBeNull();
     w.session.dispose();
   });
 

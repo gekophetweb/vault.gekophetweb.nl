@@ -7,6 +7,8 @@ import { VersionHint } from "../src/ui/VersionHint";
 import { SIZES, useTheme } from "../src/ui/theme";
 import { currentRegion, useRegions } from "../src/ui/use-regions";
 import { webAppUrl } from "../src/ui/web-links";
+import type { KeyChangeAnswer } from "@vault/vault-client";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED } from "../src/key-question";
 
 export default function SignInScreen() {
   const { state, session } = useSession();
@@ -16,6 +18,15 @@ export default function SignInScreen() {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The vault's encryption key changed in a way the user has to say something about first (the error says what).
+  const [question, setQuestion] = useState<string | null>(null);
+  const [answer, setAnswer] = useState<KeyChangeAnswer>({});
+  // An answer belongs to the account it was asked about.
+  const changeEmail = (v: string) => {
+    setEmail(v);
+    setQuestion(null);
+    setAnswer({});
+  };
   // A ref, not `busy`: the button and onSubmitEditing can fire in the same tick, before a re-render.
   const working = useRef(false);
 
@@ -29,10 +40,12 @@ export default function SignInScreen() {
         await session.submitTotp(code.trim());
         setCode("");
       } else {
-        await session.signIn(email.trim(), pw);
+        await session.signIn(email.trim(), pw, ...(question ? [answer] : []));
       }
       setPw("");
     } catch (e) {
+      const code = (e as { code?: unknown }).code;
+      if (code === KEY_WENT_BACK || code === OLD_PASSWORD_NEEDED) setQuestion(code);
       setError(describeError(e));
     } finally {
       working.current = false;
@@ -74,7 +87,7 @@ export default function SignInScreen() {
         />
       ) : (
         <>
-          <Field label="Email" keyboardType="email-address" autoComplete="email" textContentType="emailAddress" value={email} onChangeText={setEmail} />
+          <Field label="Email" keyboardType="email-address" autoComplete="email" textContentType="emailAddress" value={email} onChangeText={changeEmail} />
           <Field
             label="Master password"
             secureTextEntry
@@ -84,6 +97,29 @@ export default function SignInScreen() {
             onChangeText={setPw}
             onSubmitEditing={() => void submit()}
           />
+          {question === KEY_WENT_BACK && (
+            <Check
+              label="I restored the server from a backup. Use that key."
+              checked={answer.olderKey === true}
+              onChange={(olderKey) => setAnswer({ ...answer, olderKey })}
+            />
+          )}
+          {question === OLD_PASSWORD_NEEDED && (
+            <>
+              <Field
+                label="Master password you used here before"
+                secureTextEntry
+                autoComplete="off"
+                value={answer.previousPassword ?? ""}
+                onChangeText={(previousPassword) => setAnswer({ ...answer, previousPassword })}
+              />
+              <Check
+                label="I don't have it. Delete those changes."
+                checked={answer.discardChanges === true}
+                onChange={(discardChanges) => setAnswer({ ...answer, discardChanges })}
+              />
+            </>
+          )}
         </>
       )}
       {error && <ErrorText>{error}</ErrorText>}
@@ -97,6 +133,15 @@ export default function SignInScreen() {
       <Advanced />
       <VersionHint />
     </Screen>
+  );
+}
+
+function Check({ label, checked, onChange }: { label: string; checked: boolean; onChange: (on: boolean) => void }) {
+  const t = useTheme();
+  return (
+    <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityState={{ checked }} onPress={() => onChange(!checked)} hitSlop={8}>
+      <Text style={{ color: t.ink, fontSize: SIZES.text }}>{`${checked ? "☑" : "☐"} ${label}`}</Text>
+    </Pressable>
   );
 }
 

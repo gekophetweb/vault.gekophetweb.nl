@@ -225,6 +225,11 @@ export class SpaceListSync {
     return e ? { ...e } : null;
   }
 
+  /** The highest list version taken from the server or uploaded (0: none). */
+  acceptedVersion(): number {
+    return this.accepted;
+  }
+
   /** True while the list waits for an upload that can be made (a server that has the list, unlocked). */
   canUpload(): boolean {
     return this.pending && this.revision !== undefined && this.crypto !== null;

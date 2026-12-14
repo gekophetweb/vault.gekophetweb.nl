@@ -220,6 +220,8 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", "/api/auth/register", b, S.RegisterResponse, false),
     verifyEmail: (b: In<typeof S.VerifyEmailRequest>): Promise<Out<typeof S.VerifyEmailResponse>> =>
       call("POST", "/api/auth/verify-email", b, S.VerifyEmailResponse, false),
+    verifyEmailParams: (b: In<typeof S.VerifyEmailParamsRequest>): Promise<Out<typeof S.VerifyEmailParamsResponse>> =>
+      call("POST", "/api/auth/verify-email/params", b, S.VerifyEmailParamsResponse, false),
     login: (b: In<typeof S.LoginRequest>): Promise<Out<typeof S.LoginResponse>> =>
       call("POST", "/api/auth/login", b, S.LoginResponse, false),
     refresh: (b: In<typeof S.RefreshRequest>): Promise<Out<typeof S.RefreshResponse>> =>
@@ -239,6 +241,23 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ChangePasswordRequest>,
     ): Promise<Out<typeof S.ChangePasswordResponse>> =>
       call("POST", "/api/account/password", b, S.ChangePasswordResponse, true),
+    changeRecoveryKey: (
+      b: In<typeof S.ChangeRecoveryKeyRequest>,
+    ): Promise<Out<typeof S.ChangeRecoveryKeyResponse>> =>
+      call("POST", "/api/account/recovery-key", b, S.ChangeRecoveryKeyResponse, true),
+    startKeyRotation: (): Promise<Out<typeof S.StartKeyRotationResponse>> =>
+      call("POST", "/api/account/key-rotation", {}, S.StartKeyRotationResponse, true),
+    putKeyRotationRows: (
+      rotationId: string,
+      b: In<typeof S.KeyRotationRowsRequest>,
+    ): Promise<Out<typeof S.KeyRotationRowsResponse>> =>
+      call("PUT", `/api/account/key-rotation/${enc(rotationId)}/rows`, b, S.KeyRotationRowsResponse, true),
+    /** 409 (ApiError `conflict`) when the vault changed since the rows were made: start again. */
+    commitKeyRotation: (
+      rotationId: string,
+      b: In<typeof S.CommitKeyRotationRequest>,
+    ): Promise<Out<typeof S.CommitKeyRotationResponse>> =>
+      call("POST", `/api/account/key-rotation/${enc(rotationId)}/commit`, b, S.CommitKeyRotationResponse, true),
     twoFactorSetup: (
       b: In<typeof S.TwoFactorSetupRequest>,
     ): Promise<Out<typeof S.TwoFactorSetupResponse>> =>
@@ -326,8 +345,18 @@ export function createApiClient(opts: ApiClientOptions) {
       call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
     memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
       call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
-    teamRosters: (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/rosters?since=${since}`, undefined, S.TeamRostersResponse, true),
+    /** Every signed member list above `since`: the server sends them in pages. */
+    teamRosters: async (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> => {
+      const rosters: Out<typeof S.TeamRostersResponse>["rosters"] = [];
+      for (let from = since; ; ) {
+        const page = await call("GET", `/api/teams/${enc(id)}/rosters?since=${from}`, undefined, S.TeamRostersResponse, true);
+        rosters.push(...page.rosters);
+        const last = page.rosters.at(-1)?.seq;
+        // A page that doesn't move forward ends it, whatever the server claims.
+        if (!page.more || last === undefined || last <= from) return { rosters };
+        from = last;
+      }
+    },
     confirmingAdmin: (id: string): Promise<Out<typeof S.ConfirmingAdminResponse>> =>
       call("GET", `/api/teams/${enc(id)}/confirming-admin`, undefined, S.ConfirmingAdminResponse, true),
     teamAdmins: (id: string): Promise<Out<typeof S.TeamAdminsResponse>> =>
@@ -347,11 +376,20 @@ export function createApiClient(opts: ApiClientOptions) {
     /** Removes a member (admin) or, with your own id, leaves the team. */
     removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
+    /** Stops a confirmed member's access (admin), ahead of the rotation that removes them. */
+    suspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, {}, S.SuspendMemberResponse, true),
+    unsuspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, undefined, S.SuspendMemberResponse, true),
+    /** Deletes the team's trash for good (admin). */
+    emptyTeamTrash: (id: string): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/empty-trash`, {}, S.EmptyTeamTrashResponse, true),
     /** The key chain links above `since` (oldest first), to check a newly sealed team key. */
     teamKeyLinks: (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> =>
       call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
-    teamAudit: (id: string): Promise<Out<typeof S.TeamAuditResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/audit`, undefined, S.TeamAuditResponse, true),
+    /** The team's events, newest first; `before` is the id of the last event of the page before. */
+    teamAudit: (id: string, before?: string): Promise<Out<typeof S.TeamAuditResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/audit${before ? `?before=${enc(before)}` : ""}`, undefined, S.TeamAuditResponse, true),
 
     createFeedback: (b: In<typeof S.CreateFeedbackRequest>): Promise<Out<typeof S.FeedbackThread>> =>
       call("POST", "/api/feedback", b, S.FeedbackThread, true),

@@ -7,6 +7,7 @@ import {
   decryptTeamRoster,
   deriveRecoveryAuth,
   encryptTeamName,
+  encryptTeamNotes,
   encryptTeamRoster,
   fromB64url,
   openTeamKey,
@@ -17,7 +18,8 @@ import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from ".
 import { withTestDb } from "./helpers/db.js";
 import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
-import { teamInvites, teamMembers, teams } from "../src/db/schema.js";
+import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
+import { MAX_INVITES_PER_ADDRESS } from "../src/teams/members.js";
 
 const { db } = withTestDb();
 
@@ -178,10 +180,13 @@ describe("team members", () => {
     }
     expect(answers).toEqual(Array(5).fill("204:"));
     expect(mails()).toBe(1);
+    // Revoking the invite first doesn't help.
     const [row] = await db.orm.select().from(teamInvites);
-    expect(row!.mailedAt?.getTime()).toBe(s.now.t);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${row!.id}`, admin.auth)).status).toBe(204);
+    expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
+    expect(mails()).toBe(1);
     // The last mail went out just under 12 hours ago: still no new one.
-    const ago = (ms: number) => db.orm.update(teamInvites).set({ mailedAt: new Date(s.now.t - ms) });
+    const ago = (ms: number) => db.orm.update(teamInviteMails).set({ sentAt: new Date(s.now.t - ms) });
     await ago(12 * 3600 * 1000 - 1000);
     expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
     expect(mails()).toBe(1);
@@ -191,6 +196,49 @@ describe("team members", () => {
     expect(mails()).toBe(2);
     expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
     expect(mails()).toBe(2);
+  });
+
+  it("one address gets five invite mails a day, two from one sender; past that one per team that sent none: nobody can use up another's", async () => {
+    const s = setup(db);
+    const mails = () => s.mailer.sent.filter((m) => m.to === "target@example.com").length;
+    const inviteFrom = async (email: string, n: number) => {
+      const u = await newUser(s, email);
+      for (let i = 0; i < n; i++) expect((await invite(s, u, (await makeTeam(s, u)).id, "target@example.com")).status).toBe(204);
+    };
+    await inviteFrom("a@example.com", 7);
+    expect(mails()).toBe(2);
+    await inviteFrom("b@example.com", 1);
+    expect(mails()).toBe(3);
+    await inviteFrom("c@example.com", 2);
+    expect(mails()).toBe(5);
+    // A new team (a real one, or a few working together to use up the day) still gets one, to a cap.
+    await inviteFrom("d@example.com", 2);
+    expect(mails()).toBe(7);
+    const e = await newUser(s, "e@example.com");
+    const team = await makeTeam(s, e);
+    await invite(s, e, team.id, "target@example.com");
+    s.now.t += 13 * 3600_000;
+    await invite(s, e, team.id, "target@example.com");
+    expect(mails()).toBe(8);
+  });
+
+  it("the team log comes in pages, so a flood of events can't hide older ones; a sent invite names its address", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    await invite(s, admin, t.id, "target@example.com");
+    await db.sql`insert into audit_log (id, user_id, team_id, event) select gen_random_uuid(), ${admin.userId}::uuid, ${t.id}::uuid, 'team_renamed' from generate_series(1, 600)`;
+    type Page = { more: boolean; events: { id: string; event: string; detail: string | null }[] };
+    const page = async (q = "") => (await (await call(s, "GET", `/api/teams/${t.id}/audit${q}`, admin.auth)).json()) as Page;
+    const one = await page();
+    expect([one.events.length, one.more]).toEqual([500, true]);
+    const two = await page(`?before=${one.events.at(-1)!.id}`);
+    expect(two.more).toBe(false);
+    const all = [...one.events, ...two.events];
+    expect(new Set(all.map((e) => e.id)).size).toBe(all.length);
+    expect(all.filter((e) => e.event === "team_renamed")).toHaveLength(600);
+    expect(all.find((e) => e.event === "team_invited")!.detail).toBe("target@example.com");
+    expect((await call(s, "GET", `/api/teams/${t.id}/audit?before=nope`, admin.auth)).status).toBe(400);
   });
 
   it("the invite route is rate-limited per IP", async () => {
@@ -490,6 +538,22 @@ describe("team members", () => {
     expect((await listTeams(s, bob)).invites).toEqual([]);
   });
 
+  it("a membership being removed doesn't count toward the team limit; giving it back over the limit is 400", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    const suspend = (method: "POST" | "DELETE") => call(s, method, `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth);
+    expect((await suspend("POST")).status).toBe(204);
+    // Bob can't see that team any more, so it doesn't take one of his 20 places.
+    for (let i = 0; i < 20; i++) await makeTeam(s, bob);
+    const back = await suspend("DELETE");
+    expect(back.status).toBe(400);
+    expect(await code(back)).toBe("limit");
+    const [m] = await db.sql`select suspended_at from team_members where team_id = ${t.id} and user_id = ${bob.userId}`;
+    expect(m!.suspended_at).not.toBeNull();
+  });
+
   it("accepting a 21st team answers 400 limit", async () => {
     const s = setup(db);
     const bob = await newUser(s, "bob@example.com");
@@ -596,5 +660,128 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     const t = await makeTeam(s, admin);
     const bob = await fullMember(s, admin, t, "bob@example.com");
     expect((await call(s, "GET", `/api/teams/${t.id}/audit`, bob.auth)).status).toBe(404);
+  });
+});
+
+describe("fifth review: removals, leaving and invites", () => {
+  it("a removal is listed with the removed user's id, so a client can tell it from one the server made up", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth)).status).toBe(204);
+    const view = (await (await call(s, "GET", `/api/teams/${t.id}/members`, admin.auth)).json()) as {
+      pendingRemovals: { email: string; userId?: string }[];
+    };
+    expect(view.pendingRemovals).toMatchObject([{ email: "bob@example.com", userId: bob.userId }]);
+  });
+
+  it("a member whose access is stopped for a removal can't leave instead: the removal finishes as one", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth)).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth)).status).toBe(404);
+    expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
+  });
+
+  it("one address holds at most MAX_INVITES_PER_ADDRESS open invites from other teams", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const others = Array.from({ length: MAX_INVITES_PER_ADDRESS }, () => v7());
+    for (const id of others) await db.orm.insert(teams).values({ id });
+    const future = new Date(s.now.t + 86_400_000);
+    for (const id of others) await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future });
+    const r = await invite(s, admin, t.id, target);
+    expect(r.status).toBe(400);
+    expect(await code(r)).toBe("limit");
+    // Expired ones don't count.
+    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where team_id = ${others[0]!}`;
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
+  });
+});
+
+describe("team audit details and stale invites", () => {
+  type Ev = { event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null };
+  const events = async (s: Setup, u: U, teamId: string) =>
+    ((await (await call(s, "GET", `/api/teams/${teamId}/audit`, u.auth)).json()) as { events: Ev[] }).events;
+
+  it("names the member an event is about, the new role, and records withdrawn, declined and notes events", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth);
+
+    await invite(s, admin, t.id, "dave@example.com");
+    const [inv] = await db.orm.select({ id: teamInvites.id }).from(teamInvites).where(eq(teamInvites.teamId, t.id));
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/invites/${inv!.id}`, admin.auth)).status).toBe(204);
+    const erin = await newUser(s, "erin@example.com");
+    await invite(s, admin, t.id, "erin@example.com");
+    const einv = (await listTeams(s, erin)).invites[0]!;
+    expect((await call(s, "DELETE", `/api/team-invites/${einv.id}`, erin.auth)).status).toBe(204);
+    const notesEnc = await encryptTeamNotes(t.key, t.ref, { removals: [] });
+    expect((await call(s, "PUT", `/api/teams/${t.id}/notes`, admin.auth, { notesEnc, keyVersion: 1 })).status).toBe(204);
+
+    const ev = await events(s, admin, t.id);
+    const one = (e: string) => ev.find((x) => x.event === e)!;
+    expect(one("team_role_changed")).toMatchObject({ targetEmail: "bob@example.com", detail: "admin" });
+    expect(one("team_removed")).toMatchObject({ targetEmail: "carol@example.com" });
+    expect(ev.filter((x) => x.event === "team_confirmed").map((x) => x.targetEmail).sort()).toEqual(["bob@example.com", "carol@example.com"]);
+    expect(one("team_invite_revoked")).toMatchObject({ actorEmail: "admin@example.com", detail: "dave@example.com" });
+    expect(one("team_invite_declined")).toMatchObject({ actorEmail: "erin@example.com" });
+    expect(one("team_notes_changed")).toMatchObject({ actorEmail: "admin@example.com" });
+  });
+
+  it("a team id a deleted team's log still names cannot be taken again", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const old = await makeTeam(s, admin);
+    // The team goes; its audit rows stay.
+    await db.orm.delete(teams).where(eq(teams.id, old.id));
+    const key = createTeamKey();
+    const ref = { teamId: old.id, keyVersion: 1 };
+    const res = await call(s, "POST", "/api/teams", admin.auth, {
+      id: old.id,
+      nameEnc: await encryptTeamName(key, ref, "Squatter"),
+      wrappedTeamKey: await sealTeamKey(key, admin.keys.publicKey, ref, admin.userId),
+      rosterEnc: await encryptTeamRoster(key, ref, { members: [{ userId: admin.userId, publicKey: toB64url(admin.keys.publicKey) }] }),
+    });
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("conflict");
+  });
+
+  it("open invites an admin sent go when they are made a member, removed, or leave", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const openBy = async (u: U) =>
+      (await db.orm.select({ id: teamInvites.id }).from(teamInvites).where(eq(teamInvites.invitedBy, u.userId))).length;
+
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, bob, t.id, "x1@example.com")).status).toBe(204);
+    expect(await openBy(bob)).toBe(1);
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "member" })).status).toBe(204);
+    expect(await openBy(bob)).toBe(0);
+
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, bob, t.id, "x2@example.com")).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth)).status).toBe(204);
+    expect(await openBy(bob)).toBe(0);
+
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    await call(s, "PATCH", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth, { role: "admin" });
+    expect((await invite(s, carol, t.id, "x3@example.com")).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, carol.auth)).status).toBe(204);
+    expect(await openBy(carol)).toBe(0);
+    // The remaining admin's own invites stay.
+    expect((await invite(s, admin, t.id, "x4@example.com")).status).toBe(204);
+    expect(await openBy(admin)).toBe(1);
   });
 });

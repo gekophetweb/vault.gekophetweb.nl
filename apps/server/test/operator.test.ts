@@ -32,7 +32,7 @@ describe("setOperator", () => {
     expect(await setOperator(db, "alice@example.com", false)).toBe("revoked");
     expect(await setOperator(db, "alice@example.com", false)).toBe("unchanged");
 
-    const rows = await db.sql`select event, ip_hash, user_agent from audit_log order by created_at, id`;
+    const rows = await db.sql`select event, ip_hash, user_agent from audit_log where event like 'operator_%' order by created_at, id`;
     expect(rows.map((r) => r.event)).toEqual(["operator_granted", "operator_revoked"]);
     expect(rows.every((r) => r.ip_hash === null && r.user_agent === null)).toBe(true);
   });

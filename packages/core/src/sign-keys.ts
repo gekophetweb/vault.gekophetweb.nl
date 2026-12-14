@@ -77,7 +77,8 @@ export function verifyEncryptionKey(
   keySig: string,
 ): boolean {
   try {
-    return ed25519.verify(fromB64url(keySig), keySigMessage(userId, encPublicKey), signPublicKey);
+    // zip215 off: RFC 8032 rules, so a small-order public key (one that "signs" every message) never verifies.
+    return ed25519.verify(fromB64url(keySig), keySigMessage(userId, encPublicKey), signPublicKey, { zip215: false });
   } catch {
     return false;
   }

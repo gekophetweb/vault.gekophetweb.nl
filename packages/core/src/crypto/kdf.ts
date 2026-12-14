@@ -66,9 +66,28 @@ export const KDF_MIN: Readonly<{ memoryKiB: number; iterations: number }> = Obje
   iterations: 3,
 });
 
-/** Throws KdfParamsError when the params are not argon2id or are cheaper than `min`. Blocks KDF downgrades. */
+/**
+ * Most Argon2id cost a client runs: a hostile server could otherwise send params that hang or crash the device
+ * (thousands of lanes, gigabytes of memory). The API schema refuses the same.
+ */
+export const KDF_MAX: Readonly<{ memoryKiB: number; iterations: number; parallelism: number }> = Object.freeze({
+  memoryKiB: 1_048_576,
+  iterations: 20,
+  parallelism: 16,
+});
+
+/**
+ * Throws KdfParamsError when the params are not argon2id, are cheaper than `min` (blocks KDF downgrades) or cost more
+ * than KDF_MAX.
+ */
 export function assertKdfParams(p: KdfParams, min: { memoryKiB: number; iterations: number } = KDF_MIN): void {
   if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
   if (!(p.memoryKiB >= min.memoryKiB)) throw new KdfParamsError("KDF memory cost is below the minimum");
   if (!(p.iterations >= min.iterations)) throw new KdfParamsError("KDF iteration count is below the minimum");
+  if (!(p.memoryKiB <= KDF_MAX.memoryKiB) || !(p.iterations <= KDF_MAX.iterations)) {
+    throw new KdfParamsError("KDF cost is above the maximum");
+  }
+  if (!Number.isInteger(p.parallelism) || p.parallelism < 1 || p.parallelism > KDF_MAX.parallelism) {
+    throw new KdfParamsError("KDF parallelism is out of range");
+  }
 }

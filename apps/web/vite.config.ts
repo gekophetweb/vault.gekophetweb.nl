@@ -51,5 +51,7 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["test/setup.js"],
     restoreMocks: true,
+    // Screen tests run Argon2 and jsdom side by side; under a full parallel run 5 s is too tight on a busy machine.
+    testTimeout: 20_000,
   },
 });

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
+import { assertNotWiped, decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
 import { openSealed, seal, type SealedString } from "./crypto/seal.js";
@@ -92,12 +92,13 @@ export function createTeamKey(): Uint8Array {
   return generateKey();
 }
 
-export function sealTeamKey(
+export async function sealTeamKey(
   teamKey: Uint8Array,
   recipientPub: Uint8Array,
   ref: TeamRef,
   userId: string,
 ): Promise<SealedString> {
+  assertNotWiped(teamKey);
   return seal(recipientPub, teamKey, teamKeyAad(ref, userId));
 }
 
@@ -141,6 +142,49 @@ export async function decryptTeamItem(
 ): Promise<ItemPayload> {
   const itemKey = await unwrapKey(teamKey, wrappedItemKey, teamItemKeyAad(ref, itemId));
   return decodePayload(await decrypt(itemKey, payloadEnc, itemAad(itemId)));
+}
+
+/**
+ * Moves a team item under the next team key, with a fresh item key. The plaintext bytes are not parsed, so an item a
+ * newer app wrote survives as it is. Throws DecryptError when `fromKey` at `from` doesn't open it.
+ */
+export async function rekeyTeamItem(
+  fromKey: Uint8Array,
+  from: TeamRef,
+  toKey: Uint8Array,
+  to: TeamRef,
+  itemId: string,
+  wrappedItemKey: string,
+  payloadEnc: string,
+): Promise<EncryptedItem> {
+  const oldItemKey = await unwrapKey(fromKey, wrappedItemKey, teamItemKeyAad(from, itemId));
+  const itemKey = generateKey();
+  try {
+    const plaintext = await decrypt(oldItemKey, payloadEnc, itemAad(itemId));
+    try {
+      return {
+        wrappedItemKey: await wrapKey(toKey, itemKey, teamItemKeyAad(to, itemId)),
+        payloadEnc: await encrypt(itemKey, plaintext, itemAad(itemId)),
+      };
+    } finally {
+      plaintext.fill(0);
+    }
+  } finally {
+    oldItemKey.fill(0);
+    itemKey.fill(0);
+  }
+}
+
+/** A team folder's name under the next team key. Throws DecryptError when `fromKey` at `from` doesn't open it. */
+export async function rekeyTeamFolderName(
+  fromKey: Uint8Array,
+  from: TeamRef,
+  toKey: Uint8Array,
+  to: TeamRef,
+  folderId: string,
+  nameEnc: string,
+): Promise<EncString> {
+  return encrypt(toKey, await decrypt(fromKey, nameEnc, teamFolderAad(from, folderId)), teamFolderAad(to, folderId));
 }
 
 export function encryptTeamFolderName(

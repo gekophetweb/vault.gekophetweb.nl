@@ -4,6 +4,7 @@ import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
 import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
+import { RecoveryKeyStep } from "../components/RecoveryKeyStep";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
 import type { RecoveryState } from "../session";
@@ -12,7 +13,8 @@ import { useSession } from "../session-context";
 /** Forgotten master password: recovery key → new master password (→ TOTP code if 2FA is on). */
 export function RecoverPage() {
   const session = useSession();
-  const [step, setStep] = useState<"key" | "password" | "done">("key");
+  const [step, setStep] = useState<"key" | "password" | "newKey" | "done">("key");
+  const [newKey, setNewKey] = useState("");
   const [email, setEmail] = useState(() => session.lastUser()?.email ?? "");
   const [key, setKey] = useState("");
   const [pw, setPw] = useState("");
@@ -53,10 +55,11 @@ export function RecoverPage() {
     setBusy(true);
     setError(null);
     try {
-      await session.finishRecovery(rec.current, pw, needCode ? code.trim() : undefined);
+      const { recoveryKey } = await session.finishRecovery(rec.current, pw, needCode ? code.trim() : undefined);
       setPw("");
       setPw2("");
-      setStep("done");
+      setNewKey(recoveryKey);
+      setStep("newKey");
     } catch (err) {
       if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
       else setError(describeError(err));
@@ -65,10 +68,25 @@ export function RecoverPage() {
     }
   };
 
+  if (step === "newKey") {
+    return (
+      <RecoveryKeyStep
+        recoveryKey={newKey}
+        email={email.trim()}
+        title="Save your new recovery key"
+        lead="Your master password is changed, and you have a new recovery key: the one you just used no longer works."
+        onDone={() => {
+          setNewKey("");
+          setStep("done");
+        }}
+      />
+    );
+  }
+
   if (step === "done") {
     return (
       <AuthShell title="Master password changed" lead="Sign in with your new master password.">
-        <p>Your other devices were signed out. Your recovery key stays the same.</p>
+        <p>Your other devices were signed out. Your old recovery key no longer works; use the new one you saved.</p>
         <Link className="btn btn-primary btn-wide" to="/login">
           Go to sign in
         </Link>

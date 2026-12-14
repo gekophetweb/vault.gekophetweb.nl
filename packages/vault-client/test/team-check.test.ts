@@ -151,17 +151,17 @@ describe("startCheck", () => {
     theirs: (await createSignKeys(generateKey())).keys.publicKey,
   });
 
-  it("shows the whole safety number of the pair; a miss asks 4 groups, another all 12; the QR passes at any level", async () => {
+  it("shows the whole safety number of the pair; asks 4 groups, a miss 8, another all 12; the QR passes at any level", async () => {
     const { mine, theirs } = await pair();
     let passed = 0;
     const s = await startCheck(mine, theirs, async () => void passed++, new CheckLevels().for("t", "u"), () => 0);
     const number = await safetyNumber(theirs, mine);
     expect(s.groups).toEqual(number);
-    expect(s.ask).toEqual([0, 1]);
-    expect(await s.submit([number[0]!, number[2]!])).toBe(false);
     expect(s.ask).toEqual([0, 1, 2, 3]);
-    // Two groups right is not enough any more.
-    expect(await s.submit([number[0]!, number[1]!])).toBe(false);
+    expect(await s.submit([number[0]!, number[1]!, number[2]!, number[4]!])).toBe(false);
+    expect(s.ask).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    // Four groups right is not enough any more.
+    expect(await s.submit(number.slice(0, 4))).toBe(false);
     expect(s.ask).toEqual(ALL);
     expect(await s.submit(number.slice(0, 11))).toBe(false);
     expect(s.ask).toEqual(ALL);
@@ -179,7 +179,7 @@ describe("startCheck", () => {
     expect(s.ask).toEqual(ALL);
     expect(await s.submit(s.groups.map((g) => ` ${g.slice(0, 2)} ${g.slice(2)} `))).toBe(true);
     // A pass resets the pair's level.
-    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "u"))).ask).toHaveLength(2);
+    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "u"))).ask).toHaveLength(4);
   });
 
   it("levels are per pair", async () => {
@@ -187,9 +187,9 @@ describe("startCheck", () => {
     const levels = new CheckLevels();
     const s = await startCheck(mine, theirs, async () => {}, levels.for("t", "u"));
     expect(await s.submit(["0", "0"])).toBe(false);
-    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "u"))).ask).toHaveLength(4);
-    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "v"))).ask).toHaveLength(2);
-    expect((await startCheck(mine, theirs, async () => {}, levels.for("t2", "u"))).ask).toHaveLength(2);
+    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "u"))).ask).toHaveLength(8);
+    expect((await startCheck(mine, theirs, async () => {}, levels.for("t", "v"))).ask).toHaveLength(4);
+    expect((await startCheck(mine, theirs, async () => {}, levels.for("t2", "u"))).ask).toHaveLength(4);
   });
 
   it("a session started before another one for the pair missed asks again at the new level", async () => {
@@ -200,7 +200,7 @@ describe("startCheck", () => {
     expect(await other.submit(["0", "0"])).toBe(false);
     // The right two groups on the older session: not enough at this level.
     expect(await old.submit(old.ask.map((i) => old.groups[i]!))).toBe(false);
-    expect(old.ask).toHaveLength(4);
+    expect(old.ask).toHaveLength(8);
     expect(await old.submit(old.ask.map((i) => old.groups[i]!))).toBe(true);
   });
 
@@ -215,7 +215,7 @@ describe("startCheck", () => {
     } catch {
       // A frozen copy: either way the session's own picks stay.
     }
-    expect(s.ask).toEqual([0, 1]);
+    expect(s.ask).toEqual([0, 1, 2, 3]);
   });
 
   it("a pass whose onPass throws is not a pass, nor a miss", async () => {
@@ -230,25 +230,18 @@ describe("startCheck", () => {
       levels.for("t", "u"),
     );
     await expect(s.submitQr(s.qr)).rejects.toBeInstanceOf(VaultLockedError);
-    expect(s.ask).toHaveLength(2);
+    expect(s.ask).toHaveLength(4);
   });
 
-  it("a forged key whose number matches the real one in exactly two groups never passes once escalated", async () => {
+  it("a forged key whose number matches the real one in exactly two groups never passes, not even the first time", async () => {
     const { mine, theirs } = await pair();
     const real = await safetyNumber(mine, theirs);
     // What a server that searched ~2^33 keys gets: the pair number matches the real one at 3 and 8 only.
     const forged = real.map((g, i) => (i === 3 || i === 8 ? g : String((Number(g) + 1) % 100000).padStart(5, "0")));
     const typedReal = (s: CheckSession) => s.ask.map((i) => real[i]!);
 
-    // The threat with two groups: when 3 and 8 are the ones asked, the real digits pass.
-    const picks = [0.26, 0.65];
-    const lucky = checkSession(forged, async () => {}, new CheckLevels().for("t", "u"), () => picks.shift()!);
-    expect(lucky.ask).toEqual([3, 8]);
-    expect(await lucky.submit(typedReal(lucky))).toBe(true);
-
-    // After one miss: four groups or more, never all inside {3, 8}.
+    // Four groups or more from the start: never all inside {3, 8}.
     const s = checkSession(forged, async () => {}, new CheckLevels().for("t", "u"));
-    expect(await s.submit(["0", "0"])).toBe(false);
     for (let i = 0; i < 300; i++) {
       expect(s.ask.length).toBeGreaterThanOrEqual(4);
       expect(await s.submit(typedReal(s))).toBe(false);
@@ -490,26 +483,26 @@ describe("the safety-number check", () => {
     // The admin's side.
     const first = await a.confirm(teamId, B);
     const member = await b.checkWithAdmin(teamId);
-    expect(first.ask).toHaveLength(2);
-    expect(await first.submit(misread(first, member))).toBe(false);
     expect(first.ask).toHaveLength(4);
+    expect(await first.submit(misread(first, member))).toBe(false);
+    expect(first.ask).toHaveLength(8);
     const second = await a.confirm(teamId, B);
-    expect(second.ask).toHaveLength(4);
+    expect(second.ask).toHaveLength(8);
     expect(await second.submit(misread(second, member))).toBe(false);
     expect(second.ask).toEqual(ALL);
     const third = await a.confirm(teamId, B);
     expect(third.ask).toEqual(ALL);
     expect(await third.submitQr(member.qr)).toBe(true);
-    expect((await a.confirm(teamId, B)).ask).toHaveLength(2);
+    expect((await a.confirm(teamId, B)).ask).toHaveLength(4);
 
     // The member's side, the same way.
-    expect(member.ask).toHaveLength(2);
-    expect(await member.submit(misread(member, first))).toBe(false);
     expect(member.ask).toHaveLength(4);
+    expect(await member.submit(misread(member, first))).toBe(false);
+    expect(member.ask).toHaveLength(8);
     const again = await b.checkWithAdmin(teamId);
-    expect(again.ask).toHaveLength(4);
+    expect(again.ask).toHaveLength(8);
     expect(await again.submit(readOut(again, first))).toBe(true);
-    expect((await b.checkWithAdmin(teamId)).ask).toHaveLength(2);
+    expect((await b.checkWithAdmin(teamId)).ask).toHaveLength(4);
   });
 
   it("the member's level is per team: a server naming another admin after a miss doesn't reset it", async () => {
@@ -517,7 +510,7 @@ describe("the safety-number check", () => {
     const check = await a.confirm(teamId, B);
     const member = await b.checkWithAdmin(teamId);
     expect(await member.submit(misread(member, check))).toBe(false);
-    expect(member.ask).toHaveLength(4);
+    expect(member.ask).toHaveLength(8);
     // Another account with a signing key; the server now names it as the confirming admin.
     const C = "0190a0a0-0000-7000-8000-0000000000c3";
     w.server.addUser(C, "c@example.com");
@@ -526,7 +519,7 @@ describe("the safety-number check", () => {
     w.server.team(teamId).confirmingAdmins.set(B, C);
     const next = await b.checkWithAdmin(teamId);
     expect(next.admin.userId).toBe(C);
-    expect(next.ask).toHaveLength(4);
+    expect(next.ask).toHaveLength(8);
   });
 
   it("the member's session names the admin it checks with", async () => {

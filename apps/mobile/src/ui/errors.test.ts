@@ -8,9 +8,9 @@ const api = (code: string, message = "server says no", status = 400, body?: unkn
   new ApiError(code as ApiError["code"], message, status, body);
 
 describe("describeError", () => {
-  it("says the master password is wrong for both the local check and the server's refusal", () => {
+  it("says the master password is wrong; the server's refusal may also mean an email that isn't confirmed", () => {
     expect(describeError(new WrongPasswordError())).toBe("Wrong master password");
-    expect(describeError(api("invalid_credentials", "x", 401))).toBe("Wrong master password");
+    expect(describeError(api("invalid_credentials", "x", 401))).toMatch(/^Wrong email or master password.*confirm your email/);
   });
 
   it("passes on the account's own wording for a check before the admin opened the confirmation (R40b)", () => {

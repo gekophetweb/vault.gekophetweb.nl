@@ -2,11 +2,20 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
+import { KeyChangeQuestion, keyQuestionOf, type KeyQuestion } from "../components/KeyChangeQuestion";
 import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
 import { describeError } from "../errors";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED_MESSAGE, type KeyChangeAnswer } from "@vault/vault-client";
 import type { LoginAttempt } from "../session";
 import { useSession } from "../session-context";
+
+/** Wipes the keys of an attempt that won't be sent (again). */
+function wipeAttempt(attempt: { current: LoginAttempt | null }): void {
+  attempt.current?.wrapKey.fill(0);
+  for (const k of attempt.current?.oldWrapKeys ?? []) k.fill(0);
+  attempt.current = null;
+}
 
 export function LoginPage() {
   const session = useSession();
@@ -20,20 +29,28 @@ export function LoginPage() {
   // Kept between the first submit and the TOTP resubmit so Argon2 runs only once.
   const attempt = useRef<LoginAttempt | null>(null);
   const [needCode, setNeedCode] = useState(false);
+  // The vault's encryption key changed in a way the user has to say something about first.
+  const [question, setQuestion] = useState<KeyQuestion | null>(null);
+  const [answer, setAnswer] = useState<KeyChangeAnswer>({});
   const codeRef = useRef<HTMLInputElement>(null);
-  const resetAttempt = () => {
-    attempt.current?.wrapKey.fill(0);
-    attempt.current = null;
-  };
+  const resetAttempt = () => wipeAttempt(attempt);
 
   useEffect(() => {
     if (needCode) codeRef.current?.focus();
   }, [needCode]);
+  // A 2FA step left open: its keys are wiped when it expires, not when someone next types a code.
+  useEffect(() => {
+    if (!needCode) return;
+    const timer = setTimeout(() => {
+      wipeAttempt(attempt);
+      setNeedCode(false);
+      setCode("");
+      setError(LOGIN_EXPIRED_MESSAGE);
+    }, LOGIN_ATTEMPT_TTL_MS);
+    return () => clearTimeout(timer);
+  }, [needCode]);
   useEffect(
-    () => () => {
-      attempt.current?.wrapKey.fill(0);
-      attempt.current = null;
-    },
+    () => () => wipeAttempt(attempt),
     [],
   );
 
@@ -44,7 +61,7 @@ export function LoginPage() {
     try {
       if (!attempt.current) {
         setBusy("keys");
-        attempt.current = await session.prepareLogin(email.trim(), pw);
+        attempt.current = await session.prepareLogin(email.trim(), pw, ...(question ? [answer] : []));
       }
       setBusy("server");
       await session.completeLogin(attempt.current, needCode ? code.trim() : undefined);
@@ -60,6 +77,8 @@ export function LoginPage() {
           resetAttempt();
           setNeedCode(false);
           setCode("");
+          const q = keyQuestionOf(err);
+          if (q) setQuestion(q);
         }
         setError(describeError(err));
       }
@@ -81,7 +100,12 @@ export function LoginPage() {
                 type="email"
                 autoComplete="username"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  // An answer belongs to the account it was asked about.
+                  setQuestion(null);
+                  setAnswer({});
+                }}
                 required
               />
             </div>
@@ -89,6 +113,7 @@ export function LoginPage() {
               <label htmlFor="login-pw">Master password</label>
               <SecretInput id="login-pw" value={pw} onChange={setPw} autoComplete="current-password" required />
             </div>
+            {question && <KeyChangeQuestion question={question} answer={answer} onChange={setAnswer} />}
           </>
         ) : (
           <div className="field">

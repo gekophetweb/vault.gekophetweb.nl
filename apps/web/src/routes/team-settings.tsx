@@ -8,21 +8,27 @@ import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
-import { useAccount, useSession, useSessionState, useTeams } from "../session-context";
+import { useAccount, useSession, useSessionState, useTeams, useVaultView } from "../session-context";
 import { Block } from "./settings-security";
 import { roleLabel } from "./teams";
 
 type Members = Awaited<ReturnType<VaultAccount["members"]>>;
-type AuditEvent = { event: string; actorEmail: string | null; createdAt: string };
+type AuditEvent = { id?: string; event: string; actorEmail: string | null; targetEmail?: string | null; detail?: string | null; createdAt: string };
 
 const EVENT_LABELS: Record<string, string> = {
   team_created: "Team created",
   team_renamed: "Team renamed",
   team_invited: "Member invited",
+  team_invite_revoked: "Invite withdrawn",
+  team_invite_declined: "Invite declined",
+  team_notes_changed: "Notes changed",
   team_accepted: "Invite accepted",
   team_confirmed: "Member confirmed",
   team_role_changed: "Role changed",
   team_removed: "Member removed",
+  team_suspended: "Member's access stopped",
+  team_restored: "Member's access given back",
+  team_trash_emptied: "Trash emptied",
   team_left: "Member left",
   team_rotated: "Team key changed",
   team_export_encrypted: "Encrypted export",
@@ -145,6 +151,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                 <div>
                   <strong>{m.email}</strong>
                   {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
+                  {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
@@ -157,6 +164,21 @@ function TeamSettings({ team }: { team: TeamView }) {
                         onClick={() => setConfirming({ userId: m.userId!, email: m.email })}
                       >
                         Confirm
+                      </button>
+                    ) : m.suspended ? (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Give ${m.email} access back`}
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async () => {
+                            await account.giveAccessBack(team.id, m.userId!);
+                            await load();
+                          })
+                        }
+                      >
+                        Give access back
                       </button>
                     ) : (
                       <select
@@ -181,7 +203,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="admin">Admin</option>
                       </select>
                     )}
-                    {canCheck && m.status === "confirmed" && mine.includes(m.userId) && (
+                    {canCheck && m.status === "confirmed" && !m.suspended && mine.includes(m.userId) && (
                       <button
                         type="button"
                         className="btn btn-small"
@@ -195,17 +217,24 @@ function TeamSettings({ team }: { team: TeamView }) {
                     <button
                       type="button"
                       className="btn btn-small btn-quiet danger"
-                      aria-label={`Remove ${m.email}`}
+                      aria-label={m.suspended ? `Finish removing ${m.email}` : `Remove ${m.email}`}
                       disabled={busy}
                       onClick={() => {
-                        if (!window.confirm(`Remove ${m.email} from ${team.name}?`)) return;
+                        // A key change stops at everyone whose removal isn't finished: those are finished with this one.
+                        const along = members.members.filter((x) => x.suspended && x.userId && x.userId !== m.userId);
+                        const also = along.length > 0 ? ` This also finishes removing ${along.map((x) => x.email).join(", ")}.` : "";
+                        if ((!m.suspended || also) && !window.confirm(`${m.suspended ? "Finish removing" : "Remove"} ${m.email} from ${team.name}?${also}`)) return;
                         void act(async () => {
-                          await account.remove(team.id, m.userId!);
-                          await load();
+                          try {
+                            await account.remove(team.id, m.userId!, { alongWith: along.map((x) => x.userId!) });
+                          } finally {
+                            // Also when it failed: their access may have been stopped.
+                            await load();
+                          }
                         });
                       }}
                     >
-                      Remove
+                      {m.suspended ? "Finish removing" : "Remove"}
                     </button>
                   </div>
                 )}
@@ -239,6 +268,7 @@ function TeamSettings({ team }: { team: TeamView }) {
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
           <PasswordsToChange account={account} team={team} pending={members.pendingRemovals ?? []} />
           <RenameBlock account={account} team={team} />
+          <TrashBlock account={account} team={team} />
           <ActivityBlock teamId={team.id} />
           <DeleteTeamBlock account={account} team={team} />
         </>
@@ -246,6 +276,7 @@ function TeamSettings({ team }: { team: TeamView }) {
 
       {confirming && (
         <ConfirmMember
+          key={confirming.userId}
           account={account}
           teamId={team.id}
           member={confirming}
@@ -391,20 +422,73 @@ export function RenameBlock({ account, team, vault = false }: { account: VaultAc
   );
 }
 
+/** Deletes the team's trash for good (admins): until then every member can still read what is in it. */
+function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }) {
+  const view = useVaultView(team.id);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const count = view?.items.filter((i) => i.deletedAt !== null).length ?? 0;
+  const items = count === 1 ? "1 item" : `${count} items`;
+  const empty = async () => {
+    if (busy || !window.confirm(`Delete everything in the trash of ${team.name} (${items}) for good? This can't be undone.`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await account.emptyTrash(team.id);
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Trash">
+      <p className="hint">
+        {count === 0 ? "The trash is empty." : `${items} in the trash. Members can still open and restore them until they are deleted for good.`}
+      </p>
+      <Alert error={error} />
+      <button type="button" className="btn danger" disabled={busy || count === 0} onClick={() => void empty()}>
+        {busy ? "Emptying…" : "Empty trash"}
+      </button>
+    </Block>
+  );
+}
+
 function ActivityBlock({ teamId }: { teamId: string }) {
   const session = useSession();
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     session.api.teamAudit(teamId).then(
-      (r) => live && setEvents(r.events),
+      (r) => {
+        if (!live) return;
+        setEvents(r.events);
+        setMore(r.more === true);
+      },
       (e: unknown) => live && setError(describeError(e)),
     );
     return () => {
       live = false;
     };
   }, [session, teamId]);
+  const last = events?.at(-1)?.id;
+  const older = async () => {
+    if (busy || !last) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await session.api.teamAudit(teamId, last);
+      setEvents((cur) => [...(cur ?? []), ...r.events]);
+      setMore(r.more === true);
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Block title="Activity">
       <Alert error={error} />
@@ -414,7 +498,10 @@ function ActivityBlock({ teamId }: { teamId: string }) {
           {events.map((e, i) => (
             <li key={`${e.createdAt}-${i}`}>
               <div>
-                <strong>{EVENT_LABELS[e.event] ?? e.event}</strong>
+                <strong>
+                  {EVENT_LABELS[e.event] ?? e.event}
+                  {(e.targetEmail || e.detail) && `: ${[e.targetEmail, e.detail].filter(Boolean).join(", ")}`}
+                </strong>
                 <span className="hint">
                   {e.actorEmail ?? "A deleted account"}, {new Date(e.createdAt).toLocaleString()}
                 </span>
@@ -422,6 +509,11 @@ function ActivityBlock({ teamId }: { teamId: string }) {
             </li>
           ))}
         </ul>
+      )}
+      {more && last && (
+        <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void older()}>
+          Show older
+        </button>
       )}
     </Block>
   );

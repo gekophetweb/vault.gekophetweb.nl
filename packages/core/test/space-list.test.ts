@@ -538,6 +538,15 @@ describe("space list trust", () => {
       expect(mergeTrust(undefined, base)).toEqual({ trust: base, needsChainCheck: false, conflict: false });
       expect(mergeTrust(undefined, undefined)).toEqual({ needsChainCheck: false, conflict: false });
     });
+    it("a trust the account gave itself (at 1970) never replaces a real check; two of them compare by their place in the chain", () => {
+      const at = "1970-01-01T00:00:00.000Z";
+      const self = { a: A2, k: K, s: 9, h: H, at };
+      const check = { a: A, k: K, at: T1 };
+      expect(mergeTrust(check, self)).toEqual({ trust: check, needsChainCheck: false, conflict: false });
+      expect(mergeTrust(self, check)).toEqual({ trust: check, needsChainCheck: false, conflict: false });
+      const lower = { ...self, s: 3 };
+      expect(mergeTrust(lower, self)).toEqual({ trust: self, needsChainCheck: true, conflict: false });
+    });
     it("a new check replaces an older one", () => {
       const older = { a: A, k: K, s: 2, h: H, at: T1 };
       const newer = { a: A2, k: K, at: T2 };

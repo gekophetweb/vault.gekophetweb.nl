@@ -36,10 +36,9 @@ export async function verificationLink(request: APIRequestContext, to: string): 
   return link;
 }
 
-/** Opens the confirmation link and confirms it with the sign-up's email and master password. */
-export async function confirmEmail(page: Page, link: string, email: string) {
+/** Opens the confirmation link and confirms it with the sign-up's master password. */
+export async function confirmEmail(page: Page, link: string) {
   await page.goto(link);
-  await page.getByLabel("Email", { exact: true }).fill(email);
   await page.getByLabel("Master password", { exact: true }).fill(MASTER);
   await page.getByRole("button", { name: "Confirm email" }).click();
   await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
@@ -64,7 +63,7 @@ export async function registerVerifyLogin(page: Page, request: APIRequestContext
   await page.getByLabel("I saved my recovery key").check();
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
-  await confirmEmail(page, await verificationLink(request, email), email);
+  await confirmEmail(page, await verificationLink(request, email));
   await login(page, email);
 }
 
@@ -142,10 +141,12 @@ export async function forgeTeamKey(email: string): Promise<string> {
 export async function typeTheirGroups(mine: Locator, theirs: Locator): Promise<void> {
   const shown = theirs.getByRole("list", { name: /^Your number with / }).getByRole("listitem");
   await expect(shown).toHaveCount(12);
+  // The own number and the inputs are two steps: step to the inputs (the other page still shows its number).
+  await mine.getByRole("button", { name: "Next: type their groups" }).click();
   const labels = mine.locator("label").filter({ hasText: /^Group \d+$/ });
   await expect(labels.first()).toBeVisible();
   const asked = (await labels.allTextContents()).map((l) => l.trim());
-  expect(asked.length, "groups a fresh check asks for").toBe(2);
+  expect(asked.length, "groups a fresh check asks for").toBe(4);
   for (const label of asked) {
     const n = Number(/^Group (\d+)$/.exec(label)![1]);
     const digits = ((await shown.nth(n - 1).textContent()) ?? "").trim();

@@ -1,11 +1,11 @@
 import { browser } from "wxt/browser";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { TEAM_KEY_UNTRUSTED, type Vault } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, unfinishedRemoval, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
-import type { FolderRow, ItemRow, ItemsView, PopupState, Request, Response, VaultOption } from "./messages";
+import { PASSIVE_REQUESTS, type FolderRow, type ItemRow, type ItemsView, type PopupState, type Request, type Response, type VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
 import { awaitingCheckRows, buildItemsView } from "./views";
@@ -17,9 +17,27 @@ type Sender = { id?: string; tab?: unknown };
 
 const fail = (code: string, message: string): Response<never> => ({ ok: false, code, message });
 
+const SERVER_MESSAGE_MAX = 200;
+
+/**
+ * The server's own wording, as the popup may show it: one line, at most SERVER_MESSAGE_MAX characters, links and
+ * addresses taken out, so a server can't put a link to follow (or a long story) in the extension's own UI.
+ */
+export function serverMessage(message: string): string {
+  const plain = message
+    // eslint-disable-next-line no-control-regex -- control characters are what this takes out
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S+/gi, "[link removed]")
+    .replace(/\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/g, "[address removed]")
+    .replace(/\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|app|dev|nl|info|xyz|link|site|online|ru|cn)\b\S*/gi, "[link removed]")
+    .trim();
+  return plain.length > SERVER_MESSAGE_MAX ? `${plain.slice(0, SERVER_MESSAGE_MAX - 1)}…` : plain;
+}
+
 /** Only VaultError / ApiError carry a code worth showing; anything else is a plain "error" without detail. */
 function failure(e: unknown): Response<never> {
-  if ((e instanceof VaultError || e instanceof ApiError) && typeof e.code === "string") return fail(e.code, e.message);
+  if (e instanceof ApiError && typeof e.code === "string") return fail(e.code, e.serverBody ? serverMessage(e.message) : e.message);
+  if (e instanceof VaultError && typeof e.code === "string") return fail(e.code, e.message);
   console.warn("Request failed", e instanceof Error ? e.name : typeof e);
   return fail("error", "Something went wrong");
 }
@@ -94,6 +112,9 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
     for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
+    // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
+    for (const t of account.teams()) if (!t.unverified && t.lastError) lastError ??= t.lastError.message;
+    for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
     // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
     // when that applies, otherwise said what to do.
     for (const t of account.mismatchedTeamDetails()) {
@@ -101,6 +122,8 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       else lastError ??= t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
     }
   }
+  // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
+  lastError ??= account?.spaceListError()?.message ?? null;
   if (account?.signedRosters) {
     // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
     const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
@@ -152,11 +175,13 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     case "state":
       return popupState(session);
     case "signIn":
-      return session.signIn(req.email, req.password);
+      return session.signIn(req.email, req.password, req.answer);
     case "submitTotp":
       return session.submitTotp(req.code);
     case "cancelSignIn":
       return session.cancelSignIn();
+    case "dismissNotice":
+      return session.dismissNotice();
     case "unlock":
       return session.unlock(req.password);
     case "lock":
@@ -217,6 +242,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     }
     case "copied":
       return scheduleClipboardClear();
+    case "activity":
+      return null;
     default:
       throw new VaultError("bad_request", "Unknown request");
   }
@@ -228,7 +255,7 @@ export async function handle(session: ExtensionSession, req: Request, sender: Se
   if (sender.id !== browser.runtime.id || sender.tab) return fail("forbidden", "Not allowed");
   try {
     await session.ready;
-    if (req.type !== "state") await session.touch();
+    if (!PASSIVE_REQUESTS.has(req.type)) await session.touch();
     return { ok: true, value: (await run(session, req)) ?? null };
   } catch (e) {
     return failure(e);

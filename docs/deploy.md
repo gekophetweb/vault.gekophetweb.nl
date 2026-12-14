@@ -161,17 +161,14 @@ same way the team key anchors did. Apps older than release A keep a space list e
 `trust`) as it is and don't use it for trust, and they can't make the signed changes the server asks for once a
 team has a signed list. So every app must be able to read the new data before any app writes it.
 
-1. **Release A** (now): ship the server, the web app, the browser extension and the Android app as usual. Every
-   app uploads its signing key and reads, keeps and merges the `trust` in the space list and the signed lists,
-   but signs nothing, asks for no check and takes team keys by the old rules (`signedRosters` is off in
-   `VaultAccount`; the apps pass nothing). Leave `REQUIRE_SIGNED_ROSTERS` unset (or `false`) in `.env`.
+1. **Release A** (0.1.22, done): every app uploads its signing key and reads, keeps and merges the `trust` in the
+   space list and the signed lists, but signs nothing, asks for no check and takes team keys by the old rules.
 2. **Wait** until the release-A builds of the extension (Chrome Web Store and Firefox Add-ons) and the Android app
-   (Google Play, or the APK you hand out) are published and have reached users. The web app updates on the next
-   page load; installed apps only when their store (or the user) updates them.
-3. **Release B**: in a separate commit, flip the client default (`signedRosters ?? true` in
-   `packages/vault-client/src/account.ts`, as `b52999b` did for `writeTeamAnchors`), tag and ship it to the web
-   app, the extension and the Android app. Then turn on the server's check, so an app that missed the update can't
-   change a signed team's members without a signed list:
+   (Google Play, or the APK you hand out) have reached users (done).
+3. **Release B** (0.1.23, now): `signedRosters` defaults to on in `VaultAccount`, and the web app turns it on
+   unless built with `VITE_SIGNED_ROSTERS=false`. Ship it to the web app, the extension and the Android app. Then
+   turn on the server's check, so an app that missed the update can't change a signed team's members without a
+   signed list:
 
    ```sh
    echo 'REQUIRE_SIGNED_ROSTERS=true' >> .env
@@ -186,7 +183,7 @@ team has a signed list. So every app must be able to read the new data before an
 
 The e2e stack (`docker/e2e.sh`) already runs release B: it builds the web app with `VITE_SIGNED_ROSTERS=true` and
 starts the server with `REQUIRE_SIGNED_ROSTERS=true` (`docker/compose.e2e.yml`). Production builds leave the web
-switch unset.
+switch unset, which is on from release B.
 
 ## Granting an operator
 
@@ -303,5 +300,8 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
 - [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
 - [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
+- [ ] The tunnel is the only way in. The server trusts the `CF-Connecting-IP` header for the client address
+  (rate limits, sign-in lockout, known networks, audit). That is only safe because Cloudflare sets it and nothing
+  else can reach the app: with a published port, anyone could send their own header and dodge the limits.
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.

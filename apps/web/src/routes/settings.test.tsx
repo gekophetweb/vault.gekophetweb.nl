@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { deriveRecoveryAuth } from "@vault/core";
 import { AUTO_LOCK_KEY } from "../session";
 import { USER_ID, fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
@@ -82,10 +83,11 @@ describe("settings: change password", () => {
     await user.type(r.getByLabelText("New master password"), NEW_PW);
     await user.type(r.getByLabelText("Repeat new master password"), NEW_PW);
     await user.click(r.getByRole("button", { name: "Change master password" }));
-    expect((await r.findByRole("alert")).textContent).toMatch(/reach the server/i);
+    // The server is asked a few times: the request may still be on its way.
+    expect((await r.findByRole("alert", {}, { timeout: 8000 })).textContent).toMatch(/reach the server/i);
     expect((await storage.getAccount(USER_ID))!.salt).toBe(before.salt);
     session.dispose();
-  });
+  }, 15_000);
 
   it("a wrong current password shows an error and makes no network call", async () => {
     const { server, session, region, user } = await setup();
@@ -354,6 +356,75 @@ describe("settings: fingerprint failure", () => {
     renderAt(session, "/vault/settings");
     const r = within(await screen.findByRole("region", { name: "Security" }));
     expect((await r.findByRole("alert")).textContent).toMatch(/couldn't show your key fingerprint/i);
+    session.dispose();
+  });
+});
+
+describe("settings: re-encrypt vault", () => {
+  it("re-encrypts after the password, shows the new recovery key, and keeps the vault open", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Re-encrypt vault");
+    await user.type(r.getByLabelText("Master password"), "not my password at all");
+    await user.click(r.getByRole("button", { name: "Re-encrypt vault" }));
+    expect(await r.findByRole("alert")).toBeTruthy();
+    expect(calls(server, "/api/account/key-rotation")).toHaveLength(0);
+
+    await user.clear(r.getByLabelText("Master password"));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Re-encrypt vault" }));
+    const key = (await screen.findByTestId("recovery-key")).textContent!;
+    expect(key).toMatch(/^[A-Z0-9-]+$/);
+    expect(server.state.rotated).not.toBeNull();
+    expect(JSON.stringify(server.state.requests)).not.toContain(key);
+    // The section remounted while the vault reopened under the new key: look it up again.
+    const after = region("Re-encrypt vault");
+    await user.click(after.getByLabelText(/I saved my recovery key/));
+    await user.click(after.getByRole("button", { name: "Done" }));
+    expect(await after.findByText("Your vault is re-encrypted.")).toBeTruthy();
+    expect(session.state().phase).toBe("unlocked");
+    session.dispose();
+  });
+
+  it("asks for the 2FA code when it is on", async () => {
+    const { server, session, region, user } = await setup({ twoFactor: true });
+    const r = region("Re-encrypt vault");
+    await user.type(r.getByLabelText("Master password"), server.password);
+    const go = r.getByRole("button", { name: "Re-encrypt vault" }) as HTMLButtonElement;
+    expect(go.disabled).toBe(true);
+    await user.type(r.getByLabelText("Code from your authenticator app"), "123456");
+    await user.click(go);
+    expect(await screen.findByTestId("recovery-key")).toBeTruthy();
+    expect(server.state.rotated!.totpCode).toBe("123456");
+    session.dispose();
+  });
+});
+
+describe("settings: recovery key", () => {
+  it("checks the password here, shows the new key, and sends it only once it is saved", async () => {
+    const { server, session, region, user } = await setup();
+    const r = region("Recovery key");
+    await user.type(r.getByLabelText("Master password"), "not my password at all");
+    await user.click(r.getByRole("button", { name: "Make a new recovery key" }));
+    expect(await r.findByRole("alert")).toBeTruthy();
+    expect(calls(server, "/api/account/recovery-key")).toHaveLength(0);
+
+    await user.clear(r.getByLabelText("Master password"));
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Make a new recovery key" }));
+    const key = (await r.findByTestId("recovery-key")).textContent!;
+    expect(key).toMatch(/^[A-Z0-9-]+$/);
+    // Nothing is sent before the user says they saved it.
+    const use = r.getByRole("button", { name: "Use this recovery key" }) as HTMLButtonElement;
+    expect(use.disabled).toBe(true);
+    expect(calls(server, "/api/account/recovery-key")).toHaveLength(0);
+    await user.click(r.getByLabelText(/I saved my recovery key/));
+    await user.click(use);
+    expect(await r.findByText("New recovery key saved. The old one no longer works.")).toBeTruthy();
+
+    const [req] = calls(server, "/api/account/recovery-key");
+    expect(Object.keys(req!.body).sort()).toEqual(["currentAuthKey", "recoveryAuth", "wrappedAccountKeyRecovery"]);
+    expect(req!.body.recoveryAuth).toBe(await deriveRecoveryAuth(key));
+    expect(JSON.stringify(server.state.requests)).not.toContain(key);
     session.dispose();
   });
 });

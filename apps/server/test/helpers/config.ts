@@ -8,7 +8,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     ...loadConfig({
       DATABASE_URL: TEST_DATABASE_URL,
       JWT_SECRET: "j".repeat(40),
-      SERVER_ENC_KEY: "A".repeat(43),
+      SERVER_ENC_KEY: `${"B".repeat(42)}A`,
       PRELOGIN_SECRET: "p".repeat(32),
       SMTP_URL: "smtp://mailpit:1025",
       MAIL_FROM: "vault@example.test",

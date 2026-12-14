@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { and, isNull, lt, notLike } from "drizzle-orm";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog } from "./db/schema.js";
@@ -8,6 +9,14 @@ export type AuditEvent =
   | "login"
   | "login_failed"
   | "password_changed"
+  | "recovery_key_changed"
+  | "recovery_started"
+  | "sign_key_set"
+  | "user_keys_set"
+  | "email_confirmed"
+  | "2fa_setup_started"
+  | "account_key_rotation_started"
+  | "account_key_rotated"
   | "2fa_enabled"
   | "2fa_disabled"
   | "export_plain"
@@ -17,12 +26,18 @@ export type AuditEvent =
   | "team_renamed"
   | "team_deleted"
   | "team_invited"
+  | "team_invite_revoked"
+  | "team_invite_declined"
+  | "team_notes_changed"
   | "team_accepted"
   | "team_confirmed"
   | "team_role_changed"
   | "team_removed"
   | "team_left"
   | "team_rotated"
+  | "team_suspended"
+  | "team_restored"
+  | "team_trash_emptied"
   | "team_export_plain"
   | "team_export_encrypted"
   | "operator_granted"
@@ -62,8 +77,35 @@ export async function audit(
   event: AuditEvent,
   req: AuditReq | null,
   teamId?: string,
+  about?: AuditAbout,
 ): Promise<void> {
-  await auditIn(db.orm, userId, event, req, teamId);
+  await auditIn(db.orm, userId, event, req, teamId, about);
+}
+
+/**
+ * `audit`, not waited for: a failed sign-in for an account that exists must not take longer than one for an address
+ * that doesn't (the wait for the row would tell them apart). A lost row is only logged.
+ */
+export function auditUnawaited(db: Db, userId: string, event: AuditEvent, req: AuditReq | null): void {
+  void audit(db, userId, event, req).catch((e: unknown) => console.error("audit write failed:", e instanceof Error ? e.name : "unknown"));
+}
+
+/** Who or what a team event is about (shown in the team's activity log). */
+export type AuditAbout = { targetUserId?: string; detail?: string };
+
+/** How long an account's own events are kept. A team's log, and who was made operator, stay. */
+const PERSONAL_AUDIT_DAYS = 365;
+
+export async function purgeAudit(db: Db, now: Date): Promise<void> {
+  await db.orm
+    .delete(auditLog)
+    .where(
+      and(
+        isNull(auditLog.teamId),
+        notLike(auditLog.event, "operator_%"),
+        lt(auditLog.createdAt, new Date(now.getTime() - PERSONAL_AUDIT_DAYS * 86_400_000)),
+      ),
+    );
 }
 
 /** Same as audit, on any executor (e.g. inside a transaction). */
@@ -73,7 +115,16 @@ export async function auditIn(
   event: AuditEvent,
   req: AuditReq | null,
   teamId?: string,
+  about?: AuditAbout,
 ): Promise<void> {
   const ipHash = req?.ip ? createHash("sha256").update(`${req.secret}:${req.ip}`).digest("hex") : null;
-  await x.insert(auditLog).values({ userId, teamId: teamId ?? null, event, ipHash, userAgent: req?.userAgent ?? null });
+  await x.insert(auditLog).values({
+    userId,
+    teamId: teamId ?? null,
+    event,
+    targetUserId: about?.targetUserId ?? null,
+    detail: about?.detail?.slice(0, 320) ?? null,
+    ipHash,
+    userAgent: req?.userAgent ?? null,
+  });
 }

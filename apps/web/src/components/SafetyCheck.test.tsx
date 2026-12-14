@@ -25,14 +25,25 @@ function fakeSession(asks: number[][] = [[2, 7], [0, 3, 5, 9], Array.from({ leng
   return session satisfies CheckSession;
 }
 
+/** From the first step (the own number) to the inputs for the other person's groups. */
+async function toInputs(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Next: type their groups" }));
+}
+
 describe("SafetyCheck", () => {
-  it("shows the 12 groups, a QR code and one input per asked group, labelled by position", async () => {
+  it("shows the 12 groups and a QR code first, then one input per asked group without them, labelled by position", async () => {
+    const user = userEvent.setup();
     render(<SafetyCheck session={fakeSession()} otherName="b@example.com" onPassed={() => {}} />);
     for (const g of GROUPS) expect(screen.getByText(g)).toBeTruthy();
+    expect(await screen.findByRole("img", { name: /QR code/ })).toBeTruthy();
+    expect(screen.queryByLabelText(/^Group d+$/)).toBeNull();
+    await toInputs(user);
+    // The own number is gone while typing: the digits can't be copied from this screen.
+    for (const g of GROUPS) expect(screen.queryByText(g)).toBeNull();
+    expect(screen.queryByRole("img", { name: /QR code/ })).toBeNull();
     expect(screen.getByLabelText("Group 3")).toBeTruthy();
     expect(screen.getByLabelText("Group 8")).toBeTruthy();
     expect(screen.queryByLabelText("Group 1")).toBeNull();
-    expect(await screen.findByRole("img", { name: /QR code/ })).toBeTruthy();
     expect(screen.getAllByText(/b@example\.com/).length).toBeGreaterThan(0);
   });
 
@@ -45,6 +56,7 @@ describe("SafetyCheck", () => {
     const onPassed = vi.fn();
     const user = userEvent.setup();
     render(<SafetyCheck session={fakeSession()} otherName="b@example.com" onPassed={onPassed} />);
+    await toInputs(user);
     await user.type(screen.getByLabelText("Group 3"), GROUPS[2]!);
     await user.type(screen.getByLabelText("Group 8"), GROUPS[7]!);
     await user.click(screen.getByRole("button", { name: "Check" }));
@@ -55,6 +67,7 @@ describe("SafetyCheck", () => {
     const onPassed = vi.fn();
     const user = userEvent.setup();
     render(<SafetyCheck session={fakeSession()} otherName="b@example.com" onPassed={onPassed} />);
+    await toInputs(user);
     await user.type(screen.getByLabelText("Group 3"), "00000");
     await user.type(screen.getByLabelText("Group 8"), "00000");
     await user.click(screen.getByRole("button", { name: "Check" }));
@@ -70,6 +83,7 @@ describe("SafetyCheck", () => {
     const user = userEvent.setup();
     const session = fakeSession([[0, 1], Array.from({ length: 12 }, (_, i) => i)]);
     const { rerender } = render(<SafetyCheck session={session} otherName="b@example.com" admin onPassed={() => {}} />);
+    await toInputs(user);
     const hint = "If they still don't match, don't confirm: remove them and invite them again.";
     expect(screen.queryByText(hint)).toBeNull();
     await user.type(screen.getByLabelText("Group 1"), "00000");
@@ -81,11 +95,35 @@ describe("SafetyCheck", () => {
     expect(screen.queryByText(hint)).toBeNull();
   });
 
+  it("'Show my number again' goes back to the own number and clears what was typed", async () => {
+    const user = userEvent.setup();
+    render(<SafetyCheck session={fakeSession()} otherName="b@example.com" onPassed={() => {}} />);
+    await toInputs(user);
+    await user.type(screen.getByLabelText("Group 3"), "123");
+    await user.click(screen.getByRole("button", { name: "Show my number again" }));
+    for (const g of GROUPS) expect(screen.getByText(g)).toBeTruthy();
+    expect(screen.queryByLabelText("Group 3")).toBeNull();
+    await toInputs(user);
+    expect((screen.getByLabelText("Group 3") as HTMLInputElement).value).toBe("");
+  });
+
+  it("after a pass the own number shows again, for the other person to read", async () => {
+    const user = userEvent.setup();
+    render(<SafetyCheck session={fakeSession()} otherName="b@example.com" onPassed={() => {}} />);
+    await toInputs(user);
+    await user.type(screen.getByLabelText("Group 3"), GROUPS[2]!);
+    await user.type(screen.getByLabelText("Group 8"), GROUPS[7]!);
+    await user.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+    for (const g of GROUPS) expect(screen.getByText(g)).toBeTruthy();
+  });
+
   it("shows a thrown error", async () => {
     const session = fakeSession();
     session.submit.mockRejectedValueOnce(new Error("boom"));
     const user = userEvent.setup();
     render(<SafetyCheck session={session} otherName="b@example.com" onPassed={() => {}} />);
+    await toInputs(user);
     await user.type(screen.getByLabelText("Group 3"), "1");
     await user.type(screen.getByLabelText("Group 8"), "1");
     await user.click(screen.getByRole("button", { name: "Check" }));

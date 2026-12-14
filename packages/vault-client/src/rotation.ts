@@ -1,12 +1,16 @@
 import { ApiError, type TeamDto } from "@vault/api-client";
 import {
+  DecryptError,
   VaultError,
   decryptTeamName,
   decryptTeamNotes,
   decryptTeamRoster,
   encryptSignedRoster,
   fromB64url,
+  rekeyTeamFolderName,
+  rekeyTeamItem,
   rotateTeam,
+  type EncString,
   type RosterMember,
   type SignKeys,
   type SignedRoster,
@@ -25,6 +29,14 @@ export const MEMBER_KEY_MISMATCH = "member_key_mismatch";
 export const SELF_NOT_IN_ROTATION = "self_not_in_rotation";
 /** VaultError code: the server still lists as confirmed a member this device removed. */
 export const REMOVED_MEMBER_LISTED = "removed_member_listed";
+/**
+ * VaultError code (signed lists on): members of the trusted list are missing from the server's members view, more
+ * than the departures it recorded (`pendingRemovals`). Signing on would drop them from the team without anyone
+ * removing them.
+ */
+export const TRUSTED_MEMBER_MISSING = "trusted_member_missing";
+/** VaultError code: an admin stopped a member's access and the removal isn't finished (or called off) yet. */
+export const REMOVAL_UNFINISHED = "removal_unfinished";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 
@@ -61,6 +73,8 @@ export type RotateInput = {
    * change" list gets them at once).
    */
   signed?: { roster: SignedRoster; signer: { userId: string; keys: SignKeys }; removeUserIds: readonly string[]; now: () => Date };
+  /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
+  ready?: () => void;
   /** Called with the server's answer and the new key once the rotation is accepted. */
   apply(r: { dto: TeamDto; teamKey: Uint8Array; sealed: string }): Promise<void>;
 };
@@ -76,8 +90,11 @@ export type RotateInput = {
  *    longer lists as confirmed is left out (removed). With `signed`, the roster is the signed list this
  *    device trusts (never the server's view), the members it removes in this request are left out, and
  *    the next signed list goes with the request;
- * 4. decrypt every server row of the team, live and trashed (`Vault.serverRows`);
- * 5. merge the pending removals into the notes, each with every live item id;
+ * 4. take every server row of the team, live and trashed (`Vault.serverRows`). Only the current key may open one. A
+ *    row it doesn't open (a copy from before an earlier rotation that the server put back, or one a member wrote to
+ *    nobody's key) goes along as it is: it stays unreadable, is never re-encrypted as if it were genuine, and can't
+ *    stop the rotation;
+ * 5. merge the pending removals into the notes, with every live item id (`addRemovals`);
  * 6. `rotateTeam` (a fresh team key, fresh item keys, everything re-encrypted, sealed to each member,
  *    the new roster and the key chain link);
  * 7. post it, built on the synced revision.
@@ -85,6 +102,39 @@ export type RotateInput = {
  * Anything else that goes wrong throws.
  */
 export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
+  // A copy: a lock wipes the caller's key, and under a wiped key every row would look like one nobody opens.
+  const teamKey = i.teamKey && new Uint8Array(i.teamKey);
+  try {
+    return await rotateWith({ ...i, teamKey });
+  } finally {
+    teamKey?.fill(0);
+  }
+}
+
+/**
+ * The "passwords to change" list with `added` removals, each naming every live item. An item is listed once, under
+ * the last removal it is due for: changing its password once is enough, whoever left before. What was ticked off, is
+ * gone for good, or is empty after that, goes. So the list never outgrows the team's items, and always fits the
+ * server's limit (MAX_NOTES_CHARS): a list that doesn't would keep the next person from being removed.
+ */
+export function addRemovals(
+  notes: TeamNotes,
+  added: readonly { email: string; at: string }[],
+  live: readonly string[],
+  all: readonly string[],
+): TeamNotes {
+  const left = new Set(all);
+  const removals: TeamNotes["removals"] = [];
+  const entries = [...notes.removals, ...added.map((r) => ({ email: r.email, at: r.at, itemIds: [...live], done: [] as string[] }))];
+  for (const r of entries.reverse()) {
+    const done = new Set(r.done);
+    const itemIds = r.itemIds.filter((id) => !done.has(id) && left.delete(id));
+    if (itemIds.length > 0) removals.push({ email: r.email, at: r.at, itemIds, done: [] });
+  }
+  return { removals: removals.reverse() };
+}
+
+async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const { api, teamId, vault, dto } = i;
   await vault.sync();
   const status = vault.status();
@@ -121,6 +171,10 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
       removingEmails.push(m.email);
       continue;
     }
+    if (m.suspended) {
+      // Removing them is the admin's decision, not something the server can ask for: nothing is done on its word.
+      throw new VaultError(REMOVAL_UNFINISHED, `Finish removing ${m.email} from this team first, or give them their access back`);
+    }
     if (m.userId && removed.has(m.userId.toLowerCase())) {
       throw new VaultError(REMOVED_MEMBER_LISTED, "Someone you removed is still listed as a member of this team — key rotation stopped");
     }
@@ -137,32 +191,67 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   if (!listed || mine === undefined || !sameKey(mine, i.selfPublicKey)) {
     throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
   }
-
-  const rows = await vault.serverRows();
-  const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc) : "";
-  const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc) : { removals: [] };
-  // Deliberately over-reports: every live item, not just those the removed person opened (which
-  // can't be known), so nothing they could have seen is missed.
-  const live = rows.items.filter((r) => r.deletedAt === null).map((r) => r.id);
-  for (const r of members.pendingRemovals ?? []) {
-    if (notes.removals.some((x) => x.email === r.email && x.at === r.at)) continue;
-    notes.removals.push({ email: r.email, at: r.at, itemIds: [...live], done: [] });
+  if (i.signed) {
+    // Members of the trusted list the server no longer lists as confirmed leave the next list. That is right for
+    // someone who left or deleted their account (each recorded as a pending removal), never for someone the server
+    // just hides: more missing than recorded departures stops the rotation.
+    const listedNow = new Set(recipients.map((r) => r.userId.toLowerCase()));
+    const missing = i.signed.roster.body.members.filter((m) => !listedNow.has(m.userId.toLowerCase()) && !removing.has(m.userId.toLowerCase()));
+    // Each one must match a recorded departure by user id: a count alone would let the server hide one member and
+    // record a made-up departure in their place.
+    const departed = new Set((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [r.userId.toLowerCase()] : [])));
+    if (missing.some((m) => !departed.has(m.userId.toLowerCase()))) {
+      throw new VaultError(
+        TRUSTED_MEMBER_MISSING,
+        "A member in the team's signed list is missing from the server's member list without having left — rotation stopped",
+      );
+    }
   }
+
+  const rows = vault.serverRows();
+  // A name or notes nobody can open (an admin could store such) must not keep the team from ever changing its key:
+  // they are written again, empty, under the new one; the server's pending removals refill the notes.
+  const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc).catch(() => "") : "";
+  const notes: TeamNotes = dto.notesEnc ? await decryptTeamNotes(key, ref, dto.notesEnc).catch(() => ({ removals: [] })) : { removals: [] };
+  // Deliberately over-reports: every item, those in the trash too (they could read them, and they can be restored),
+  // not just those the removed person opened (which can't be known), so nothing they could have seen is missed.
+  const live = rows.items.map((r) => r.id);
+  const added = (members.pendingRemovals ?? []).filter((r) => !notes.removals.some((x) => x.email === r.email && x.at === r.at));
   if (i.signed) {
     const at = i.signed.now().toISOString();
-    for (const email of removingEmails) notes.removals.push({ email, at, itemIds: [...live], done: [] });
+    for (const email of removingEmails) added.push({ email, at });
   }
+  const merged = addRemovals(notes, added, live, rows.items.map((r) => r.id));
 
   const { teamKey, body } = await rotateTeam({
     teamId,
     fromVersion,
     fromKey: key,
     name,
-    notes,
+    notes: merged,
     members: recipients,
-    items: rows.items.map((r) => ({ id: r.id, payload: r.payload })),
-    folders: rows.folders,
+    items: [],
+    folders: [],
   });
+  try {
+    const next: TeamRef = { teamId, keyVersion: body.keyVersion };
+    const asIs = (e: unknown) => {
+      if (e instanceof DecryptError) return null;
+      throw e;
+    };
+    for (const r of rows.items) {
+      const { id, wrappedItemKey, payloadEnc } = r;
+      const enc = await rekeyTeamItem(key, ref, teamKey, next, id, wrappedItemKey, payloadEnc).catch(asIs);
+      body.items.push({ id, ...(enc ?? { wrappedItemKey: wrappedItemKey as EncString, payloadEnc: payloadEnc as EncString }) });
+    }
+    for (const f of rows.folders) {
+      const nameEnc = await rekeyTeamFolderName(key, ref, teamKey, next, f.id, f.nameEnc).catch(asIs);
+      body.folders.push({ id: f.id, nameEnc: nameEnc ?? (f.nameEnc as EncString) });
+    }
+  } catch (e) {
+    teamKey.fill(0);
+    throw e;
+  }
   let signedFields: { rosterSeq?: number; removeUserIds?: string[] } = {};
   if (i.signed) {
     const next = new Set(recipients.map((r) => r.userId.toLowerCase()));
@@ -185,6 +274,9 @@ export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   }
   let res: TeamDto;
   try {
+    // Locked meanwhile (throws): the signing keys are wiped, and there is nothing to apply the new key to.
+    vault.serverRows();
+    i.ready?.();
     res = await api.rotateTeam(teamId, { ...body, ...signedFields, baseRevision: rows.revision });
   } catch (e) {
     teamKey.fill(0);

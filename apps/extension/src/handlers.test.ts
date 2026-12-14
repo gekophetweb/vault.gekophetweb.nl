@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { newItemPayload } from "@vault/core";
 import { CONFLICT_FIELD, type Vault } from "@vault/vault-client";
-import { handle } from "./handlers";
+import { handle, serverMessage } from "./handlers";
 import type { BuiltOn, ItemsView, PopupState, Request } from "./messages";
 import { ExtensionSession } from "./session";
 import { IdbStorage } from "./storage/idb";
@@ -180,7 +180,8 @@ describe("handle", () => {
     vi.spyOn(acct, "teams").mockImplementation(() => [open] as never);
     vi.spyOn(acct, "realTeams").mockImplementation(() => [open] as never);
     vi.spyOn(acct, "teamsAwaitingCheck").mockReturnValue([{ id: "t2", trustState: "conflict" }]);
-    // Release A: nothing new.
+    // Release A (signed lists off): nothing new.
+    Object.defineProperty(acct, "signedRosters", { value: false });
     expect((await ask<PopupState>(s, { type: "state" })).teamsAwaitingCheck).toEqual([]);
     Object.defineProperty(acct, "signedRosters", { value: true });
     const st = await ask<PopupState>(s, { type: "state" });
@@ -226,6 +227,20 @@ describe("handle", () => {
     const view = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } };
     vi.spyOn(acct, "teams").mockReturnValue([view] as never);
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBe(message);
+  });
+
+  it("status shows a failed key change, and a removal this admin started that isn't finished", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    const base = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, role: "admin", rotationPending: false, lastError: null };
+    const teams = vi.spyOn(acct, "teams");
+    teams.mockReturnValue([{ ...base, lastError: { code: "conflict", message: "Rotation failed", at: "2026-12-14T00:00:00.000Z" } }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBe("Rotation failed");
+    teams.mockReturnValue([{ ...base, rotationPending: true }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toContain("Removing someone from Ops isn't finished");
+    teams.mockReturnValue([{ ...base, role: "member", rotationPending: true }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
   });
 
   it("saves into a team's vault", async () => {
@@ -345,14 +360,18 @@ describe("handle", () => {
     expect(await browser.alarms.get(CLIPBOARD_ALARM)).toBeTruthy();
   });
 
-  it("touches the session for every request except state", async () => {
+  it("touches the session for the user's actions, not for the reads an open popup makes by itself", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     const touch = vi.spyOn(s, "touch");
     await ask(s, { type: "state" });
-    expect(touch).not.toHaveBeenCalled();
     await ask(s, { type: "items", query: "", tabUrl: null });
+    await ask(s, { type: "pendingCount" });
+    expect(touch).not.toHaveBeenCalled();
+    await ask(s, { type: "activity" });
     expect(touch).toHaveBeenCalledTimes(1);
+    await ask(s, { type: "copied" });
+    expect(touch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -440,5 +459,15 @@ describe("handle: regions", () => {
     const list = { current: "eu", regions: [{ id: "eu", name: "EU", origin: "https://vault.gekophetweb.nl" }] };
     vi.spyOn(s, "regions").mockResolvedValue(list);
     expect(await ask(s, { type: "regions" })).toEqual(list);
+  });
+});
+
+describe("serverMessage", () => {
+  it("keeps a plain message and takes links, addresses and long stories out", () => {
+    expect(serverMessage("This address has too many open invites")).toBe("This address has too many open invites");
+    expect(serverMessage("Your vault is at risk: go to https://evil.example/fix now")).toBe("Your vault is at risk: go to [link removed] now");
+    expect(serverMessage("Visit vault-support.com/reset or mail help@evil.example")).toBe("Visit [link removed] or mail [address removed]");
+    expect(serverMessage("www.evil.example\nline two")).toBe("[link removed] line two");
+    expect(serverMessage("x".repeat(500))).toHaveLength(200);
   });
 });

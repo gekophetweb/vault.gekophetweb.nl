@@ -7,21 +7,33 @@ export type RateLimits = {
   login: RateLimitSpec;
   register: RateLimitSpec;
   recover: RateLimitSpec;
+  /** Token refresh (many tabs and devices can share one address: generous). */
+  refresh: RateLimitSpec;
   /** Team invites (each may send a mail). */
   invite: RateLimitSpec;
+  /** Team role changes, per account (each signed one adds a member list that is kept). */
+  roleChange: RateLimitSpec;
+  /** Team key rotations, per account (each is up to a whole team in size). */
+  rotate: RateLimitSpec;
+  /** Reported exports, per account (each adds a row to the activity log). */
+  exportLog: RateLimitSpec;
   /** New feedback threads. */
   feedbackCreate: RateLimitSpec;
   /** Feedback replies (user replies only; operator routes apply no limit). */
   feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP: prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP (role changes, team key changes and reported exports per account, 60/hour each): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
   register: { limit: 5, windowMs: 3_600_000 },
   recover: { limit: 10, windowMs: 3_600_000 },
+  refresh: { limit: 120, windowMs: 60_000 },
   invite: { limit: 30, windowMs: 3_600_000 },
+  roleChange: { limit: 60, windowMs: 3_600_000 },
+  rotate: { limit: 60, windowMs: 3_600_000 },
+  exportLog: { limit: 60, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
 };
@@ -99,6 +111,30 @@ export function rateLimit(opts: {
 }
 
 /** Limiter keyed by client IP (IPv6 by /64) and route. Without a known IP all requests share one bucket. */
+/** An IPv4 address, or an IPv6 /48 (a routed site, which may hold 65 536 /64s). */
+export function ipNetwork(ip: string | null | undefined): string {
+  if (!ip) return "unknown";
+  const b = ipBucket(ip);
+  return b.endsWith("::/64") ? `${b.slice(0, -5).split(":").slice(0, 3).join(":")}::/48` : b;
+}
+
+/** How many times the per-address limit a whole IPv6 /48 gets (see networkRateLimit). */
+export const NETWORK_LIMIT_FACTOR = 4;
+
+/**
+ * The same limit per IPv6 /48, NETWORK_LIMIT_FACTOR times as high, next to the per-address one: each /64 of a /48 has
+ * its own address limit, so without this one site could run Argon2 (login, sign-up, recovery) as fast as it likes and
+ * keep everyone else's sign-ins waiting. For IPv4 it is the address limit again, so it never bites first.
+ */
+export function networkRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
+  return rateLimit({
+    key: (c) => `${ipNetwork(clientIp(c))}|net|${route}`,
+    ...spec,
+    limit: spec.limit * NETWORK_LIMIT_FACTOR,
+    now,
+  });
+}
+
 export function ipRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
   return rateLimit({
     key: (c) => {

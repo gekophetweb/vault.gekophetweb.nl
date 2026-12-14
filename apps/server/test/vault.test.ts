@@ -5,7 +5,7 @@ import { TEST_DATABASE_URL } from "./helpers/config.js";
 import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { purgeDeleted } from "../src/vault/purge.js";
-import { startMaintenance } from "../src/maintenance.js";
+import { purgeSessions, startMaintenance } from "../src/maintenance.js";
 
 const { db } = withTestDb();
 const DAY = 86_400_000;
@@ -465,6 +465,34 @@ describe("purge", () => {
     expect(Number(u!.purged_revision)).toBeGreaterThan(0);
   });
 
+  it("a folder can't be made its own parent with its id in capitals, not even in the database", async () => {
+    const { A, a } = await world();
+    const id = uuid();
+    const { revision } = await json(await A.putFolder(id));
+    expect((await A.putFolder(id, { parentId: id.toUpperCase(), baseRevision: revision })).status).toBe(400);
+    await expect(db.sql`update folders set parent_id = id where user_id = ${a.userId}`).rejects.toThrow(/folders_not_own_parent_check/);
+  });
+
+  it("a space that can't be purged doesn't keep the others' trash around", async () => {
+    const { A, B, a } = await world();
+    const now = new Date("2026-06-01T00:00:00Z");
+    const [ofA, ofB] = [uuid(), uuid()];
+    for (const [X, id] of [[A, ofA], [B, ofB]] as const) {
+      await X.putItem(id);
+      await X.delItem(id);
+    }
+    await db.sql`update items set deleted_at = ${new Date(now.getTime() - 31 * DAY).toISOString()}`;
+    await db.sql.unsafe(`create function no_purge() returns trigger language plpgsql as $$ begin
+      if old.user_id = '${a.userId}' then raise exception 'no'; end if; return old; end $$;
+      create trigger no_purge before delete on items for each row execute function no_purge()`);
+    try {
+      await expect(purgeDeleted(db, now)).rejects.toThrow();
+      expect((await db.sql`select id from items`).map((r) => r.id)).toEqual([ofA]);
+    } finally {
+      await db.sql.unsafe("drop trigger no_purge on items; drop function no_purge()");
+    }
+  });
+
   it("a purge of A's old rows leaves B's recent deletion and B's purged_revision alone", async () => {
     const { A, B, b } = await world();
     const now = new Date("2026-06-01T00:00:00Z");
@@ -508,32 +536,48 @@ describe("purge", () => {
   });
 });
 
+describe("purgeSessions", () => {
+  it("drops sessions past their 30 days and signed-out ones after a day; the rest stay", async () => {
+    await world();
+    const now = new Date();
+    const ids = (await db.sql<{ id: string }[]>`select id from sessions order by id`).map((r) => r.id);
+    expect(ids.length).toBeGreaterThanOrEqual(2);
+    const [old, revoked] = ids;
+    await db.sql`update sessions set created_at = ${new Date(now.getTime() - 31 * DAY).toISOString()} where id = ${old!}`;
+    await db.sql`update sessions set revoked_at = ${new Date(now.getTime() - 2 * DAY).toISOString()} where id = ${revoked!}`;
+    await purgeSessions(db, now);
+    const left = (await db.sql<{ id: string }[]>`select id from sessions`).map((r) => r.id);
+    expect(left).toEqual(ids.slice(2));
+  });
+});
+
 describe("startMaintenance", () => {
   it("purges at once and on the interval, and stops", async () => {
-    const { A } = await world();
-    const clock = { t: new Date("2026-06-01T00:00:00Z") };
+    const { A, s } = await world();
+    // The app's own time: a later one would purge the test user's session (purgeSessions), and every write after it.
+    const clock = { t: new Date(s.now.t) };
     const expire = () =>
       db.sql`update items set deleted_at = ${new Date(clock.t.getTime() - 31 * DAY).toISOString()} where deleted_at is not null`;
     const remaining = async () => (await db.sql`select 1 from items`).length;
 
     const id = uuid();
-    await A.putItem(id);
+    expect((await A.putItem(id)).status).toBe(201);
     await A.delItem(id);
     await expire();
+    expect(await remaining()).toBe(1);
     const stop = startMaintenance({ db, clock: () => clock.t }, 40);
     await vi.waitFor(async () => expect(await remaining()).toBe(0), { timeout: 3000 });
 
     // a row that expires later is picked up by a later tick
     const id2 = uuid();
-    await A.putItem(id2);
+    expect((await A.putItem(id2)).status).toBe(201);
     await A.delItem(id2);
     await expire();
     await vi.waitFor(async () => expect(await remaining()).toBe(0), { timeout: 3000 });
 
-    stop();
-    await new Promise((r) => setTimeout(r, 100));
+    await stop();
     const id3 = uuid();
-    await A.putItem(id3);
+    expect((await A.putItem(id3)).status).toBe(201);
     await A.delItem(id3);
     await expire();
     await new Promise((r) => setTimeout(r, 250));
@@ -548,7 +592,7 @@ describe("startMaintenance", () => {
     const broken = { sql: {}, orm: { selectDistinct: boom, delete: boom } } as never;
     const stop = startMaintenance({ db: broken, clock: () => new Date() }, 1000);
     await vi.waitFor(() => expect(spy).toHaveBeenCalled());
-    stop();
+    void stop();
     expect(JSON.stringify(spy.mock.calls)).not.toContain("secret detail");
     expect(JSON.stringify(spy.mock.calls)).toContain("TypeError");
     spy.mockRestore();
@@ -564,16 +608,16 @@ describe("startMaintenance", () => {
       const broken = { sql: {}, orm: { selectDistinct: boom, delete: boom } } as never;
       const stop = startMaintenance({ db: broken, clock: () => new Date() });
       await vi.advanceTimersByTimeAsync(0);
-      expect(spy).toHaveBeenCalledTimes(2); // boot: both jobs failed
+      expect(spy).toHaveBeenCalledTimes(6); // boot: every job failed
       await vi.advanceTimersByTimeAsync(4 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(2); // not yet
+      expect(spy).toHaveBeenCalledTimes(6); // not yet
       await vi.advanceTimersByTimeAsync(60_000 + 1);
-      expect(spy).toHaveBeenCalledTimes(4); // retried at 5 min
+      expect(spy).toHaveBeenCalledTimes(12); // retried at 5 min
       await vi.advanceTimersByTimeAsync(10 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(4); // no further retries
+      expect(spy).toHaveBeenCalledTimes(12); // no further retries
       await vi.advanceTimersByTimeAsync(DAY);
-      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(6); // the daily tick
-      stop();
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(18); // the daily tick
+      void stop();
     } finally {
       spy.mockRestore();
       vi.useRealTimers();

@@ -1,14 +1,35 @@
 import { useEffect, useState } from "react";
+import { send } from "../../src/messages";
 import { Main } from "./screens/Main";
 import { Settings } from "./screens/Settings";
 import { SignIn } from "./screens/SignIn";
 import { Unlock } from "./screens/Unlock";
 import { usePopupState } from "./usePopupState";
 
+/** At most this often: each one rewrites the lock deadline. */
+const ACTIVITY_EVERY_MS = 10_000;
+
 export function App() {
   const { state, failed, refresh } = usePopupState();
   const [view, setView] = useState<"main" | "settings">("main");
   const phase = state?.phase;
+  // The user's own input is what keeps the vault open (reads the popup makes by itself don't, see PASSIVE_REQUESTS).
+  useEffect(() => {
+    if (phase !== "unlocked") return;
+    let last = 0;
+    const used = () => {
+      const now = Date.now();
+      if (now - last < ACTIVITY_EVERY_MS) return;
+      last = now;
+      void send({ type: "activity" }).catch(() => undefined);
+    };
+    window.addEventListener("keydown", used, true);
+    window.addEventListener("pointerdown", used, true);
+    return () => {
+      window.removeEventListener("keydown", used, true);
+      window.removeEventListener("pointerdown", used, true);
+    };
+  }, [phase]);
   // A lock (auto-lock, sign-out) ends the settings view: unlocking again lands on the main screen.
   useEffect(() => {
     if (phase !== "unlocked") setView("main");

@@ -1,10 +1,10 @@
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@vault/api-client";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BLOCKED_NOTICE, RELOAD_NOTICE, type StorageNotice } from "./idb-storage";
 import { useOperator } from "./account";
-import type { Phase, Session } from "./session";
+import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes, type Phase, type Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
 import { AdminFeedbackListPage } from "./routes/admin-feedback-list";
@@ -89,6 +89,21 @@ export function StorageNoticeBanner({ storage }: { storage: StorageNotices }) {
   );
 }
 
+/** What the user must know after the vault's encryption key changed (Session.keyNotice), until dismissed. */
+export function KeyNoticeBanner() {
+  const session = useSession();
+  const notice = useSyncExternalStore(session.subscribe, () => session.keyNotice());
+  if (!notice) return null;
+  return (
+    <div className="notice notice-warn storage-notice" role="alert">
+      {notice}{" "}
+      <button type="button" className="btn btn-small" onClick={() => session.dismissKeyNotice()}>
+        OK
+      </button>
+    </div>
+  );
+}
+
 export function App({
   session,
   queryClient = defaultQueryClient,
@@ -105,6 +120,7 @@ export function App({
     <QueryClientProvider client={queryClient}>
       <SessionProvider session={session}>
         <StorageNoticeBanner storage={storage} />
+        <KeyNoticeBanner />
         <BrowserRouter>
           <AppRoutes />
         </BrowserRouter>
@@ -138,11 +154,31 @@ function useClearCacheOnLeavingUnlocked() {
   }, [phase, queryClient]);
 }
 
+/**
+ * Locks after the idle timeout (setting in localStorage; 0 = never) whenever the vault is open, whatever page shows:
+ * pages outside the vault (a confirmation link, recovery) don't keep it open for good.
+ */
+function useIdleLock() {
+  const session = useSession();
+  const { phase } = useSessionState();
+  const [lockMinutes, setLockMinutes] = useState(() => getAutoLockMinutes(localStorage));
+  useEffect(() => {
+    const changed = () => setLockMinutes(getAutoLockMinutes(localStorage));
+    window.addEventListener(AUTO_LOCK_EVENT, changed);
+    return () => window.removeEventListener(AUTO_LOCK_EVENT, changed);
+  }, []);
+  useEffect(() => {
+    if (phase !== "unlocked") return;
+    return createIdleLock({ timeoutMs: lockMinutes * 60_000, onIdle: () => session.lock(), target: document });
+  }, [session, lockMinutes, phase]);
+}
+
 /** The route table (tests render it inside a MemoryRouter). */
 export function AppRoutes() {
   const session = useSession();
   const otherTab = useSyncExternalStore(session.subscribe, () => session.inOtherTab());
   useClearCacheOnLeavingUnlocked();
+  useIdleLock();
   if (otherTab) return <OtherTabNotice />;
   return (
     <Routes>
