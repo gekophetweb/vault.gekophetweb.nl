@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, followKeyChange, keyChangeNotice, keyVersionOfRecord, wrapKeyForRecord } from "@vault/vault-client";
+import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, wrapKeyForRecord, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -61,6 +61,8 @@ type LoginAttempt = {
   readonly wrapKey: Uint8Array;
   /** The wrap key for this device's own record, when that has another salt (see `wrapKeyForRecord`). */
   readonly oldWrapKey?: Uint8Array | undefined;
+  /** What the user said when an earlier try stopped on a changed account key. */
+  readonly answer?: KeyChangeAnswer | undefined;
 };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
@@ -253,21 +255,21 @@ export class MobileSession {
    * prelogin, refuse weak KDF params, one Argon2 run, login. On `totp_required` the attempt is kept,
    * `totpRequired` turns true and this resolves: `submitTotp` finishes it.
    */
-  signIn(email: string, password: string): Promise<void> {
-    return this.run(() => this.doSignIn(email, password)).catch((e: unknown) => {
+  signIn(email: string, password: string, answer?: KeyChangeAnswer): Promise<void> {
+    return this.run(() => this.doSignIn(email, password, answer)).catch((e: unknown) => {
       throw networkAware(e);
     });
   }
 
-  private async doSignIn(email: string, password: string): Promise<void> {
+  private async doSignIn(email: string, password: string, answer?: KeyChangeAnswer): Promise<void> {
     if (this.st.phase === "unlocked") throw new VaultError("signed_in", "Already signed in");
     this.dropAttempt();
     if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, KDF_MIN);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, password, pre.salt, KDF_MIN);
-    this.attempt = { email, authKey, wrapKey, oldWrapKey };
+    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
+    this.attempt = { email, authKey, wrapKey, oldWrapKey, answer };
     await this.sendAttempt();
   }
 
@@ -350,7 +352,7 @@ export class MobileSession {
       }
       try {
         const accountKeyVersion = keyVersionOfRecord(res);
-        const notice = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
+        const { notice, keyIds } = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
         await this.deps.storage.putAccount({
           userId: res.userId,
           email: a.email,
@@ -358,6 +360,7 @@ export class MobileSession {
           salt: res.salt,
           wrappedAccountKey: res.wrappedAccountKey,
           accountKeyVersion,
+          keyIds,
           keys: res.keys,
         });
         await this.openAccount(res.userId, accountKey, res.keys, accountKeyVersion);
@@ -378,11 +381,13 @@ export class MobileSession {
 
   /**
    * The account key was rotated since this device's record was written: its cache moves to the new key (queued
-   * changes are kept). Returns what the user must know about it, or null.
+   * changes are kept). Returns what the user must know about it (or null) and the fingerprints for the new record.
+   * Throws when the user has to say something about it first (see `KeyChangeAnswer`).
    */
-  private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<string | null> {
+  private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<{ notice: string | null; keyIds: string[] }> {
     const cached = await this.deps.storage.getAccount(userId);
-    if (!cached || keyVersionOfRecord(cached) === accountKeyVersion) return null;
+    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer });
+    if (!change) return { notice: null, keyIds };
     // The account this device still holds open (locked) is under the old key: it ends here.
     const kept = this.acct;
     this.acct = null;
@@ -397,11 +402,12 @@ export class MobileSession {
       storage: this.deps.storage,
       userId,
       cached,
-      login: { accountKeyVersion },
+      change,
+      answer: a.answer,
       wrapKeys: [a.wrapKey, a.oldWrapKey],
       accountKey,
     });
-    return keyChangeNotice(moved);
+    return { notice: keyChangeNotice(moved), keyIds };
   }
 
   /** Closes an account in the background (its saves land first). */
@@ -923,7 +929,16 @@ export class MobileSession {
         await kept.unlock(accountKey, keys ?? null);
         account = kept;
       } else {
-        account = await VaultAccount.open({
+        let told = false;
+        const opened: VaultAccount = await VaultAccount.open({
+          // The account key was changed on another device: nothing more can be saved under this one.
+          onKeyChanged: () => {
+            if (told || this.acct !== opened || this.st.phase !== "unlocked") return;
+            told = true;
+            void this.run(async () => {
+              if (this.acct === opened) await this.abortLogin(PASSWORD_CHANGED_MESSAGE);
+            }).catch(() => undefined);
+          },
           api: this.api,
           storage: this.deps.storage,
           userId,
@@ -932,6 +947,7 @@ export class MobileSession {
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
         });
+        account = opened;
         this.acct = account;
         this.acctUser = userId;
       }

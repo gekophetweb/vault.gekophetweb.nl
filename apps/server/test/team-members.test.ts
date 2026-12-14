@@ -197,14 +197,19 @@ describe("team members", () => {
     expect(mails()).toBe(2);
   });
 
-  it("one address gets at most five invite mails a day from all teams together", async () => {
+  it("one address gets at most five invite mails a day, two from one sender: nobody can use up another's", async () => {
     const s = setup(db);
-    const admin = await newUser(s, "admin@example.com");
     const mails = () => s.mailer.sent.filter((m) => m.to === "target@example.com").length;
-    for (let i = 0; i < 7; i++) {
-      const t = await makeTeam(s, admin);
-      expect((await invite(s, admin, t.id, "target@example.com")).status).toBe(204);
-    }
+    const inviteFrom = async (email: string, n: number) => {
+      const u = await newUser(s, email);
+      for (let i = 0; i < n; i++) expect((await invite(s, u, (await makeTeam(s, u)).id, "target@example.com")).status).toBe(204);
+    };
+    await inviteFrom("a@example.com", 7);
+    expect(mails()).toBe(2);
+    await inviteFrom("b@example.com", 1);
+    expect(mails()).toBe(3);
+    await inviteFrom("c@example.com", 2);
+    await inviteFrom("d@example.com", 2);
     expect(mails()).toBe(5);
   });
 

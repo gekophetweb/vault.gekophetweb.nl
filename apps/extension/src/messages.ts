@@ -1,5 +1,6 @@
 import { browser } from "wxt/browser";
 import type { ItemPayload, UrlMatch } from "@vault/core";
+import type { KeyChangeAnswer } from "@vault/vault-client";
 import type { SessionState } from "./session";
 import type { VaultChoice } from "./storage/stores";
 import type { AwaitingCheckRow } from "./views";
@@ -7,7 +8,7 @@ import type { AwaitingCheckRow } from "./views";
 /** Popup -> background requests (spec §6). */
 export type Request =
   | { type: "state" }
-  | { type: "signIn"; email: string; password: string }
+  | { type: "signIn"; email: string; password: string; answer?: KeyChangeAnswer }
   | { type: "submitTotp"; code: string }
   | { type: "cancelSignIn" }
   | { type: "dismissNotice" }

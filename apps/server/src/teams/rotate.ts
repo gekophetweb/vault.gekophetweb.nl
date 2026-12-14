@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import type * as S from "@vault/api-client";
+import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -12,10 +12,13 @@ export type RotateBody = z.infer<typeof S.RotateTeamRequest>;
 export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota" | "last_admin" | "upgrade_required";
 
 /**
- * The rotate body limit: a whole team's storage plus room for its names, keys and JSON. A function,
- * not a constant: this module and vault/routes import each other.
+ * The rotate body limit: a team filled to every one of its limits must still fit, or its key could never be changed
+ * (and nobody removed) again. The storage quota, the ids and JSON around each item and folder, the folder names, the
+ * "passwords to change" list, and 1 MiB for the members' keys, the member list and the rest. A function, not a
+ * constant: this module and vault/routes import each other.
  */
-export const rotateBodyLimit = (): number => QUOTA_CHARS + 8 * 1024 * 1024;
+export const rotateBodyLimit = (): number =>
+  QUOTA_CHARS + S.MAX_ITEMS_PER_USER * 128 + S.MAX_FOLDERS_PER_USER * (S.MAX_NAME_CHARS + 128) + S.MAX_NOTES_CHARS + 1024 * 1024;
 
 /** True when `got` is exactly the set `want`, each id once. */
 function sameSet(got: readonly string[], want: readonly string[]): boolean {
@@ -57,9 +60,11 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
   }
 
   const members = await tx
-    .select({ id: teamMembers.userId })
+    .select({ id: teamMembers.userId, suspendedAt: teamMembers.suspendedAt })
     .from(teamMembers)
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.status, "confirmed")));
+  // Someone an admin is removing never gets the new key: the rotation that comes next takes them out.
+  if (members.some((m) => m.suspendedAt !== null)) return "conflict";
   const itemIds = await tx.select({ id: items.id }).from(items).where(eq(items.teamId, teamId));
   const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
   const ids = (rows: { id: string }[]) => rows.map((r) => r.id);

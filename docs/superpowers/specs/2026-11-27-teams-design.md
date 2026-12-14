@@ -408,3 +408,16 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - Creating a team with an id that a deleted team's log rows still name is refused, so a new team never shows an
   old team's log.
 - Open invites an admin sent are deleted when they are made a member, removed, or leave.
+
+## Security review changes, third round (2026-12-14)
+
+- **Passwords to change.** Each item is listed once, under the last removal it is due for. Finished and purged items go at
+  the next rotation, so the list is never longer than the team's items and always fits the request. A list that didn't
+  fit kept the next person from being removed.
+- **Rotation limits.** The body limit of `rotate` covers a team filled to every cap. One rotation per account is read at a
+  time, and there is a rate limit per account.
+- **Folder loops.** The server refuses a folder under itself whatever the case of the ids, the database has a check for
+  it, and clients stop at a loop in what the server sends.
+- **Emptying the trash.** `POST /api/teams/:id/empty-trash` (admin) deletes the team's trash for good, with a full pull for
+  every member after it. Logged as `team_trash_emptied`.
+- **Invite mails.** One person can send an address two invite mails a day, so nobody can use up the address's limit.

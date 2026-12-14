@@ -6,6 +6,7 @@ import { describeError } from "../errors";
 import { RegionSelect } from "../components/RegionSelect";
 import { VersionLine } from "../components/VersionLine";
 import { Access } from "./Access";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, type KeyChangeAnswer } from "@vault/vault-client";
 
 /** "https://host:port" for an https address (http only for localhost), otherwise null. */
 function parseOrigin(input: string): string | null {
@@ -24,9 +25,16 @@ export function SignIn({ state }: { state: PopupState }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ code: string; text: string } | null>(null);
+  // The vault's encryption key changed in a way the user has to say something about first (the error says what).
+  const [question, setQuestion] = useState<string | null>(null);
+  const [answer, setAnswer] = useState<KeyChangeAnswer>({});
   const [serverInput, setServerInput] = useState(server);
 
-  const fail = (e: unknown) => setError({ code: (e as { code?: string }).code ?? "", text: describeError(e) });
+  const fail = (e: unknown) => {
+    const code = (e as { code?: string }).code ?? "";
+    if (code === KEY_WENT_BACK || code === OLD_PASSWORD_NEEDED) setQuestion(code);
+    setError({ code, text: describeError(e) });
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -38,7 +46,7 @@ export function SignIn({ state }: { state: PopupState }) {
         await send({ type: "submitTotp", code: code.trim() });
         setCode("");
       } else {
-        await send({ type: "signIn", email: email.trim(), password: pw });
+        await send({ type: "signIn", email: email.trim(), password: pw, ...(question ? { answer } : {}) });
       }
       setPw("");
     } catch (err) {
@@ -108,6 +116,34 @@ export function SignIn({ state }: { state: PopupState }) {
               <label htmlFor="si-pw">Master password</label>
               <input id="si-pw" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} />
             </div>
+            {question === KEY_WENT_BACK && (
+              <label className="check">
+                <input type="checkbox" checked={answer.olderKey === true} onChange={(e) => setAnswer({ ...answer, olderKey: e.target.checked })} />
+                I restored the server from a backup. Use that key.
+              </label>
+            )}
+            {question === OLD_PASSWORD_NEEDED && (
+              <>
+                <div className="field">
+                  <label htmlFor="si-prev">Master password you used here before</label>
+                  <input
+                    id="si-prev"
+                    type="password"
+                    autoComplete="off"
+                    value={answer.previousPassword ?? ""}
+                    onChange={(e) => setAnswer({ ...answer, previousPassword: e.target.value })}
+                  />
+                </div>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={answer.discardChanges === true}
+                    onChange={(e) => setAnswer({ ...answer, discardChanges: e.target.checked })}
+                  />
+                  I don't have it. Delete those changes.
+                </label>
+              </>
+            )}
           </>
         )}
         {notice && (

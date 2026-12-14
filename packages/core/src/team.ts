@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
+import { assertNotWiped, decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
 import { openSealed, seal, type SealedString } from "./crypto/seal.js";
@@ -92,12 +92,13 @@ export function createTeamKey(): Uint8Array {
   return generateKey();
 }
 
-export function sealTeamKey(
+export async function sealTeamKey(
   teamKey: Uint8Array,
   recipientPub: Uint8Array,
   ref: TeamRef,
   userId: string,
 ): Promise<SealedString> {
+  assertNotWiped(teamKey);
   return seal(recipientPub, teamKey, teamKeyAad(ref, userId));
 }
 

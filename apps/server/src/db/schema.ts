@@ -173,6 +173,11 @@ export const teamMembers = pgTable(
     confirmedAt: ts("confirmed_at"),
     /** The admin who last fetched this accepted member's public key to confirm them. */
     confirmingAdminId: uuid("confirming_admin_id").references(() => users.id, { onDelete: "set null" }),
+    /**
+     * Set while an admin is removing this confirmed member: they can read and write nothing of the team any more, so
+     * they can't get in the way of the key change that removes them. Until then they are still in the signed list.
+     */
+    suspendedAt: ts("suspended_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -209,9 +214,26 @@ export const teamInviteMails = pgTable(
     recipientHash: text("recipient_hash").notNull(),
     /** No foreign key: deleting the team must not reset the limit. */
     teamId: uuid("team_id").notNull(),
+    /** Who sent it: one sender can't use up all the mails an address gets in a day. */
+    sentBy: uuid("sent_by"),
     sentAt: ts("sent_at").notNull(),
   },
   (t) => [index("team_invite_mails_recipient_idx").on(t.recipientHash, t.sentAt)],
+);
+
+/**
+ * Sign-up mails of the last day, by recipient and by the network that asked (both HMACs): nobody can flood an
+ * address by signing it up over and over, and one network can't use up all the mails that address gets in a day.
+ */
+export const signupMails = pgTable(
+  "signup_mails",
+  {
+    id: id(),
+    recipientHash: text("recipient_hash").notNull(),
+    netHash: text("net_hash").notNull(),
+    sentAt: ts("sent_at").notNull(),
+  },
+  (t) => [index("signup_mails_recipient_idx").on(t.recipientHash, t.sentAt)],
 );
 
 const spaceCols = () => ({
@@ -236,6 +258,7 @@ export const folders = pgTable(
     index("folders_user_revision_idx").on(t.userId, t.revision),
     index("folders_team_revision_idx").on(t.teamId, t.revision),
     check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
+    check("folders_not_own_parent_check", sql`${t.parentId} <> ${t.id}`),
     // Targets of the same-space foreign keys below and on items.
     uniqueIndex("folders_id_team_idx").on(t.id, t.teamId),
     uniqueIndex("folders_id_user_idx").on(t.id, t.userId),
@@ -280,21 +303,29 @@ export const spaceMoves = pgTable(
   (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
 );
 
-export const auditLog = pgTable("audit_log", {
-  id: id(),
-  /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
-  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
-  /** No foreign key: the id must survive the team (team_deleted rows). */
-  teamId: uuid("team_id"),
-  event: text("event").notNull(),
-  /** The member a team event is about (confirmed, role changed, removed); set null when their account goes. */
-  targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
-  /** A short detail of the event: the new role, or the email of a sent or revoked invite. */
-  detail: text("detail"),
-  ipHash: text("ip_hash"),
-  userAgent: text("user_agent"),
-  createdAt: ts("created_at").notNull().defaultNow(),
-});
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: id(),
+    /** Set null when the actor's account is deleted: team rows outlive the actor, personal rows are deleted with them. */
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    /** No foreign key: the id must survive the team (team_deleted rows). */
+    teamId: uuid("team_id"),
+    event: text("event").notNull(),
+    /** The member a team event is about (confirmed, role changed, removed); set null when their account goes. */
+    targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
+    /** A short detail of the event: the new role, or the email of a sent or revoked invite. */
+    detail: text("detail"),
+    ipHash: text("ip_hash"),
+    userAgent: text("user_agent"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("audit_log_team_idx").on(t.teamId, t.createdAt, t.id),
+    index("audit_log_user_idx").on(t.userId, t.createdAt),
+    index("audit_log_target_idx").on(t.targetUserId),
+  ],
+);
 
 export const emailTokens = pgTable(
   "email_tokens",
@@ -312,7 +343,7 @@ export const emailTokens = pgTable(
      */
     pending: jsonb("pending"),
   },
-  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash)],
+  (t) => [index("email_tokens_token_hash_idx").on(t.tokenHash), index("email_tokens_user_idx").on(t.userId)],
 );
 
 /** Failed-login counter per email (HMAC), kept for unknown emails too so lockout reveals nothing. */

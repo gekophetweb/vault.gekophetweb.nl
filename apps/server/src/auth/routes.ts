@@ -1,18 +1,21 @@
 import { createHmac } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
 import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq, clientIp } from "../audit.js";
-import { emailTokens, sessions, userKeys, users } from "../db/schema.js";
+import type { Db } from "../db/client.js";
+import { lockOn } from "../db/locks.js";
+import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipBucket, ipRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
 import { clearAttempts, emailHash, lockKeys, releaseAttempts, rememberNetwork, reserveAttempts } from "../security/lockout.js";
 import { checkNewMaterial, normEmail } from "../account/routes.js";
 import { verifyLoginTotp } from "../account/two-factor.js";
+import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
 import {
@@ -27,11 +30,15 @@ import {
 } from "./tokens.js";
 
 const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
-const isUniqueViolation = (e: unknown): boolean =>
-  typeof e === "object" && e !== null && (e as { code?: unknown }).code === "23505";
 
-/** Open later sign-ups kept per unverified email (the first sign-up's own link not counted). */
-export const MAX_PENDING_SIGNUPS = 10;
+/**
+ * Sign-up mails one address gets in a day, in all and asked for from one network. Every later sign-up of an
+ * unconfirmed address waits on its own mailed link, so this also bounds how many of those there are: none has to
+ * make room for another, and nobody can push out the owner's link.
+ */
+export const SIGNUP_MAILS_PER_DAY = 25;
+export const SIGNUP_MAILS_PER_NETWORK = 5;
+export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
 
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
 type PendingSignup = {
@@ -42,8 +49,6 @@ type PendingSignup = {
   wrappedAccountKeyRecovery: string;
   recoveryAuthHash: string;
   keys?: S.UserKeysDto;
-  /** The network it came from (HMAC): see dropOldPending. */
-  net?: string;
 };
 
 export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
@@ -73,52 +78,32 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   }
 
   /**
-   * Creates a 24 h single-use verification token and mails the link. `pending`: the credentials of a later sign-up
-   * of the still unverified email, kept on the token until its own link is confirmed (see verify-email).
+   * Creates a 24 h single-use verification token. `pending`: the credentials of a later sign-up of the still
+   * unverified email, kept on the token until its own link is confirmed (see verify-email).
    */
-  async function sendVerification(userId: string, email: string, pending?: PendingSignup): Promise<void> {
+  async function newVerification(tx: Tx, userId: string, pending?: PendingSignup): Promise<string> {
     const token = newToken();
-    await db.orm.insert(emailTokens).values({
+    await tx.insert(emailTokens).values({
       userId,
       tokenHash: hashToken(token),
       purpose: "verify",
       expiresAt: new Date(deps.clock().getTime() + EMAIL_TOKEN_TTL_MS),
       ...(pending ? { pending } : {}),
     });
-    await sendMail(
-      email,
-      "Verify your email address",
-      `Welcome to your vault. Confirm your email address within 24 hours:\n\n${config.appOrigin}/verify?token=${token}\n\nIf you did not create an account, ignore this message.`,
-    );
+    return token;
   }
 
-  /**
-   * Keeps at most MAX_PENDING_SIGNUPS - 1 open later sign-ups of a user, so a flood of them can't pile up rows. The
-   * network with the most of them loses its oldest first: someone signing up over and over pushes out their own
-   * links, not the owner's.
-   */
-  async function dropOldPending(userId: string): Promise<void> {
-    const open = await db.orm
-      .select({ id: emailTokens.id, net: sql<string | null>`${emailTokens.pending} ->> 'net'` })
-      .from(emailTokens)
-      .where(
-        and(
-          eq(emailTokens.userId, userId),
-          eq(emailTokens.purpose, "verify"),
-          isNull(emailTokens.usedAt),
-          sql`${emailTokens.pending} is not null`,
-        ),
-      )
-      .orderBy(asc(emailTokens.id));
-    const drop: string[] = [];
-    while (open.length > MAX_PENDING_SIGNUPS - 1) {
-      const perNet = new Map<string | null, number>();
-      for (const r of open) perNet.set(r.net, (perNet.get(r.net) ?? 0) + 1);
-      const most = Math.max(...perNet.values());
-      const [gone] = open.splice(open.findIndex((r) => perNet.get(r.net) === most), 1);
-      drop.push(gone!.id);
-    }
-    if (drop.length > 0) await db.orm.delete(emailTokens).where(inArray(emailTokens.id, drop));
+  /** Counts a sign-up mail to this address against both daily limits; false when one is used up. Holds the address' lock. */
+  async function maySendSignupMail(tx: Tx, recipientHash: string, netHash: string, now: Date): Promise<boolean> {
+    const since = new Date(now.getTime() - SIGNUP_MAIL_WINDOW_MS);
+    const sent = await tx
+      .select({ net: signupMails.netHash })
+      .from(signupMails)
+      .where(and(eq(signupMails.recipientHash, recipientHash), gt(signupMails.sentAt, since)));
+    if (sent.length >= SIGNUP_MAILS_PER_DAY) return false;
+    if (sent.filter((m) => m.net === netHash).length >= SIGNUP_MAILS_PER_NETWORK) return false;
+    await tx.insert(signupMails).values({ recipientHash, netHash, sentAt: now });
+    return true;
   }
 
   app.post("/register", ipRateLimit("register", limits.register, deps.clock), async (c) => {
@@ -138,46 +123,84 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       recoveryAuthHash,
     };
 
-    const [existing] = await db.orm
-      .select({ id: users.id, verified: users.emailVerifiedAt })
-      .from(users)
-      .where(emailEq(email))
-      .limit(1);
-    let userId: string | undefined;
-    if (!existing) {
-      try {
-        userId = await db.orm.transaction(async (tx) => {
-          const [row] = await tx
-            .insert(users)
-            .values({ email, ...creds })
-            .returning({ id: users.id });
-          if (row && b.keys) await tx.insert(userKeys).values({ userId: row.id, ...b.keys });
-          return row?.id;
-        });
-      } catch (e) {
-        if (!isUniqueViolation(e)) throw e;
+    const ip = clientIp(c);
+    const recipient = emailHash(config.preloginSecret, `signup\n${email}`);
+    const network = emailHash(config.preloginSecret, `signup\n${ip ? ipBucket(ip) : "unknown"}`);
+    const out = await db.orm.transaction(async (tx): Promise<{ link: string } | "has_account" | "no_mail"> => {
+      // Sign-ups of one address go one at a time: the mail count and "is there an account" hold until this commits.
+      await lockOn(tx, recipient);
+      // Over the limit nothing is kept either: a link nobody gets can't be confirmed. The answer is the same.
+      if (!(await maySendSignupMail(tx, recipient, network, deps.clock()))) return "no_mail";
+      const [existing] = await tx
+        .select({ id: users.id, verified: users.emailVerifiedAt })
+        .from(users)
+        .where(emailEq(email))
+        .for("update");
+      if (existing?.verified) return "has_account";
+      if (existing) {
+        // Counts as new again: the purge of abandoned sign-ups must not take it from under this one.
+        await tx.update(users).set({ createdAt: deps.clock() }).where(eq(users.id, existing.id));
+        // Whoever registered first could be a squatter, and so could whoever registers next. Each sign-up gets its
+        // own link carrying its own credentials; the first link confirmed with its own login key wins and voids the
+        // rest. Nothing is replaced now, so signing up again can't void the owner's link. Nothing can be logged in
+        // yet (login needs a verified email).
+        return { link: await newVerification(tx, existing.id, { ...creds, ...(b.keys ? { keys: b.keys } : {}) }) };
       }
-    } else if (!existing.verified) {
-      // Whoever registered first could be a squatter, and so could whoever registers next. Each sign-up gets its own
-      // link carrying its own credentials; the first link confirmed with its own login key wins and voids the rest.
-      // Nothing is replaced now, so signing up again can't void the owner's link. Nothing can be logged in yet
-      // (login needs a verified email).
-      const ip = clientIp(c);
-      const net = emailHash(config.preloginSecret, `signup\n${ip ? ipBucket(ip) : "unknown"}`);
-      await dropOldPending(existing.id);
-      await sendVerification(existing.id, email, { ...creds, net, ...(b.keys ? { keys: b.keys } : {}) });
-      return c.json({}, 201);
-    }
-    if (userId) {
-      await sendVerification(userId, email);
-    } else {
+      const [row] = await tx
+        .insert(users)
+        .values({ email, ...creds, createdAt: deps.clock() })
+        .returning({ id: users.id });
+      if (b.keys) await tx.insert(userKeys).values({ userId: row!.id, ...b.keys });
+      return { link: await newVerification(tx, row!.id) };
+    });
+    if (out === "has_account") {
       await sendMail(
         email,
         "You already have an account",
         `Someone tried to register ${email}, but you already have an account. Sign in instead, or use your recovery key if you forgot your password.\n\nIf this was not you, you can ignore this message.`,
       );
+    } else if (out !== "no_mail") {
+      await sendMail(
+        email,
+        "Verify your email address",
+        `Welcome to your vault. Confirm your email address within 24 hours:\n\n${config.appOrigin}/verify?token=${out.link}\n\nIf you did not create an account, ignore this message.`,
+      );
     }
     return c.json({}, 201);
+  });
+
+  /** The open sign-up a verification link belongs to: its login-key hash and KDF settings. Undefined: no such link. */
+  async function openSignup(token: string) {
+    const [row] = await db.orm
+      .select({ authHash: users.authHash, kdf: users.kdfParams, salt: users.kdfSalt, pending: emailTokens.pending })
+      .from(emailTokens)
+      .innerJoin(users, eq(users.id, emailTokens.userId))
+      .where(
+        and(
+          eq(emailTokens.tokenHash, hashToken(token)),
+          eq(emailTokens.purpose, "verify"),
+          isNull(emailTokens.usedAt),
+          gt(emailTokens.expiresAt, deps.clock()),
+          isNull(users.emailVerifiedAt),
+        ),
+      )
+      .limit(1);
+    if (!row) return undefined;
+    const signup = (row.pending ?? null) as PendingSignup | null;
+    return signup
+      ? { signup, authHash: signup.authHash, kdf: signup.kdfParams, salt: signup.kdfSalt }
+      : { signup, authHash: row.authHash, kdf: row.kdf, salt: row.salt };
+  }
+
+  /**
+   * The KDF settings and salt of the sign-up a link belongs to, to derive its login key with. Not prelogin: that
+   * answers by address, and several sign-ups of one address each have their own salt. Only for who holds the link.
+   */
+  app.post("/verify-email/params", ipRateLimit("verify-email-params", limits.login, deps.clock), async (c) => {
+    const { token } = await parseBody(c, S.VerifyEmailParamsRequest);
+    const open = await openSignup(token);
+    if (!open) return fail(c, 400, "validation", "Invalid or expired verification link");
+    return c.json({ kdf: open.kdf as KdfParams, salt: open.salt });
   });
 
   // An unknown, expired, used or already-verified-account token all give 400: tokens are single-use
@@ -187,23 +210,10 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/verify-email", ipRateLimit("verify-email", limits.login, deps.clock), async (c) => {
     const { token, authKey } = await parseBody(c, S.VerifyEmailRequest);
     const now = deps.clock();
-    const [pending] = await db.orm
-      .select({ authHash: users.authHash, signup: emailTokens.pending })
-      .from(emailTokens)
-      .innerJoin(users, eq(users.id, emailTokens.userId))
-      .where(
-        and(
-          eq(emailTokens.tokenHash, hashToken(token)),
-          eq(emailTokens.purpose, "verify"),
-          isNull(emailTokens.usedAt),
-          gt(emailTokens.expiresAt, now),
-          isNull(users.emailVerifiedAt),
-        ),
-      )
-      .limit(1);
-    if (!pending) return fail(c, 400, "validation", "Invalid or expired verification link");
-    const signup = (pending.signup ?? null) as PendingSignup | null;
-    if (!(await verifySecret(signup ? signup.authHash : pending.authHash, authKey))) {
+    const open = await openSignup(token);
+    if (!open) return fail(c, 400, "validation", "Invalid or expired verification link");
+    const { signup } = open;
+    if (!(await verifySecret(open.authHash, authKey))) {
       return fail(c, 401, "invalid_credentials", "This password doesn't belong to this sign-up");
     }
     const ok = await db.orm.transaction(async (tx) => {
@@ -220,7 +230,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         )
         .returning({ userId: emailTokens.userId });
       if (!row) return false;
-      const { keys, net: _net, ...creds } = signup ?? {};
+      const { keys, ...creds } = signup ?? {};
       const verified = await tx
         .update(users)
         .set({ ...(signup ? creds : {}), emailVerifiedAt: now })
@@ -232,11 +242,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         await tx.delete(userKeys).where(eq(userKeys.userId, row.userId));
         if (keys) await tx.insert(userKeys).values({ userId: row.userId, ...keys });
       }
-      // The other sign-ups' links are void now.
+      // The other sign-ups' links are void now, and no sign-up's wrapped keys stay behind.
       await tx
         .update(emailTokens)
-        .set({ usedAt: now })
-        .where(and(eq(emailTokens.userId, row.userId), eq(emailTokens.purpose, "verify"), isNull(emailTokens.usedAt)));
+        .set({ usedAt: now, pending: null })
+        .where(and(eq(emailTokens.userId, row.userId), eq(emailTokens.purpose, "verify")));
       return true;
     });
     if (!ok) return fail(c, 400, "validation", "Invalid or expired verification link");
@@ -249,7 +259,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const [u] = await db.orm
       .select({ kdf: users.kdfParams, salt: users.kdfSalt })
       .from(users)
-      .where(and(emailEq(email), isNull(users.deletedAt)))
+      // An unconfirmed sign-up is like no account at all: whoever signs someone else's address up would otherwise
+      // learn from the salt coming back (or not) whether that address already had one.
+      .where(and(emailEq(email), isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
       .limit(1);
     if (u) return c.json({ kdf: u.kdf as KdfParams, salt: u.salt });
     // Deterministic fake salt: the same unknown email always gets the same answer.
@@ -271,7 +283,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const [u] = await db.orm
       .select()
       .from(users)
-      .where(and(emailEq(email), isNull(users.deletedAt)))
+      // An unconfirmed sign-up answers like an unknown email (see prelogin).
+      .where(and(emailEq(email), isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
       .limit(1);
     // Unknown email: verify against a dummy hash so timing does not reveal the account.
     const valid = await verifySecret(u ? u.authHash : await dummyHash(), b.authKey);
@@ -279,10 +292,6 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!u || !valid) {
       if (u) await audit(db, u.id, "login_failed", req);
       return fail(c, 401, "invalid_credentials", "Invalid email or password");
-    }
-    if (!u.emailVerifiedAt) {
-      await release();
-      return fail(c, 403, "email_unverified", "Verify your email address first");
     }
 
     // Only reachable with the right authKey, so these answers do not help enumerate accounts.
@@ -402,4 +411,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   return app;
+}
+
+/**
+ * Verification links that were used or ran out, with the wrapped keys of the sign-ups on them, and accounts whose
+ * last link ran out unconfirmed (nothing was ever stored in those: signing in needs a confirmed address).
+ */
+export async function purgeSignups(db: Db, now: Date): Promise<void> {
+  const at = sql`${now.toISOString()}::timestamptz`;
+  await db.orm.delete(emailTokens).where(or(isNotNull(emailTokens.usedAt), lte(emailTokens.expiresAt, now)));
+  // In one statement, the row locked by its delete: a sign-up that adds a link now either lands first or starts anew.
+  await db.orm.delete(users).where(
+    sql`${users.emailVerifiedAt} is null and ${users.createdAt} < ${at} - interval '1 day'
+      and not exists (select 1 from ${emailTokens} t where t.user_id = ${users.id})`,
+  );
+  await db.orm.delete(signupMails).where(lte(signupMails.sentAt, new Date(now.getTime() - SIGNUP_MAIL_WINDOW_MS)));
 }

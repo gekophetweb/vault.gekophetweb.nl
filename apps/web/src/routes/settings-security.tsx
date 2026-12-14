@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useReducer, useState, type FormEvent, ty
 import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
-import { createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
+import { VaultError, createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
+import { materialApplied, replyLost } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
 import { SecretInput } from "../components/SecretInput";
@@ -53,15 +54,6 @@ function useAction() {
 
 // ---- change password ----
 
-/** True when the server already holds this salt for the account (the change went through). */
-async function committed(session: ReturnType<typeof useSession>, email: string, salt: string): Promise<boolean> {
-  try {
-    return (await session.api.prelogin({ email })).salt === salt;
-  } catch {
-    return false;
-  }
-}
-
 export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled?: boolean }) {
   const session = useSession();
   const { email } = useSessionState();
@@ -90,8 +82,13 @@ export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled
           await session.api.changePassword({ currentAuthKey, ...material, ...(showCode ? { totpCode: code.trim() } : {}) });
         } catch (err) {
           if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
-          // The answer may have been lost after the server committed: its salt tells which.
-          if (!email || !(await committed(session, email, material.salt))) throw err;
+          if (!email || !replyLost(err)) throw err;
+          // The answer got lost: the server's salt tells whether the change went through.
+          const applied = await materialApplied(session.api, email, material.salt);
+          if (applied === null) {
+            throw new VaultError("password_uncertain", "The server didn't answer, so it isn't clear whether your password was changed. Next time, try the new one first, then the old one.");
+          }
+          if (!applied) throw err;
         }
         // Offline unlock must use the new password from now on.
         await session.updateAccountCache(material);

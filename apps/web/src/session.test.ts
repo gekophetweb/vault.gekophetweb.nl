@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
-import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE } from "@vault/vault-client";
+import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount, rewrapForNewPassword } from "@vault/core";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, type KeyChangeAnswer } from "@vault/vault-client";
 import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -769,8 +769,79 @@ describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
     await s.syncAndWait();
     expect(names(s)).toEqual(["Bank", "Made offline"]);
     expect(s.vault!.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
-    expect(s.keyNotice()).toBeNull();
+    expect(s.keyNotice()).toContain("re-encrypted with a new key");
     expect((await storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
+    s.dispose();
+  });
+
+  /** This device holds an offline edit under the old key, from when the password was still `OLD_PW`; both changed elsewhere. */
+  const OLD_PW = "the password from before";
+  async function bothChanged() {
+    const { server, storage, s } = await signedIn();
+    server.state.offline = true;
+    await s.vault!.saveItem(null, newItemPayload({ name: "Made offline" }), null);
+    await s.syncAndWait();
+    const { accountKey } = await s.confirmPassword(server.password);
+    await s.updateAccountCache(await rewrapForNewPassword(accountKey, OLD_PW));
+    s.lock();
+    server.state.offline = false;
+    const other = new Session({ storage: freshStorage(), local: otherLocal(), fetch: server.fetch, baseUrl: "", locks: null });
+    await other.completeLogin(await other.prepareLogin("a@example.com", server.password));
+    const { recoveryKey } = await other.rotateAccountKey(server.password);
+    other.dispose();
+    await expect(s.unlock(OLD_PW)).rejects.toMatchObject({ code: PASSWORD_CHANGED_ELSEWHERE });
+    return { server, storage, s, recoveryKey };
+  }
+
+  it("a queue from before both the password and the key changed waits for the old password", async () => {
+    const { server, storage, s } = await bothChanged();
+    const rec = await storage.getAccount(USER_ID);
+    const signIn = async (answer?: KeyChangeAnswer) => s.completeLogin(await s.prepareLogin("a@example.com", server.password, answer));
+    await expect(signIn()).rejects.toMatchObject({ code: OLD_PASSWORD_NEEDED, message: expect.stringContaining("1 change") });
+    await expect(signIn({ previousPassword: "not that one" })).rejects.toMatchObject({ code: OLD_PASSWORD_NEEDED });
+    expect(await storage.getAccount(USER_ID)).toEqual(rec);
+    expect((await storage.load(USER_ID, "personal"))!.pending).toHaveLength(1);
+    await signIn({ previousPassword: OLD_PW });
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank", "Made offline"]);
+    s.dispose();
+  });
+
+  it("recovering an account that was re-encrypted elsewhere keeps the record the queue needs", async () => {
+    const { storage, s, recoveryKey, server } = await bothChanged();
+    const rec = await storage.getAccount(USER_ID);
+    server.state.acct.registration.wrappedAccountKeyRecovery = String(
+      (server.state.rotated!.newRecovery as Record<string, unknown>).wrappedAccountKeyRecovery,
+    ) as typeof server.state.acct.registration.wrappedAccountKeyRecovery;
+    server.state.recoveryAuth = await deriveRecoveryAuth(recoveryKey);
+    await s.finishRecovery(await s.startRecovery("a@example.com", recoveryKey), "a brand new master password");
+    expect(await storage.getAccount(USER_ID)).toEqual(rec);
+    s.dispose();
+  });
+
+  it("stops when the server offers a key this device already replaced, until the user says it's right", async () => {
+    const { server, storage, s } = await signedIn();
+    const rec = (await storage.getAccount(USER_ID))!;
+    s.lock();
+    const newer = { ...rec, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] };
+    await storage.putAccount(newer);
+    await expect(s.completeLogin(await s.prepareLogin("a@example.com", server.password))).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    expect(s.state().phase).toBe("anon");
+    expect(await storage.getAccount(USER_ID)).toEqual(newer);
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password, { olderKey: true }));
+    expect(s.state().phase).toBe("unlocked");
+    expect(s.keyNotice()).toContain("before your last key change");
+    s.dispose();
+  });
+
+  it("signs out at once, keeping the change, when a write is refused because the key changed elsewhere", async () => {
+    const { server, storage, s } = await signedIn();
+    server.state.accountKeyVersion = 2;
+    await s.vault!.saveItem(null, newItemPayload({ name: "Late" }), null);
+    await s.syncAndWait();
+    await vi.waitFor(() => expect(s.state().phase).toBe("anon"));
+    expect(s.signInNotice()).toContain("changed on another device");
+    expect((await storage.load(USER_ID, "personal"))!.pending).toHaveLength(1);
     s.dispose();
   });
 });
@@ -811,14 +882,26 @@ describe("Session.rotateAccountKey: the new recovery key", () => {
     installFastArgon2();
   });
 
-  it("is dropped when the vault locks before it was saved", async () => {
+  it("is dropped when the vault locks before it was saved, and the user is told, also after a reload", async () => {
     const server = await fakeServer();
-    const s = newSession(server);
+    const storage = freshStorage();
+    const s = newSession(server, storage);
     await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
     await s.rotateAccountKey(server.password);
     expect(s.unsavedRecoveryKey()).not.toBeNull();
+    // A closed tab: only the flag is left.
+    const reloaded = newSession(server, storage);
+    await reloaded.ready;
+    expect(reloaded.keyNotice()).toBe(ROTATED_KEY_UNSEEN);
+    reloaded.dispose();
     s.lock();
     expect(s.unsavedRecoveryKey()).toBeNull();
+    expect(s.keyNotice()).toBe(ROTATED_KEY_UNSEEN);
+    s.dismissKeyNotice();
+    const later = newSession(server, storage);
+    await later.ready;
+    expect(later.keyNotice()).toBeNull();
+    later.dispose();
     s.dispose();
   });
 });

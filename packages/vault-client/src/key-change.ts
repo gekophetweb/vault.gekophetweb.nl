@@ -1,5 +1,5 @@
 import { ApiError } from "@vault/api-client";
-import { assertKdfParams, deriveLoginKeys, openAccountKey, rekeyFolderName, rekeyItem, type KdfParams } from "@vault/core";
+import { VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
 import type { AccountApi } from "./account.js";
 import { PERSONAL_SPACE, type CachedVault, type PendingWrite, type VaultStorage } from "./storage.js";
 
@@ -9,14 +9,20 @@ import { PERSONAL_SPACE, type CachedVault, type PendingWrite, type VaultStorage 
  * account no longer has (409 account_key_changed) instead of storing a row nobody can open. The version belongs to
  * the open account, never to the session: a write queued before a rotation can't borrow the new one.
  */
-export function withAccountKeyVersion(api: AccountApi, version: number): AccountApi {
+export function withAccountKeyVersion(api: AccountApi, version: number, onKeyChanged?: () => void): AccountApi {
   const v = { accountKeyVersion: version };
+  // The refusal is final for this open account: `onKeyChanged` lets the app ask for a new sign-in right away.
+  const told = <T>(p: Promise<T>): Promise<T> =>
+    p.catch((e: unknown) => {
+      if (e instanceof ApiError && e.serverBody && e.code === "account_key_changed") onKeyChanged?.();
+      throw e;
+    });
   return {
     ...api,
-    putSignKey: (b) => api.putSignKey({ ...b, ...v }),
-    putSpaceList: (b) => api.putSpaceList({ ...b, ...v }),
-    putItem: (id, b) => api.putItem(id, b.teamId === undefined ? { ...b, ...v } : b),
-    putFolder: (id, b) => api.putFolder(id, b.teamId === undefined ? { ...b, ...v } : b),
+    putSignKey: (b) => told(api.putSignKey({ ...b, ...v })),
+    putSpaceList: (b) => told(api.putSpaceList({ ...b, ...v })),
+    putItem: (id, b) => told(api.putItem(id, b.teamId === undefined ? { ...b, ...v } : b)),
+    putFolder: (id, b) => told(api.putFolder(id, b.teamId === undefined ? { ...b, ...v } : b)),
   };
 }
 
@@ -25,13 +31,15 @@ export function withAccountKeyVersion(api: AccountApi, version: number): Account
  * ones) are sealed again under it; what neither key opens is dropped and counted. The cached server rows are under
  * the old key, so they go and the next sync fetches them all. Team caches don't depend on the account key and stay.
  * `oldKey` null: it can't be opened any more. Running it again changes nothing, so a crash halfway is harmless.
- * No vault may have the cache open meanwhile.
+ * No vault may have the cache open meanwhile. `onLost` runs before anything is saved when something would be dropped:
+ * throw from it to leave the cache as it is.
  */
 export async function moveCacheToNewKey(
   storage: VaultStorage,
   userId: string,
   oldKey: Uint8Array | null,
   newKey: Uint8Array,
+  onLost?: (lost: number) => void,
 ): Promise<{ lost: number }> {
   const cache = await storage.load(userId, PERSONAL_SPACE);
   if (!cache) return { lost: 0 };
@@ -48,6 +56,7 @@ export async function moveCacheToNewKey(
   for (const w of cache.pending) pending.push(...(await move(w, w)));
   const rejected: CachedVault["rejected"] = [];
   for (const r of cache.rejected) rejected.push(...(await move(r, r.write)));
+  if (lost > 0) onLost?.(lost);
   await storage.save(userId, PERSONAL_SPACE, { ...cache, revision: 0, items: [], folders: [], pending, rejected });
   return { lost };
 }
@@ -72,7 +81,92 @@ async function moveWrite(w: PendingWrite, oldKey: Uint8Array | null, newKey: Uin
 }
 
 /** What a device's account record says about the account key it was written for. */
-export type KeyRecord = { salt: string; wrappedAccountKey: string; accountKeyVersion?: number };
+export type KeyRecord = {
+  salt: string;
+  wrappedAccountKey: string;
+  accountKeyVersion?: number;
+  /** Fingerprints of the account keys this device has had, the current one last (`accountKeyId`). */
+  keyIds?: string[];
+  keys?: { publicKey: string; privateKeyEnc: string } | null;
+};
+
+/** A fingerprint of a (random, 256-bit) account key: enough to recognize it, useless to anyone without it. */
+export async function accountKeyId(accountKey: Uint8Array): Promise<string> {
+  const label = utf8("account-key-id:");
+  const input = new Uint8Array(label.length + accountKey.length);
+  input.set(label);
+  input.set(accountKey, label.length);
+  try {
+    return toB64url(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", input)));
+  } finally {
+    input.fill(0);
+  }
+}
+
+const MAX_KEY_IDS = 50;
+
+/** `ids` with the key now in use last (`AccountRecord.keyIds`). */
+export async function withKeyId(ids: readonly string[] | undefined, accountKey: Uint8Array): Promise<string[]> {
+  const id = await accountKeyId(accountKey);
+  return [...(ids ?? []).filter((x) => x !== id), id].slice(-MAX_KEY_IDS);
+}
+
+/**
+ * `VaultError` code: the server offers an account key this device already replaced, or another one under the same
+ * version. After a backup was put back that is right; otherwise someone who has the old key is trying to get this
+ * device's changes under it. Nothing was changed: sign in again with `olderKey` once the user says it's right.
+ */
+export const KEY_WENT_BACK = "account_key_went_back";
+/**
+ * `VaultError` code: changes made on this device wait under an account key that the password just typed doesn't open
+ * (the password and the key were both changed elsewhere). Nothing was changed: sign in again with the previous
+ * password, or with `discardChanges`.
+ */
+export const OLD_PASSWORD_NEEDED = "old_password_needed";
+
+/** The user's answers to KEY_WENT_BACK and OLD_PASSWORD_NEEDED, given with the next sign-in. */
+export type KeyChangeAnswer = { olderKey?: boolean; previousPassword?: string; discardChanges?: boolean };
+
+/**
+ * What the key of a sign-in is to this device: the one it has (null), a newer one, or an older (or other) one. The
+ * keys themselves are compared, not only the versions: those are the server's word. Throws KEY_WENT_BACK for an older
+ * one unless `answer.olderKey`. `keyIds` goes into the new record.
+ */
+export async function compareAccountKey(i: {
+  cached: KeyRecord | null;
+  accountKeyVersion: number;
+  accountKey: Uint8Array;
+  answer?: KeyChangeAnswer | undefined;
+}): Promise<{ change: "newer" | "older" | null; keyIds: string[] }> {
+  const keyIds = await withKeyId(i.cached?.keyIds, i.accountKey);
+  if (!i.cached) return { change: null, keyIds };
+  const was = keyVersionOfRecord(i.cached);
+  const known = i.cached.keyIds ?? [];
+  const id = keyIds[keyIds.length - 1]!;
+  let same: boolean;
+  if (known.length > 0) same = known[known.length - 1] === id;
+  // A record from before fingerprints: its own copy of the private key is sealed under the key it was written for.
+  else if (i.cached.keys) same = await opensUserKeys(i.accountKey, i.cached.keys);
+  else same = was === i.accountKeyVersion;
+  if (same) return { change: null, keyIds };
+  if (i.accountKeyVersion > was && !known.includes(id)) return { change: "newer", keyIds };
+  if (!i.answer?.olderKey) {
+    throw new VaultError(
+      KEY_WENT_BACK,
+      "The server sent an encryption key from before your last key change. Nothing on this device was changed or sent. Only go on if you restored the server from a backup. If you didn't, someone may have your old key.",
+    );
+  }
+  return { change: "older", keyIds };
+}
+
+async function opensUserKeys(accountKey: Uint8Array, keys: { publicKey: string; privateKeyEnc: string }): Promise<boolean> {
+  try {
+    (await openUserKeys(accountKey, keys)).privateKey.fill(0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** The account key version of a login answer or an account record (one from before versions: the first). */
 export const keyVersionOfRecord = (r: { accountKeyVersion?: number | undefined }): number => r.accountKeyVersion ?? 1;
@@ -105,28 +199,36 @@ export async function wrapKeyForRecord(
 /**
  * At sign-in: when the account key was rotated since this device's record was written, moves the cache over (see
  * `moveCacheToNewKey`). Call it before the record is replaced. `wrapKeys` are the keys derived from the password just
- * typed: under the new salt, and under the record's salt when that differs. Returns null when nothing changed.
- * `older`: the server went back to a key version from before the one this device knew.
+ * typed: under the new salt, and under the record's salt when that differs. `change` is what `compareAccountKey` said.
+ * Returns null when nothing changed. When none of `wrapKeys` opens the old key while changes wait under it, it throws
+ * OLD_PASSWORD_NEEDED with nothing changed, unless `answer.discardChanges`.
  */
 export async function followKeyChange(i: {
   storage: VaultStorage;
   userId: string;
   cached: KeyRecord | null;
-  login: { accountKeyVersion?: number | undefined };
+  change: "newer" | "older" | null;
+  answer?: KeyChangeAnswer | undefined;
   wrapKeys: (Uint8Array | undefined)[];
   accountKey: Uint8Array;
 }): Promise<{ lost: number; older: boolean } | null> {
-  if (!i.cached) return null;
-  const was = keyVersionOfRecord(i.cached);
-  const is = keyVersionOfRecord(i.login);
-  if (was === is) return null;
+  if (!i.cached || !i.change) return null;
   let oldKey: Uint8Array | null = null;
   for (const wrapKey of i.wrapKeys) {
     if (wrapKey && !oldKey) oldKey = await openAccountKey(wrapKey, i.cached.wrappedAccountKey).catch(() => null);
   }
   try {
-    const { lost } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey);
-    return { lost, older: is < was };
+    const { lost } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey, (n) => {
+      if (oldKey || i.answer?.discardChanges) return;
+      const what = n === 1 ? "1 change made on this device hasn't" : `${n} changes made on this device haven't`;
+      throw new VaultError(
+        OLD_PASSWORD_NEEDED,
+        !i.answer?.previousPassword
+          ? `${what} been synced yet, from before your password and encryption key were changed. Enter the master password you used here before to keep ${n === 1 ? "it" : "them"}.`
+          : "That isn't the master password you used here before.",
+      );
+    });
+    return { lost, older: i.change === "older" };
   } finally {
     oldKey?.fill(0);
   }
@@ -138,15 +240,19 @@ export function keyChangeNotice(r: { lost: number; older: boolean } | null): str
   const parts: string[] = [];
   if (r.older) {
     parts.push(
-      "The server went back to an encryption key from before your last key change. If you changed it because someone may have had your key, and you didn't restore the server from a backup, change it again under Settings > Security on the website.",
+      "Your vault is back on an encryption key from before your last key change. If you changed it because someone may have had your key, change it again under Settings > Security on the website.",
+    );
+  } else {
+    parts.push(
+      "Your vault was re-encrypted with a new key since you last used it on this device. If you didn't do that, change your master password and re-encrypt your vault under Settings > Security on the website.",
     );
   }
   if (r.lost > 0) {
     parts.push(
-      `${r.lost} ${r.lost === 1 ? "change" : "changes"} made on this device before your vault was re-encrypted couldn't be opened any more and ${r.lost === 1 ? "is" : "are"} gone.`,
+      `${r.lost} ${r.lost === 1 ? "change" : "changes"} made on this device before that ${r.lost === 1 ? "is" : "are"} gone: ${r.lost === 1 ? "it" : "they"} couldn't be opened any more.`,
     );
   }
-  return parts.length > 0 ? parts.join(" ") : null;
+  return parts.join(" ");
 }
 
 /**
@@ -159,19 +265,22 @@ export function replyLost(e: unknown): boolean {
 
 /**
  * After a lost reply to a request that sets new password material: true when the server has it (it answers with
- * the new salt), false when it still has other material, null when it can't be asked.
+ * the new salt), false when it still has other material, null when it can't be asked. The request itself may still be
+ * on its way, or waiting in the server, so "other material" only counts after asking `tries` times, or at once with
+ * `settled`: the caller knows it can't arrive any more.
  */
 export async function materialApplied(
   api: { prelogin(req: { email: string }): Promise<{ salt: string }> },
   email: string,
   salt: string,
-  opts: { tries?: number; delayMs?: number } = {},
+  opts: { tries?: number; delayMs?: number; settled?: boolean } = {},
 ): Promise<boolean | null> {
-  const tries = opts.tries ?? 3;
+  const tries = opts.tries ?? 5;
   for (let n = 1; ; n++) {
     const pre = await api.prelogin({ email }).catch(() => null);
-    if (pre) return pre.salt === salt;
-    if (n >= tries) return null;
+    if (pre?.salt === salt) return true;
+    if (pre && opts.settled) return false;
+    if (n >= tries) return pre ? false : null;
     await new Promise((r) => setTimeout(r, opts.delayMs ?? 1000));
   }
 }

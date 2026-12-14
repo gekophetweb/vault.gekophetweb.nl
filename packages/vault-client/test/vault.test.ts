@@ -247,6 +247,20 @@ describe("conflicts", () => {
     expect(byName(a, "Mail")!.version).toBe(afterAck.version);
   });
 
+  it("saving a folder under a loop the server sent ends (and a folder can't go into itself)", async () => {
+    const api = new FakeApi();
+    const v = await open(api);
+    const a = await v.saveFolder(null, "A", null);
+    const b = await v.saveFolder(null, "B", a);
+    await v.sync();
+    await expect(v.saveFolder(a, "A", b)).rejects.toMatchObject({ code: "invalid_parent" });
+    const rowA = api.folderRows.get(a)!;
+    api.folderRows.set(a, { ...rowA, parentId: b, revision: ++api.revision });
+    await v.sync();
+    const c = await v.saveFolder(null, "C", b);
+    expect(v.folders().find((f) => f.id === c)?.parentId).toBe(b);
+  });
+
   it("saveFolder accepts builtOn; folder names stay last-writer-wins after the 409", async () => {
     const api = new FakeApi();
     const a = await open(api);

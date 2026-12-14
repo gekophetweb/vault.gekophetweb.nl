@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
-import { VaultAccount } from "@vault/vault-client";
+import { KEY_WENT_BACK, VaultAccount } from "@vault/vault-client";
 import { ExtensionSession, deviceName } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
@@ -477,7 +477,7 @@ describe("ExtensionSession", () => {
 
     // Signed in from the lock screen, with the old account still held.
     await s.signIn(EMAIL, server.password);
-    expect(s.state()).toMatchObject({ phase: "unlocked", notice: null });
+    expect(s.state()).toMatchObject({ phase: "unlocked", notice: expect.stringContaining("re-encrypted with a new key") });
     await s.account()!.sync();
     expect(s.account()!.personal.items().map((i) => i.payload.name).sort()).toEqual(["Bank", "Queued"]);
     expect(s.account()!.personal.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
@@ -485,13 +485,19 @@ describe("ExtensionSession", () => {
     expect((await storage.getAccount(USER_ID))!.accountKeyVersion).toBe(2);
   });
 
-  it("says so when the server went back to an older account key; the notice goes when read", async () => {
+  it("stops when the server offers a key this device already replaced, until the user says it's right", async () => {
     const server = await fakeServer();
     const storage = freshStorage();
     const s = await signedIn(server, storage);
+    const rec = (await storage.getAccount(USER_ID))!;
+    expect(rec.keyIds).toHaveLength(1);
     await s.lock();
-    await storage.putAccount({ ...(await storage.getAccount(USER_ID))!, accountKeyVersion: 2 });
-    await s.signIn(EMAIL, server.password);
+    const newer = { ...rec, accountKeyVersion: 2, keyIds: [...rec.keyIds!, "the-newer-key"] };
+    await storage.putAccount(newer);
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    expect(s.state().phase).toBe("anon");
+    expect(await storage.getAccount(USER_ID)).toEqual(newer);
+    await s.signIn(EMAIL, server.password, { olderKey: true });
     expect(s.state().phase).toBe("unlocked");
     expect(s.state().notice).toContain("before your last key change");
     s.dismissNotice();

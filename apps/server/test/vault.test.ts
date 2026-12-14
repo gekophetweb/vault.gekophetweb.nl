@@ -465,6 +465,34 @@ describe("purge", () => {
     expect(Number(u!.purged_revision)).toBeGreaterThan(0);
   });
 
+  it("a folder can't be made its own parent with its id in capitals, not even in the database", async () => {
+    const { A, a } = await world();
+    const id = uuid();
+    const { revision } = await json(await A.putFolder(id));
+    expect((await A.putFolder(id, { parentId: id.toUpperCase(), baseRevision: revision })).status).toBe(400);
+    await expect(db.sql`update folders set parent_id = id where user_id = ${a.userId}`).rejects.toThrow(/folders_not_own_parent_check/);
+  });
+
+  it("a space that can't be purged doesn't keep the others' trash around", async () => {
+    const { A, B, a } = await world();
+    const now = new Date("2026-06-01T00:00:00Z");
+    const [ofA, ofB] = [uuid(), uuid()];
+    for (const [X, id] of [[A, ofA], [B, ofB]] as const) {
+      await X.putItem(id);
+      await X.delItem(id);
+    }
+    await db.sql`update items set deleted_at = ${new Date(now.getTime() - 31 * DAY).toISOString()}`;
+    await db.sql.unsafe(`create function no_purge() returns trigger language plpgsql as $$ begin
+      if old.user_id = '${a.userId}' then raise exception 'no'; end if; return old; end $$;
+      create trigger no_purge before delete on items for each row execute function no_purge()`);
+    try {
+      await expect(purgeDeleted(db, now)).rejects.toThrow();
+      expect((await db.sql`select id from items`).map((r) => r.id)).toEqual([ofA]);
+    } finally {
+      await db.sql.unsafe("drop trigger no_purge on items; drop function no_purge()");
+    }
+  });
+
   it("a purge of A's old rows leaves B's recent deletion and B's purged_revision alone", async () => {
     const { A, B, b } = await world();
     const now = new Date("2026-06-01T00:00:00Z");
@@ -564,15 +592,15 @@ describe("startMaintenance", () => {
       const broken = { sql: {}, orm: { selectDistinct: boom, delete: boom } } as never;
       const stop = startMaintenance({ db: broken, clock: () => new Date() });
       await vi.advanceTimersByTimeAsync(0);
-      expect(spy).toHaveBeenCalledTimes(3); // boot: all three jobs failed
+      expect(spy).toHaveBeenCalledTimes(5); // boot: every job failed
       await vi.advanceTimersByTimeAsync(4 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(3); // not yet
+      expect(spy).toHaveBeenCalledTimes(5); // not yet
       await vi.advanceTimersByTimeAsync(60_000 + 1);
-      expect(spy).toHaveBeenCalledTimes(6); // retried at 5 min
+      expect(spy).toHaveBeenCalledTimes(10); // retried at 5 min
       await vi.advanceTimersByTimeAsync(10 * 60_000);
-      expect(spy).toHaveBeenCalledTimes(6); // no further retries
+      expect(spy).toHaveBeenCalledTimes(10); // no further retries
       await vi.advanceTimersByTimeAsync(DAY);
-      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(9); // the daily tick
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(15); // the daily tick
       stop();
     } finally {
       spy.mockRestore();
