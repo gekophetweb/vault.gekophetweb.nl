@@ -329,11 +329,16 @@ describe("VaultData", () => {
     const acc = new FakeAccount(new FakeVault([]), [{ id: "t", name: "T", unverified: false, vault: t, lastError: { code: "team_key_untrusted", message } }]);
     const d = setup(acc);
     expect(d.syncStatus()).toEqual({ pending: 0, error: message, rejected: 0 });
-    // A vault's own error comes first; other team errors (a failed rotation) are not this.
+    // A vault's own error comes first; then the team's key; then other team errors (a failed rotation).
     t.st = { pending: 0, rejected: 0, lastError: { message: "Can't reach the server" } };
     expect(d.syncStatus().error).toBe("Can't reach the server");
     t.st = { pending: 0, rejected: 0, lastError: null };
     acc.teamList = acc.teamList.map((x) => ({ ...x, lastError: { code: "conflict", message: "Rotation failed" } }));
+    expect(d.syncStatus().error).toBe("Rotation failed");
+    // A removal the admin started that isn't finished is said too.
+    acc.teamList = acc.teamList.map((x) => ({ ...x, lastError: null, role: "admin" as const, rotationPending: true }));
+    expect(d.syncStatus().error).toContain("Removing someone from T isn't finished");
+    acc.teamList = acc.teamList.map((x) => ({ ...x, role: "member" as const }));
     expect(d.syncStatus().error).toBeNull();
   });
 

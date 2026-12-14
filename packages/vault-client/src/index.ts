@@ -2,6 +2,9 @@ export {
   CONFLICT_FIELD,
   FOLDER_DELETED_MESSAGE,
   STALE_KEY_MESSAGE,
+  OLDER_KEY_RESTORE_MESSAGE,
+  NO_TEAM_ACCESS_MESSAGE,
+  unfinishedRemoval,
   StaleKeyError,
   Vault,
   VaultLockedError,
@@ -65,7 +68,9 @@ export {
   moveCacheToNewKey,
   replyLost,
   withKeyId,
-  wrapKeyForRecord,
+  wrapKeysForRecords,
+  otherKeyRecords,
+  rememberKeyId,
   type KeyChangeAnswer,
 } from "./key-change.js";
 export { ROTATION_REFUSED, ROTATION_UNCERTAIN, rotateAccountKey, type KeyRotationApi, type RotateAccountKeyInput, type RotatedAccount } from "./account-rekey.js";

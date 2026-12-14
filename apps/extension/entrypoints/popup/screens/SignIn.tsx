@@ -28,6 +28,12 @@ export function SignIn({ state }: { state: PopupState }) {
   // The vault's encryption key changed in a way the user has to say something about first (the error says what).
   const [question, setQuestion] = useState<string | null>(null);
   const [answer, setAnswer] = useState<KeyChangeAnswer>({});
+  // An answer belongs to the account it was asked about.
+  const changeEmail = (v: string) => {
+    setEmail(v);
+    setQuestion(null);
+    setAnswer({});
+  };
   const [serverInput, setServerInput] = useState(server);
 
   const fail = (e: unknown) => {
@@ -110,7 +116,7 @@ export function SignIn({ state }: { state: PopupState }) {
           <>
             <div className="field">
               <label htmlFor="si-email">Email</label>
-              <input id="si-email" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
+              <input id="si-email" type="email" autoComplete="username" value={email} onChange={(e) => changeEmail(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="si-pw">Master password</label>

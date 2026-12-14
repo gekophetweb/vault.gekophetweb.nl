@@ -177,7 +177,9 @@ describe("ExtensionSession", () => {
     const first = s.account()!;
     await s.lock();
     other = true;
-    await s.signIn(EMAIL, server.password);
+    // The same email and key under another user id is what a server that made the id up would send: asked first.
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
+    await s.signIn(EMAIL, server.password, { olderKey: true });
     expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER });
     expect(s.account()).not.toBe(first);
     expect(first.personal.isClosed()).toBe(true);

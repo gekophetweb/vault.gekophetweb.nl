@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { DecryptError, createUserKeys, decryptSpaceList, encryptSpaceList, generateKey, newItemPayload, recoverAccount, unlockAccount, type KdfParams } from "@vault/core";
+import { DecryptError, createUserKeys, utf8, wrapKey, decryptSpaceList, encryptSpaceList, generateKey, newItemPayload, recoverAccount, unlockAccount, type KdfParams } from "@vault/core";
 import { ApiError } from "@vault/api-client";
 import {
   MemoryStorage,
@@ -13,7 +13,10 @@ import {
   followKeyChange,
   keyChangeNotice,
   materialApplied,
+  otherKeyRecords,
+  rememberKeyId,
   withKeyId,
+  wrapKeysForRecords,
   moveCacheToNewKey,
   rotateAccountKey,
 } from "../src/index.js";
@@ -273,7 +276,7 @@ describe("a device that was offline during the rotation", () => {
     const cached = { salt: "s", wrappedAccountKey: "v1.AAAAAAAAAAAAAAAA.AAAA" };
     const before = storage.snapshot(A);
     // Without the old key nothing is dropped on the quiet: the user gets to type the password it was under.
-    const ask = followKeyChange({ storage, userId: A, cached, change: "newer", wrapKeys: [generateKey()], accountKey: r.accountKey });
+    const ask = followKeyChange({ storage, userId: A, cached, change: "newer", wrapKeys: [generateKey()], accountKey: r.accountKey, keyIds: [] });
     await expect(ask).rejects.toMatchObject({ code: OLD_PASSWORD_NEEDED, message: expect.stringContaining("3 changes") });
     expect(storage.snapshot(A)).toEqual(before);
     const moved = await followKeyChange({
@@ -284,8 +287,9 @@ describe("a device that was offline during the rotation", () => {
       wrapKeys: [generateKey()],
       accountKey: r.accountKey,
       answer: { discardChanges: true },
+      keyIds: [],
     });
-    expect(moved).toEqual({ lost: 3, older: false });
+    expect(moved).toEqual({ lost: 3, older: false, keyIds: [] });
     expect(keyChangeNotice(moved)).toContain("3 changes");
     expect(storage.snapshot(A)!.pending).toEqual([]);
     // Same version: nothing is touched, nothing is said.
@@ -296,8 +300,46 @@ describe("a device that was offline during the rotation", () => {
       change: null,
       wrapKeys: [],
       accountKey: r.accountKey,
+      keyIds: [],
     });
     expect(keyChangeNotice(same)).toBeNull();
+  });
+
+  it("a record from before fingerprints learns the key it replaces, so that key can't come back as a newer one", async () => {
+    const { storage, d, r, oldKey } = await offlineDevice();
+    d.close();
+    const wrap = generateKey();
+    const cached = { salt: "s", wrappedAccountKey: await wrapKey(wrap, oldKey, utf8("account-key")), accountKeyVersion: 1 };
+    const newIds = await withKeyId(undefined, r.accountKey);
+    const moved = await followKeyChange({ storage, userId: A, cached, change: "newer", wrapKeys: [undefined, generateKey(), wrap], accountKey: r.accountKey, keyIds: newIds });
+    expect(moved!.keyIds).toEqual([await accountKeyId(oldKey), ...newIds]);
+    await expect(compareAccountKey({ cached: { ...cached, accountKeyVersion: 2, keyIds: moved!.keyIds }, accountKeyVersion: 3, accountKey: oldKey })).rejects.toMatchObject({
+      code: KEY_WENT_BACK,
+    });
+  });
+
+  it("after an unlock a record from before fingerprints holds its key's", async () => {
+    const storage = { saved: null as unknown, putAccount: async (r: unknown) => void (storage.saved = r) };
+    const key = generateKey();
+    const rec = { salt: "s", wrappedAccountKey: "w" };
+    await rememberKeyId(storage, rec, key);
+    expect(storage.saved).toEqual({ ...rec, keyIds: [await accountKeyId(key)] });
+    storage.saved = null;
+    await rememberKeyId(storage, { ...rec, keyIds: ["x"] }, key);
+    expect(storage.saved).toBeNull();
+  });
+
+  it("derives a previous-password key per record of the email, not only for the first", async () => {
+    const recs: Record<string, { email: string; salt: string; wrappedAccountKey: string; kdf: KdfParams }> = {
+      u1: { email: "A@example.com", salt: "AAAAAAAAAAAAAAAAAAAAAA", wrappedAccountKey: "w", kdf: FAST },
+      u2: { email: "a@example.com", salt: "BBBBBBBBBBBBBBBBBBBBBA", wrappedAccountKey: "w", kdf: FAST },
+      u3: { email: "b@example.com", salt: "CCCCCCCCCCCCCCCCCCCCCC", wrappedAccountKey: "w", kdf: FAST },
+      u4: { email: "a@example.com", salt: "server", wrappedAccountKey: "w", kdf: FAST },
+    };
+    const storage = { listUsers: async () => Object.keys(recs), getAccount: async (id: string) => recs[id] ?? null };
+    const keys = await wrapKeysForRecords(storage, "a@example.com", "pw", "server", { memoryKiB: 1024, iterations: 1 });
+    expect(keys).toHaveLength(2);
+    expect((await otherKeyRecords(storage, "a@example.com", "U2")).map((r) => r.salt)).toEqual([recs.u1!.salt, recs.u4!.salt]);
   });
 
   it("warns when the server is back at an older key version", () => {
@@ -325,6 +367,15 @@ describe("a device that was offline during the rotation", () => {
       // The user says the server was restored: from then on the old key is the current one.
       const back = await compareAccountKey({ cached: rec(2, ids), accountKeyVersion: 1, accountKey: k1, answer: { olderKey: true } });
       expect(back).toEqual({ change: "older", keyIds: [await accountKeyId(k2), await accountKeyId(k1)] });
+    });
+
+    it("stops on a key another record of the email had: a user id the server made up compares with nothing else", async () => {
+      const ids = await withKeyId(await withKeyId(undefined, k1), k2);
+      const others = [rec(2, ids)];
+      await expect(compareAccountKey({ cached: null, accountKeyVersion: 5, accountKey: k1, others })).rejects.toMatchObject(refused);
+      await expect(compareAccountKey({ cached: null, accountKeyVersion: 2, accountKey: k2, others })).rejects.toMatchObject(refused);
+      expect((await compareAccountKey({ cached: null, accountKeyVersion: 1, accountKey: k3, others })).change).toBeNull();
+      expect((await compareAccountKey({ cached: null, accountKeyVersion: 5, accountKey: k1, others, answer: { olderKey: true } })).change).toBeNull();
     });
 
     it("a record from before fingerprints is compared through its own copy of the private key", async () => {

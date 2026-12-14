@@ -35,11 +35,13 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`${signal} received, shutting down`);
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
-  stopMaintenance();
+  // A cleanup under way finishes before the database closes (the 10 s above still bounds it).
+  const maintenanceDone = stopMaintenance();
   await new Promise<void>((resolve) => {
     server.close(() => resolve());
     (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
   });
+  await maintenanceDone;
   await db.sql.end({ timeout: 5 }).catch(() => undefined);
   process.exit(0);
 }

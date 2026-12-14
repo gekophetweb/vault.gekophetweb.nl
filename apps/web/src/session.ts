@@ -30,7 +30,9 @@ import {
   replyLost,
   rotateAccountKey,
   withKeyId,
-  wrapKeyForRecord,
+  otherKeyRecords,
+  rememberKeyId,
+  wrapKeysForRecords,
   type KeyChangeAnswer,
   type AccountApi,
   type RotatedAccount,
@@ -148,8 +150,8 @@ export type LoginAttempt = {
   readonly email: string;
   readonly authKey: string;
   readonly wrapKey: Uint8Array;
-  /** The wrap key for this device's own record, when that has another salt (see `wrapKeyForRecord`). */
-  readonly oldWrapKey?: Uint8Array | undefined;
+  /** The wrap keys for this device's records of the email that have another salt (see `wrapKeysForRecords`). */
+  readonly oldWrapKeys?: Uint8Array[] | undefined;
   /** What the user said when an earlier try stopped on a changed account key. */
   readonly answer?: KeyChangeAnswer | undefined;
 };
@@ -265,6 +267,10 @@ export class Session {
   private notice: string | null = null;
   /** What the user must know about a change of the account key, until they dismiss it (a banner on every page). */
   private keyNote: string | null = null;
+  /** The user `keyNote` is about: another user who signs in on this tab doesn't see it. */
+  private keyNoteFor: string | null = null;
+  /** What `followKey` found to tell about the sign-in under way. */
+  private foundKeyNote: string | null = null;
   /** The account-key rotation that is running: unlocking and signing in wait for it. */
   private rotating: Promise<unknown> | null = null;
   /** Bumped by lock, sign-out and session loss: work that started before must not go on as if nothing happened. */
@@ -319,20 +325,41 @@ export class Session {
   }
 
   dismissKeyNotice(): void {
-    if (this.keyNote === ROTATED_KEY_UNSEEN) this.markRecoveryUnsaved(false);
+    if (this.keyNote?.includes(ROTATED_KEY_UNSEEN) && this.keyNoteFor) this.markRecoveryUnsaved(false, this.keyNoteFor);
     this.noteKey(null);
   }
 
   private noteKey(text: string | null): void {
-    this.keyNote = text;
+    this.setKeyNote(text);
     this.set(this.st);
+  }
+
+  private setKeyNote(text: string | null, userId = this.st.userId ?? this.lastUser()?.userId ?? null): void {
+    this.keyNote = text;
+    this.keyNoteFor = text === null ? null : userId;
+  }
+
+  /**
+   * At sign-in of `userId`: a note about another user goes; one about this user stays, the stored warning about an
+   * unsaved recovery key comes back, and `more` (about a key change found now) is added, not put in their place.
+   */
+  private keyNoteAtSignIn(userId: string, more: string | null): void {
+    const kept = this.keyNoteFor === userId ? this.keyNote : null;
+    let flagged = false;
+    try {
+      flagged = this.deps.local.getItem(unsavedRecoveryFlag(userId)) !== null;
+    } catch {
+      // Storage unavailable.
+    }
+    const parts = [kept ?? (flagged ? ROTATED_KEY_UNSEEN : null), more].filter((x): x is string => !!x);
+    this.setKeyNote(parts.length > 0 ? [...new Set(parts)].join(" ") : null, userId);
   }
 
   /** The vault closes while a new recovery key isn't saved: it can't be shown again, so the user must know. */
   private dropRecoveryKey(): void {
     if (this.rotatedRecoveryKey === null) return;
     this.rotatedRecoveryKey = null;
-    this.keyNote = ROTATED_KEY_UNSEEN;
+    this.setKeyNote(ROTATED_KEY_UNSEEN);
   }
 
   private markRecoveryUnsaved(on: boolean, userId = this.st.userId ?? this.lastUser()?.userId): void {
@@ -393,8 +420,8 @@ export class Session {
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, this.kdfMin);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
-    const oldWrapKey = await wrapKeyForRecord(this.deps.storage, email, answer?.previousPassword || password, pre.salt, this.kdfMin);
-    return { email, authKey, wrapKey, ...(oldWrapKey ? { oldWrapKey } : {}), ...(answer ? { answer } : {}) };
+    const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, this.kdfMin);
+    return { email, authKey, wrapKey, oldWrapKeys, ...(answer ? { answer } : {}) };
   }
 
   /** Sends the attempt (again, with `totpCode` after `totp_required`) and opens the vault. */
@@ -426,7 +453,9 @@ export class Session {
       try {
         const accountKeyVersion = keyVersionOfRecord(res);
         // Not when another tab writes this user's cache: that tab signs in again by itself.
+        this.foundKeyNote = null;
         const keyIds = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
+        this.keyNoteAtSignIn(res.userId, this.foundKeyNote);
         if (keyIds) {
           await this.deps.storage.putAccount({
             userId: res.userId,
@@ -452,7 +481,7 @@ export class Session {
       throw e;
     } finally {
       a.wrapKey.fill(0);
-      a.oldWrapKey?.fill(0);
+      for (const k of a.oldWrapKeys ?? []) k.fill(0);
     }
   }
 
@@ -464,7 +493,8 @@ export class Session {
   private async followKey(userId: string, accountKeyVersion: number, a: LoginAttempt, accountKey: Uint8Array): Promise<string[] | null> {
     const { storage } = this.deps;
     const cached = await storage.getAccount(userId);
-    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer });
+    const others = await otherKeyRecords(this.deps.storage, a.email, userId);
+    const { change, keyIds } = await compareAccountKey({ cached, accountKeyVersion, accountKey, answer: a.answer, others });
     if (!change) return keyIds;
     await this.releasing;
     if (!(await this.acquireWriter(userId))) return null;
@@ -474,12 +504,12 @@ export class Session {
       cached,
       change,
       answer: a.answer,
-      wrapKeys: [a.wrapKey, a.oldWrapKey],
+      wrapKeys: [a.wrapKey, ...(a.oldWrapKeys ?? [])],
+      keyIds,
       accountKey,
     });
-    const note = keyChangeNotice(moved);
-    if (note) this.keyNote = note;
-    return keyIds;
+    this.foundKeyNote = keyChangeNotice(moved);
+    return moved?.keyIds ?? keyIds;
   }
 
   /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
@@ -499,6 +529,7 @@ export class Session {
     } finally {
       wrapKey.fill(0);
     }
+    await rememberKeyId(this.deps.storage, rec, accountKey);
     if (await cacheIsStale(this.api, this.st.email, rec.salt)) {
       accountKey.fill(0);
       this.notice = PASSWORD_CHANGED_MESSAGE;
@@ -661,6 +692,8 @@ export class Session {
         held: () => account.heldForRotation(),
         beforeCommit: () => {
           if (ended()) throw new VaultError("session_ended", "The vault was locked, so nothing was changed. Unlock it and try again.");
+          // Before the commit goes out: a tab closed while it is on its way still leaves the warning behind.
+          this.markRecoveryUnsaved(true, userId);
         },
         password,
         kdf: rec.kdf,
@@ -681,6 +714,8 @@ export class Session {
         this.lock();
         this.noteKey(ROTATION_UNKNOWN);
       } else {
+        // Nothing was changed: there is no new recovery key to warn about.
+        this.markRecoveryUnsaved(false, userId);
         this.resumeBackground();
       }
       throw e;
@@ -781,9 +816,10 @@ export class Session {
     this.stopBackground();
     this.endGen++;
     this.notice = null;
-    this.keyNote = null;
+    // A warning about an unsaved recovery key stays stored for this user: it is shown at their next sign-in.
+    if (this.rotatedRecoveryKey !== null) this.markRecoveryUnsaved(true, userId);
+    this.setKeyNote(null);
     this.rotatedRecoveryKey = null;
-    this.markRecoveryUnsaved(false, userId);
     await attempt(async () => {
       await this.deps.clipboard?.clearNow();
     });
@@ -931,7 +967,7 @@ export class Session {
       refresh = null;
     }
     try {
-      if (last && this.deps.local.getItem(unsavedRecoveryFlag(last.userId))) this.keyNote = ROTATED_KEY_UNSEEN;
+      if (last && this.deps.local.getItem(unsavedRecoveryFlag(last.userId))) this.setKeyNote(ROTATED_KEY_UNSEEN, last.userId);
     } catch {
       // Storage unavailable.
     }

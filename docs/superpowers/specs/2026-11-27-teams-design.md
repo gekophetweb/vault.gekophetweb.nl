@@ -421,3 +421,17 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - **Emptying the trash.** `POST /api/teams/:id/empty-trash` (admin) deletes the team's trash for good, with a full pull for
   every member after it. Logged as `team_trash_emptied`.
 - **Invite mails.** One person can send an address two invite mails a day, so nobody can use up the address's limit.
+
+## Security review changes, fourth round (2026-12-14)
+
+- **Passwords to change include the trash.** A removed member could read trashed items too, so they are listed.
+- **Invite mails.** Past the address's daily limit, a team that hasn't mailed the address today may still mail it, up to
+  20 a day in all. One busy team can't use up the address's mails for every other team.
+- **Team limits count active memberships.** A suspended membership (a removal not finished) doesn't count toward
+  the user's team limit. Giving access back is refused (`400 limit`) when they are in too many teams already.
+- **Finishing removals.** The web app asks once and finishes every removal that isn't finished in one key change. The
+  extension and the app say so when a removal this admin started isn't finished, or when a key change failed.
+- **Saving to a team you were removed from** is refused once ("you can't save to this team any more"), not retried
+  as a new item.
+- **The vault picker** in the extension and the app groups teams apart from the user's own vaults and marks them
+  "Team:", so a team called "My vault" doesn't pass for the user's own.

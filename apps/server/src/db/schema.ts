@@ -99,6 +99,7 @@ export const sessions = pgTable(
   (t) => [
     index("sessions_refresh_token_hash_idx").on(t.refreshTokenHash),
     index("sessions_prev_refresh_token_hash_idx").on(t.prevRefreshTokenHash),
+    index("sessions_user_idx").on(t.userId),
   ],
 );
 
@@ -137,6 +138,8 @@ export const teamRosters = pgTable(
     seq: integer("seq").notNull(),
     keyVersion: integer("key_version").notNull(),
     rosterEnc: text("roster_enc").notNull(),
+    /** Who stored it (no foreign key: it outlives their account). A rotation that removes them may replace it. */
+    appendedBy: uuid("appended_by"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.teamId, t.seq] })],

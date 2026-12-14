@@ -76,6 +76,14 @@ export async function audit(
   await auditIn(db.orm, userId, event, req, teamId, about);
 }
 
+/**
+ * `audit`, not waited for: a failed sign-in for an account that exists must not take longer than one for an address
+ * that doesn't (the wait for the row would tell them apart). A lost row is only logged.
+ */
+export function auditUnawaited(db: Db, userId: string, event: AuditEvent, req: AuditReq | null): void {
+  void audit(db, userId, event, req).catch((e: unknown) => console.error("audit write failed:", e instanceof Error ? e.name : "unknown"));
+}
+
 /** Who or what a team event is about (shown in the team's activity log). */
 export type AuditAbout = { targetUserId?: string; detail?: string };
 

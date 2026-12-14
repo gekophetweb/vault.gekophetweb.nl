@@ -61,6 +61,8 @@ import {
   VaultLockedError,
   type AccountApi,
   type CheckSession,
+  OLDER_KEY_RESTORE_MESSAGE,
+  NO_TEAM_ACCESS_MESSAGE,
 } from "../src/index.js";
 import { addRemovals } from "../src/rotation.js";
 import type { TeamSpace } from "../src/team-space.js";
@@ -469,8 +471,8 @@ describe("VaultAccount", () => {
       return { w, a, b, c, storageA, storageC, teamId, one, two };
     }
 
-    it("an admin's sync with rotationPending rotates: new key for the rest, notes list the live items", async () => {
-      const { w, a, b, c, teamId, one } = await team3();
+    it("an admin's sync with rotationPending rotates: new key for the rest, notes list every item, trash too", async () => {
+      const { w, a, b, c, teamId, one, two } = await team3();
       const before = w.server.team(teamId).space.itemRows.get(one)!.wrappedItemKey;
       w.server.removeMember(teamId, B);
       await a.sync();
@@ -485,7 +487,7 @@ describe("VaultAccount", () => {
       expect(a.team(teamId)!.vault.folders().map((f) => f.name)).toEqual(["Folder"]);
       expect(a.team(teamId)!.name).toBe("Ops");
       const notes = await a.notes(teamId);
-      expect(notes.removals).toEqual([{ email: EMAIL[B], at: expect.any(String), itemIds: [one], done: [] }]);
+      expect(notes.removals).toEqual([{ email: EMAIL[B], at: expect.any(String), itemIds: [one, two].sort(), done: [] }]);
 
       // The remaining member gets the new key; the removed one loses the team.
       await c.sync();
@@ -559,6 +561,49 @@ describe("VaultAccount", () => {
         expect(names(device.team(teamId)!.vault.items())).toEqual(["Two"]);
         device.close();
       }
+    });
+
+    it("rows the server says it lost from before a key change wait for the user instead of going out under the new key", async () => {
+      const { w, a, c, teamId, one } = await team3();
+      const space = w.server.team(teamId).space;
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      expect(space.keyVersion).toBe(2);
+      // C last pulled under key 1. The server "loses" a row and claims a restore.
+      space.itemRows.delete(one);
+      space.epoch = "epoch-other";
+      await c.sync();
+      await c.sync();
+      const vault = c.team(teamId)!.vault;
+      expect(space.itemRows.has(one)).toBe(false);
+      expect(vault.rejected().map((r) => [r.id, r.message])).toEqual([[one, OLDER_KEY_RESTORE_MESSAGE]]);
+      c.close();
+    });
+
+    it("a team pull answered after the key changed counts for nothing", async () => {
+      const { w, a, c, teamId, two } = await team3();
+      const vault = c.team(teamId)!.vault;
+      // A copy of the trashed item under the old key, back from the trash: what a removed member could make.
+      const old = { ...structuredClone(w.server.team(teamId).space.itemRows.get(two)!), deletedAt: null, revision: 1_000 };
+      const api = (vault as unknown as { api: { sync: (...a: unknown[]) => Promise<{ items: unknown[] }> } }).api;
+      const real = api.sync.bind(api);
+      let first = true;
+      api.sync = async (...args: unknown[]) => {
+        if (!first) return real(...args);
+        first = false;
+        const res = await real(...args);
+        // The answer is held until the device has the next key.
+        w.server.removeMember(teamId, B);
+        await a.sync();
+        await (c as unknown as { refreshTeams(): Promise<unknown> }).refreshTeams();
+        return { ...res, items: [...res.items, old] };
+      };
+      const live = () => names(vault.items().filter((i) => i.deletedAt === null));
+      await vault.sync();
+      expect(live()).toEqual(["One"]);
+      await vault.sync();
+      expect(live()).toEqual(["One"]);
+      c.close();
     });
 
     it("a lock while the rows are re-encrypted stops the rotation, and no row is sent as unreadable", async () => {
@@ -714,7 +759,7 @@ describe("VaultAccount", () => {
     });
 
     it("a ticked-off item is listed again for the next person who leaves, and only for them", async () => {
-      const { w, a, teamId, one } = await team3();
+      const { w, a, teamId, one, two } = await team3();
       w.server.removeMember(teamId, B);
       await a.sync();
       const first = await a.notes(teamId);
@@ -725,7 +770,7 @@ describe("VaultAccount", () => {
       expect(w.server.team(teamId).space.keyVersion).toBe(3);
       const notes = await a.notes(teamId);
       expect(notes.removals).toEqual([
-        { email: EMAIL[C], at: expect.any(String), itemIds: [one], done: [] },
+        { email: EMAIL[C], at: expect.any(String), itemIds: [one, two].sort(), done: [] },
       ]);
     });
 
@@ -2965,6 +3010,69 @@ describe("VaultAccount", () => {
         await a.remove(teamId, B);
         expect(t.members.has(B)).toBe(false);
         expect(t.space.keyVersion).toBe(2);
+      });
+
+      it("two removals that aren't finished are finished in one step, as the admin says", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        w.server.failRotations = 100;
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: "conflict" });
+        w.server.failRotations = 0;
+        // Each one's rotation stops at the other.
+        await expect(a.remove(teamId, C)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
+        expect([t.members.get(B)!.suspended, t.members.get(C)!.suspended]).toEqual([true, true]);
+        await a.remove(teamId, B, { alongWith: [C] });
+        expect([t.members.has(B), t.members.has(C)]).toEqual([false, false]);
+        expect(t.space.keyVersion).toBe(2);
+        // Each item is listed once, under the last of the two.
+        const notes = await a.notes(teamId);
+        expect(notes.removals.flatMap((r) => r.itemIds).length).toBe(t.space.itemRows.size);
+      });
+
+      it("a member list nobody can open, stored by an admin, gives way to the rotation that removes them", async () => {
+        const { w, a, c, teamId } = await team3();
+        const t = w.server.team(teamId);
+        t.members.get(B)!.role = "admin";
+        await w.server.client(B).setMemberRole(teamId, B, { role: "admin", rosterSeq: t.rosterSeq! + 1, keyVersion: 1, rosterEnc: "v1.AAAAAAAAAAAAAAAA.AAAA" });
+        await a.sync();
+        await a.remove(teamId, B);
+        expect(t.members.has(B)).toBe(false);
+        expect(t.space.keyVersion).toBe(2);
+        // The chain goes on from the list everyone trusts: the others take the new key and list.
+        await c.sync();
+        expect(c.team(teamId)!.keyVersion).toBe(2);
+        expect(c.team(teamId)!.lastError).toBeNull();
+      });
+
+      it("removing someone who already left settles with their key change, without five failed tries", async () => {
+        const { w, a, b, teamId } = await team3();
+        await b.leave(teamId);
+        const from = w.server.calls.length;
+        await a.remove(teamId, B);
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam")).length).toBe(1);
+      });
+
+      it("notes or a name no key opens don't keep the team from ever changing its key", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        t.notesEnc = "v1.AAAAAAAAAAAAAAAA.AAAA";
+        await a.remove(teamId, B);
+        expect(t.space.keyVersion).toBe(2);
+        expect((await a.notes(teamId)).removals.map((r) => r.email)).toEqual([EMAIL[B]]);
+      });
+
+      it("a member whose access was stopped doesn't send their queued team writes over and over", async () => {
+        const { w, b, teamId } = await team3();
+        await w.server.client(A).suspendMember(teamId, B);
+        const vault = b.team(teamId)!.vault;
+        const from = w.server.calls.length;
+        await vault.saveItem(null, login("Late"), null);
+        await vault.sync();
+        await vault.sync();
+        expect(callsSince(w, B, from).filter((x) => x.includes("putItem")).length).toBe(1);
+        expect(vault.rejected().map((r) => r.message)).toEqual([NO_TEAM_ACCESS_MESSAGE]);
       });
 
       it("an older server without the suspend step still removes in one request", async () => {

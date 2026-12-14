@@ -27,11 +27,19 @@ export type Request =
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
   | { type: "deleteItem"; id: string; vault: string }
   | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean; site?: string }
-  | { type: "copied" };
+  | { type: "copied" }
+  | { type: "activity" };
+
+/**
+ * Requests the popup also sends by itself (after a "changed" broadcast, or on opening): they read, so they don't
+ * count as use of the extension. Otherwise an open popup would keep the vault from ever locking. The popup sends
+ * "activity" for the user's own input.
+ */
+export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", "items", "folders", "pendingCount", "regions"]);
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "dismissNotice", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "items", "folders", "saveItem", "deleteItem", "fill", "copied",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
 ]);
 
 export function isRequest(m: unknown): m is Request {

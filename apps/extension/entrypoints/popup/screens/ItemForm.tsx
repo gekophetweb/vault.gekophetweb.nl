@@ -224,12 +224,23 @@ export function ItemForm({
           <div className="field">
             <label htmlFor={`${uid}-vault`}>Vault</label>
             <select id={`${uid}-vault`} value={draft.vault} onChange={(e) => set({ vault: e.target.value, folderId: null })}>
-              {vaults.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name}
-                </option>
-              ))}
+              {/* Grouped by kind: a team can have any name, "My vault" too. */}
+              {[
+                { label: "Your vaults", list: vaults.filter((v) => v.kind !== "team") },
+                { label: "Teams", list: vaults.filter((v) => v.kind === "team") },
+              ]
+                .filter((g) => g.list.length > 0)
+                .map((g) => (
+                  <optgroup key={g.label} label={g.label}>
+                    {g.list.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.kind === "team" ? `Team: ${v.name}` : v.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
             </select>
+            {vaults.find((v) => v.id === draft.vault)?.kind === "team" && <span className="hint">Everyone in this team can see it.</span>}
           </div>
         )}
 

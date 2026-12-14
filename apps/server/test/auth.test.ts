@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { decode, sign } from "hono/jwt";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_KDF,
   createAccount,
@@ -128,8 +128,9 @@ describe("auth: register, verify, prelogin, login", () => {
     const res = await s.post("/api/auth/login", loginBody("d3JvbmcK"), { "cf-connecting-ip": "203.0.113.9" });
     expect(res.status).toBe(401);
     expect(((await res.json()) as { code: string }).code).toBe("invalid_credentials");
+    // Written without holding up the answer.
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(1));
     const rows = await db.sql`select * from audit_log where event = 'login_failed'`;
-    expect(rows).toHaveLength(1);
     expect(rows[0]!.ip_hash).toMatch(/^[0-9a-f]{64}$/);
     expect(rows[0]!.ip_hash).not.toContain("203.0.113.9");
   });
@@ -346,19 +347,24 @@ describe("auth: register, verify, prelogin, login", () => {
     const ownerLink = tokenFrom(s.mailer.sent.at(-1)!.text);
     const squatter = await makeAccount(EMAIL, "the squatter's own password");
     const from = (ip: string) => s.post("/api/auth/register", squatter.body, { "cf-connecting-ip": ip });
-    // One network: its own share, then the same answer without a mail.
+    // One network: its own share, then a refusal that says so, without a mail.
     for (let i = 0; i < SIGNUP_MAILS_PER_NETWORK; i++) expect((await from("198.51.100.1")).status).toBe(201);
     expect(s.mailer.sent).toHaveLength(1 + SIGNUP_MAILS_PER_NETWORK);
     s.now.t += 2 * 3600_000; // past the route's own hourly limit
-    expect((await from("198.51.100.1")).status).toBe(201);
+    const over = await from("198.51.100.1");
+    expect([over.status, (await over.json()).code]).toEqual([429, "mail_limit"]);
     expect(s.mailer.sent).toHaveLength(1 + SIGNUP_MAILS_PER_NETWORK);
-    // Many networks: the address' share.
-    for (let i = 0; i < SIGNUP_MAILS_PER_DAY; i++) expect((await from(`203.0.113.${i + 1}`)).status).toBe(201);
+    // Many networks: the address' share; IPv6 counts by /48.
+    for (let i = 0; i < 2; i++) expect((await from(`2001:db8:1:${i}::1`)).status).toBe(201);
+    for (let i = 2; i < SIGNUP_MAILS_PER_DAY - SIGNUP_MAILS_PER_NETWORK - 1; i++) expect((await from(`203.0.113.${i + 1}`)).status).toBe(201);
     expect(s.mailer.sent).toHaveLength(SIGNUP_MAILS_PER_DAY);
+    // Past it, a network that has had none gets one more; one that had one doesn't.
+    expect((await from("203.0.113.3")).status).toBe(429);
+    expect((await from("192.0.2.200")).status).toBe(201);
+    expect(s.mailer.sent).toHaveLength(SIGNUP_MAILS_PER_DAY + 1);
     expect((await s.post("/api/auth/verify-email", { token: ownerLink, authKey: owner.acct.registration.authKey })).status).toBe(204);
     // "You already have an account" counts the same.
-    expect((await from("192.0.2.1")).status).toBe(201);
-    expect(s.mailer.sent).toHaveLength(SIGNUP_MAILS_PER_DAY);
+    expect((await from("203.0.113.4")).status).toBe(429);
     s.now.t += 24 * 3600_000;
     expect((await from("192.0.2.1")).status).toBe(201);
     expect(s.mailer.sent.at(-1)!.text).toMatch(/already have an account/i);

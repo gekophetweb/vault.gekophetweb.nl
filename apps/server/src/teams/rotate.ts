@@ -81,7 +81,10 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
   if (rev === null) return "not_found";
   // Signed list: the seq compare-and-swap (a stale seq throws and rolls everything back). Unsigned
   // rotations of a signed team (flag off) still store teams.roster_enc below and leave the chain alone.
-  if (b.rosterSeq !== undefined) await appendRoster(tx, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc);
+  if (b.rosterSeq !== undefined) {
+    const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
+    await appendRoster(tx, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId, removing);
+  }
   const kv = b.keyVersion;
   const at = now.toISOString();
   // One statement per table, the rows passed as a single JSON parameter.

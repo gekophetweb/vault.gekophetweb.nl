@@ -1,4 +1,5 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
+import { unfinishedRemoval } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck } from "./views";
@@ -48,6 +49,9 @@ type SpaceView = {
   trustState?: string;
   /** The admin to check with, by email, when the account knows it (R38). */
   checkAdminEmail?: string;
+  role?: "admin" | "member";
+  /** A removal this admin started isn't finished: the key hasn't changed yet. */
+  rotationPending?: boolean;
 };
 
 /** What VaultData reads of a safety-number check (vault-client's CheckSession). */
@@ -334,6 +338,9 @@ export class VaultData {
     for (const t of this.account()?.teams() ?? []) {
       if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
     }
+    // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
+    for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError) error ??= t.lastError.message;
+    for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);
     // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
     error ??= this.account()?.spaceListError?.()?.message ?? null;
     return { pending, error, rejected };

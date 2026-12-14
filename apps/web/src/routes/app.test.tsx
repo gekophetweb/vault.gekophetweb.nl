@@ -77,6 +77,19 @@ describe("app flows", () => {
     session.dispose();
   });
 
+  it("idle auto-lock also runs on a page outside the vault, such as the email confirmation", async () => {
+    localStorage.setItem(AUTO_LOCK_KEY, "1");
+    const server = await fakeServer();
+    const session = await signedIn(server);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderAt(session, "/verify?token=abc");
+    await act(async () => {
+      vi.advanceTimersByTime(61_000);
+    });
+    expect(session.state().phase).toBe("locked");
+    session.dispose();
+  });
+
   it("the item editor saves a new item", async () => {
     const server = await fakeServer();
     const session = await signedIn(server);

@@ -21,6 +21,12 @@ export default function SignInScreen() {
   // The vault's encryption key changed in a way the user has to say something about first (the error says what).
   const [question, setQuestion] = useState<string | null>(null);
   const [answer, setAnswer] = useState<KeyChangeAnswer>({});
+  // An answer belongs to the account it was asked about.
+  const changeEmail = (v: string) => {
+    setEmail(v);
+    setQuestion(null);
+    setAnswer({});
+  };
   // A ref, not `busy`: the button and onSubmitEditing can fire in the same tick, before a re-render.
   const working = useRef(false);
 
@@ -81,7 +87,7 @@ export default function SignInScreen() {
         />
       ) : (
         <>
-          <Field label="Email" keyboardType="email-address" autoComplete="email" textContentType="emailAddress" value={email} onChangeText={setEmail} />
+          <Field label="Email" keyboardType="email-address" autoComplete="email" textContentType="emailAddress" value={email} onChangeText={changeEmail} />
           <Field
             label="Master password"
             secureTextEntry

@@ -56,7 +56,7 @@ describe("adding an item", () => {
     await fireEvent.changeText(screen.getByLabelText("Name"), "Mail");
     await fireEvent.changeText(screen.getByLabelText("Username"), "jan");
     await fireEvent.changeText(screen.getByLabelText("Password"), "pw");
-    await fireEvent.press(screen.getByRole("button", { name: "Vault: Crew" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Vault: Team: Crew" }));
     await fireEvent.press(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(fake.saveItem).toHaveBeenCalledTimes(1));
     expect(fake.saveItem.mock.calls[0]).toEqual([expect.objectContaining({ name: "Mail", username: "jan", password: "pw", vault: "t1", totp: "" }), undefined]);

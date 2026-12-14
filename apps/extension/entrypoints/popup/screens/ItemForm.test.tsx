@@ -59,7 +59,7 @@ describe("ItemForm - add", () => {
   it("defaults the vault to personal with 'all' and to the team with a team choice", async () => {
     const { unmount } = render(<ItemForm {...add()} />);
     expect((screen.getByLabelText("Vault") as HTMLSelectElement).value).toBe("personal");
-    expect(within(screen.getByLabelText("Vault")).getAllByRole("option").map((o) => o.textContent)).toEqual(["My vault", "Team Blue"]);
+    expect(within(screen.getByLabelText("Vault")).getAllByRole("option").map((o) => o.textContent)).toEqual(["My vault", "Team: Team Blue"]);
     unmount();
     render(<ItemForm {...add({ vaultChoice: "t1" })} />);
     expect((screen.getByLabelText("Vault") as HTMLSelectElement).value).toBe("t1");

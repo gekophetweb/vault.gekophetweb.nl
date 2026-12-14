@@ -5,7 +5,7 @@ import { v7 as uuidv7 } from "uuid";
 import * as S from "@vault/api-client";
 import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq, clientIp } from "../audit.js";
+import { audit, auditReq, auditUnawaited, clientIp } from "../audit.js";
 import type { Db } from "../db/client.js";
 import { lockOn } from "../db/locks.js";
 import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
@@ -38,6 +38,18 @@ const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
  */
 export const SIGNUP_MAILS_PER_DAY = 25;
 export const SIGNUP_MAILS_PER_NETWORK = 5;
+/**
+ * Past SIGNUP_MAILS_PER_DAY a network that sent this address none today still gets one, up to this many: a few
+ * networks can't use up an address's day and keep its owner from ever signing up.
+ */
+export const SIGNUP_MAILS_HARD_CAP = 100;
+
+/** The network a sign-up comes from, for its mail limits: an IPv4 address, or an IPv6 /48 (a routed site). */
+function signupNetwork(ip: string | null | undefined): string {
+  if (!ip) return "unknown";
+  const b = ipBucket(ip);
+  return b.endsWith("::/64") ? `${b.slice(0, -5).split(":").slice(0, 3).join(":")}::/48` : b;
+}
 export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
 
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
@@ -100,8 +112,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       .select({ net: signupMails.netHash })
       .from(signupMails)
       .where(and(eq(signupMails.recipientHash, recipientHash), gt(signupMails.sentAt, since)));
-    if (sent.length >= SIGNUP_MAILS_PER_DAY) return false;
-    if (sent.filter((m) => m.net === netHash).length >= SIGNUP_MAILS_PER_NETWORK) return false;
+    const mine = sent.filter((m) => m.net === netHash).length;
+    if (mine >= SIGNUP_MAILS_PER_NETWORK) return false;
+    if (sent.length >= SIGNUP_MAILS_PER_DAY && (mine > 0 || sent.length >= SIGNUP_MAILS_HARD_CAP)) return false;
     await tx.insert(signupMails).values({ recipientHash, netHash, sentAt: now });
     return true;
   }
@@ -125,11 +138,12 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
     const ip = clientIp(c);
     const recipient = emailHash(config.preloginSecret, `signup\n${email}`);
-    const network = emailHash(config.preloginSecret, `signup\n${ip ? ipBucket(ip) : "unknown"}`);
+    const network = emailHash(config.preloginSecret, `signup\n${signupNetwork(ip)}`);
     const out = await db.orm.transaction(async (tx): Promise<{ link: string } | "has_account" | "no_mail"> => {
       // Sign-ups of one address go one at a time: the mail count and "is there an account" hold until this commits.
       await lockOn(tx, recipient);
-      // Over the limit nothing is kept either: a link nobody gets can't be confirmed. The answer is the same.
+      // Over the limit nothing is kept either: a link nobody gets can't be confirmed. The answer says so, whether or not
+      // the address has an account (both count alike), so someone signing up doesn't wait for a mail that won't come.
       if (!(await maySendSignupMail(tx, recipient, network, deps.clock()))) return "no_mail";
       const [existing] = await tx
         .select({ id: users.id, verified: users.emailVerifiedAt })
@@ -159,7 +173,10 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         "You already have an account",
         `Someone tried to register ${email}, but you already have an account. Sign in instead, or use your recovery key if you forgot your password.\n\nIf this was not you, you can ignore this message.`,
       );
-    } else if (out !== "no_mail") {
+    } else if (out === "no_mail") {
+      c.header("Retry-After", String(Math.round(SIGNUP_MAIL_WINDOW_MS / 1000)));
+      return fail(c, 429, "mail_limit", "This address got too many sign-up emails today. Try again tomorrow.");
+    } else {
       await sendMail(
         email,
         "Verify your email address",
@@ -290,7 +307,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const valid = await verifySecret(u ? u.authHash : await dummyHash(), b.authKey);
     const req = auditReq(c, config.preloginSecret);
     if (!u || !valid) {
-      if (u) await audit(db, u.id, "login_failed", req);
+      if (u) auditUnawaited(db, u.id, "login_failed", req);
       return fail(c, 401, "invalid_credentials", "Invalid email or password");
     }
 

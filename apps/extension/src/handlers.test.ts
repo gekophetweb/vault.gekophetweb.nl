@@ -229,6 +229,20 @@ describe("handle", () => {
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBe(message);
   });
 
+  it("status shows a failed key change, and a removal this admin started that isn't finished", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    const base = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, role: "admin", rotationPending: false, lastError: null };
+    const teams = vi.spyOn(acct, "teams");
+    teams.mockReturnValue([{ ...base, lastError: { code: "conflict", message: "Rotation failed", at: "2026-12-14T00:00:00.000Z" } }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBe("Rotation failed");
+    teams.mockReturnValue([{ ...base, rotationPending: true }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toContain("Removing someone from Ops isn't finished");
+    teams.mockReturnValue([{ ...base, role: "member", rotationPending: true }] as never);
+    expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();
+  });
+
   it("saves into a team's vault", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
@@ -346,14 +360,18 @@ describe("handle", () => {
     expect(await browser.alarms.get(CLIPBOARD_ALARM)).toBeTruthy();
   });
 
-  it("touches the session for every request except state", async () => {
+  it("touches the session for the user's actions, not for the reads an open popup makes by itself", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
     const touch = vi.spyOn(s, "touch");
     await ask(s, { type: "state" });
-    expect(touch).not.toHaveBeenCalled();
     await ask(s, { type: "items", query: "", tabUrl: null });
+    await ask(s, { type: "pendingCount" });
+    expect(touch).not.toHaveBeenCalled();
+    await ask(s, { type: "activity" });
     expect(touch).toHaveBeenCalledTimes(1);
+    await ask(s, { type: "copied" });
+    expect(touch).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -620,8 +620,9 @@ export function SecuritySection() {
         </p>
       )}
       <p className="hint">
-        When a team admin confirms you, they see a code for your key. Tell them this one over a call or in person: if
-        the two match, nobody else can read the team&apos;s items in your place.
+        When a team admin confirms you, they ask you to read out parts of this code, or you check a safety number
+        together. Do that over a call or in person: when it matches, nobody else can read the team&apos;s items in your
+        place.
       </p>
     </Block>
   );

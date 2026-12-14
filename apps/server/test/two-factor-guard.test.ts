@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { generateTotp } from "@vault/core";
 import { EMAIL, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
@@ -38,7 +38,7 @@ describe("2fa routes are lockout-guarded", () => {
     const locked = await s.post("/api/account/2fa/disable", { authKey, code: good }, auth);
     expect(locked.status).toBe(423);
     expect(locked.headers.get("retry-after")).toBe("60");
-    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(5));
     const login = await s.post("/api/auth/login", loginBody(authKey, EMAIL, good));
     expect(login.status).toBe(423);
     s.now.t += 61_000;

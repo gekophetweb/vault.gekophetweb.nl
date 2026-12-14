@@ -220,10 +220,13 @@ function TeamSettings({ team }: { team: TeamView }) {
                       aria-label={m.suspended ? `Finish removing ${m.email}` : `Remove ${m.email}`}
                       disabled={busy}
                       onClick={() => {
-                        if (!m.suspended && !window.confirm(`Remove ${m.email} from ${team.name}?`)) return;
+                        // A key change stops at everyone whose removal isn't finished: those are finished with this one.
+                        const along = members.members.filter((x) => x.suspended && x.userId && x.userId !== m.userId);
+                        const also = along.length > 0 ? ` This also finishes removing ${along.map((x) => x.email).join(", ")}.` : "";
+                        if ((!m.suspended || also) && !window.confirm(`${m.suspended ? "Finish removing" : "Remove"} ${m.email} from ${team.name}?${also}`)) return;
                         void act(async () => {
                           try {
-                            await account.remove(team.id, m.userId!);
+                            await account.remove(team.id, m.userId!, { alongWith: along.map((x) => x.userId!) });
                           } finally {
                             // Also when it failed: their access may have been stopped.
                             await load();
@@ -273,6 +276,7 @@ function TeamSettings({ team }: { team: TeamView }) {
 
       {confirming && (
         <ConfirmMember
+          key={confirming.userId}
           account={account}
           teamId={team.id}
           member={confirming}

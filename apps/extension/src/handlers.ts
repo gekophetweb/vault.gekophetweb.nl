@@ -1,11 +1,11 @@
 import { browser } from "wxt/browser";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { TEAM_KEY_UNTRUSTED, type Vault } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, unfinishedRemoval, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
-import type { FolderRow, ItemRow, ItemsView, PopupState, Request, Response, VaultOption } from "./messages";
+import { PASSIVE_REQUESTS, type FolderRow, type ItemRow, type ItemsView, type PopupState, type Request, type Response, type VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
 import { awaitingCheckRows, buildItemsView } from "./views";
@@ -94,6 +94,9 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
     for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
+    // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
+    for (const t of account.teams()) if (!t.unverified && t.lastError) lastError ??= t.lastError.message;
+    for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
     // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
     // when that applies, otherwise said what to do.
     for (const t of account.mismatchedTeamDetails()) {
@@ -221,6 +224,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     }
     case "copied":
       return scheduleClipboardClear();
+    case "activity":
+      return null;
     default:
       throw new VaultError("bad_request", "Unknown request");
   }
@@ -232,7 +237,7 @@ export async function handle(session: ExtensionSession, req: Request, sender: Se
   if (sender.id !== browser.runtime.id || sender.tab) return fail("forbidden", "Not allowed");
   try {
     await session.ready;
-    if (req.type !== "state") await session.touch();
+    if (!PASSIVE_REQUESTS.has(req.type)) await session.touch();
     return { ok: true, value: (await run(session, req)) ?? null };
   } catch (e) {
     return failure(e);

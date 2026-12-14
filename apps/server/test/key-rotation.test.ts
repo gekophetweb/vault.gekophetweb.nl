@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { v7 as uuid } from "uuid";
 import { createRecoveryMaterial, deriveRecoveryAuth, generateKey, rewrapForNewPassword } from "@vault/core";
 import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
@@ -210,7 +210,8 @@ describe("account-key rotation", () => {
     const id = await start(w);
     const wrong = await commitBody(w, { currentAuthKey: WRONG });
     expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, wrong.body)).status).toBe(401);
-    expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(1);
+    // Written without holding up the answer.
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'login_failed'`).toHaveLength(1));
     const weak = await commitBody(w);
     const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, { ...weak.body, kdf: { ...FAST, memoryKiB: 8 } });
     expect(res.status).toBe(400);
