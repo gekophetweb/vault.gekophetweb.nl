@@ -1,11 +1,11 @@
 import { utf8 } from "./crypto/encoding.js";
 
-const LABEL = "vault/safety/v2/half";
+const LABEL = "vault/safety/v3/half";
 const GROUPS = 12;
 const HALF = GROUPS / 2;
 /** PBKDF2 rounds per half: each key a server tries costs this much, on top of matching the digits. */
 export const SAFETY_ROUNDS = 100_000;
-const QR_PREFIX = "vault-safety:2:";
+const QR_PREFIX = "vault-safety:3:";
 
 const compareBytes = (a: Uint8Array, b: Uint8Array): number => {
   const n = Math.min(a.length, b.length);
@@ -13,11 +13,19 @@ const compareBytes = (a: Uint8Array, b: Uint8Array): number => {
   return a.length - b.length;
 };
 
-/** Six groups of 5 digits from one public key alone: PBKDF2-SHA256 of the key, salted with the label. */
-async function half(key: Uint8Array): Promise<string[]> {
-  const base = await globalThis.crypto.subtle.importKey("raw", new Uint8Array(key), "PBKDF2", false, ["deriveBits"]);
+/** One side of a safety number: whose signing key it is, and the key. */
+export type SafetyParty = { userId: string; key: Uint8Array };
+
+const owner = (p: SafetyParty) => p.userId.toLowerCase();
+
+/**
+ * Six groups of 5 digits from one person's key alone: PBKDF2-SHA256 of the key, salted with the label and that
+ * person's user id, so keys tried against one user are no use against another (no table for everyone at once).
+ */
+async function half(p: SafetyParty): Promise<string[]> {
+  const base = await globalThis.crypto.subtle.importKey("raw", new Uint8Array(p.key), "PBKDF2", false, ["deriveBits"]);
   const bits = await globalThis.crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(utf8(LABEL)), iterations: SAFETY_ROUNDS },
+    { name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(utf8(`${LABEL}\n${owner(p)}`)), iterations: SAFETY_ROUNDS },
     base,
     HALF * 5 * 8,
   );
@@ -31,16 +39,24 @@ async function half(key: Uint8Array): Promise<string[]> {
   return out;
 }
 
+/** 0 when `a`'s half comes first in the number of `a` and `b` (by user id, then key bytes), else 1. */
+export function halfIndex(a: SafetyParty, b: SafetyParty): 0 | 1 {
+  const x = owner(a);
+  const y = owner(b);
+  if (x !== y) return x < y ? 0 : 1;
+  return compareBytes(a.key, b.key) <= 0 ? 0 : 1;
+}
+
 /**
  * The safety number two people compare out of band (design §5.4): 12 groups of 5 digits, the same whichever
- * order the keys are given in. Groups 0–5 come from one key alone and 6–11 from the other (the lower key first,
- * by bytes), so a server that swaps both keys must find, for each, a key of its own whose half matches the real
- * one: two searches against fixed digits, not one collision between two numbers it controls. Each half is
- * stretched (SAFETY_ROUNDS), so every key tried costs that much more. Async because PBKDF2 is WebCrypto.
+ * order the parties are given in. Each person's key makes one half on its own (groups 0–5 for the lower user id,
+ * 6–11 for the other), stretched (SAFETY_ROUNDS) and salted with that person's user id. A device checks only the
+ * other person's half (`pickGroups` with `from`): its own half is computed from its own key and can't be wrong
+ * there, so every group typed counts against the one key a server could have swapped. Async: PBKDF2 is WebCrypto.
  */
-export async function safetyNumber(a: Uint8Array, b: Uint8Array): Promise<string[]> {
-  const [lo, hi] = compareBytes(a, b) <= 0 ? [a, b] : [b, a];
-  const [x, y] = await Promise.all([half(lo), half(hi)]);
+export async function safetyNumber(a: SafetyParty, b: SafetyParty): Promise<string[]> {
+  const [first, second] = halfIndex(a, b) === 0 ? [a, b] : [b, a];
+  const [x, y] = await Promise.all([half(first), half(second)]);
   return [...x, ...y];
 }
 
@@ -53,22 +69,24 @@ export function cryptoRandom(): number {
 }
 
 /**
- * `n` distinct group indexes (0–11) to ask the user for, two by default: as many from each key's half as can be
- * (the odd one from a random half), so each key is checked. `random` returns a float in [0, 1). Throws RangeError
- * unless `n` is an integer from 1 to 12.
+ * `n` distinct group indexes (0–11) to ask the user for. With `from` (0 or 1, see `halfIndex`): all from that half,
+ * the other person's, so at most 6. Without: as many from each half as can be (the odd one from a random half).
+ * `random` returns a float in [0, 1). Throws RangeError for an `n` out of range.
  */
-export function pickGroups(random: () => number, n = 2): number[] {
-  if (!Number.isInteger(n) || n < 1 || n > GROUPS) throw new RangeError("pickGroups: n must be 1..12");
+export function pickGroups(random: () => number, n = 2, from?: 0 | 1): number[] {
+  const most = from === undefined ? GROUPS : HALF;
+  if (!Number.isInteger(n) || n < 1 || n > most) throw new RangeError(`pickGroups: n must be 1..${most}`);
   const idx = (m: number) => Math.min(m - 1, Math.max(0, Math.floor(random() * m)));
   // A partial Fisher-Yates shuffle within a half: each pick is uniform over its indexes not picked yet.
-  const pick = (from: number, k: number): number[] => {
-    const pool = Array.from({ length: HALF }, (_, i) => from + i);
+  const pick = (start: number, k: number): number[] => {
+    const pool = Array.from({ length: HALF }, (_, i) => start + i);
     for (let i = 0; i < k; i++) {
       const j = i + idx(HALF - i);
       [pool[i], pool[j]] = [pool[j]!, pool[i]!];
     }
     return pool.slice(0, k);
   };
+  if (from !== undefined) return pick(from * HALF, n);
   const first = Math.floor(n / 2) + (n % 2 === 1 && idx(2) === 1 ? 1 : 0);
   return [...pick(0, first), ...pick(HALF, n - first)];
 }

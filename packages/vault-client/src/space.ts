@@ -8,9 +8,12 @@ import {
   encryptItem,
   encryptTeamFolderName,
   encryptTeamItem,
+  packFolderName,
   reencryptItem,
   reencryptTeamItem,
+  unpackFolderName,
   type EncryptedItem,
+  type FolderName,
   type ItemPayload,
   type TeamRef,
 } from "@vault/core";
@@ -26,8 +29,10 @@ export interface SpaceCrypto {
   encryptItem(id: string, payload: ItemPayload): Promise<EncryptedItem>;
   reencryptItem(id: string, wrappedItemKey: string, payload: ItemPayload): Promise<EncryptedItem>;
   decryptItem(id: string, wrappedItemKey: string, payloadEnc: string): Promise<ItemPayload>;
-  encryptFolderName(id: string, name: string): Promise<string>;
-  decryptFolderName(id: string, nameEnc: string): Promise<string>;
+  /** Encrypts a folder name with its save count (packFolderName). */
+  encryptFolderName(id: string, name: FolderName): Promise<string>;
+  /** The name and save count (unpackFolderName). */
+  decryptFolderName(id: string, nameEnc: string): Promise<FolderName>;
   wipe(): void;
   readonly putExtra: { teamId: string; keyVersion: number } | null;
 }
@@ -39,8 +44,8 @@ export function personalCrypto(accountKey: Uint8Array): SpaceCrypto {
     encryptItem: (id, payload) => encryptItem(key, id, payload),
     reencryptItem: (id, wrappedItemKey, payload) => reencryptItem(key, id, wrappedItemKey, payload),
     decryptItem: (id, wrappedItemKey, payloadEnc) => decryptItem(key, id, wrappedItemKey, payloadEnc),
-    encryptFolderName: (id, name) => encryptFolderName(key, id, name),
-    decryptFolderName: (id, nameEnc) => decryptFolderName(key, id, nameEnc),
+    encryptFolderName: (id, name) => encryptFolderName(key, id, packFolderName(name)),
+    decryptFolderName: async (id, nameEnc) => unpackFolderName(await decryptFolderName(key, id, nameEnc)),
     wipe: () => key.fill(0),
     putExtra: null,
   };
@@ -54,8 +59,8 @@ export function teamCrypto(teamKey: Uint8Array, ref: TeamRef): SpaceCrypto {
     encryptItem: (id, payload) => encryptTeamItem(key, r, id, payload),
     reencryptItem: (id, wrappedItemKey, payload) => reencryptTeamItem(key, r, id, wrappedItemKey, payload),
     decryptItem: (id, wrappedItemKey, payloadEnc) => decryptTeamItem(key, r, id, wrappedItemKey, payloadEnc),
-    encryptFolderName: (id, name) => encryptTeamFolderName(key, r, id, name),
-    decryptFolderName: (id, nameEnc) => decryptTeamFolderName(key, r, id, nameEnc),
+    encryptFolderName: (id, name) => encryptTeamFolderName(key, r, id, packFolderName(name)),
+    decryptFolderName: async (id, nameEnc) => unpackFolderName(await decryptTeamFolderName(key, r, id, nameEnc)),
     wipe: () => key.fill(0),
     putExtra: r,
   };

@@ -72,6 +72,35 @@ describe("2FA codes on account changes are counted per account (sixth review)", 
   });
 });
 
+describe("seventh review", () => {
+  it("setting up, turning on and turning off 2FA each mail the owner", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    const subjects = () => s.mailer.sent.map((m) => m.subject);
+    expect(subjects()).toContain("Two-step verification is being set up");
+    expect(subjects()).toContain("Two-step verification was turned on");
+    s.now.t += 30_000;
+    const off = await s.post("/api/account/2fa/disable", { authKey, code: await codeAt(secret, s.now.t) }, auth);
+    expect(off.status).toBe(204);
+    expect(subjects()).toContain("Two-step verification was turned off");
+  });
+
+  it("the owner's correct code doesn't undo a lock someone else's guesses reached; below it, it starts the count over", async () => {
+    const { s, auth, authKey } = await withAccount();
+    const { secret } = await enabled(s, auth, authKey);
+    s.now.t += 30_000;
+    const from = (i: number) => ({ "cf-connecting-ip": `198.51.${i}.7` });
+    for (let i = 0; i < 5; i++) await s.post("/api/auth/login", loginBody(authKey, EMAIL, "000000"), from(i));
+    // The lock runs out; the owner signs in with the right code.
+    s.now.t += 3_600_000;
+    expect((await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(20))).status).toBe(200);
+    // One more wrong guess locks again at once: the count wasn't started over.
+    s.now.t += 30_000;
+    await s.post("/api/auth/login", loginBody(authKey, EMAIL, "000000"), from(21));
+    expect((await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(22))).status).toBe(423);
+  });
+});
+
 describe("2fa routes are lockout-guarded", () => {
   it("5 wrong disable codes -> the 6th disable attempt is 423, and the lock also blocks login", async () => {
     const { s, auth, authKey } = await withAccount();

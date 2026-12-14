@@ -462,3 +462,36 @@ have had the vault open or held the recovery key. The master password stays.
 - **Accepted limit: one salt for many accounts.** A hostile server can hand every new device the same salt at
   pre-login; one password-guessing run then covers all the accounts that signed in with it. Fixing it needs a new key derivation
   (salt bound to the address) and a migration of every account; noted for later.
+
+## Security review changes, seventh round (2026-12-15)
+
+- **Turning 2FA on or off is mailed.** Setup, turning it on and turning it off each send the owner a mail. With 2FA
+  on, recovery needs the code too, so an owner whose stolen session turned it on with someone else's app hears of it.
+- **Recovery is always mailed and logged.** `/auth/recover` writes `recovery_completed` and sends "Your vault was
+  recovered", also when the challenge step was skipped.
+- **A lock reached by guessing stays.** On the per-account 2FA counts, the owner's correct code starts the count over
+  only while no lock was reached; after one, only that attempt is given back and the doubling goes on.
+- **An account-key change can't be cancelled by another session.** One started by a session less than 15 minutes ago
+  can't be dropped by another session's start (`409`); an abandoned one can.
+- **Two confirmation links clicked at once** no longer deadlock: the user row is locked first.
+- **Sign-up mails per address:** at most 50 a day (was 100).
+- **Item rollbacks, everywhere.** The save count (`editSeq`) is checked on full re-downloads (resets) too, on trashed
+  copies (a trashed copy with older content keeps the newer content here and sends it again on restore), on the
+  server's answers to saves, restores and trashing (another id or other content is not taken; the next pull fetches
+  everything and finds it), and on a conflict answer (an older save there is built on, not made a conflict copy). A
+  copy without a count is now older than any counted one: every app writing now counts. A queued edit of a rolled-back
+  item is rebuilt on the served revision. What was found is shown in the sync status until the vault locks.
+- **Folder names have a save count too.** A renamed folder's name is encrypted with a count (a marked JSON of name and
+  count); names from older apps have none. A served name with a lower or no count than the one held is sent again.
+- **Items the server calls moved** into a team stay in the personal vault unless a team of this user really holds
+  them after a sync; otherwise the status says so.
+- **A purge that drops a live item** this device held is told in the status (it may have been deleted elsewhere).
+- **Web:** the master password leaves the sign-in form when the 2FA step expires; an unlock still running Argon2 stops
+  when the user is signed out (here or in another tab); a refresh answered after a sign-out in another tab doesn't
+  store its token again; a failed sign-in locks before it tells the server and waits at most 5 seconds.
+- **Extension:** a failed sign-in locks and drops the session-storage key before it tells the server, and waits at
+  most 5 seconds; during sign-out it is "locked", not "unlocked", while the server answers.
+- **Accepted limits.** Which folder an item is in, a folder's parent and whether a row is trashed are not encrypted:
+  a server can move items between folders, or trash them, unnoticed (trashing doesn't lose content). Protecting this
+  needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
+  day; the owner can sign up the next day.

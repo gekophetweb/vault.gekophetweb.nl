@@ -39,6 +39,9 @@ const onError = (err: unknown, c: Context) => {
  * and only if the vault didn't change since the rows were made. The account is at the next key version then, and
  * every personal write names the version it is under, so nothing lands under the old key afterwards either.
  */
+/** How long a started account key change of one session can't be dropped by another (see POST /key-rotation). */
+export const KEY_ROTATION_HOLD_MS = 15 * 60_000;
+
 export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db, config } = deps;
   const app = new Hono<AuthEnv>();
@@ -58,16 +61,32 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     return !!r;
   };
 
-  /** Starts a rotation; an unfinished one of the account (another device, or an abandoned try) is dropped. */
+  /**
+   * Starts a rotation; an unfinished one of the account is dropped: one this session started, or an abandoned one
+   * (older than KEY_ROTATION_HOLD_MS). One another session started a moment ago stays (409): a stolen session can't
+   * keep cancelling the owner's key change by starting its own.
+   */
   app.post("/key-rotation", changes, async (c) => {
     const userId = c.get("userId");
+    const sessionId = c.get("sessionId");
     const id = await db.orm.transaction(async (tx) => {
       // The user row first, as the commit does: the two can't deadlock.
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+      const [held] = await tx
+        .select({ sessionId: keyRotations.sessionId, createdAt: keyRotations.createdAt })
+        .from(keyRotations)
+        .where(eq(keyRotations.userId, userId))
+        .limit(1);
+      const fresh = held && deps.clock().getTime() - held.createdAt.getTime() < KEY_ROTATION_HOLD_MS;
+      if (held && fresh && held.sessionId !== null && held.sessionId !== sessionId) return null;
       await tx.delete(keyRotations).where(eq(keyRotations.userId, userId));
-      const [r] = await tx.insert(keyRotations).values({ userId }).returning({ id: keyRotations.id });
+      const [r] = await tx
+        .insert(keyRotations)
+        .values({ userId, sessionId, createdAt: deps.clock() })
+        .returning({ id: keyRotations.id });
       return r!.id;
     });
+    if (id === null) return fail(c, 409, "conflict", "An account key change is running on another device; try again later");
     await audit(db, userId, "account_key_rotation_started", auditReq(c, config.preloginSecret));
     return c.json({ rotationId: id });
   });

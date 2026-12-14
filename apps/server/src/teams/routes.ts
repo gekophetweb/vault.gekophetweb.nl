@@ -28,6 +28,10 @@ const MAX_BODY_BYTES = 64 * 1024;
 const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
 /** Team key changes whose bodies the server reads at once, all accounts together (each can be a whole team). */
 const MAX_ROTATIONS_AT_ONCE = 4;
+/** A key change body limit above this takes one of the MAX_ROTATIONS_AT_ONCE slots; smaller ones read freely. */
+const SMALL_ROTATE_BYTES = 8 * 1024 * 1024;
+/** How long a key change body may take to arrive in full (408 after). */
+export const ROTATE_READ_MS = 60_000;
 
 type DtoRow = {
   id: string;
@@ -144,22 +148,40 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (access?.role !== "admin") return notFound(c);
     await next();
   };
-  // A rotation carries the whole team, so its limit follows from what that team stores (teamRotateBodyLimit), and
-  // only a few are read at once on the whole server: many admins of empty teams can't make it buffer gigabytes.
+  // A rotation carries the whole team, so its limit follows from what that team stores (teamRotateBodyLimit). Only a
+  // few large ones are read at once on the whole server (many admins of big teams can't make it buffer gigabytes);
+  // small ones (most teams) don't wait for those slots, so a few slow uploads can't hold up every key change. Each body
+  // must arrive within ROTATE_READ_MS. This runs before the per-account limits: a busy answer costs the caller nothing.
   let bodiesNow = 0;
   const rotateLimit: MiddlewareHandler<AuthEnv> = async (c, next) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
-    if (bodiesNow >= MAX_ROTATIONS_AT_ONCE) {
+    const maxSize = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
+    const big = maxSize > SMALL_ROTATE_BYTES;
+    if (big && bodiesNow >= MAX_ROTATIONS_AT_ONCE) {
       c.header("Retry-After", "5");
       return c.json({ code: "rate_limited", message: "The server is busy with other key changes", retryAfter: 5 }, 429);
     }
-    bodiesNow++;
+    if (big) bodiesNow++;
     try {
-      const maxSize = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
-      return await bodyLimit({ maxSize, onError: tooLarge })(c, next);
+      return await bodyLimit({ maxSize, onError: tooLarge })(c, async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<"late">((resolve) => {
+          timer = setTimeout(() => resolve("late"), ROTATE_READ_MS);
+        });
+        try {
+          // Read here (Hono keeps it for the handler), so a slow sender gives the slot back.
+          if ((await Promise.race([c.req.text(), late])) === "late") {
+            c.res = c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
+            return;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        await next();
+      });
     } finally {
-      bodiesNow--;
+      if (big) bodiesNow--;
     }
   };
   // Notes up to their schema maximum must fit.
@@ -208,7 +230,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   };
 
-  app.post("/:id/rotate", adminFirst, rotations, oneAtATime, rotateLimit, async (c) => {
+  app.post("/:id/rotate", adminFirst, rotateLimit, rotations, oneAtATime, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);

@@ -378,6 +378,8 @@ export const keyRotations = pgTable("key_rotations", {
     .notNull()
     .unique()
     .references(() => users.id, { onDelete: "cascade" }),
+  /** The session that started it: another one can't drop it while it is fresh (KEY_ROTATION_HOLD_MS). */
+  sessionId: uuid("session_id"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 

@@ -41,7 +41,7 @@ export const SIGNUP_MAILS_PER_NETWORK = 5;
  * Past SIGNUP_MAILS_PER_DAY a network that sent this address none today still gets one, up to this many: a few
  * networks can't use up an address's day and keep its owner from ever signing up.
  */
-export const SIGNUP_MAILS_HARD_CAP = 100;
+export const SIGNUP_MAILS_HARD_CAP = 50;
 
 /** The network a sign-up comes from, for its mail limits: an IPv4 address, or an IPv6 /48 (a routed site). */
 const signupNetwork = ipNetwork;
@@ -236,6 +236,15 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
     await clearFailures(db, linkKey);
     const ok = await db.orm.transaction(async (tx) => {
+      // The user row first: two links of one sign-up confirmed at once otherwise each hold their own token and wait
+      // on the other's (a deadlock, one 500).
+      const [owner] = await tx
+        .select({ userId: emailTokens.userId })
+        .from(emailTokens)
+        .where(and(eq(emailTokens.tokenHash, hashToken(token)), eq(emailTokens.purpose, "verify")))
+        .limit(1);
+      if (!owner) return false;
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, owner.userId)).for("update");
       const [row] = await tx
         .update(emailTokens)
         .set({ usedAt: now })

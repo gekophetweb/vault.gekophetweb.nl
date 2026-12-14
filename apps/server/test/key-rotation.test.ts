@@ -205,6 +205,20 @@ describe("account-key rotation", () => {
     expect(await db.sql`select 1 from key_rotation_rows`).toHaveLength(0);
   });
 
+  it("another session can't drop a key change started a moment ago; an abandoned one it can (seventh review)", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const first = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(204);
+    const other = bearer((await loginOk(w.s, w.reg.authKey)).accessToken);
+    const refused = await w.send("POST", "/api/account/key-rotation", {}, other);
+    expect(refused.status).toBe(409);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(204);
+    w.s.now.t += 16 * 60_000;
+    const taken = await w.send("POST", "/api/account/key-rotation", {}, bearer((await loginOk(w.s, w.reg.authKey)).accessToken));
+    expect(taken.status).toBe(200);
+  });
+
   it("needs the password (counted toward the lockout), a valid kdf, and the 2FA code when on", async () => {
     const w = await world();
     const id = await start(w);
@@ -301,9 +315,9 @@ describe("account-key rotation", () => {
   it("the maintenance purge drops rotations left over a day", async () => {
     const w = await world();
     await start(w);
-    await purgeKeyRotations(db, new Date(Date.now() + 3_600_000));
+    await purgeKeyRotations(db, new Date(w.s.now.t + 3_600_000));
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(1);
-    await purgeKeyRotations(db, new Date(Date.now() + 2 * 86_400_000));
+    await purgeKeyRotations(db, new Date(w.s.now.t + 2 * 86_400_000));
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
   });
 });

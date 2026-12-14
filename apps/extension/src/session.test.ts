@@ -341,6 +341,8 @@ describe("ExtensionSession", () => {
     const signingOut = s.signOut();
     await vi.waitFor(() => expect(asked).toBe(true));
     expect(await browser.storage.session.get()).toEqual({});
+    // Not "unlocked" while waiting: timers and alarms see a closed vault (seventh review).
+    expect(s.state().phase).not.toBe("unlocked");
     release();
     await signingOut;
     expect(s.state()).toMatchObject({ phase: "anon", userId: null });

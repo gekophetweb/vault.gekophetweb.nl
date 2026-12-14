@@ -20,6 +20,35 @@ export async function decryptFolderName(
   return fromUtf8(await decrypt(accountKey, enc, folderAad(folderId)));
 }
 
+/** A folder name and the save count it was written with (none: written by an app from before the count). */
+export type FolderName = { name: string; seq?: number };
+
+const SEQ_MARK = "\u0001";
+
+/**
+ * The plaintext a folder name is encrypted as: the name alone without a count (as older apps wrote it), else a
+ * marked JSON of both, so a server can't serve an older rename as the current one unnoticed (design §5.2).
+ */
+export function packFolderName(n: FolderName): string {
+  return n.seq === undefined ? n.name : SEQ_MARK + JSON.stringify({ n: n.name, s: n.seq });
+}
+
+/** The name and count of a folder plaintext (packFolderName); anything else is a name with no count. */
+export function unpackFolderName(plain: string): FolderName {
+  if (!plain.startsWith(SEQ_MARK)) return { name: plain };
+  try {
+    const o = JSON.parse(plain.slice(1)) as { n?: unknown; s?: unknown };
+    if (typeof o.n === "string" && typeof o.s === "number" && Number.isSafeInteger(o.s) && o.s >= 0) return { name: o.n, seq: o.s };
+  } catch {
+    // Not ours: shown as it is.
+  }
+  return { name: plain };
+}
+
+/** True when `served` is an older save of a folder name than `held`: `held` counted, `served` uncounted or lower. */
+export const olderFolderName = (held: FolderName, served: FolderName): boolean =>
+  held.seq !== undefined && (served.seq === undefined || served.seq < held.seq);
+
 /** A folder whose name starts with this is listed after all other folders (the name is shown as is). */
 export const FOLDER_LAST_PREFIX = "~";
 

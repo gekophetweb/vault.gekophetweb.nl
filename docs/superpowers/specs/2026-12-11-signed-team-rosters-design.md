@@ -171,20 +171,22 @@ Every change to members or roles is a new signed list, made on an admin's device
 
 ### 5.4 The safety-number check (core, all three apps)
 
-- **Safety number for a pair:** one half per key, in byte order of the keys: each half is
-  `PBKDF2-SHA256(signPub, salt "vault/safety/v2/half", 100 000 rounds)`, 30 bytes, shown as 6 groups of 5 digits
-  (5 bytes per group, so every group is uniform); 12 groups (60 digits) in all. Both people see the same number. The
-  QR payload is `vault-safety:2:` and the 60 digits. *(Was one hash of both keys together, `vault/safety/v1`; changed
-  in the sixth security review, 2026-12-14: see the sixth-round section.)*
-- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**, two
-  from each key's half (an odd number: the extra one from a random half), and asks its user to type them as the other person reads them out; it compares with what it computed.
+- **Safety number for a pair:** one half per person, the lower user id (lowercased) first: each half is
+  `PBKDF2-SHA256(signPub, salt "vault/safety/v3/half\n" + lowercased userId, 100 000 rounds)`, 30 bytes, shown as 6
+  groups of 5 digits (5 bytes per group, so every group is uniform); 12 groups (60 digits) in all. Both people see the
+  same number. The QR payload is `vault-safety:3:` and the 60 digits. *(v1 was one hash of both keys; v2, from the
+  sixth security review, had unsalted halves in key byte order. Changed again in the seventh review, 2026-12-15: see
+  the seventh-round section.)*
+- **Typed, not clicked.** When the check starts, each device picks **four groups at random from the other person's
+  half** (its own half comes from its own key and can't be wrong on this device), and asks its user to type them as
+  the other person reads them out; it compares with what it computed.
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
   QR code, which compares the whole number. A device that computed a different number (the server
   swapped a key on either side) never matches; a wrong entry starts a new check with new groups, asking
-  more of them after each miss (4, then 8, then all 12; a pass resets it). *(Was 2/4/12; raised in the security
-  review of 2026-12-13: two groups are ~33 bits, which a forger with many tries could reach.)* The own number is
+  more of them after a miss (4, then all 6 of the other person's half; a pass resets it). *(Was 2/4/12, then 4/8/12
+  over both halves; changed in the seventh security review, 2026-12-15.)* The own number is
   shown while it is read out, then hidden while the other person's groups are typed, so the user can't copy it in. The level is stored on the
   device, so restarting the app doesn't reset it *(changed after final review)*.
 - **One conversation, both sides at once.** *(my call, after review: a second call per member would
@@ -475,3 +477,17 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   old and a new app never passes: both update first.
 - **A list at the same key version keeps its key commit.** `verifyRosterStep` refuses a step with the same key version
   and a different `keyCommit` (`key_commit`), even one that matches the key the caller passes.
+
+## Security review changes, seventh round (2026-12-15)
+
+- **The check asks only the other person's half, salted with their user id** (§5.4, `vault/safety/v3`). In the sixth
+  round's layout a device's own half was always right, so only 2 of the 4 groups it asked counted against the one key
+  a server could swap there, and a half depended on the key alone: one table of keys worked against every user (about
+  2^48 work once for a 1-in-15 pass). Now all 4 groups asked come from the other person's half, and that half is
+  salted with their user id: matching 4 of its 6 groups is about 2^83 work for that one user (a 1-in-15 chance). A
+  miss asks all 6. The QR compares the whole number as before. Apps from before this compute another number: both
+  update before checking.
+- **Someone removed while only invited, back in a trusted list.** A list carries no time, so a device can't tell a
+  list the server held back (one confirming them before the removal) from a later invite by another admin. The admin
+  device that removed them shows a warning on the team (`removed_member_back`) when a list it trusts has them again,
+  until it locks; it removes nobody on its own. Confirming them again on that device ends the warning for them.
