@@ -19,6 +19,7 @@ import { withTestDb } from "./helpers/db.js";
 import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
+import { MAX_INVITES_PER_ADDRESS } from "../src/teams/members.js";
 
 const { db } = withTestDb();
 
@@ -659,6 +660,47 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     const t = await makeTeam(s, admin);
     const bob = await fullMember(s, admin, t, "bob@example.com");
     expect((await call(s, "GET", `/api/teams/${t.id}/audit`, bob.auth)).status).toBe(404);
+  });
+});
+
+describe("fifth review: removals, leaving and invites", () => {
+  it("a removal is listed with the removed user's id, so a client can tell it from one the server made up", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth)).status).toBe(204);
+    const view = (await (await call(s, "GET", `/api/teams/${t.id}/members`, admin.auth)).json()) as {
+      pendingRemovals: { email: string; userId?: string }[];
+    };
+    expect(view.pendingRemovals).toMatchObject([{ email: "bob@example.com", userId: bob.userId }]);
+  });
+
+  it("a member whose access is stopped for a removal can't leave instead: the removal finishes as one", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth)).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth)).status).toBe(404);
+    expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
+  });
+
+  it("one address holds at most MAX_INVITES_PER_ADDRESS open invites from other teams", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const others = Array.from({ length: MAX_INVITES_PER_ADDRESS }, () => v7());
+    for (const id of others) await db.orm.insert(teams).values({ id });
+    const future = new Date(s.now.t + 86_400_000);
+    for (const id of others) await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future });
+    const r = await invite(s, admin, t.id, target);
+    expect(r.status).toBe(400);
+    expect(await code(r)).toBe("limit");
+    // Expired ones don't count.
+    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where team_id = ${others[0]!}`;
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
   });
 });
 

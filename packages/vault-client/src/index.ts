@@ -71,6 +71,11 @@ export {
   wrapKeysForRecords,
   otherKeyRecords,
   rememberKeyId,
+  LOGIN_ATTEMPT_TTL_MS,
+  LOGIN_EXPIRED,
+  LOGIN_EXPIRED_MESSAGE,
+  LOGIN_MISMATCH,
+  assertLoginMatchesPrelogin,
   type KeyChangeAnswer,
 } from "./key-change.js";
 export { ROTATION_REFUSED, ROTATION_UNCERTAIN, rotateAccountKey, type KeyRotationApi, type RotateAccountKeyInput, type RotatedAccount } from "./account-rekey.js";

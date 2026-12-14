@@ -39,6 +39,17 @@ describe("sign keys", () => {
     await expect(openSignKeys(ak, { ...upload, signPublicKey: "!!" })).rejects.toBeInstanceOf(DecryptError);
   });
 
+  it("a small-order signing key (the identity point) never verifies, though under ZIP-215 it 'signs' everything", () => {
+    const identity = new Uint8Array(32);
+    identity[0] = 1;
+    const sig = new Uint8Array(64);
+    sig.set(identity, 0); // R = identity, S = 0
+    const enc = generateKeyPair().publicKey;
+    // What the library's default would say: the trap this guards against.
+    expect(ed25519.verify(sig, new Uint8Array([1, 2, 3]), identity)).toBe(true);
+    expect(verifyEncryptionKey(identity, "user-1", enc, toB64url(sig))).toBe(false);
+  });
+
   it("verifyEncryptionKey accepts only the signed (userId, key)", async () => {
     const { keys } = await createSignKeys(generateKey());
     const enc = generateKeyPair().publicKey;

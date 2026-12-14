@@ -55,7 +55,8 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
     const [u] = await tx.select({ email: users.email }).from(users).where(eq(users.id, id));
     const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now);
     if (r.outcome === "last_admin") return "last_admin";
-    if (r.outcome === "gone") return "conflict";
+    // Gone already (left, or deleted their account): nothing to remove, but a list they appended may be replaced.
+    if (r.outcome === "gone") continue;
     if (u?.email) removed.push({ email: u.email, userId: id });
   }
 

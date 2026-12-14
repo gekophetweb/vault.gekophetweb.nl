@@ -131,6 +131,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         .update(users)
         .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
         .where(eq(users.id, u.id));
+      await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
       const otpauthUri = toOtpauthUri({
         secret,
         issuer: "Vault",

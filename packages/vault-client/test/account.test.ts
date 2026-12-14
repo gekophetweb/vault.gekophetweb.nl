@@ -1881,6 +1881,24 @@ describe("VaultAccount", () => {
         await expect(b.firstListDraft(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
       });
 
+      it("a member listed with keys that aren't theirs (a key swapped before the switch-over) is told to tell an admin", async () => {
+        const { w, a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        // What a server that swapped B's key earlier, and made a signing key to vouch for it, gets into seq 1.
+        const key = await serverKey(w, teamId, A, 1);
+        const first = await serverList(w, teamId, 1, key);
+        const forged = await createSignKeys(generateKey());
+        const swapped = generateKeyPair().publicKey;
+        const members = first.body.members.map((m) =>
+          m.userId === B ? { ...m, publicKey: toB64url(swapped), signPublicKey: forged.upload.signPublicKey, keySig: signEncryptionKey(forged.keys, B, swapped) } : m,
+        );
+        const list = { ...first, body: { ...first.body, members } };
+        w.server.team(teamId).rosters[0]!.rosterEnc = await encryptSignedRoster(key, { teamId, keyVersion: 1 }, list);
+        await b.sync();
+        expect(b.team(teamId)!.lastError?.message).toContain("has a key for you that isn't yours");
+        expect(b.team(teamId)!.trustState).not.toBe("trusted");
+      });
+
       it("a stored publicKey without a valid keySig blocks seq 1", async () => {
         const { w, a, teamId } = await legacyTeam({ swapB: true });
         // C hasn't updated and unlocked yet: no signing key on the server.
@@ -2926,6 +2944,13 @@ describe("VaultAccount", () => {
     });
 
     describe("admin changes", () => {
+      it("a team closed on this device (its own check conflicts) takes no rename or notes either", async () => {
+        const { a, teamId } = await team3();
+        (spaceOf(a, teamId) as unknown as { selfConflict: boolean }).selfConflict = true;
+        await expect(a.rename(teamId, "Renamed")).rejects.toMatchObject({ code: TEAM_TRUST_CONFLICT });
+        await expect(a.saveNotes(teamId, { removals: [] })).rejects.toMatchObject({ code: TEAM_TRUST_CONFLICT });
+      });
+
       it("remove while the lists can't be fetched after a reload: no DELETE, no rotation, roster_invalid", async () => {
         const { w, a, storageA, teamId } = await team3();
         a.lock();
@@ -2998,18 +3023,41 @@ describe("VaultAccount", () => {
         await b.sync();
         expect(b.team(teamId)).toBeUndefined();
 
-        // Nothing is rotated on the server's word that they are suspended; the admin finishes it, or calls it off.
+        // This device remembers the removal it started: the next sync finishes it.
         w.server.failRotations = 0;
         w.server.rotateGate = null;
-        t.rotationPending = true;
+        expect(a.team(teamId)!.rotationPending).toBe(true);
         await a.sync();
-        expect(a.team(teamId)!.lastError).toMatchObject({ code: REMOVAL_UNFINISHED });
-        expect(t.space.keyVersion).toBe(1);
-        await a.giveAccessBack(teamId, B);
-        expect(t.members.get(B)!.suspended).toBe(false);
-        await a.remove(teamId, B);
         expect(t.members.has(B)).toBe(false);
         expect(t.space.keyVersion).toBe(2);
+        expect(a.team(teamId)!.rotationPending).toBe(false);
+      });
+
+      it("a removal that failed isn't forgotten when the server quietly gives access back and says nothing is owed", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        w.server.failRotations = 100;
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: "conflict" });
+        w.server.failRotations = 0;
+        // The server lets B back in and drops the flag.
+        t.members.get(B)!.suspended = false;
+        t.rotationPending = false;
+        await a.sync();
+        expect(t.members.has(B)).toBe(false);
+        expect(t.space.keyVersion).toBe(2);
+      });
+
+      it("giving access back calls off what this device remembered", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        w.server.failRotations = 100;
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: "conflict" });
+        w.server.failRotations = 0;
+        await a.giveAccessBack(teamId, B);
+        expect(a.team(teamId)!.rotationPending).toBe(false);
+        await a.sync();
+        expect(t.members.get(B)!.suspended).toBe(false);
+        expect(t.space.keyVersion).toBe(1);
       });
 
       it("two removals that aren't finished are finished in one step, as the admin says", async () => {

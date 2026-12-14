@@ -435,3 +435,21 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
   as a new item.
 - **The vault picker** in the extension and the app groups teams apart from the user's own vaults and marks them
   "Team:", so a team called "My vault" doesn't pass for the user's own.
+
+## Security review changes, fifth round (2026-12-14)
+
+- **A removal names the user.** `pendingRemovals` entries carry the removed member's `userId`. A client that finds a
+  member it trusts missing from the list only accepts that when a pending removal names that very user; a count of
+  removals the server made up no longer covers it.
+- **A removal is remembered on the device.** The admin's device keeps the members it is removing until the key
+  change lands. A server that quietly gives access back can't make it forget: the next sync finishes the removal.
+  Giving access back on purpose clears it.
+- **Someone already gone doesn't block the key change.** A rotation that removes a member who has left meanwhile
+  goes ahead (that id is skipped).
+- **A member whose access is stopped can't leave instead.** Leaving is `404` for a suspended membership, so the
+  removal finishes as one (audit, mail, key change).
+- **Giving access back** takes the member's user row lock before the team lock, so it can't race their team limit.
+- **Open invites per address.** One address holds at most 50 open invites from other teams (`400 limit`), so many
+  senders can't fill its list.
+- **A team closed on this device** (its own check conflicts, or it waits for a check after a key change) takes no
+  writes either: rename, notes and confirm are refused, not only syncs.

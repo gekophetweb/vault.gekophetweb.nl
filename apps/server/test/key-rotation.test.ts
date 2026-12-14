@@ -112,7 +112,7 @@ describe("account-key rotation", () => {
     expect((await w.s.post("/api/auth/refresh", { refreshToken: other.refreshToken })).status).toBe(401);
     expect((await w.s.post("/api/auth/refresh", { refreshToken: w.session.refreshToken })).status).toBe(200);
     expect(await db.sql`select event from audit_log where event in ('account_key_rotated', 'recovery_key_changed')`).toHaveLength(2);
-    expect(w.s.mailer.sent.at(-1)!.subject).toBe("Your vault was re-encrypted");
+    expect(w.s.mailer.sent.map((m) => m.subject)).toContain("Your vault was re-encrypted");
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
     expect(await db.sql`select 1 from key_rotation_rows`).toHaveLength(0);
   });

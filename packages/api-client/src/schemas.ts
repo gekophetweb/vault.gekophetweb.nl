@@ -626,7 +626,8 @@ export const TeamMemberDto = z.object({
 export type TeamMemberDto = z.infer<typeof TeamMemberDto>;
 export const TeamInviteDto = z.object({ id: Uuid, email: z.string(), expiresAt: Iso });
 export type TeamInviteDto = z.infer<typeof TeamInviteDto>;
-export const PendingRemovalDto = z.object({ email: z.string(), at: Iso });
+/** `userId`: who left (absent in removals recorded before it was kept). */
+export const PendingRemovalDto = z.object({ email: z.string(), userId: Uuid.optional(), at: Iso });
 export type PendingRemovalDto = z.infer<typeof PendingRemovalDto>;
 
 export const ListMembersRequest = Empty;

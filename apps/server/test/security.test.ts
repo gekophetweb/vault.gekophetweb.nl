@@ -56,6 +56,18 @@ describe("rate limits", () => {
   });
 });
 
+describe("per-network limits (fifth review)", () => {
+  it("one IPv6 /48 gets four times the per-address limit in all, however many /64s it uses; another /48 is apart", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 2, windowMs: 60_000 } } });
+    const at = (net: number, sub: number) => ({ "cf-connecting-ip": `2001:db8:${net}:${sub}::1` });
+    for (let sub = 1; sub <= 4; sub++) {
+      for (let k = 0; k < 2; k++) expect((await s.post("/api/auth/login", {}, at(1, sub))).status).toBe(400);
+    }
+    expect((await s.post("/api/auth/login", {}, at(1, 5))).status).toBe(429);
+    expect((await s.post("/api/auth/login", {}, at(2, 1))).status).toBe(400);
+  });
+});
+
 describe("lockout", () => {
   it("5 wrong passwords lock the account: the right password then gets 423 with retryAfter; 61 s later it works and resets", async () => {
     const s = setup(db);

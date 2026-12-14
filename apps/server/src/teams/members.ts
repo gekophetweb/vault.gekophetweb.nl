@@ -79,7 +79,8 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
     const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
     await tx
       .update(teams)
-      .set({ rotationPending: true, pendingRemovals: [...list, { email, at: now.toISOString() }] })
+      // The user id goes with it: an admin's device matches each trusted member who is missing to one of these.
+      .set({ rotationPending: true, pendingRemovals: [...list, { email, userId, at: now.toISOString() }] })
       .where(eq(teams.id, teamId));
   }
   return { outcome: "ok", wasConfirmed };
@@ -94,6 +95,9 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
  * The memberships that count towards MAX_TEAMS_PER_USER: not ones someone is being removed from, which their apps
  * no longer show (so they couldn't leave them to make room).
  */
+/** Open invites one address may hold, from all teams together. */
+export const MAX_INVITES_PER_ADDRESS = 50;
+
 export const activeMemberships = (userId: string) => and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt));
 
 export async function dropMembershipsIn(tx: Tx, userId: string, email: string, now: Date, req: AuditReq): Promise<boolean> {
@@ -209,8 +213,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       // from the invite, which can be revoked. One sender gets INVITE_MAILS_PER_SENDER of those, so they can't use
       // them all up to keep anyone else's invite from being mailed. The answer is the same either way.
       const recipientHash = emailHash(deps.config.preloginSecret, `invite\n${email}`);
-      // Other teams' invites to this address wait: the team lock doesn't cover the count below.
+      // Other teams' invites to this address wait: the team lock doesn't cover the counts below.
       await lockOn(t, recipientHash);
+      // One address holds a bounded number of open invites (from every team), so many senders can't fill its list.
+      const [toAddress] = await t
+        .select({ n: count() })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.email, email), ne(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)));
+      if ((toAddress?.n ?? 0) >= MAX_INVITES_PER_ADDRESS) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
       await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
       const sent = await t
         .select({ teamId: teamInviteMails.teamId, sentBy: teamInviteMails.sentBy, sentAt: teamInviteMails.sentAt })
@@ -441,12 +451,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
       if (self) {
-        // Leaving needs only a membership of any status.
+        // Leaving needs a membership of any status, but not one an admin is removing: that removal finishes as a
+        // removal (audit, mail, the key change it owes), and a leaving admin can't leave a list behind that nobody
+        // could replace any more.
         const [m] = await t
-          .select({ u: teamMembers.userId })
+          .select({ u: teamMembers.userId, suspendedAt: teamMembers.suspendedAt })
           .from(teamMembers)
           .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
-        if (!m) throw new Stop(nf(c));
+        if (!m || m.suspendedAt !== null) throw new Stop(nf(c));
         if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
       } else {
         await lockAsAdmin(c, t, userId, teamId);
@@ -485,6 +497,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     if (target === userId) return fail(c, 400, "validation", "Use leave to remove yourself");
     const out = await inTx(deps, async (t) => {
+      // Giving access back counts their teams: under their user row lock, taken first like accept and create do
+      // (user row, then team row), so an accept racing this can't take them past the limit.
+      if (!on) await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
         .select({ role: teamMembers.role, status: teamMembers.status, suspendedAt: teamMembers.suspendedAt })

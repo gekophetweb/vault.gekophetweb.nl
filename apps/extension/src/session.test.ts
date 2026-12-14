@@ -74,6 +74,57 @@ describe("ExtensionSession", () => {
     expect(s.state().phase).toBe("anon");
   });
 
+  it("a 2FA step left open past 5 minutes takes no code: the password is asked again", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    let now = 1_000_000;
+    const s = new ExtensionSession({ storage: freshStorage(), fetch: server.fetch, deviceName: "Chrome extension", now: () => now });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    expect(s.state().totpRequired).toBe(true);
+    now += 5 * 60_000 + 1;
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "login_expired" });
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+  });
+
+  it("a lock (the auto-lock) ends a 2FA step left open", async () => {
+    const server = await fakeServer({ totp: "123456" });
+    const s = newSession(server.fetch);
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    await s.lock();
+    expect(s.state()).toMatchObject({ phase: "anon", totpRequired: false });
+    await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
+  });
+
+  it("a login reply with another salt than pre-login gave is refused, and its session ended", async () => {
+    const server = await fakeServer();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (pathOf(input) !== "/api/auth/login" || res.status !== 200) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, salt: "AAAAAAAAAAAAAAAAAAAAAA" }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const s = newSession(fetch);
+    await s.ready;
+    await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: "login_mismatch" });
+    expect(s.state()).toMatchObject({ phase: "anon" });
+    expect(server.state.requests.some((r) => r.path === "/api/auth/logout")).toBe(true);
+  });
+
+  it("lock and sign-out empty the clipboard", async () => {
+    const server = await fakeServer();
+    const clear = vi.fn(async () => undefined);
+    const s = new ExtensionSession({ storage: freshStorage(), fetch: server.fetch, deviceName: "Chrome extension", clearClipboard: clear });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    await s.account()!.personal.idle();
+    await s.lock();
+    expect(clear).toHaveBeenCalledTimes(1);
+    await s.signOut();
+    expect(clear).toHaveBeenCalledTimes(2);
+  });
+
   it("asks for the 2FA code", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server.fetch);

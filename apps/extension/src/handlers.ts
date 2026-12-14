@@ -17,9 +17,27 @@ type Sender = { id?: string; tab?: unknown };
 
 const fail = (code: string, message: string): Response<never> => ({ ok: false, code, message });
 
+const SERVER_MESSAGE_MAX = 200;
+
+/**
+ * The server's own wording, as the popup may show it: one line, at most SERVER_MESSAGE_MAX characters, links and
+ * addresses taken out, so a server can't put a link to follow (or a long story) in the extension's own UI.
+ */
+export function serverMessage(message: string): string {
+  const plain = message
+    // eslint-disable-next-line no-control-regex -- control characters are what this takes out
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S+/gi, "[link removed]")
+    .replace(/\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/g, "[address removed]")
+    .replace(/\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|app|dev|nl|info|xyz|link|site|online|ru|cn)\b\S*/gi, "[link removed]")
+    .trim();
+  return plain.length > SERVER_MESSAGE_MAX ? `${plain.slice(0, SERVER_MESSAGE_MAX - 1)}…` : plain;
+}
+
 /** Only VaultError / ApiError carry a code worth showing; anything else is a plain "error" without detail. */
 function failure(e: unknown): Response<never> {
-  if ((e instanceof VaultError || e instanceof ApiError) && typeof e.code === "string") return fail(e.code, e.message);
+  if (e instanceof ApiError && typeof e.code === "string") return fail(e.code, e.serverBody ? serverMessage(e.message) : e.message);
+  if (e instanceof VaultError && typeof e.code === "string") return fail(e.code, e.message);
   console.warn("Request failed", e instanceof Error ? e.name : typeof e);
   return fail("error", "Something went wrong");
 }

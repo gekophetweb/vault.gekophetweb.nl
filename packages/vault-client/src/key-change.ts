@@ -339,3 +339,24 @@ export async function materialApplied(
     await new Promise((r) => setTimeout(r, opts.delayMs ?? 1000));
   }
 }
+
+/** How long a sign-in that stopped for the 2FA code stays usable: its keys are wiped after that. */
+export const LOGIN_ATTEMPT_TTL_MS = 5 * 60_000;
+
+/** `VaultError` code: the 2FA step was left open past LOGIN_ATTEMPT_TTL_MS. */
+export const LOGIN_EXPIRED = "login_expired";
+export const LOGIN_EXPIRED_MESSAGE = "The sign-in took too long. Enter your master password again.";
+
+/** `VaultError` code: the login reply's salt or settings aren't the ones pre-login gave. */
+export const LOGIN_MISMATCH = "login_mismatch";
+
+/**
+ * The login reply must name the salt and KDF settings the password was just derived with (pre-login's): cached
+ * next to an account key opened with other ones, they would make every offline unlock fail as a wrong password.
+ */
+export function assertLoginMatchesPrelogin(pre: { salt: string; kdf: KdfParams }, res: { salt: string; kdf: KdfParams }): void {
+  const k = (p: KdfParams) => `${p.alg}:${p.memoryKiB}:${p.iterations}:${p.parallelism}`;
+  if (res.salt !== pre.salt || k(res.kdf) !== k(pre.kdf)) {
+    throw new VaultError(LOGIN_MISMATCH, "The server's sign-in answer doesn't match what it said before. Nothing was saved; try again.");
+  }
+}

@@ -8,8 +8,8 @@ import {
   type Tokens,
   type UserKeysDto,
 } from "@vault/api-client";
-import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey } from "@vault/core";
-import { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -65,6 +65,11 @@ type LoginAttempt = {
   readonly oldWrapKeys?: Uint8Array[] | undefined;
   /** What the user said when an earlier try stopped on a changed account key. */
   readonly answer?: KeyChangeAnswer | undefined;
+  /** What pre-login gave: the login reply must name the same (assertLoginMatchesPrelogin). */
+  readonly salt: string;
+  readonly kdf: KdfParams;
+  /** When it was made: the 2FA step takes a code for LOGIN_ATTEMPT_TTL_MS at most. */
+  readonly at: number;
 };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
@@ -271,7 +276,7 @@ export class MobileSession {
     assertKdfParams(pre.kdf, KDF_MIN);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
     const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
-    this.attempt = { email, authKey, wrapKey, oldWrapKeys, answer };
+    this.attempt = { email, authKey, wrapKey, oldWrapKeys, answer, salt: pre.salt, kdf: pre.kdf, at: this.now() };
     await this.sendAttempt();
   }
 
@@ -279,6 +284,11 @@ export class MobileSession {
   submitTotp(code: string): Promise<void> {
     return this.run(async () => {
       if (!this.attempt) throw new VaultError("no_login", "Sign in again");
+      if (this.attemptExpired()) {
+        this.dropAttempt();
+        this.set({ ...this.st, totpRequired: false });
+        throw new VaultError(LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE);
+      }
       await this.sendAttempt(code);
     }).catch((e: unknown) => {
       throw networkAware(e);
@@ -310,6 +320,14 @@ export class MobileSession {
       this.dropAttempt();
       if (this.st.phase === "anon") this.set({ ...this.st, totpRequired: false });
     });
+  }
+
+  /**
+   * A 2FA step left open past LOGIN_ATTEMPT_TTL_MS (a phone left lying around): whoever has the code must not
+   * need the password. Not ended by going to the background: that is where the authenticator app is.
+   */
+  private attemptExpired(): boolean {
+    return this.attempt !== null && this.now() - this.attempt.at > LOGIN_ATTEMPT_TTL_MS;
   }
 
   private dropAttempt(): void {
@@ -345,6 +363,7 @@ export class MobileSession {
       await this.deps.settings.update({ userId: res.userId });
       await this.tokenWrite(() => this.setRefresh(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
+      assertLoginMatchesPrelogin(a, res);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -820,6 +839,11 @@ export class MobileSession {
     }
     this.active = true;
     this.autoLock.foreground();
+    if (this.attemptExpired()) {
+      // Back after the 2FA step expired: its keys go now, and the sign-in form is back.
+      this.dropAttempt();
+      if (this.st.phase === "anon") this.set({ ...this.st, totpRequired: false, notice: LOGIN_EXPIRED_MESSAGE });
+    }
     if (this.autoLock.due()) {
       void this.lock();
       return;

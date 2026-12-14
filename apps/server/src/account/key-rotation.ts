@@ -65,6 +65,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [r] = await tx.insert(keyRotations).values({ userId }).returning({ id: keyRotations.id });
       return r!.id;
     });
+    await audit(db, userId, "account_key_rotation_started", auditReq(c, config.preloginSecret));
     return c.json({ rotationId: id });
   });
 

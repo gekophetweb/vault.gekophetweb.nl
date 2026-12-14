@@ -197,7 +197,10 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     // just hides: more missing than recorded departures stops the rotation.
     const listedNow = new Set(recipients.map((r) => r.userId.toLowerCase()));
     const missing = i.signed.roster.body.members.filter((m) => !listedNow.has(m.userId.toLowerCase()) && !removing.has(m.userId.toLowerCase()));
-    if (missing.length > (members.pendingRemovals ?? []).length) {
+    // Each one must match a recorded departure by user id: a count alone would let the server hide one member and
+    // record a made-up departure in their place.
+    const departed = new Set((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [r.userId.toLowerCase()] : [])));
+    if (missing.some((m) => !departed.has(m.userId.toLowerCase()))) {
       throw new VaultError(
         TRUSTED_MEMBER_MISSING,
         "A member in the team's signed list is missing from the server's member list without having left — rotation stopped",

@@ -10,6 +10,8 @@ import {
 } from "@vault/core";
 import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
+import { users } from "../src/db/schema.js";
+import { AccountChanged, lockUnchanged } from "../src/account/account-key.js";
 
 const { db } = withTestDb();
 const NEW_PASSWORD = "a brand new passphrase 42";
@@ -85,6 +87,28 @@ describe("password change", () => {
 describe("recovery", () => {
   const challenge = (s: S, recoveryAuth: string, email = EMAIL) =>
     s.post("/api/auth/recover/challenge", { email, recoveryAuth });
+
+  it("a challenge that opens the recovery material is audited and mailed to the owner; a wrong one is neither", async () => {
+    const { s, acct } = await withAccount();
+    const mails = s.mailer.sent.length;
+    expect((await challenge(s, "d3JvbmcK")).status).toBe(401);
+    expect(s.mailer.sent).toHaveLength(mails);
+    expect((await challenge(s, await deriveRecoveryAuth(acct.secrets.recoveryKey))).status).toBe(200);
+    await vi.waitFor(async () => expect(await db.sql`select 1 from audit_log where event = 'recovery_started'`).toHaveLength(1));
+    expect(s.mailer.sent.at(-1)).toMatchObject({ to: EMAIL.toLowerCase(), subject: "Your recovery key was used" });
+  });
+
+  it("a session signed out meanwhile can't change credentials: lockUnchanged checks it under the user row lock", async () => {
+    const { s, session } = await withAccount();
+    const [row] = await db.orm.select().from(users);
+    const [live] = await db.sql`select id from sessions where revoked_at is null`;
+    const claims = { sessionId: String(live!.id) };
+    void session;
+    await expect(db.orm.transaction((tx) => lockUnchanged(tx, row!, claims.sessionId))).resolves.toBeUndefined();
+    await db.sql`update sessions set revoked_at = now() where id = ${claims.sessionId}`;
+    await expect(db.orm.transaction((tx) => lockUnchanged(tx, row!, claims.sessionId))).rejects.toBeInstanceOf(AccountChanged);
+    void s;
+  });
 
   it("two steps: challenge -> recoverAccount -> recover; new password works, all sessions revoked", async () => {
     const { s, acct, authKey, session } = await withAccount();
@@ -227,7 +251,9 @@ describe("recovery key change", () => {
     const { wrappedAccountKeyRecovery } = (await ch.json()) as { wrappedAccountKeyRecovery: string };
     expect(await recoverAccount(recoveryKey, wrappedAccountKeyRecovery)).toEqual(acct.secrets.accountKey);
     expect(await db.sql`select 1 from audit_log where event = 'recovery_key_changed'`).toHaveLength(1);
-    expect(s.mailer.sent.at(-1)!.subject).toBe("Your recovery key was replaced");
+    // The challenge just now mailed "Your recovery key was used"; the change mailed before it.
+    expect(s.mailer.sent.at(-2)!.subject).toBe("Your recovery key was replaced");
+    expect(s.mailer.sent.at(-1)!.subject).toBe("Your recovery key was used");
   });
 
   it("takes only a 32-byte base64url recovery auth", async () => {
