@@ -423,6 +423,45 @@ describe("team key rotation", () => {
     expect((await first).status).toBe(200);
   });
 
+  it("a key change can't make an item bigger: it re-encrypts the same bytes (ninth review)", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const items = body.items as { payloadEnc: string }[];
+    items[0]!.payloadEnc += "A".repeat(4_000);
+    const r = await w.rotate(w.admin, body);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { message: string }).message).toContain("quota");
+    // The same body without the growth goes through.
+    expect((await w.rotate(w.admin, (await build(w, w.admin, w.team)).body)).status).toBe(200);
+  });
+
+  it("a key change upload that falls behind its pace is cut off early, and frees its place (ninth review)", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const text = JSON.stringify(body);
+    let stop!: () => void;
+    const never = new Promise<void>((r) => (stop = r));
+    const stream = new ReadableStream<Uint8Array>({
+      async start(ctl) {
+        ctl.enqueue(new TextEncoder().encode(text.slice(0, 10)));
+        await never;
+        ctl.close();
+      },
+    });
+    const started = Date.now();
+    const slow = await w.s.app.request(`/api/teams/${w.team.id}/rotate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(text.length), ...w.admin.auth },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    stop();
+    expect(slow.status).toBe(408);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    // The account's next key change goes (one at a time, and the slow one counted once).
+    expect((await w.rotate(w.admin, body)).status).toBe(200);
+  }, 30_000);
+
   it("team notes changes are limited per account before anything is read (eighth review)", async () => {
     const s = setup(db, { rateLimits: { teamNotes: { limit: 1, windowMs: 3_600_000 } } });
     const w = await teamWorld(s);

@@ -15,10 +15,11 @@ import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
-import { syncQuery, syncSpace } from "../vault/space.js";
+import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { teamAccess } from "./access.js";
-import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
+import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
@@ -32,8 +33,81 @@ const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
  * team's body limit before a byte is read, so neither a few big teams nor many small ones can make it buffer more.
  */
 export const ROTATE_BYTES_IN_FLIGHT = 256 * 1024 * 1024;
+/**
+ * Key change bodies of at most ROTATE_SMALL_BYTES (most teams) also have their own budget, so big uploads can't
+ * hold up a small team's key change (ninth review).
+ */
+export const ROTATE_SMALL_BYTES = 8 * 1024 * 1024;
+export const ROTATE_SMALL_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
+/** Key change uploads at once from one network (an IPv4 address or an IPv6 /48), all accounts together. */
+export const ROTATES_PER_NETWORK = 2;
 /** How long a key change body may take to arrive in full (408 after). */
 export const ROTATE_READ_MS = 60_000;
+/**
+ * A key change body must keep pace (ninth review): after ROTATE_GRACE_MS, at least its share of the bytes it reserved
+ * for the time gone by, as if it arrived evenly within ROTATE_READ_MS. A slow trickle holding a big reservation is cut
+ * off early.
+ */
+export const ROTATE_GRACE_MS = 5_000;
+
+/**
+ * Reads a key change body, keeping it to its pace (ninth review): "late" when it hasn't arrived after ROTATE_READ_MS,
+ * or after ROTATE_GRACE_MS has fewer bytes than its even share of `reserved` for the time gone by. Errors of the
+ * stream (the body limit) are thrown.
+ */
+async function paced(c: Context, reserved: number): Promise<string | "late"> {
+  const body = c.req.raw.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let got = 0;
+  const start = Date.now();
+  const behind = () => {
+    const gone = Date.now() - start;
+    if (gone >= ROTATE_READ_MS) return true;
+    if (gone < ROTATE_GRACE_MS) return false;
+    return got < (reserved * (gone - ROTATE_GRACE_MS)) / (ROTATE_READ_MS - ROTATE_GRACE_MS);
+  };
+  let next = reader.read();
+  try {
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const tick = new Promise<"tick">((resolve) => {
+        timer = setTimeout(() => resolve("tick"), 500);
+      });
+      const r = await Promise.race([next, tick]).finally(() => clearTimeout(timer));
+      if (r === "tick") {
+        if (behind()) {
+          next.catch(() => undefined);
+          void reader.cancel().catch(() => undefined);
+          return "late";
+        }
+        continue;
+      }
+      if (r.done) break;
+      chunks.push(r.value);
+      got += r.value.byteLength;
+      if (behind() && Date.now() - start >= ROTATE_READ_MS) {
+        void reader.cancel().catch(() => undefined);
+        return "late";
+      }
+      next = reader.read();
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // A read still pending after a cancel: the stream goes with the connection.
+    }
+  }
+  const all = new Uint8Array(got);
+  let at = 0;
+  for (const ch of chunks) {
+    all.set(ch, at);
+    at += ch.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
 
 type DtoRow = {
   id: string;
@@ -155,42 +229,64 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   // for key changes at once; each account has one at a time and is charged for it first (oneAtATime, rotations run
   // before this), so one account can't take the whole budget nor make slow uploads for free. Each body must arrive
   // within ROTATE_READ_MS; a late one is cut off, and its bytes count until the read has really stopped.
+  // The reservation is what the request says it sends (Content-Length, never above the team's limit), so a small key
+  // change of a big team takes little; small ones have a lane of their own; one network runs ROTATES_PER_NETWORK at
+  // once; and a body that falls behind its pace is cut off (ninth review). A "busy" answer isn't counted against the
+  // account's key changes an hour (`busy`, the rotations limit's refund).
   let bytesNow = 0;
+  let smallNow = 0;
+  const networksNow = new Map<string, number>();
+  const busy = new WeakSet<Context>();
+  const busyAnswer = (c: Context) => {
+    busy.add(c);
+    c.header("Retry-After", "5");
+    return c.json({ code: "rate_limited", message: "The server is busy with other key changes", retryAfter: 5 }, 429);
+  };
   const rotateLimit: MiddlewareHandler<AuthEnv> = async (c, next) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
-    const maxSize = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
-    if (bytesNow + maxSize > ROTATE_BYTES_IN_FLIGHT) {
-      c.header("Retry-After", "5");
-      return c.json({ code: "rate_limited", message: "The server is busy with other key changes", retryAfter: 5 }, 429);
+    const teamMax = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
+    const declared = Number(c.req.header("content-length"));
+    const maxSize = Number.isSafeInteger(declared) && declared >= 0 ? Math.min(declared, teamMax) : teamMax;
+    if (Number.isSafeInteger(declared) && declared > teamMax) return tooLarge(c);
+    const net = ipNetwork(clientIp(c));
+    const small = maxSize <= ROTATE_SMALL_BYTES;
+    if (
+      (networksNow.get(net) ?? 0) >= ROTATES_PER_NETWORK ||
+      (small ? smallNow + maxSize > ROTATE_SMALL_BYTES_IN_FLIGHT && bytesNow + maxSize > ROTATE_BYTES_IN_FLIGHT : bytesNow + maxSize > ROTATE_BYTES_IN_FLIGHT)
+    ) {
+      return busyAnswer(c);
     }
-    bytesNow += maxSize;
+    // A small one takes its own lane while that has room, else the shared one.
+    const lane = small && smallNow + maxSize <= ROTATE_SMALL_BYTES_IN_FLIGHT ? "small" : "shared";
+    if (lane === "small") smallNow += maxSize;
+    else bytesNow += maxSize;
+    networksNow.set(net, (networksNow.get(net) ?? 0) + 1);
     let reading: Promise<unknown> | null = null;
     try {
       return await bodyLimit({ maxSize, onError: tooLarge })(c, async () => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const late = new Promise<"late">((resolve) => {
-          timer = setTimeout(() => resolve("late"), ROTATE_READ_MS);
-        });
-        try {
-          // Read here (Hono keeps it for the handler), so a slow sender gives the reservation back.
-          reading = c.req.text();
-          if ((await Promise.race([reading, late])) === "late") {
-            // Stop reading: the connection goes, and with it what it would still have buffered.
-            (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
-            c.res = c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
-            return;
-          }
-        } finally {
-          clearTimeout(timer);
+        const read = paced(c, maxSize);
+        reading = read;
+        const got = await read;
+        if (got === "late") {
+          // Stop reading: the connection goes, and with it what it would still have buffered.
+          (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
+          c.res = c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
+          return;
         }
+        // Kept for the handler (Hono reads the body once).
+        (c.req as unknown as { bodyCache: Record<string, unknown> }).bodyCache.text = Promise.resolve(got);
         await next();
       });
     } finally {
       // Given back once the read has ended (or a second after it was cut off, whatever happens to it).
       const read = reading as Promise<unknown> | null;
       if (read) await Promise.race([read.catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
-      bytesNow -= maxSize;
+      if (lane === "small") smallNow -= maxSize;
+      else bytesNow -= maxSize;
+      const left = (networksNow.get(net) ?? 1) - 1;
+      if (left > 0) networksNow.set(net, left);
+      else networksNow.delete(net);
     }
   };
   // Notes up to their schema maximum must fit. Limited per account before anything is looked up or read (eighth
@@ -230,6 +326,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.rotate,
     ...deps.rateLimits?.rotate,
     now: deps.clock,
+    refund: (c) => busy.has(c),
   });
   const rotatingNow = new Set<string>();
   const oneAtATime: MiddlewareHandler<AuthEnv> = async (c, next) => {
@@ -346,7 +443,15 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
    * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
    * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later.
    */
-  app.post("/:id/empty-trash", async (c) => {
+  // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
+  const emptyTrashes = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
+    ...deps.rateLimits?.teamEmptyTrash,
+    now: deps.clock,
+  });
+
+  app.post("/:id/empty-trash", emptyTrashes, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const userId = c.get("userId");
@@ -372,8 +477,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const q = syncQuery((n) => c.req.query(n));
     if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
     const userId = c.get("userId");
-    const full = !q.since;
-    const done = await deps.syncGate!.enter(userId, full);
+    const done = await deps.syncGate!.enter(userId);
     if (!done) return syncBusy(c);
     try {
       const out = await db.orm.transaction(
@@ -385,13 +489,16 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
             .from(teams)
             .where(eq(teams.id, teamId));
           if (!t) return null;
-          const d = await syncSpace(tx, { kind: "team", teamId, keyVersion: access.keyVersion }, t, q.since, q.epoch);
+          const space: Space = { kind: "team", teamId, keyVersion: access.keyVersion };
+          // Charged to this team's budget for this member, before the answer is built (ninth review).
+          if (!deps.syncGate!.spend(userId, teamId, await syncCost(tx, space, syncBase(t, q.since, q.epoch)))) return "busy" as const;
+          const d = await syncSpace(tx, space, t, q.since, q.epoch);
           return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },
       );
       if (!out) return notFound(c);
-      if ((full || out.reset) && !deps.syncGate!.countFull(userId)) return syncBusy(c);
+      if (out === "busy") return syncBusy(c);
       return c.json(out);
     } finally {
       done();

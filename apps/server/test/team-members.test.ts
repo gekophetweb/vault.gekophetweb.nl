@@ -20,6 +20,7 @@ import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
 import { MAX_INVITES_PER_ADDRESS, MAX_INVITES_PER_SENDER_TO_ADDRESS } from "../src/teams/members.js";
+import { DELETED_EMAIL_DAYS, purgeAudit } from "../src/audit.js";
 
 const { db } = withTestDb();
 
@@ -587,6 +588,15 @@ it("the team audit survives the actor's account deletion, still naming them (eig
     const mine = events.filter((e) => e.actorEmail === "a2@example.com").map((e) => e.event);
     for (const e of ["team_invited", "team_confirmed", "team_removed", "team_left"]) expect(mine).toContain(e);
     expect(events.some((e) => e.actorEmail === null)).toBe(false);
+    // Kept DELETED_EMAIL_DAYS, then the deleted account's email goes (ninth review); others' stay.
+    // The rows carry the database's time.
+    await purgeAudit(db, new Date(Date.now() + 86_400_000));
+    expect((await audit(s, a1, t.id)).some((e) => e.actorEmail === "a2@example.com")).toBe(true);
+    await purgeAudit(db, new Date(Date.now() + (DELETED_EMAIL_DAYS + 1) * 86_400_000));
+    const later = await audit(s, a1, t.id);
+    expect(later.some((e) => e.actorEmail === "a2@example.com")).toBe(false);
+    expect(later.some((e) => e.actorEmail === "a1@example.com")).toBe(true);
+    expect(await db.sql`select 1 from audit_log where actor_email = 'a2@example.com' or target_email = 'a2@example.com'`).toHaveLength(0);
     expect(await db.sql`select 1 from audit_log where user_id is null and team_id is null`).toHaveLength(0);
   });
 
@@ -741,7 +751,7 @@ describe("fifth review: removals, leaving and invites", () => {
     void admin;
   });
 
-  it("an address full of one-invite senders refuses a new sender instead of dropping someone else's (eighth review)", async () => {
+  it("an address full of one-invite senders: an older account replaces the newest sender's invite, a newer one is refused (eighth and ninth review)", async () => {
     const many = { limit: 10_000, windowMs: 60_000 };
     const s = setup(db, { rateLimits: { register: many, login: many, prelogin: many } });
     const admin = await newUser(s, "admin@example.com");
@@ -750,17 +760,29 @@ describe("fifth review: removals, leaving and invites", () => {
     const future = new Date(s.now.t + 86_400_000);
     const senders: string[] = [];
     for (let i = 0; i < MAX_INVITES_PER_ADDRESS; i++) {
+      // Each account a little newer than the one before.
+      s.now.t += 1_000;
       const sender = await newUser(s, `sender${i}@example.com`);
       const id = v7();
       senders.push(id);
       await db.orm.insert(teams).values({ id });
       await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: sender.userId, createdAt: new Date(s.now.t + i) });
     }
-    const r = await invite(s, admin, t.id, target);
+    // Newer than every sender there: refused, nothing dropped.
+    s.now.t += 1_000;
+    const late = await newUser(s, "late@example.com");
+    const lateTeam = await makeTeam(s, late);
+    const r = await invite(s, late, lateTeam.id, target);
     expect(r.status).toBe(400);
     expect(await code(r)).toBe("limit");
     const left = await db.sql`select team_id from team_invites where email = ${target}`;
     expect(left.map((x) => x.team_id).sort()).toEqual([...senders].sort());
+    // The admin's account is older than every sender: the newest sender's invite makes room.
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
+    const now = (await db.sql`select team_id from team_invites where email = ${target}`).map((x) => x.team_id);
+    expect(now).toHaveLength(MAX_INVITES_PER_ADDRESS);
+    expect(now).toContain(t.id);
+    expect(now).not.toContain(senders[senders.length - 1]);
   });
 
   it("an invite dropped for room is logged in its team", async () => {

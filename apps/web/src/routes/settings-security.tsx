@@ -702,7 +702,8 @@ export function DeleteSection({ email, twoFactorEnabled }: { email: string | nul
     <Block title="Delete account">
       <p className="notice notice-danger">
         This permanently deletes your account and every item in it from the server and this device. It can&apos;t be
-        undone. Export your vault first if you want a copy.
+        undone. Export your vault first if you want a copy. The activity log of teams you were in still shows your
+        email next to what you did there for up to 90 days.
       </p>
       <form onSubmit={submit} noValidate>
         <div className="field">

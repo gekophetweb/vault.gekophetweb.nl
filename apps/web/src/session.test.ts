@@ -397,6 +397,18 @@ describe("Session recover", () => {
     expect(JSON.stringify(server.state.requests)).not.toContain(recoveryKey);
   });
 
+  it("a recovery left open more than 5 minutes is refused and its keys wiped: the recovery key is asked again (ninth review)", async () => {
+    const server = await fakeServer();
+    let now = 1_000_000;
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", now: () => now });
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    now += 5 * 60_000 + 1;
+    await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toMatchObject({ code: "recovery_expired" });
+    expect(rec.accountKey.every((b) => b === 0)).toBe(true);
+    await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toMatchObject({ code: "recovery_expired" });
+    expect(server.state.requests.filter((r) => r.path === "/api/auth/recover")).toHaveLength(0);
+  });
+
   it("resubmits with a TOTP code without recomputing the new keys", async () => {
     const server = await fakeServer({ totp: "654321" });
     const s = newSession(server);

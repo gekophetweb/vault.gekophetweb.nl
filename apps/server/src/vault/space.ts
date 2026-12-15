@@ -79,9 +79,30 @@ export type SyncHead = { revision: number; purged: number; epoch: string };
  * caught up with its revision): hand over everything and tell it to replace its cache.
  * `base` is the revision the delta starts from, null for a full sync.
  */
-export async function syncSpace(tx: Tx, s: Space, head: SyncHead, since: number | undefined, epoch: string | undefined) {
+/** The revision a sync answers from: `since` when it can be served as a delta, null for everything (a full or reset). */
+export function syncBase(head: SyncHead, since: number | undefined, epoch: string | undefined): number | null {
   const sameEpoch = epoch === undefined || epoch === head.epoch;
-  const base = since !== undefined && sameEpoch && since >= head.purged && since <= head.revision ? since : null;
+  return since !== undefined && sameEpoch && since >= head.purged && since <= head.revision ? since : null;
+}
+
+/**
+ * About what a sync from `base` carries, in bytes (the rows' ciphertext and some room for each row), read without
+ * building it: charged before the answer is built (SYNC_BYTES_PER_HOUR, ninth review).
+ */
+export async function syncCost(tx: Tx, s: Space, base: number | null): Promise<number> {
+  const [i] = await tx
+    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey}) + 256), 0)` })
+    .from(items)
+    .where(base !== null ? and(itemsOf(s), gt(items.revision, base)) : itemsOf(s));
+  const [f] = await tx
+    .select({ n: sql<string>`coalesce(sum(coalesce(octet_length(${folders.nameEnc}), 0) + 256), 0)` })
+    .from(folders)
+    .where(base !== null ? and(foldersOf(s), gt(folders.revision, base)) : foldersOf(s));
+  return Number(i?.n ?? 0) + Number(f?.n ?? 0);
+}
+
+export async function syncSpace(tx: Tx, s: Space, head: SyncHead, since: number | undefined, epoch: string | undefined) {
+  const base = syncBase(head, since, epoch);
   const fo = await tx
     .select()
     .from(folders)

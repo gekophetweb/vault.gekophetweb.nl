@@ -771,6 +771,25 @@ describe("server purges, resets and rollbacks", () => {
     expect(conflictCopies(b)).toHaveLength(0);
   });
 
+  it("a trash queued before a server restore from a backup is sent, not stuck behind the lost revision (ninth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    const backup = api.backup();
+    for (const n of ["Two", "Three", "Four"]) {
+      await a.saveItem(id, login(n), null);
+      await a.sync();
+    }
+    api.restore(backup);
+    await a.deleteItem(id);
+    for (let i = 0; i < 3; i++) await a.sync();
+    expect(a.status()).toMatchObject({ pending: 0, rejected: 0 });
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(b.items().find((i) => i.id === id)?.deletedAt).not.toBeNull();
+  });
+
   it("a folder rename answered with the old name isn't taken: the rename is sent again (eighth review)", async () => {
     const api = new FakeApi();
     const a = await open(api);

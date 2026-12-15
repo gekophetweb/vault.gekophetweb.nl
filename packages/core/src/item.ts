@@ -59,18 +59,24 @@ export function parsePayload(payload: ItemPayload): ItemPayload {
 }
 
 /**
- * The highest save count (items and folder names) any save writes (eighth review): a count above it is no count at
+ * The save counts (items and folder names) stay below this (eighth review): a count at or above it is no count at
  * all, so a team member who writes a huge one can neither make a copy that always wins nor stop the next save (whose
- * count would no longer be a safe integer).
+ * count would no longer be a safe integer). Honest saves never get near it (one per save).
  */
 export const MAX_SAVE_COUNT = 2 ** 52;
 
-/** A save count as it counts: undefined when missing or above MAX_SAVE_COUNT. */
-export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n <= MAX_SAVE_COUNT ? n : undefined);
+/** A save count as it counts: undefined when missing or at or above MAX_SAVE_COUNT. */
+export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n < MAX_SAVE_COUNT ? n : undefined);
 
-/** The count of the next save after the highest of `counts` (none counted: the first), never above MAX_SAVE_COUNT. */
-export const nextCount = (...counts: (number | undefined)[]): number =>
-  Math.min(Math.max(0, ...counts.map((c) => countOf(c) ?? 0)) + 1, MAX_SAVE_COUNT);
+/**
+ * The count of the next save after the highest of `counts` (none counted: the first). A save that would reach
+ * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again at 1 (ninth review): capped, every
+ * later save would have had the same count, and a server could swap them unnoticed.
+ */
+export const nextCount = (...counts: (number | undefined)[]): number => {
+  const next = Math.max(0, ...counts.map((c) => countOf(c) ?? 0)) + 1;
+  return next < MAX_SAVE_COUNT ? next : 1;
+};
 
 /** The save count of the next save built on `prev` (none: the first). */
 export const nextEditSeq = (prev: ItemPayload | null): number => nextCount(prev?.editSeq);

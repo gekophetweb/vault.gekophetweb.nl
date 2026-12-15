@@ -517,3 +517,13 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 - **The salt's claim depends on honest ids.** The user id in a half's salt is the one the server gives the device
   being attacked, so one table for a fixed made-up id works against everyone's real half. That is about 2^62 table
   entries for a 1-in-15 pass, which isn't practical; the seventh round's "2^83 work per user" holds only for real ids.
+
+## Security review changes, ninth round (2026-12-15)
+
+- **"An admin invited them again" ends only that warning.** It also forgot every other removal this admin made of
+  someone only invited, so a list held back from before those removals could later bring them back unseen. Now only the
+  people warned about are forgotten.
+- **The admin's raised level holds until that member passes.** The eighth round kept the admin's miss level per team,
+  but any passed check in the team lowered it again. Now a miss raises both the team's level and the member's; a pass
+  lowers them only when it clears that member's own misses. Confirming someone else, or the same person under a new id,
+  keeps the higher level.

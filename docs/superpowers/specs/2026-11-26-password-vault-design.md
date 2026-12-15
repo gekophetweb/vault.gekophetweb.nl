@@ -180,7 +180,9 @@ named `conflictOf` is an ordinary field.
 - Rate limiting and lockout with backoff on login, pre-login and sign-up. The audit log records logins,
   password changes, 2FA changes and exports.
 - Users can list and revoke device sessions.
-- Account deletion is a hard delete of all rows, after re-entering the master password.
+- Account deletion is a hard delete of all rows, after re-entering the master password. *(Since the ninth security
+  review: the activity log of teams the account was in keeps its email next to its events there for up to 90 days
+  (`DELETED_EMAIL_DAYS`), so their admins can still see who did what; the delete screen says so.)*
 
 ### 7.7 API (outline)
 
@@ -521,3 +523,27 @@ have had the vault open or held the recovery key. The master password stays.
   change can add rows to it or commit it.
 - **"Someone is trying your 2FA code" is mailed once** per run of guesses (when they first reach the lock), not on
   every later lock.
+
+## Security review changes, ninth round (2026-12-15)
+
+- **A restored server no longer stalls a device.** The eighth round's check refused an answer below a save's base
+  revision plus one. A trash or restore queued before the server was restored from a backup kept a base the server no
+  longer had, so every reply was refused and the device never pushed or pulled again. A trash or restore sends no base,
+  so only the held copy sets the lowest answer now, and a refused answer (`rolled_back`) still lets the pull run, so a
+  restore is seen as one.
+- **Save counts start again instead of stopping at the top.** A team member could write a count of exactly 2^52;
+  every later save then had the same count and a server could swap them unnoticed. A count at or above 2^52 is no
+  count, and a save that would reach it counts from 1 again. *Accepted:* after such a restart, a copy from before it
+  with a higher count looks newer until the new saves pass it; a member can edit team items anyway.
+- **Web recovery has a time limit.** After the recovery key is entered, the account key waits for the new master
+  password at most 5 minutes (as a sign-in's 2FA step); then it is wiped and the recovery key is asked again. A wrong
+  recovery key is cleared from the form too.
+- **A key change can't be held for good.** The same session starting its account-key change again keeps its first start
+  also once its hold is over, so starting again just after each expiry holds nothing. The "running on another device"
+  answer says to sign out the other devices if it isn't the user's.
+- **Syncs are limited by what they carry.** The eighth round counted full syncs by a flag: `since=1` or a made-up
+  epoch got everything uncounted, and the count came after the answer was built. Now each sync is charged, before it is
+  built, the bytes it will carry, out of 1 GiB an hour per account and space (`SYNC_BYTES_PER_HOUR`); four at once per
+  account as before. Per space: a team admin who keeps emptying the trash (each purge makes members' next team sync a
+  reset) uses up that team's syncs only. Emptying a team's trash is limited to 20 an hour per account.
+- **A deleted account's email leaves team logs after 90 days**, and at once from the log of a team that is gone.

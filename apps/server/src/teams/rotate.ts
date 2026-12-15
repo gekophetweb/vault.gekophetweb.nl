@@ -36,6 +36,13 @@ export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<numbe
   return Math.min(rotateBodyLimit(), Math.ceil(rows * 1.25) + S.MAX_NOTES_CHARS + 2 * 1024 * 1024);
 }
 
+/**
+ * How much bigger an item may come back from a key change (ninth review). A key change re-encrypts the very bytes
+ * (rekeyTeamItem), so an item keeps its length; a little room for the encoding. Growing them would store more than
+ * any limit on saves allows (TEAM_QUOTA_PER_USER).
+ */
+export const ROTATE_ITEM_SLACK = 64;
+
 /** True when `got` is exactly the set `want`, each id once. */
 function sameSet(got: readonly string[], want: readonly string[]): boolean {
   const g = new Set(got);
@@ -82,7 +89,10 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.status, "confirmed")));
   // Someone an admin is removing never gets the new key: the rotation that comes next takes them out.
   if (members.some((m) => m.suspendedAt !== null)) return "conflict";
-  const itemIds = await tx.select({ id: items.id }).from(items).where(eq(items.teamId, teamId));
+  const itemIds = await tx
+    .select({ id: items.id, size: sql<string>`octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})` })
+    .from(items)
+    .where(eq(items.teamId, teamId));
   const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
   const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
   const lower = (xs: string[]) => xs.map((x) => x.toLowerCase());
@@ -93,6 +103,10 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: Ro
   if (!covers) return "conflict";
   const used = b.items.reduce((n, i) => n + i.payloadEnc.length + i.wrappedItemKey.length, 0);
   if (used > QUOTA_CHARS) return "quota";
+  const held = new Map(itemIds.map((r) => [r.id, Number(r.size)]));
+  if (b.items.some((i) => i.payloadEnc.length + i.wrappedItemKey.length > (held.get(i.id.toLowerCase()) ?? 0) + ROTATE_ITEM_SLACK)) {
+    return "quota";
+  }
 
   const rev = await nextTeamRevision(tx, teamId);
   if (rev === null) return "not_found";
