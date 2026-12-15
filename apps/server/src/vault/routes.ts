@@ -1,4 +1,5 @@
-import { and, count, eq, isNull, sql } from "drizzle-orm";
+import { syncBusy } from "../security/sync-gate.js";
+import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -69,6 +70,21 @@ const requireAccountKey = (space: Space, version: number | undefined): void => {
   const bad = accountKeyRefusal(space.accountKeyVersion, version);
   if (bad) throw new Reply(bad.status, { code: bad.code, message: bad.message });
 };
+
+/**
+ * What one account's team items may take on the server, all its teams together (eighth review): each team has
+ * QUOTA_CHARS, and one account may create MAX_TEAMS_PER_USER teams. Counted on who created each item.
+ */
+export const TEAM_QUOTA_PER_USER = 256 * 1024 * 1024;
+
+/** Bytes of the team items `userId` created, in every team. */
+async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
+  const [used] = await tx
+    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
+    .from(items)
+    .where(and(eq(items.createdBy, userId), isNotNull(items.teamId)));
+  return Number(used?.n ?? 0);
+}
 
 /** Item count and quota used in a space. */
 async function usage(tx: Tx, space: Space): Promise<{ count: number; used: number }> {
@@ -186,33 +202,41 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const q = syncQuery((n) => c.req.query(n));
     if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
-    const out = await db.orm.transaction(
-      async (tx) => {
-        const [u] = await tx
-          .select({ revision: users.revision, purged: users.purgedRevision, epoch: users.syncEpoch,
-            spaceListEnc: users.spaceListEnc,
-            spaceListRevision: users.spaceListRevision,
-          })
-          .from(users)
-          .where(eq(users.id, userId))
-          .limit(1);
-        if (!u) return null;
-        const d = await syncSpace(tx, { kind: "personal", userId }, u, q.since, q.epoch);
-        return {
-          revision: u.revision,
-          epoch: u.epoch,
-          reset: d.reset,
-          folders: d.folders.map(folderDto),
-          items: d.items.map(itemDto),
-          teams: await myTeams(tx, userId),
-          moved: await movedSince(tx, userId, d.base),
-          spaceList: u.spaceListEnc === null ? null : { enc: u.spaceListEnc, revision: u.spaceListRevision },
-        };
-      },
-      { isolationLevel: "repeatable read", accessMode: "read only" },
-    );
-    if (!out) return c.json({ code: "unauthorized", message: "Authentication required" }, 401);
-    return c.json(out);
+    const full = !q.since;
+    const done = await deps.syncGate!.enter(userId, full);
+    if (!done) return syncBusy(c);
+    try {
+      const out = await db.orm.transaction(
+        async (tx) => {
+          const [u] = await tx
+            .select({ revision: users.revision, purged: users.purgedRevision, epoch: users.syncEpoch,
+              spaceListEnc: users.spaceListEnc,
+              spaceListRevision: users.spaceListRevision,
+            })
+            .from(users)
+            .where(eq(users.id, userId))
+            .limit(1);
+          if (!u) return null;
+          const d = await syncSpace(tx, { kind: "personal", userId }, u, q.since, q.epoch);
+          return {
+            revision: u.revision,
+            epoch: u.epoch,
+            reset: d.reset,
+            folders: d.folders.map(folderDto),
+            items: d.items.map(itemDto),
+            teams: await myTeams(tx, userId),
+            moved: await movedSince(tx, userId, d.base),
+            spaceList: u.spaceListEnc === null ? null : { enc: u.spaceListEnc, revision: u.spaceListRevision },
+          };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      if (!out) return c.json({ code: "unauthorized", message: "Authentication required" }, 401);
+      if ((full || out.reset) && !deps.syncGate!.countFull(userId)) return syncBusy(c);
+      return c.json(out);
+    } finally {
+      done();
+    }
   });
 
   // ---- items ----
@@ -244,6 +268,15 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const after =
         use.used - (cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0) + b.payloadEnc.length + b.wrappedItemKey.length;
       if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      if (space.kind === "team") {
+        // Charged to whoever created the item (a new one: this account).
+        const who = cur ? cur.createdBy : c.get("userId");
+        const old = cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0;
+        const grows = b.payloadEnc.length + b.wrappedItemKey.length - old;
+        if (who && grows > 0 && (await teamBytesBy(tx, who)) + grows > TEAM_QUOTA_PER_USER) {
+          return invalid("Invalid request: quota exceeded");
+        }
+      }
       if (b.folderId !== null && !(await liveFolder(tx, space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
       const values = {
         folderId: b.folderId,
@@ -329,6 +362,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const use = await usage(tx, team.space);
       if (use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
       if (use.used + b.payloadEnc.length + b.wrappedItemKey.length > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      if ((await teamBytesBy(tx, userId)) + b.payloadEnc.length + b.wrappedItemKey.length > TEAM_QUOTA_PER_USER) {
+        return invalid("Invalid request: quota exceeded");
+      }
       if (b.folderId !== null && !(await liveFolder(tx, team.space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
       const now = deps.clock();
       const [row] = await tx

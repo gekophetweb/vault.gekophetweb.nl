@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, isNull, lt, notLike } from "drizzle-orm";
+import { and, isNull, lt, notLike, sql } from "drizzle-orm";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
-import { auditLog } from "./db/schema.js";
+import { auditLog, users } from "./db/schema.js";
 import type { Db } from "./db/client.js";
 
 export type AuditEvent =
@@ -126,6 +126,9 @@ export async function auditIn(
     event,
     targetUserId: about?.targetUserId ?? null,
     detail: about?.detail?.slice(0, 320) ?? null,
+    // A team row keeps who it was about by email too: the ids go null when an account is deleted.
+    actorEmail: teamId ? sql`(select ${users.email} from ${users} where ${users.id} = ${userId})` : null,
+    targetEmail: teamId && about?.targetUserId ? sql`(select ${users.email} from ${users} where ${users.id} = ${about.targetUserId})` : null,
     ipHash,
     userAgent: req?.userAgent ?? null,
   });

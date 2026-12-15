@@ -524,12 +524,13 @@ describe("MobileSession", () => {
     armed = true;
     s.syncNow();
     await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/refresh")).toBe(true));
-    // The refresh answers while the sign-out waits for its logout: the user is still "unlocked" in
-    // the state, so only the epoch (a new ApiClient) keeps the stale token from being written.
+    // The refresh answers while the sign-out waits for its logout: only the epoch (a new ApiClient) keeps the
+    // stale token from being written.
     const writes = vi.spyOn(env.secrets, "setRefreshToken");
     const signingOut = s.signOut();
     await vi.waitFor(() => expect(fetch.mock.calls.some((c) => pathOf(c[0]) === "/api/auth/logout")).toBe(true));
-    expect(s.state().phase).toBe("unlocked");
+    // Shown locked while the server is told (eighth review).
+    expect(s.state().phase).toBe("locked");
     release();
     await vi.waitFor(() => expect(server.paths()).toContain("/api/auth/refresh"));
     await new Promise((r) => setTimeout(r, 50));

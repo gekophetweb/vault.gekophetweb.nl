@@ -135,12 +135,12 @@ export async function forgeTeamKey(email: string): Promise<string> {
 
 /**
  * One side of the safety-number check (design §5.4): `mine` asks for a few groups ("Group N" inputs) of the
- * number the other person's device shows (`theirs`, its "Your number with …" list). Reads each asked group from
+ * code the other person's device shows (`theirs`, its "Your code for …" list, 6 groups). Reads each asked group from
  * the other page, as the other person would read it out, types it and checks. The check must pass.
  */
 export async function typeTheirGroups(mine: Locator, theirs: Locator): Promise<void> {
-  const shown = theirs.getByRole("list", { name: /^Your number with / }).getByRole("listitem");
-  await expect(shown).toHaveCount(12);
+  const shown = theirs.getByRole("list", { name: /^Your code for / }).getByRole("listitem");
+  await expect(shown).toHaveCount(6);
   // The own number and the inputs are two steps: step to the inputs (the other page still shows its number).
   await mine.getByRole("button", { name: "Next: type their groups" }).click();
   const labels = mine.locator("label").filter({ hasText: /^Group \d+$/ });

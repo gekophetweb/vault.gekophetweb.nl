@@ -125,6 +125,30 @@ describe("ExtensionSession", () => {
     expect(clear).toHaveBeenCalledTimes(2);
   });
 
+  it("a clipboard clear that hangs doesn't keep the vault open: the key goes first (eighth review)", async () => {
+    const server = await fakeServer();
+    let calledWithKey: boolean | null = null;
+    const clear = vi.fn(async () => {
+      calledWithKey = Object.keys(await browser.storage.session.get()).length > 0;
+      await new Promise(() => undefined);
+    });
+    const s = new ExtensionSession({ storage: freshStorage(), fetch: server.fetch, deviceName: "Chrome extension", clearClipboard: clear });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    await s.account()!.personal.idle();
+    vi.useFakeTimers();
+    try {
+      const locking = s.lock();
+      await vi.waitFor(() => expect(clear).toHaveBeenCalled());
+      expect(calledWithKey).toBe(false);
+      expect(s.state().phase).toBe("locked");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await locking;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks for the 2FA code", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server.fetch);

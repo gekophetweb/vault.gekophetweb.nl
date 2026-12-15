@@ -132,6 +132,16 @@ export function createIdleLock(o: {
 // ---- session ----
 
 export const LAST_USER_KEY = "vault.lastUser";
+
+/** The user id in a stored LAST_USER_KEY value; null when it can't be read. */
+const lastUserOf = (raw: string): string | null => {
+  try {
+    const v = JSON.parse(raw) as { userId?: unknown };
+    return typeof v?.userId === "string" ? v.userId : null;
+  } catch {
+    return null;
+  }
+};
 /** Set while a rotation's new recovery key isn't saved yet, so a closed tab still leaves the user a warning. */
 export const unsavedRecoveryFlag = (userId: string) => `vault.recoveryUnsaved.${userId}`;
 export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
@@ -311,7 +321,12 @@ export class Session {
     const target = deps.events ?? (typeof window !== "undefined" ? window : null);
     target?.addEventListener("storage", (e) => {
       const key = (e as StorageEvent).key;
-      if ((key === LAST_USER_KEY || key === null) && (e as StorageEvent).newValue === null && this.st.userId) {
+      const now = (e as StorageEvent).newValue;
+      if ((key === LAST_USER_KEY || key === null) && now === null && this.st.userId) {
+        this.signedOutByServer();
+      } else if (key === LAST_USER_KEY && now !== null && this.st.userId && lastUserOf(now) !== this.st.userId) {
+        // Another tab signed in as someone else (eighth review): it removed this user's refresh token, and this tab
+        // must not stay open under the old user.
         this.signedOutByServer();
       }
     });
@@ -635,6 +650,8 @@ export class Session {
     this.dropRecoveryKey();
     this.account?.lock();
     void this.deps.clipboard?.clearNow();
+    // Shown locked while the server is told (eighth review): no plaintext stays on screen for up to LOGOUT_WAIT_MS.
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     try {
       await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
     } catch {
@@ -1025,8 +1042,12 @@ export class Session {
    */
   private async openVault(accountKey: Uint8Array, keys: UserKeysDto | null, accountKeyVersion: number): Promise<void> {
     const userId = this.st.userId!;
+    // A sign-out (here or in another tab) while this waits ends it: nothing opens after it (eighth review).
+    const gen = this.endGen;
+    const ended = () => this.endGen !== gen || this.st.userId !== userId;
     try {
       await this.releasing;
+      if (ended()) throw new VaultError("not_signed_in", "Sign in again on this device");
       if (!(await this.acquireWriter(userId))) {
         // Another tab writes this user's cache: open nothing here, write nothing.
         this.otherTab = true;
@@ -1064,6 +1085,7 @@ export class Session {
           this.vaultUser = userId;
           await this.cacheKeys(userId, account.userKeysDto());
         }
+        if (ended()) throw new VaultError("not_signed_in", "Sign in again on this device");
       } catch (e) {
         // Whatever got opened or unlocked must not stay unlocked behind a "locked" phase (lock()
         // returns early then): wipe its keys and end it, which also releases the writer lock.
@@ -1073,6 +1095,11 @@ export class Session {
           this.retire(account);
         } else {
           this.releaseWriter();
+        }
+        if (ended()) {
+          this.account = null;
+          this.vault = null;
+          this.vaultUser = null;
         }
         throw e;
       }
@@ -1241,7 +1268,12 @@ export class Session {
     this.account = null;
     this.vault = null;
     this.vaultUser = null;
-    await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
+    try {
+      await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
+    } catch {
+      // A failed logout (offline, a server error) must not stop the rest: the token still goes (eighth review).
+    }
     this.accessToken = null;
     this.deps.local.removeItem(refreshKey(userId));
     this.set({ phase: "anon", userId: null, email: null });

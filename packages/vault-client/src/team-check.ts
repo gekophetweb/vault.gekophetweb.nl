@@ -15,9 +15,12 @@ import {
 import { nextRoster } from "./roster-trust.js";
 
 /**
- * The safety-number check of one pair (design §5.4), on one device. `groups` is the pair's number, which
- * this device shows the other person; `ask` the groups (indexes 0–11, ascending) it asks its own user to
- * type, in that order, as the other person reads them out. A submit that doesn't match answers false and
+ * The safety-number check of one pair (design §5.4), on one device. `groups` is this person's own code: the
+ * 6 groups of the number made from this device's own key, which it shows its user to read out. `ask` the
+ * groups of the other person's code (indexes 0–5, ascending) it asks its own user to type, in that order, as the
+ * other person reads them out from their own screen. Each side reads only its own code (eighth review): a
+ * server that hands both devices one key of its own makes the two numbers share that half, so reading groups
+ * of the whole number would let both read the server's half to each other and pass. A submit that doesn't match answers false and
  * asks again, for more groups (see `ASK_SIZES`); one that matches answers true once what it unlocks is done
  * (if that throws, so does the submit, and the check has neither passed nor missed). `submitQr` takes the
  * other device's `qr` and compares the whole number, at any level.
@@ -154,7 +157,7 @@ class Check implements CheckSession {
     private readonly random: () => number,
     private readonly theirHalf: 0 | 1,
   ) {
-    this.groups = Object.freeze([...number]);
+    this.groups = Object.freeze(number.slice((1 - theirHalf) * 6, (1 - theirHalf) * 6 + 6));
     this.qr = safetyQrPayload([...number]);
     this.#ask = this.pick();
   }
@@ -169,7 +172,7 @@ class Check implements CheckSession {
       this.#ask = this.pick();
       return false;
     }
-    return this.settle(checkGroups(this.number, this.#ask, typed));
+    return this.settle(checkGroups(this.number.slice(this.theirHalf * 6, this.theirHalf * 6 + 6), this.#ask, typed));
   }
 
   submitQr(payload: string): Promise<boolean> {
@@ -188,7 +191,7 @@ class Check implements CheckSession {
   }
 
   private pick(): readonly number[] {
-    return Object.freeze(pickGroups(this.random, this.level.size(), this.theirHalf).sort((a, b) => a - b));
+    return Object.freeze(pickGroups(this.random, this.level.size(), 0).sort((a, b) => a - b));
   }
 }
 

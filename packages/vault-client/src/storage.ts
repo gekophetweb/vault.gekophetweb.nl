@@ -99,6 +99,8 @@ export type CachedTeams = {
    * list that confirmed them.
    */
   removedUnlisted?: { teamId: string; userIds: string[] }[];
+  /** Those of removedUnlisted a trusted list later had as members: the admin's warning (TeamView.removedBack). */
+  removedBack?: { teamId: string; userIds: string[] }[];
   /** Per team, the lowest key version this device takes after it rejoined (TeamSpace.floor). */
   versionFloors?: { teamId: string; keyVersion: number }[];
   /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */

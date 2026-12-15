@@ -7,7 +7,7 @@ import {
   type ItemDto,
   plainServerMessage,
 } from "@vault/api-client";
-import { VaultError, newItemPayload, nextEditSeq, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
+import { VaultError, newItemPayload, nextCount, nextEditSeq, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
@@ -98,9 +98,9 @@ export type VaultOptions = {
   /**
    * Personal vault: of the ids the server says moved into a team, the ones a team of this user really holds now.
    * Only those personal copies go; the rest stay (a server can't make items vanish by calling them moved).
-   * Without it, none go.
+   * Without it, none go. `editSeq`: the save count of the copy this device holds, which the team's must not be below.
    */
-  movedTo?: (ids: readonly string[]) => Promise<ReadonlySet<string>>;
+  movedTo?: (items: readonly { id: string; editSeq?: number }[]) => Promise<ReadonlySet<string>>;
 };
 
 /** Thrown by plaintext accessors and writes after `lock()`, until `unlock()`. */
@@ -222,7 +222,9 @@ export class Vault {
   private readonly userId: string;
   private readonly spaceId: string;
   private readonly clock: () => Date;
-  private readonly movedTo: ((ids: readonly string[]) => Promise<ReadonlySet<string>>) | undefined;
+  private readonly movedTo: ((items: readonly { id: string; editSeq?: number }[]) => Promise<ReadonlySet<string>>) | undefined;
+  /** Pulls that completed (pullsDone): a caller can tell whether its sync really reached the server. */
+  private pulls = 0;
   private key: SpaceCrypto | null;
   /** The team key version of this space's crypto (null: the personal vault). Kept while locked. */
   private keyVersion: number | null;
@@ -768,7 +770,7 @@ export class Vault {
     const seenVersion = b ? b.version : existing ? folderVersion(existing) : undefined;
     // The save count goes up from the highest this device has seen of the folder (served or its own).
     const prev = this.plainFolders.get(folderId);
-    const seq = (prev && "seq" in prev ? (prev.seq ?? 0) : 0) + 1;
+    const seq = nextCount(prev && "seq" in prev ? prev.seq : undefined);
     const nameEnc = await key.encryptFolderName(folderId, { name, seq });
     const locked = this.lockGen !== gen || !this.key;
     if (!locked) this.plainFolders.set(folderId, { enc: nameEnc, name, seq });
@@ -1041,6 +1043,47 @@ export class Vault {
     return { ...dto, id, wrappedItemKey: sent.wrappedItemKey, payloadEnc: sent.payloadEnc };
   }
 
+  /**
+   * `mine` (a folder name this device saves) encrypted again with a save count above both its own and `theirs`'s;
+   * null when either can't be opened (locked, another key): the save goes as it is.
+   */
+  private countedAbove(id: string, mine: string, theirs: string): Promise<string | null> {
+    return this.usingKey(async () => {
+      const key = this.key;
+      if (!key) return null;
+      const own = await key.decryptFolderName(id, mine).catch(() => null);
+      const other = await key.decryptFolderName(id, theirs).catch(() => null);
+      if (!own || !other) return null;
+      const seq = nextCount(own.seq, other.seq);
+      const nameEnc = await key.encryptFolderName(id, { name: own.name, seq });
+      if (this.key !== key) return null;
+      const plain = this.plainFolders.get(id);
+      if (plain && plain.enc === mine) this.plainFolders.set(id, { enc: nameEnc, name: own.name, seq });
+      return nameEnc;
+    });
+  }
+
+  /** `asSent` for a folder: an answer for another id, or with another name or parent, isn't taken. */
+  private folderAsSent(id: string, dto: FolderDto, sent: { nameEnc: string; parentId: string | null }): FolderDto {
+    if (dto.id === id && dto.nameEnc === sent.nameEnc && dto.parentId === sent.parentId) return dto;
+    this.forceFull = true;
+    return { ...dto, id, nameEnc: sent.nameEnc, parentId: sent.parentId };
+  }
+
+  /**
+   * Refuses an answer to a save of `w` at a revision below the copy this device holds, or not above the one the save
+   * was built on (eighth review): the server took nothing, and dropping the save would leave the older copy in place
+   * with nothing newer to compare it with. The save stays queued (sent again on the next sync) and the push stops here.
+   */
+  private notBehind(w: PendingWrite, dto: { revision: number }, held: { revision: number } | undefined): void {
+    const floor = Math.max(held?.revision ?? 0, w.baseRevision === null ? 0 : w.baseRevision + 1);
+    if (dto.revision >= floor) return;
+    throw new VaultError(
+      "rolled_back",
+      "The server answered a save with an older copy; this device keeps its own and sends it again on the next sync",
+    );
+  }
+
   /** Tells the user a rollback was found and undone (`count` items). */
   private noteRollback(count: number): void {
     const message =
@@ -1209,7 +1252,7 @@ export class Vault {
       this.checkStale(body.keyVersion);
       try {
         const dto = await this.api.putFolder(w.id, { ...body, baseRevision: base });
-        return this.ackFolder(w, dto);
+        return this.ackFolder(w, this.folderAsSent(w.id, dto, body));
       } catch (e) {
         if (!verdict(e)) throw e;
         if (e.code === "conflict") {
@@ -1231,9 +1274,15 @@ export class Vault {
             return this.reject(w, FOLDER_DELETED_MESSAGE);
           }
           if (!retriedConflict) {
-            // Last writer wins: overwrite the server's version.
+            // Last writer wins: overwrite the server's version, with a save count above its own (eighth review), or a
+            // device holding that count would take this rename for an older one and send its own name back.
             retriedConflict = true;
             base = current.revision;
+            const above = await this.countedAbove(w.id, body.nameEnc, current.nameEnc);
+            if (above) {
+              body = { ...body, nameEnc: above };
+              w.body = { ...w.body, nameEnc: above };
+            }
             continue;
           }
           this.setSrvFolder(current);
@@ -1314,7 +1363,9 @@ export class Vault {
     try {
       const dto =
         w.op === "deleteFolder" ? await this.api.deleteFolder(w.id) : await this.api.restoreFolder(w.id);
-      return this.ackFolder(w, dto);
+      // The name and place stay what this device holds: a trash or restore changes neither (eighth review).
+      const held = this.srvFolders.get(w.id);
+      return this.ackFolder(w, held ? this.folderAsSent(w.id, dto, held) : dto.id === w.id ? dto : this.folderAsSent(w.id, dto, dto));
     } catch (e) {
       if (!verdict(e)) throw e;
       if (e.code === "not_found") {
@@ -1331,7 +1382,7 @@ export class Vault {
             };
             if (!(await this.resolveKey(put, w))) return;
             const dto = await this.api.putFolder(w.id, { ...put.body, baseRevision: null });
-            return this.ackFolder(w, dto);
+            return this.ackFolder(w, this.folderAsSent(w.id, dto, put.body));
           } catch (e2) {
             if (!verdict(e2)) throw e2;
             if (e2.code === "conflict" || e2.code === "not_found" || isPermanent(e2)) return this.reject(w, e2.message);
@@ -1421,7 +1472,13 @@ export class Vault {
       };
     }
     const listed = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
-    const held = listed.length > 0 && this.movedTo ? await this.movedTo(listed).catch(() => new Set<string>()) : new Set<string>();
+    // The count of the server copy this device held (not of a local edit still queued, which goes its own way).
+    const counted = listed.map((id) => {
+      const p = this.plainItems.get(id);
+      const srv = this.srvItems.get(id);
+      return p && "payload" in p && srv && p.enc === itemVersion(srv) && p.payload.editSeq !== undefined ? { id, editSeq: p.payload.editSeq } : { id };
+    });
+    const held = listed.length > 0 && this.movedTo ? await this.movedTo(counted).catch(() => new Set<string>()) : new Set<string>();
     const moved = listed.filter((id) => held.has(id));
     if (moved.length < listed.length) {
       this.notice = {
@@ -1433,6 +1490,7 @@ export class Vault {
     if (moved.length > 0) await this.dropMoved(moved);
     this.rebuildView();
     this.lastSyncAt = this.clock().toISOString();
+    this.pulls++;
     this.changed();
     await this.persist();
   }
@@ -1471,6 +1529,11 @@ export class Vault {
     }
   }
 
+  /** How many pulls completed since this vault opened. */
+  pullsDone(): number {
+    return this.pulls;
+  }
+
   /** The next pull fetches everything: rows the server purged without this device hearing of it go. */
   pullAllNext(): void {
     this.forceFull = true;
@@ -1498,16 +1561,34 @@ export class Vault {
   }
 
   /** The server's live rows as last pulled, and whether this device's key opens each (for an account-key rotation). */
-  heldRows(): { id: string; revision: number; readable: boolean; content: string }[] {
+  heldRows(): { id: string; revision: number; readable: boolean; content: string; count?: number }[] {
     const opens = (p: PlainItem | PlainFolder | undefined) => !(p && "error" in p && p.error === "decrypt");
-    const live = (r: { deletedAt: string | null }) => r.deletedAt === null;
+    // The save count of the copy held, when the plaintext held is of this very ciphertext.
+    const itemCount = (r: ItemDto) => {
+      const p = this.plainItems.get(r.id);
+      return p && "payload" in p && p.enc === itemVersion(r) ? p.payload.editSeq : undefined;
+    };
+    const folderCount = (r: FolderDto) => {
+      const p = this.plainFolders.get(r.id);
+      return p && "name" in p && p.enc === r.nameEnc ? p.seq : undefined;
+    };
+    const withCount = (n: number | undefined) => (n === undefined ? {} : { count: n });
+    // Trashed rows too (eighth review): an older copy served in the trash would otherwise become the only copy.
     return [
-      ...[...this.srvItems.values()]
-        .filter(live)
-        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainItems.get(r.id)), content: `i:${r.wrappedItemKey}:${r.payloadEnc}` })),
-      ...[...this.srvFolders.values()]
-        .filter(live)
-        .map((r) => ({ id: r.id, revision: r.revision, readable: opens(this.plainFolders.get(r.id)), content: `f:${r.nameEnc}` })),
+      ...[...this.srvItems.values()].map((r) => ({
+        id: r.id,
+        revision: r.revision,
+        readable: opens(this.plainItems.get(r.id)),
+        content: `i:${r.wrappedItemKey}:${r.payloadEnc}`,
+        ...withCount(itemCount(r)),
+      })),
+      ...[...this.srvFolders.values()].map((r) => ({
+        id: r.id,
+        revision: r.revision,
+        readable: opens(this.plainFolders.get(r.id)),
+        content: `f:${r.nameEnc}`,
+        ...withCount(folderCount(r)),
+      })),
     ];
   }
 
@@ -1880,6 +1961,7 @@ export class Vault {
 
   /** The server confirmed `w` with `dto`: store it, rebase later writes of that id, save. */
   private ackItem(w: PendingWrite, dto: ItemDto): Promise<void> {
+    this.notBehind(w, dto, this.srvItems.get(w.id));
     this.drop(w);
     this.setSrvItem(dto);
     this.rebase(w.id, dto.revision);
@@ -1888,6 +1970,7 @@ export class Vault {
   }
 
   private ackFolder(w: PendingWrite, dto: FolderDto): Promise<void> {
+    this.notBehind(w, dto, this.srvFolders.get(w.id));
     this.drop(w);
     this.setSrvFolder(dto);
     this.rebase(w.id, dto.revision);

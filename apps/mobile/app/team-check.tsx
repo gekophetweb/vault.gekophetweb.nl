@@ -90,7 +90,7 @@ export default function TeamCheckScreen() {
           <Hint>Checking the number makes sure nobody sits between the two of you. Do it over a call or in person.</Hint>
           {(passed || step === "read") && (
             <>
-              <Hint>Read them your number:</Hint>
+              <Hint>Read them your code:</Hint>
               {check.groups.map((g, i) => (
             <Text key={i} accessibilityLabel={`Your group ${i + 1}`} style={{ color: t.ink, fontSize: SIZES.h2, fontFamily: "monospace" }}>
               {g}
@@ -109,7 +109,7 @@ export default function TeamCheckScreen() {
             <Button title="Next: type their groups" primary onPress={() => setStep("type")} />
           ) : (
             <>
-              <Hint>Ask them to read you these groups of their number, and type them:</Hint>
+              <Hint>Ask them to read you these groups of their code, and type them:</Hint>
               {ask.map((g, i) => (
                 <Field
                   key={g}

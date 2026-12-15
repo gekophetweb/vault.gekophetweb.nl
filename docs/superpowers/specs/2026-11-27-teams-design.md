@@ -493,3 +493,29 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - **No older key after a rejoin.** A team this device was dropped from and took back keeps, as its lowest key version,
   the highest one it held before (`versionFloors` in the cache): a server can't hand it an older key that a member
   removed since holds.
+
+## Security review changes, eighth round (2026-12-15)
+
+- **Key change uploads: per account first, then a byte budget.** The seventh round read each body before the
+  per-account limits, so one account could hold all four big-team slots with slow uploads, or send hundreds of small
+  ones at once. Now each account has one key change upload at a time and is charged for it (60 an hour) before
+  anything is looked up or read; every upload then reserves its team's body limit out of 256 MiB for the whole server
+  (busy: 429), and one that isn't in after 60 s is cut off (the connection goes) with its reservation held until the
+  read stops. Node's own limit for a request to arrive is 2 minutes.
+- **Syncs per account.** A full sync builds a whole space (up to 64 MiB) in memory and had no limit. An account now
+  runs 4 syncs at once, personal and team together (more wait their turn, up to 64; then 429), and gets 300 full
+  answers (a full sync, or a reset) an hour. *Accepted:* a client that reads a big answer very slowly still keeps it in
+  memory until it is sent.
+- **Team notes changes** are limited to 60 an hour per account, before anything is read.
+- **Storage across teams.** Each team holds 64 MiB, and one account may create 20 teams. The team items one account
+  created, in all teams together, may now take 256 MiB.
+- **Invites to a full address.** When the sender ties for holding the most invites there, their own oldest goes; if
+  they hold none to drop (everyone there holds one), the invite is refused (`limit`) instead of pushing out another
+  team's.
+- **The team log names deleted accounts.** Each team row keeps the actor's and the target's email from when it was
+  written (`actor_email`, `target_email`), so admins still see who did what after an account is deleted. These
+  emails stay in the team's log after the account is gone.
+- **Moved items need a team sync that worked.** A team only confirms an item the server says moved out of the
+  personal vault when its sync reached the server just now, and its copy is no older a save than the personal one.
+  *Accepted:* a team member, working with the server, can still put content of their own under a moved item's id;
+  members can edit team items anyway.

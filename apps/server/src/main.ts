@@ -21,6 +21,8 @@ try {
 
 const app = createApp({ config, db, mailer, clock: () => new Date(), webDistDir: config.webDistDir });
 const server = serve({ fetch: app.fetch, port: config.port });
+// A request must arrive in full within this (Node's default is 5 minutes): a key change gets 60 s of it (eighth review).
+(server as import("node:http").Server).requestTimeout = 120_000;
 const stopMaintenance = startMaintenance({ db, clock: () => new Date() });
 console.log(`vault server listening on :${config.port}`);
 

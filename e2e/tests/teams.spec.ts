@@ -76,14 +76,14 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
     await openAcmeSettings(page);
     await page.getByRole("button", { name: `Confirm ${emailB}` }).click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog.getByRole("list", { name: `Your number with ${emailB}` })).toBeVisible();
+    await expect(dialog.getByRole("list", { name: `Your code for ${emailB}` })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Confirm", exact: true })).toBeDisabled();
     await expect(dialog.getByRole("button", { name: "They match, confirm" })).toHaveCount(0);
 
     // B's side: from the Teams page, while waiting to be confirmed, the same number for A.
     await pageB.getByRole("region", { name: "Joining" }).getByRole("button", { name: "Check with an admin" }).click();
     const checkB = pageB.getByRole("group", { name: `Check with ${emailA}` });
-    await expect(checkB.getByRole("list", { name: `Your number with ${emailA}` })).toBeVisible();
+    await expect(checkB.getByRole("list", { name: `Your code for ${emailA}` })).toBeVisible();
 
     await checkBothSides(dialog, checkB);
     await dialog.getByRole("button", { name: "Confirm", exact: true }).click();

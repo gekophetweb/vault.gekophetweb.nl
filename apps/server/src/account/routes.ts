@@ -440,7 +440,9 @@ export async function accountTotpGate(
     else await clearFailures(deps.db, key);
     return null;
   }
-  if (r.tookLock) {
+  // Once, when the guesses first reach the lock (eighth review): later locks of the same run of guesses (until the count
+  // decays) send nothing more, or a guesser could mail the owner on every lock.
+  if (r.tookLock && r.failed === LOCK_AFTER) {
     await (kind === "login" ? notifyLoginGuessed(deps, u.email) : kind === "recovery" ? notifyRecoveryGuessed(deps, u.email) : notifyAccountGuessed(deps, u.email));
   }
   return gate;
