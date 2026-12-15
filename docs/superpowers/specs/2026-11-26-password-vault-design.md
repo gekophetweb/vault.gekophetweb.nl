@@ -388,7 +388,9 @@ have had the vault open or held the recovery key. The master password stays.
   shown to another user signing in on the same tab, and a key change found at sign-in is added to it, not put in its
   place.
 - **Sign-up mails.** IPv6 addresses count per /48. A network at its own limit is refused. Past the daily total, mail
-  goes only to a network with none so far, up to a hard cap of 100. A refused mail is `429 mail_limit` with
+  goes only to a network with none so far, up to a hard cap of 50. Accepted limit (tenth review): about
+  ten IPv4 addresses can use up an address's sign-up mails for a day, and do it again each day; the cap is what
+  keeps that address from being flooded with mail. A refused mail is `429 mail_limit` with
   Retry-After, not a silent success.
 - **Failed logins don't wait for the activity log.** Their audit row is written without holding up the answer, so a
   slow log doesn't tell a timing story.

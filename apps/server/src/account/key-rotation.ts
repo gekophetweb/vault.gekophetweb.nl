@@ -14,7 +14,7 @@ import { nextRevision } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
-import { accountRateLimit } from "../security/rate-limit.js";
+import { accountRateLimit, DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,6 +51,13 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.use("/key-rotation/*", requireAuth(deps));
   // Starting one writes and audits; a commit runs Argon2: one budget with the other account changes' size.
   const changes = accountRateLimit("key-rotation", deps);
+  // Each upload rewrites rows and totals every row sent so far: limited per account, with room for a whole vault twice.
+  const uploads = rateLimit({
+    key: (c) => `${String(c.get("userId"))}|account|key-rotation-rows`,
+    ...DEFAULT_RATE_LIMITS.keyRotationRows,
+    ...deps.rateLimits?.keyRotationRows,
+    now: deps.clock,
+  });
 
   /** The rotation `id` of `userId`, started by this very session (eighth review): no other session adds to it or commits it. */
   const ownRotation = async (userId: string, id: string, sessionId: string): Promise<boolean> => {
@@ -114,7 +121,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /** Stores re-encrypted rows. Every id must be one of the account's personal rows (deleted ones included). */
-  app.put("/key-rotation/:id/rows", async (c) => {
+  app.put("/key-rotation/:id/rows", uploads, async (c) => {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.KeyRotationRowsRequest);

@@ -410,6 +410,31 @@ describe("auth: register, verify, prelogin, login", () => {
   });
 });
 
+describe("auth: a sign-in from a new network (tenth review)", () => {
+  it("mails the owner, but not at the first sign-in nor again from that network", async () => {
+    const s = setup();
+    const { acct } = await registerAndVerify(s);
+    const login = (ip: string, deviceName = "test browser") =>
+      s.post("/api/auth/login", { email: EMAIL, authKey: acct.registration.authKey, deviceName, deviceType: "web" }, { "cf-connecting-ip": ip });
+    const mails = () => s.mailer.sent.filter((m) => m.subject === "New sign-in to your vault");
+    expect((await login("198.51.100.1")).status).toBe(200);
+    expect(mails()).toHaveLength(0); // the account's first sign-in
+    expect((await login("198.51.100.1")).status).toBe(200);
+    expect(mails()).toHaveLength(0); // a network it signs in from
+    expect((await login("203.0.113.9", "Evil\nSubject: x\u202e")).status).toBe(200);
+    expect(mails()).toHaveLength(1);
+    expect(mails()[0]!.to.toLowerCase()).toBe(EMAIL.toLowerCase());
+    // The client's device name is one plain line.
+    expect(mails()[0]!.text).toContain('"Evil Subject: x"');
+    expect((await login("203.0.113.9")).status).toBe(200);
+    expect(mails()).toHaveLength(1);
+    // A wrong password mails nothing.
+    const bad = await s.post("/api/auth/login", { email: EMAIL, authKey: acct.registration.authKey.replace(/^./, (c) => (c === "A" ? "B" : "A")), deviceName: "x", deviceType: "web" }, { "cf-connecting-ip": "192.0.2.50" });
+    expect(bad.status).toBe(401);
+    expect(mails()).toHaveLength(1);
+  });
+});
+
 describe("auth: a sign-in racing a password change", () => {
   it("never leaves a session of the old password behind", async () => {
     const s = setup();

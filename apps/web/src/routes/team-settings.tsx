@@ -519,7 +519,7 @@ function ActivityBlock({ teamId }: { teamId: string }) {
                   {(e.targetEmail || e.detail) && `: ${[e.targetEmail, e.detail].filter(Boolean).join(", ")}`}
                 </strong>
                 <span className="hint">
-                  {e.actorEmail ?? "A deleted account"}, {new Date(e.createdAt).toLocaleString()}
+                  {e.actorEmail ?? (e.event === "team_invite_dropped" ? "Automatically" : "A deleted account")}, {new Date(e.createdAt).toLocaleString()}
                 </span>
               </div>
             </li>

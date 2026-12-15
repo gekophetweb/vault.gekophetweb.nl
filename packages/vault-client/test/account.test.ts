@@ -3030,17 +3030,24 @@ describe("VaultAccount", () => {
         expect(w.server.team(teamId).space.keyVersion).toBe(2);
       });
 
-      it("a member the server calls confirmed but who isn't in the trusted list is never removed with a plain DELETE", async () => {
+      it("a member the server calls confirmed but who isn't in the trusted list is removed with a key change, never a plain DELETE (tenth review)", async () => {
         const { w, a, teamId } = await team3();
         const d = await openSigned(w, D);
         await a.invite(teamId, EMAIL[D]!);
         await d.acceptInvite((await d.invites())[0]!.id);
+        // Given the key without being listed (an admin's unsigned confirm, or a list that leaves them out).
         w.server.team(teamId).members.get(D)!.status = "confirmed";
         w.server.requireSignedRosters = false;
         const from = w.server.calls.length;
-        await expect(a.remove(teamId, D)).rejects.toMatchObject({ code: ROSTER_INVALID });
-        expect(callsSince(w, A, from).filter((x) => /removeMember|rotateTeam/.test(x))).toEqual([]);
-        expect(w.server.team(teamId).members.has(D)).toBe(true);
+        await a.remove(teamId, D);
+        const calls = callsSince(w, A, from).filter((x) => /removeMember|rotateTeam/.test(x));
+        expect(calls.some((x) => /rotateTeam/.test(x))).toBe(true);
+        expect(calls.some((x) => /removeMember/.test(x))).toBe(false);
+        expect(w.server.team(teamId).members.has(D)).toBe(false);
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        // The next key change isn't stopped by them any more.
+        await a.remove(teamId, C);
+        expect(w.server.team(teamId).space.keyVersion).toBe(3);
       });
 
       it("a plain member's remove is refused here: not an admin in the trusted list (roster_invalid)", async () => {

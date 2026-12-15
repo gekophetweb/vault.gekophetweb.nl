@@ -8,11 +8,11 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq, auditUnawaited, clientIp } from "../audit.js";
 import type { Db } from "../db/client.js";
 import { lockOn } from "../db/locks.js";
-import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
+import { auditLog, emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
-import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
+import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, isKnownNetwork, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
@@ -82,6 +82,17 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     } catch (err) {
       console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
     }
+  }
+
+  /** Tells the owner about a sign-in from a network their account hasn't signed in from lately. */
+  async function notifyNewSignIn(to: string, deviceName: string, at: Date): Promise<void> {
+    // The device name is the client's own words: one plain line, kept short.
+    const device = deviceName.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim().slice(0, 80) || "an unnamed device";
+    await sendMail(
+      to,
+      "New sign-in to your vault",
+      `Your vault was signed in to from a network it wasn't used from lately, on "${device}" at ${at.toISOString().replace("T", " ").slice(0, 16)} UTC.\n\nIf this was you, you can ignore this message. If it wasn't, someone has your master password: sign in, change it under Settings > Security, sign out the device under Settings > Devices, and turn on two-factor sign-in.`,
+    );
   }
 
   /**
@@ -337,6 +348,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
     }
     await clearAttempts(db, keys);
+    // Tenth review: a sign-in from a network this email hasn't signed in from lately is mailed to the owner (not the
+    // account's very first sign-in), so a phished password used elsewhere doesn't go unseen. Only reachable with the
+    // right password (and code), so it tells nobody else anything.
+    const newNetwork = !(await isKnownNetwork(db, keys.pair, deps.clock()));
+    const signedInBefore = newNetwork
+      ? (await db.orm.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.userId, u.id), eq(auditLog.event, "login"))).limit(1)).length > 0
+      : false;
     // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts).
     await rememberNetwork(db, keys.pair, deps.clock());
 
@@ -358,6 +376,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       });
     });
     await audit(db, u.id, "login", req);
+    if (newNetwork && signedInBefore) await notifyNewSignIn(u.email, b.deviceName, now);
     const [k] = await db.orm
       .select({
         publicKey: userKeys.publicKey,

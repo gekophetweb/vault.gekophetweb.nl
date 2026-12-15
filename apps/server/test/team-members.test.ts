@@ -798,7 +798,64 @@ describe("fifth review: removals, leaving and invites", () => {
       await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: spammer.userId, createdAt: new Date(s.now.t + i) });
     }
     expect((await invite(s, admin, t.id, target)).status).toBe(204);
-    expect(await db.sql`select 1 from audit_log where event = 'team_invite_dropped' and team_id = ${others[0]!}`).toHaveLength(1);
+    const rows = await db.sql`select user_id, actor_email, detail from audit_log where event = 'team_invite_dropped' and team_id = ${others[0]!}`;
+    expect(rows).toHaveLength(1);
+    // The server did it (tenth review): not logged as that invite's own sender, nor as the admin who made room.
+    expect(rows[0]!.user_id).toBeNull();
+    expect(rows[0]!.actor_email).toBeNull();
+    expect(rows[0]!.detail).toContain("dropped automatically");
+  });
+
+  it("renaming a team and confirming members are limited per account (tenth review)", async () => {
+    const s = setup(db, { rateLimits: { teamChange: { limit: 2, windowMs: 3_600_000 } } });
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const rename = async () =>
+      call(s, "PATCH", `/api/teams/${t.id}`, admin.auth, { nameEnc: await encryptTeamName(t.key, t.ref, "Renamed"), keyVersion: 1 });
+    expect((await rename()).status).toBe(200);
+    expect((await rename()).status).toBe(200);
+    expect((await rename()).status).toBe(429);
+    // Its own budget per route: confirms are counted apart from renames, and refused past it too.
+    const bob = await newUser(s, "bob@example.com");
+    await join(s, admin, t.id, bob, "bob@example.com");
+    await confirm(s, admin, t, bob);
+    const carol = await newUser(s, "carol@example.com");
+    await join(s, admin, t.id, carol, "carol@example.com");
+    await confirm(s, admin, t, carol);
+    const dan = await newUser(s, "dan@example.com");
+    await join(s, admin, t.id, dan, "dan@example.com");
+    const pk = (await (await call(s, "GET", `/api/teams/${t.id}/members/${dan.userId}/public-key`, admin.auth)).json()) as { publicKey: string };
+    const res = await call(s, "POST", `/api/teams/${t.id}/members/${dan.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, dan.userId, fromB64url(pk.publicKey)));
+    expect(res.status).toBe(429);
+  });
+
+  it("old team rows lose invitees' addresses, network and browser; a gone team's at once (tenth review)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    await invite(s, admin, t.id, "never@example.com");
+    const gone = await makeTeam(s, admin);
+    await invite(s, admin, gone.id, "other@example.com");
+    expect((await call(s, "DELETE", `/api/teams/${gone.id}`, admin.auth)).status).toBe(204);
+    const row = (teamId: string, event: string) => db.sql`select detail, ip_hash, user_agent from audit_log where team_id = ${teamId} and event = ${event}`;
+
+    await purgeAudit(db, new Date(Date.now() + 86_400_000));
+    // Still within DELETED_EMAIL_DAYS: the live team's rows are whole.
+    expect((await row(t.id, "team_invited")).map((r) => r.detail)).toContain("never@example.com");
+    expect((await row(t.id, "team_invited")).every((r) => r.ip_hash !== null && r.user_agent !== null)).toBe(true);
+    // The deleted team's: nothing left that names or traces anyone.
+    const goneRows = await db.sql`select detail, ip_hash, user_agent, event from audit_log where team_id = ${gone.id}`;
+    expect(goneRows.length).toBeGreaterThan(0);
+    expect(goneRows.filter((r) => String(r.event).startsWith("team_invite")).every((r) => r.detail === null)).toBe(true);
+    expect(goneRows.every((r) => r.ip_hash === null && r.user_agent === null)).toBe(true);
+
+    await purgeAudit(db, new Date(Date.now() + (DELETED_EMAIL_DAYS + 1) * 86_400_000));
+    expect((await row(t.id, "team_invited")).every((r) => r.detail === null && r.ip_hash === null && r.user_agent === null)).toBe(true);
+    // Other details (a role) and who did it stay.
+    expect((await row(t.id, "team_role_changed")).map((r) => r.detail)).toEqual(["admin"]);
+    expect((await audit(s, admin, t.id)).some((e) => e.actorEmail === "admin@example.com")).toBe(true);
   });
 
   it("one account holds at most MAX_INVITES_PER_SENDER_TO_ADDRESS open invites to one address", async () => {

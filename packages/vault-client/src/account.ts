@@ -1737,7 +1737,7 @@ export class VaultAccount {
    * stay listed as `suspended` (no access, not removed yet) and this throws; calling it again finishes it, and
    * `giveAccessBack` calls it off. Someone not in it who isn't
    * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
-   * missing from it is refused (ROSTER_INVALID), never removed without a rotation.
+   * missing from it (confirmed without being listed) is removed with a key change like a listed one.
    */
   /**
    * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
@@ -1755,9 +1755,10 @@ export class VaultAccount {
       const list = this.signedList(s, this.currentKey(teamId).ref)!;
       if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
         const { members } = await this.api.listMembers(teamId);
-        if (members.find((m) => m.userId?.toLowerCase() === id)?.status === "confirmed") {
-          throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list on this device; sync and try again");
-        }
+        // Confirmed on the server but not in the list this device trusts: they may hold the key (an admin confirmed
+        // them without listing them), so they go out with a key change like a listed member, below. Refusing here
+        // would leave them in for good, and every later key change would stop on them.
+        if (members.find((m) => m.userId?.toLowerCase() === id)?.status === "confirmed") return this.removeWithRotation(teamId, id, opts);
         await this.api.removeMember(teamId, userId);
         // Remembered: a list this device trusts later that has them (one the server held back) owes their removal.
         await this.exclusive(async () => {
@@ -1769,36 +1770,44 @@ export class VaultAccount {
         await this.refreshTeams();
         return;
       }
-      const stopped = await this.api.suspendMember(teamId, userId).then(
-        () => true,
-        (e: unknown) => {
-          // An older server has no such step, or they are no longer a member (see below).
-          if (e instanceof ApiError && e.status === 404) return false;
-          throw e;
-        },
-      );
-      // A 404 (an older server, or one that says they are gone) changes nothing below: they are in the list this
-      // device trusts, so the removal is remembered and a key change without them runs now, whatever the server says
-      // is owed. Someone who really left is "gone" to the server, which accepts their id in the removal list.
-      if (!stopped) await this.refreshTeams();
-      const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
-      // Remembered on this device until a key change without them succeeds (or access is given back): the server
-      // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
-      await this.rememberRemoval(teamId, removing);
-      const before = this.rotating.get(teamId);
-      if (before) await before.catch(() => undefined);
-      const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
-      const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
-      if (err) {
-        throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
-      }
-      await this.forgetRemoval(teamId, id);
-      return;
+      return this.removeWithRotation(teamId, id, opts);
     }
     await this.api.removeMember(teamId, userId);
     await this.rememberRemoval(teamId, [userId.toLowerCase()]);
     await this.refreshTeams();
     if (this.userKeys && this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  /** A signed team's removal of a member who may hold the key: their access stopped, then a key change without them. */
+  private async removeWithRotation(
+    teamId: string,
+    id: string,
+    opts: { alongWith?: readonly string[]; emails?: ReadonlyMap<string, string> },
+  ): Promise<void> {
+    const stopped = await this.api.suspendMember(teamId, id).then(
+      () => true,
+      (e: unknown) => {
+        // An older server has no such step, or they are no longer a member (see below).
+        if (e instanceof ApiError && e.status === 404) return false;
+        throw e;
+      },
+    );
+    // A 404 (an older server, or one that says they are gone) changes nothing below: they are in the list this
+    // device trusts, so the removal is remembered and a key change without them runs now, whatever the server says
+    // is owed. Someone who really left is "gone" to the server, which accepts their id in the removal list.
+    if (!stopped) await this.refreshTeams();
+    const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
+    // Remembered on this device until a key change without them succeeds (or access is given back): the server
+    // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
+    await this.rememberRemoval(teamId, removing);
+    const before = this.rotating.get(teamId);
+    if (before) await before.catch(() => undefined);
+    const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
+    const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
+    if (err) {
+      throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
+    }
+    await this.forgetRemoval(teamId, id);
   }
 
   /**

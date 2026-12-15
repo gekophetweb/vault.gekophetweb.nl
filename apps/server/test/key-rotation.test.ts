@@ -10,8 +10,8 @@ const HEAD = "v1.AAAAAAAAAAAAAAAA.";
 const enc = (tag: string) => HEAD + tag;
 const WRONG = "d3JvbmcK";
 
-async function world() {
-  const s = setup(db);
+async function world(opts: Parameters<typeof setup>[1] = {}) {
+  const s = setup(db, opts);
   const reg = await registerAndVerify(s);
   const session = await loginOk(s, reg.authKey);
   const auth = bearer(session.accessToken);
@@ -75,6 +75,15 @@ const rows = (r: Awaited<ReturnType<typeof seed>>) => ({
 });
 
 describe("account-key rotation", () => {
+  it("row uploads are limited per account (tenth review)", async () => {
+    const w = await world({ rateLimits: { keyRotationRows: { limit: 2, windowMs: 3_600_000 } } });
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(429);
+  });
+
   it("swaps every personal row, the keys, the password material and the recovery key at once; signs out other devices", async () => {
     const w = await world();
     const other = await loginOk(w.s, w.reg.authKey);

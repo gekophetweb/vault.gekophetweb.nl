@@ -312,9 +312,10 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
       ) : (
         <form onSubmit={submit} noValidate>
           <p className="hint">
-            Puts everything in your vault under a new encryption key and makes a new recovery key. Do this if someone
-            may have had your vault open, or your recovery key. Your master password stays the same; your other
-            devices are signed out.
+            Puts the items in your own vault under a new encryption key and makes a new recovery key. Do this if
+            someone may have had your vault open, or your recovery key. Your master password stays the same; your other
+            devices are signed out. Your other personal vaults and your teams keep their keys: someone who had your
+            vault open could still open those.
           </p>
           <div className="field">
             <label htmlFor={`${id}-pw`}>Master password</label>
