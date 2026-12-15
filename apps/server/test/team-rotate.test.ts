@@ -394,6 +394,43 @@ describe("team key rotation", () => {
     expect(await openTeamKey(w.admin.keys, dto.wrappedTeamKey!, winner.ref, w.admin.userId)).toEqual(winner.key);
   });
 
+  it("one key change upload at a time per account, refused before anything is read (eighth review)", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const text = JSON.stringify(body);
+    // The first upload sends half its body, then waits.
+    let finish!: () => void;
+    const rest = new Promise<void>((r) => (finish = r));
+    const stream = new ReadableStream<Uint8Array>({
+      async start(ctl) {
+        ctl.enqueue(new TextEncoder().encode(text.slice(0, 10)));
+        await rest;
+        ctl.enqueue(new TextEncoder().encode(text.slice(10)));
+        ctl.close();
+      },
+    });
+    const first = w.s.app.request(`/api/teams/${w.team.id}/rotate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...w.admin.auth },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    await new Promise((r) => setTimeout(r, 50));
+    const second = await w.rotate(w.admin, body);
+    expect(second.status).toBe(429);
+    expect(((await second.json()) as { message: string }).message).toMatch(/still running/);
+    finish();
+    expect((await first).status).toBe(200);
+  });
+
+  it("team notes changes are limited per account before anything is read (eighth review)", async () => {
+    const s = setup(db, { rateLimits: { teamNotes: { limit: 1, windowMs: 3_600_000 } } });
+    const w = await teamWorld(s);
+    const put = () => call(s, "PUT", `/api/teams/${w.team.id}/notes`, w.admin.auth, { notesEnc: "v1.AAAAAAAAAAAAAAAA.xx", keyVersion: 1 });
+    expect((await put()).status).not.toBe(429);
+    expect((await put()).status).toBe(429);
+  });
+
   it("a body over 256 KiB but under the rotate limit is accepted", async () => {
     const w = await world();
     // Big items: each payload near the per-item limit, together well past the usual body limit.

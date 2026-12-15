@@ -39,6 +39,12 @@ describe("sign-in 2FA codes are counted per account (fifth review)", () => {
     expect(mails).toHaveLength(1);
     const locked = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(9));
     expect(locked.status).toBe(423);
+    // A wrong code after each lock ends locks again, but tells the owner nothing new (eighth review).
+    for (let i = 0; i < 3; i++) {
+      s.now.t += 3_600_000;
+      expect((await body(await s.post("/api/auth/login", loginBody(authKey, EMAIL, "000000"), from(20 + i)))).code).toBe("totp_invalid");
+    }
+    expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to sign in to your vault")).toHaveLength(1);
     s.now.t += 3_600_000;
     const ok = await s.post("/api/auth/login", loginBody(authKey, EMAIL, await codeAt(secret, s.now.t)), from(10));
     expect(ok.status).toBe(200);

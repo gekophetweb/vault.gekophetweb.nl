@@ -255,7 +255,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         const held = new Map<string, number>([[userId, 1]]);
         for (const o of others) held.set(o.invitedBy ?? "", (held.get(o.invitedBy ?? "") ?? 0) + 1);
         const most = Math.max(...held.values());
-        const drop = others.find((o) => held.get(o.invitedBy ?? "") === most)!;
+        // On a tie with the sender (eighth review), the sender's own oldest goes; with none of their own to drop (everyone
+        // holds one), the invite is refused: a newcomer never pushes out another team's invite.
+        let drop = others.find((o) => held.get(o.invitedBy ?? "") === most)!;
+        if (held.get(userId) === most) {
+          const mine = others.find((o) => o.invitedBy === userId);
+          if (!mine) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
+          drop = mine;
+        }
         const [gone] = await t.delete(teamInvites).where(eq(teamInvites.id, drop.id)).returning({ teamId: teamInvites.teamId });
         if (gone) {
           await auditIn(t, drop.invitedBy ?? userId, "team_invite_dropped", null, gone.teamId, { detail: `${email} (too many open invites to this address)` });
@@ -668,8 +675,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       .select({
         id: auditLog.id,
         event: auditLog.event,
-        actorEmail: users.email,
-        targetEmail: target.email,
+        actorEmail: sql<string | null>`coalesce(${users.email}, ${auditLog.actorEmail})`,
+        targetEmail: sql<string | null>`coalesce(${target.email}, ${auditLog.targetEmail})`,
         detail: auditLog.detail,
         createdAt: auditLog.createdAt,
       })

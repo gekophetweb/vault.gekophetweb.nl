@@ -495,3 +495,29 @@ have had the vault open or held the recovery key. The master password stays.
   a server can move items between folders, or trash them, unnoticed (trashing doesn't lose content). Protecting this
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
+
+## Security review changes, eighth round (2026-12-15)
+
+- **A save answered at a lower revision isn't taken.** The server could echo this device's own content at a revision
+  below the one it held: the save was dropped and the older copy stayed with nothing newer to compare it with. An
+  answer (normal or through a 409) must now be at least the revision held and above the one the save was built on;
+  otherwise the save stays queued, the sync stops with `rolled_back`, and it is sent again on the next sync.
+- **Folder answers are checked like item answers.** A rename, trash or restore answered with another id, name or
+  parent keeps this device's copy and fetches everything on the next pull.
+- **An account-key change refuses an older save.** Held rows carry their save count, trashed rows included; a served
+  copy with a lower count (or none) at a newer revision stops the change (`rotation_refused`). Before, the older
+  copy was re-encrypted and became the only one.
+- **A rename that wins a conflict counts above the copy it overwrites**, so a device that renamed more often no longer
+  takes it for an older one and sends its own name back.
+- **Save counts stop at 2^52.** A higher count (written by a team member) counts as none: it can't make a copy that
+  always wins, nor make the next save fail.
+- **Sign-out shows the vault locked at once** on web and phone too (the extension did since the seventh round), while
+  the server is told. On the web, a failed logout no longer stops the cleanup of a failed sign-in (the refresh token
+  goes); a sign-out during the last step of an unlock wins; a sign-in as someone else in another tab closes this one.
+  The extension drops the key in session storage before the lock deadline, and clears the clipboard last, waiting at
+  most 2 s.
+- **Account-key changes.** Another session's change holds the account only while that session is live (not signed
+  out, not expired), and a session that starts again keeps its first start time. Only the session that started a
+  change can add rows to it or commit it.
+- **"Someone is trying your 2FA code" is mailed once** per run of guesses (when they first reach the lock), not on
+  every later lock.

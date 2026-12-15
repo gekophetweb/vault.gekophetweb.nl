@@ -190,6 +190,25 @@ describe("rotateAccountKey", () => {
     a.close();
   });
 
+  it("refuses an older save served at a higher revision, live or in the trash (eighth review)", async () => {
+    const { server, oldKey, a } = await seeded();
+    const go = () => rotateAccountKey({ ...input(server, oldKey), held: () => a.heldForRotation() });
+    const p = server.user(A).personal;
+    const item = a.personal.items().find((i) => i.payload.name === "Bank")!;
+    const old = structuredClone(p.itemRows.get(item.id)!);
+    await a.personal.saveItem(item.id, newItemPayload({ ...item.payload, notes: "newer" }), null);
+    await a.sync();
+    // Served to the rotation only: the older save, under a newer revision.
+    p.itemRows.set(item.id, { ...old, revision: ++p.revision });
+    await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
+    expect(server.keyRotationCommits).toHaveLength(0);
+    // The same in the trash.
+    p.itemRows.set(item.id, { ...old, deletedAt: new Date().toISOString(), revision: ++p.revision });
+    await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
+    expect(server.keyRotationCommits).toHaveLength(0);
+    a.close();
+  });
+
   it("a row that was unreadable already goes along as it is; one this device could read stops the rotation", async () => {
     const { server, oldKey, a } = await seeded();
     const p = server.user(A).personal;

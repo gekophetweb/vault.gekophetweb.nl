@@ -10,6 +10,8 @@ import {
 } from "@vault/api-client";
 import {
   VaultError,
+  olderSave,
+  type ItemPayload,
   createTeamKey,
   createSignKeys,
   createUserKeys,
@@ -202,6 +204,12 @@ export type TeamView = {
    */
   unverified: boolean;
   /**
+   * People this admin device removed while only invited that a list it trusts later had as members (eighth review:
+   * kept on the device, not only in `lastError`, so a later error or a lock can't hide it). Cleared when this admin
+   * confirms or removes them, or `dismissRemovedBack`.
+   */
+  removedBack: readonly string[];
+  /**
    * "personal": a personal vault (created with `createVault`, marked so in the synced space list)
    * that has at most one member; any other team, a "personal" one with more members included, is
    * "team".
@@ -357,6 +365,8 @@ export class VaultAccount {
   private readonly removedMembers = new Map<string, Set<string>>();
   /** See CachedTeams.removedUnlisted. */
   private readonly removedUnlisted = new Map<string, Set<string>>();
+  /** See CachedTeams.removedBack. */
+  private readonly removedBack = new Map<string, Set<string>>();
   /** See TeamSpace.floor (persisted in CachedTeams.versionFloors). */
   private readonly floors = new Map<string, number>();
   /** The rotation running per team: a second trigger joins it instead of rotating twice. */
@@ -507,7 +517,8 @@ export class VaultAccount {
             keyVersion: s.version,
             memberCount: s.dto.memberCount ?? 0,
             vault: s.vault,
-            lastError: s.lastError ? { ...s.lastError } : null,
+            lastError: s.lastError ? { ...s.lastError } : this.backError(s.id),
+            removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),
             unverified: !this.known.has(s.id),
             kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
             trustState: s.trustState,
@@ -1114,9 +1125,40 @@ export class VaultAccount {
   }
 
   private setError(s: TeamSpace, err: SyncError | null): void {
-    // The warning about someone removed coming back stays until the vault locks: a later success says nothing of it.
-    s.lastError = err ?? (s.lastError?.code === REMOVED_MEMBER_BACK ? s.lastError : null);
+    s.lastError = err;
     this.emit();
+  }
+
+  /** The warning a team with `removedBack` shows when nothing else is wrong. */
+  private backError(teamId: string): SyncError | null {
+    if (!this.removedBack.get(teamId)?.size) return null;
+    const message =
+      "Someone you removed from this team while they were only invited is a member now. If no admin invited them again, remove them.";
+    return { code: REMOVED_MEMBER_BACK, message, at: this.clock().toISOString() };
+  }
+
+  /** Forgets the `removedBack` warning of a team (the admin checked that someone invited them again). */
+  async dismissRemovedBack(teamId: string): Promise<void> {
+    await this.forgetRemoval(teamId, null);
+  }
+
+  /** Drops `userId` (null: everyone) from the team's removedUnlisted and removedBack, and saves. */
+  private forgetRemoval(teamId: string, userId: string | null): Promise<void> {
+    return this.exclusive(async () => {
+      let changed = false;
+      for (const map of [this.removedUnlisted, this.removedBack]) {
+        const set = map.get(teamId);
+        if (!set) continue;
+        if (userId === null) set.clear();
+        else changed = set.delete(userId.toLowerCase()) || changed;
+        if (userId === null) changed = true;
+        if (set.size === 0) map.delete(teamId);
+      }
+      if (!changed) return;
+      this.view = null;
+      await this.saveCache();
+      this.emit();
+    });
   }
 
   // ---- teams and members ----
@@ -1229,8 +1271,6 @@ export class VaultAccount {
    * added. With it off the check is inert (`noCheck`) and `commit()` sends the unsigned list, as before.
    */
   async confirm(teamId: string, userId: string): Promise<CheckSession & { fingerprint: string; commit(): Promise<void> }> {
-    // This admin lets them in again: no warning for them (removedUnlisted).
-    this.removedUnlisted.get(teamId)?.delete(userId.toLowerCase());
     if (!this.signedRosters) {
       const { publicKey } = await this.api.memberPublicKey(teamId, userId);
       const pub = fromB64url(publicKey);
@@ -1260,7 +1300,9 @@ export class VaultAccount {
         passed = true;
         this.checkedMembers.set(`${teamId}\n${userId}`, toB64url(theirs));
       },
-      this.checkLevels.for(teamId, userId),
+      // Per team, not per member (eighth review): the server picks which user id a member has, so a new one each
+      // time must not start the check at its lowest level again.
+      this.checkLevels.for(teamId, "*admin"),
     );
     const entry = { userId, publicKey: toB64url(pub), signPublicKey: toB64url(theirs), keySig };
     return Object.assign(check, {
@@ -1279,6 +1321,8 @@ export class VaultAccount {
             rosterSeq: next.body.seq,
           };
         });
+        // This admin let them in again: no warning for them. Only once it is done: a cancelled confirm keeps it.
+        await this.forgetRemoval(teamId, userId);
       },
     });
   }
@@ -1400,6 +1444,11 @@ export class VaultAccount {
       throw err;
     });
     const adminKey = fromB64url(admin.signPublicKey);
+    // The server can't name this user as their own admin (eighth review): the check would compare this device's
+    // own half with itself.
+    if (admin.userId.toLowerCase() === this.userId.toLowerCase() || toB64url(adminKey) === toB64url(mine)) {
+      throw new VaultError(ROSTER_INVALID, "The server named you as the admin to check with. Ask an admin to start your confirmation again.");
+    }
     const k = await signKeyHash(adminKey);
     const check = await startCheck(
       { userId: this.userId, key: mine },
@@ -1727,6 +1776,7 @@ export class VaultAccount {
       if (err) {
         throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
       }
+      await this.forgetRemoval(teamId, id);
       return;
     }
     await this.api.removeMember(teamId, userId);
@@ -1745,14 +1795,13 @@ export class VaultAccount {
     if (!unlisted?.size) return;
     const back = roster.body.members.map((m) => m.userId.toLowerCase()).filter((u) => unlisted.has(u));
     if (back.length === 0) return;
-    for (const u of back) unlisted.delete(u);
-    if (unlisted.size === 0) this.removedUnlisted.delete(teamId);
-    const s = this.spaces.get(teamId);
-    if (s) {
-      const message =
-        "Someone you removed from this team while they were only invited is a member now. If no admin invited them again, remove them.";
-      s.lastError = { code: REMOVED_MEMBER_BACK, message, at: this.clock().toISOString() };
+    const seen = this.removedBack.get(teamId) ?? new Set<string>();
+    for (const u of back) {
+      unlisted.delete(u);
+      seen.add(u);
     }
+    if (unlisted.size === 0) this.removedUnlisted.delete(teamId);
+    this.removedBack.set(teamId, seen);
     this.view = null;
     await this.saveCache();
   }
@@ -2191,19 +2240,27 @@ export class VaultAccount {
    * changes is synced first; one that still has unsynced changes is refused.
    */
   /**
-   * Of `ids` (items the server says moved from the personal vault into a team), the ones an open team of this
-   * account holds after syncing it: only those personal copies go (Vault movedTo). A team that can't sync now
-   * confirms nothing.
+   * Of `items` (items the server says moved from the personal vault into a team), the ones an open team of this
+   * account holds after syncing it: only those personal copies go (Vault movedTo). A team whose sync didn't reach the
+   * server confirms nothing, nor a team copy that is an older save than the personal one (eighth review).
    */
-  async heldInTeams(ids: readonly string[]): Promise<ReadonlySet<string>> {
-    const want = new Set(ids);
+  async heldInTeams(items: readonly { id: string; editSeq?: number }[]): Promise<ReadonlySet<string>> {
+    const want = new Map(items.map((i) => [i.id, i.editSeq]));
     const held = new Set<string>();
     for (const s of [...this.spaces.values()]) {
       const vault = s.vault;
       if (!vault || held.size === want.size) continue;
       try {
+        const before = vault.pullsDone();
         await vault.sync();
-        for (const i of vault.items()) if (want.has(i.id)) held.add(i.id);
+        // A stale cache confirms nothing: only a pull that completed just now counts.
+        if (vault.pullsDone() === before) continue;
+        for (const i of vault.items()) {
+          if (!want.has(i.id)) continue;
+          const seq = want.get(i.id);
+          if (seq !== undefined && olderSave({ editSeq: seq } as ItemPayload, i.payload)) continue;
+          held.add(i.id);
+        }
       } catch {
         // Locked, closed or offline: nothing confirmed by this team.
       }
@@ -2393,6 +2450,7 @@ export class VaultAccount {
       for (const id of cached.personal ?? []) this.personalIds.add(id);
       for (const r of cached.removedMembers ?? []) this.removedMembers.set(r.teamId, new Set(r.userIds));
       for (const r of cached.removedUnlisted ?? []) this.removedUnlisted.set(r.teamId, new Set(r.userIds));
+      for (const r of cached.removedBack ?? []) this.removedBack.set(r.teamId, new Set(r.userIds));
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
@@ -2438,6 +2496,7 @@ export class VaultAccount {
       personal: [...this.personalIds],
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
+      removedBack: [...this.removedBack].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       versionFloors: [...this.floors].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),

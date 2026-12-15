@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { CHECK_REQUIRED, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { CHECK_REQUIRED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
 import { AdminMemberCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
@@ -132,7 +132,20 @@ function TeamSettings({ team }: { team: TeamView }) {
             : "Someone lost access: an admin's app is changing the team key."}
         </p>
       )}
+      {team.removedBack.length > 0 && (
+        <div className="notice notice-warn" role="alert">
+          <p>
+            Someone you removed while they were only invited is a member now:{" "}
+            {team.removedBack.map((u) => members?.members.find((m) => m.userId === u)?.email ?? u).join(", ")}. If no admin
+            invited them again, remove them.
+          </p>
+          <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void act(() => account.dismissRemovedBack(team.id))}>
+            An admin invited them again
+          </button>
+        </div>
+      )}
       {team.lastError &&
+        team.lastError.code !== REMOVED_MEMBER_BACK &&
         (team.lastError.code === TEAM_KEY_UNTRUSTED ? (
           // About the key this device holds (not a rotation): a key it refused, or a warning about another device.
           <p className="notice notice-warn">{team.lastError.message}</p>

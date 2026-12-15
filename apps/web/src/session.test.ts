@@ -100,6 +100,19 @@ describe("Session login", () => {
     expect(s.vault).toBeNull();
   });
 
+  it("a sign-in as someone else in another tab closes the vault in this one (eighth review)", async () => {
+    const server = await fakeServer();
+    const events = new EventTarget();
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", events });
+    await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+    // The same user in another tab is nothing to this one.
+    events.dispatchEvent(new StorageEvent("storage", { key: "vault.lastUser", newValue: JSON.stringify({ userId: USER_ID, email: "a@example.com" }) }));
+    expect(s.state().phase).toBe("unlocked");
+    events.dispatchEvent(new StorageEvent("storage", { key: "vault.lastUser", newValue: JSON.stringify({ userId: "someone-else", email: "b@example.com" }) }));
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+    expect(s.vault).toBeNull();
+  });
+
   it("an unlock still running when another tab signs out opens nothing (seventh review)", async () => {
     const server = await fakeServer();
     const events = new EventTarget();
@@ -180,6 +193,23 @@ describe("Session login", () => {
     expect(s1.signInNotice()).toMatch(/changed on another device/);
     // The old password opens nothing here any more (the cache waits for a sign-in with the new one).
     await expect(s1.unlock(server.password)).rejects.toMatchObject({ code: "not_signed_in" });
+    s1.dispose();
+  });
+
+  it("a failed logout doesn't stop a failed sign-in's cleanup: the token goes, the device is signed out (eighth review)", async () => {
+    const server = await fakeServer();
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/auth/logout")) return new Response("oops", { status: 500 });
+      return server.fetch(input, init);
+    };
+    const s1 = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s1.completeLogin(await s1.prepareLogin("a@example.com", server.password));
+    s1.lock();
+    server.state.newSalt = "c29tZSBvdGhlciBzYWx0IG9mIDE2Yg";
+    await expect(s1.unlock(server.password)).rejects.toMatchObject({ code: "password_changed_elsewhere" });
+    expect(s1.state().phase).toBe("anon");
+    expect(localStorage.getItem(`vault.refresh.${USER_ID}`)).toBeNull();
     s1.dispose();
   });
 
@@ -318,6 +348,8 @@ describe("Session logout", () => {
     const vault = s.vault!;
     const out = s.logout(() => true);
     await vi.waitFor(() => expect(() => vault.items()).toThrow());
+    // Shown locked while the server takes its time (eighth review).
+    expect(s.state().phase).toBe("locked");
     release();
     expect(await out).toBe(true);
     expect(s.state().phase).toBe("anon");

@@ -13,6 +13,7 @@ import { teamInviteRoutes } from "./teams/members.js";
 import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
+import { syncGate, type SyncGate } from "./security/sync-gate.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
 
@@ -25,6 +26,8 @@ export type AppDeps = {
   rateLimits?: Partial<RateLimits> | undefined;
   /** The built web app (apps/web/dist). When set it is served at `/` with an SPA fallback. */
   webDistDir?: string | undefined;
+  /** Sync limits per account, shared by personal and team syncs (made here when absent). */
+  syncGate?: SyncGate | undefined;
 };
 
 /** Largest request body on /api/auth (login, register, recovery: keys and wrapped keys). */
@@ -33,7 +36,8 @@ export const AUTH_BODY_BYTES = 64 * 1024;
 export const ACCOUNT_BODY_BYTES = 512 * 1024;
 const bodyLimitError = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
 
-export function createApp(deps: AppDeps): Hono {
+export function createApp(given: AppDeps): Hono {
+  const deps: AppDeps = { ...given, syncGate: given.syncGate ?? syncGate(given.clock) };
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));

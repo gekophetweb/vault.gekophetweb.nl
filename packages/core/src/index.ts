@@ -57,6 +57,8 @@ export {
   decryptItem,
   withPasswordChange,
   nextEditSeq,
+  nextCount,
+  MAX_SAVE_COUNT,
   olderSave,
   type ItemPayload,
   type EncryptedItem,

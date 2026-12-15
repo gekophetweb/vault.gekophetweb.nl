@@ -608,6 +608,8 @@ export class MobileSession {
     // Closed here first: the server's answer may take long (or never come), and the vault mustn't stay open meanwhile.
     this.acct?.lock();
     this.dropKey();
+    // Shown locked while the server is told (eighth review): screens with plaintext close, the clipboard is cleared.
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
     if (userId) await this.logoutQuickly();
@@ -1026,9 +1028,10 @@ export class MobileSession {
   }
 
   private async abortLogin(notice: string | null = null): Promise<void> {
-    // Closed here first, as for a sign-out.
+    // Closed here first, as for a sign-out, and shown locked while the server is told.
     this.acct?.lock();
     this.dropKey();
+    if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     await this.logoutQuickly();
     const userId = this.st.userId;
     const account = this.acct;

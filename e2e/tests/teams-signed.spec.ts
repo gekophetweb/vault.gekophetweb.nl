@@ -82,7 +82,7 @@ async function inviteCheckConfirm(
   await expect(admin.getByText("Accepted the invite. Waiting to be confirmed.")).toBeVisible();
   await admin.getByRole("button", { name: `Confirm ${email}` }).click();
   const dialog = admin.getByRole("dialog");
-  await expect(dialog.getByRole("list", { name: `Your number with ${email}` })).toBeVisible();
+  await expect(dialog.getByRole("list", { name: `Your code for ${email}` })).toBeVisible();
   const confirm = dialog.getByRole("button", { name: "Confirm", exact: true });
   await expect(confirm).toBeDisabled();
   await expect(dialog.getByRole("button", { name: /match/i })).toHaveCount(0);
@@ -90,7 +90,7 @@ async function inviteCheckConfirm(
   // The member's side (step 2): from the Teams page while waiting, the same number for that admin.
   await joining.getByRole("button", { name: "Check with an admin" }).click();
   const memberCheck = member.getByRole("group", { name: `Check with ${adminEmail}` });
-  await expect(memberCheck.getByRole("list", { name: `Your number with ${adminEmail}` })).toBeVisible();
+  await expect(memberCheck.getByRole("list", { name: `Your code for ${adminEmail}` })).toBeVisible();
 
   await checkBothSides(dialog, memberCheck);
   await expect(confirm).toBeEnabled();

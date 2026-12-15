@@ -15,6 +15,7 @@ import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
 import { accountRateLimit } from "../security/rate-limit.js";
+import { SESSION_TTL_MS } from "../auth/tokens.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A rotation not committed within this long is dropped by the maintenance job. */
@@ -51,20 +52,23 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   // Starting one writes and audits; a commit runs Argon2: one budget with the other account changes' size.
   const changes = accountRateLimit("key-rotation", deps);
 
-  const ownRotation = async (userId: string, id: string): Promise<boolean> => {
+  /** The rotation `id` of `userId`, started by this very session (eighth review): no other session adds to it or commits it. */
+  const ownRotation = async (userId: string, id: string, sessionId: string): Promise<boolean> => {
     if (!UUID.test(id)) return false;
     const [r] = await db.orm
-      .select({ id: keyRotations.id })
+      .select({ id: keyRotations.id, sessionId: keyRotations.sessionId })
       .from(keyRotations)
       .where(and(eq(keyRotations.id, id), eq(keyRotations.userId, userId)))
       .limit(1);
-    return !!r;
+    return !!r && (r.sessionId === null || r.sessionId === sessionId);
   };
 
   /**
    * Starts a rotation; an unfinished one of the account is dropped: one this session started, or an abandoned one
-   * (older than KEY_ROTATION_HOLD_MS). One another session started a moment ago stays (409): a stolen session can't
-   * keep cancelling the owner's key change by starting its own.
+   * (older than KEY_ROTATION_HOLD_MS), or one whose session was signed out or expired. One another live session started
+   * a moment ago stays (409): a stolen session can't keep cancelling the owner's key change by starting its own. A
+   * session that starts again keeps its first start time (eighth review), so it can't hold the account for good, and the
+   * owner who signs that session out (or changes the password) can start at once.
    */
   app.post("/key-rotation", changes, async (c) => {
     const userId = c.get("userId");
@@ -77,12 +81,21 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         .from(keyRotations)
         .where(eq(keyRotations.userId, userId))
         .limit(1);
-      const fresh = held && deps.clock().getTime() - held.createdAt.getTime() < KEY_ROTATION_HOLD_MS;
-      if (held && fresh && held.sessionId !== null && held.sessionId !== sessionId) return null;
+      const now = deps.clock();
+      const fresh = !!held && now.getTime() - held.createdAt.getTime() < KEY_ROTATION_HOLD_MS;
+      if (held && fresh && held.sessionId !== null && held.sessionId !== sessionId) {
+        const [s] = await tx
+          .select({ createdAt: sessions.createdAt })
+          .from(sessions)
+          .where(and(eq(sessions.id, held.sessionId), eq(sessions.userId, userId), isNull(sessions.revokedAt)))
+          .limit(1);
+        if (s && s.createdAt.getTime() + SESSION_TTL_MS > now.getTime()) return null;
+      }
+      const again = !!held && fresh && held.sessionId === sessionId;
       await tx.delete(keyRotations).where(eq(keyRotations.userId, userId));
       const [r] = await tx
         .insert(keyRotations)
-        .values({ userId, sessionId, createdAt: deps.clock() })
+        .values({ userId, sessionId, createdAt: again ? held!.createdAt : now })
         .returning({ id: keyRotations.id });
       return r!.id;
     });
@@ -96,7 +109,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.KeyRotationRowsRequest);
-    if (!(await ownRotation(userId, id))) return fail(c, 404, "not_found", "Not found");
+    if (!(await ownRotation(userId, id, c.get("sessionId")))) return fail(c, 404, "not_found", "Not found");
     const itemIds = [...new Set(b.items.map((r) => r.id))];
     const folderIds = [...new Set(b.folders.map((r) => r.id))];
     if (itemIds.length !== b.items.length || folderIds.length !== b.folders.length) {
@@ -152,7 +165,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(eq(users.id, userId), isNull(users.deletedAt)))
       .limit(1);
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
-    if (!(await ownRotation(userId, id))) return fail(c, 404, "not_found", "Not found");
+    if (!(await ownRotation(userId, id, c.get("sessionId")))) return fail(c, 404, "not_found", "Not found");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
       if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };

@@ -567,7 +567,7 @@ describe("team members", () => {
     expect(await code(res)).toBe("limit");
   });
 
-it("the team audit survives the actor's account deletion; personal audit rows do not", async () => {
+it("the team audit survives the actor's account deletion, still naming them (eighth review); personal audit rows do not", async () => {
     const s = setup(db);
     const a1 = await newUser(s, "a1@example.com");
     const t = await makeTeam(s, a1);
@@ -584,8 +584,9 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     expect(orphans.length).toBeGreaterThan(0);
     expect(orphans.every((r) => r.ip_hash === null && r.user_agent === null)).toBe(true);
     const events = await audit(s, a1, t.id);
-    const mine = events.filter((e) => e.actorEmail === null).map((e) => e.event);
+    const mine = events.filter((e) => e.actorEmail === "a2@example.com").map((e) => e.event);
     for (const e of ["team_invited", "team_confirmed", "team_removed", "team_left"]) expect(mine).toContain(e);
+    expect(events.some((e) => e.actorEmail === null)).toBe(false);
     expect(await db.sql`select 1 from audit_log where user_id is null and team_id is null`).toHaveLength(0);
   });
 
@@ -695,6 +696,8 @@ describe("fifth review: removals, leaving and invites", () => {
     expect((await call(s, "DELETE", "/api/account", bob.auth, { authKey: bob.authKey })).status).toBe(204);
     expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_left'`).toHaveLength(0);
     expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_removed'`).toHaveLength(1);
+    // Still named in the team's log (eighth review).
+    expect((await audit(s, admin, t.id)).find((e) => e.event === "team_removed")?.actorEmail).toBe("bob@example.com");
   });
 
   it("a full address drops the oldest invite of whoever holds the most there, so filling it blocks nobody else", async () => {
@@ -736,6 +739,28 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(await db.sql`select 1 from team_invites where email = ${target}`).toHaveLength(MAX_INVITES_PER_ADDRESS);
     expect(await db.sql`select 1 from team_invites where email = ${target} and invited_by = ${victim.userId}`).toHaveLength(MAX_INVITES_PER_ADDRESS - 5);
     void admin;
+  });
+
+  it("an address full of one-invite senders refuses a new sender instead of dropping someone else's (eighth review)", async () => {
+    const many = { limit: 10_000, windowMs: 60_000 };
+    const s = setup(db, { rateLimits: { register: many, login: many, prelogin: many } });
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const future = new Date(s.now.t + 86_400_000);
+    const senders: string[] = [];
+    for (let i = 0; i < MAX_INVITES_PER_ADDRESS; i++) {
+      const sender = await newUser(s, `sender${i}@example.com`);
+      const id = v7();
+      senders.push(id);
+      await db.orm.insert(teams).values({ id });
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: sender.userId, createdAt: new Date(s.now.t + i) });
+    }
+    const r = await invite(s, admin, t.id, target);
+    expect(r.status).toBe(400);
+    expect(await code(r)).toBe("limit");
+    const left = await db.sql`select team_id from team_invites where email = ${target}`;
+    expect(left.map((x) => x.team_id).sort()).toEqual([...senders].sort());
   });
 
   it("an invite dropped for room is logged in its team", async () => {

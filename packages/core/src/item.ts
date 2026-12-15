@@ -58,15 +58,32 @@ export function parsePayload(payload: ItemPayload): ItemPayload {
   return r.data;
 }
 
+/**
+ * The highest save count (items and folder names) any save writes (eighth review): a count above it is no count at
+ * all, so a team member who writes a huge one can neither make a copy that always wins nor stop the next save (whose
+ * count would no longer be a safe integer).
+ */
+export const MAX_SAVE_COUNT = 2 ** 52;
+
+/** A save count as it counts: undefined when missing or above MAX_SAVE_COUNT. */
+export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n <= MAX_SAVE_COUNT ? n : undefined);
+
+/** The count of the next save after the highest of `counts` (none counted: the first), never above MAX_SAVE_COUNT. */
+export const nextCount = (...counts: (number | undefined)[]): number =>
+  Math.min(Math.max(0, ...counts.map((c) => countOf(c) ?? 0)) + 1, MAX_SAVE_COUNT);
+
 /** The save count of the next save built on `prev` (none: the first). */
-export const nextEditSeq = (prev: ItemPayload | null): number => (prev?.editSeq ?? 0) + 1;
+export const nextEditSeq = (prev: ItemPayload | null): number => nextCount(prev?.editSeq);
 
 /**
  * True when `served` is an older save of the item than `held`: `held` counted, and `served` counted less or not
  * at all (a copy from before the count is older than any counted save: every app writing now counts).
  */
-export const olderSave = (held: ItemPayload, served: ItemPayload): boolean =>
-  held.editSeq !== undefined && (served.editSeq === undefined || served.editSeq < held.editSeq);
+export const olderSave = (held: ItemPayload, served: ItemPayload): boolean => {
+  const h = countOf(held.editSeq);
+  const s = countOf(served.editSeq);
+  return h !== undefined && (s === undefined || s < h);
+};
 
 /** Internal (vector generation only): not exported from index. Changing these locks users out. */
 export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);

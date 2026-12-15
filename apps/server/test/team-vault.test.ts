@@ -90,6 +90,24 @@ describe("team items: sync and conflicts", () => {
     expect(admin.userId).not.toBe(member.userId);
   });
 
+  it("one account's team items, all teams together, are limited to TEAM_QUOTA_PER_USER (eighth review)", async () => {
+    const { team, admin, member, A, M } = await world();
+    // Big items this admin created in other teams of theirs, 4 x just under 64 MiB (stored compressed, counted as written).
+    for (let i = 0; i < 4; i++) {
+      const other = uuid();
+      await db.sql`insert into teams (id) values (${other})`;
+      await db.sql`insert into items (id, team_id, key_version, created_by, wrapped_item_key, payload_enc, revision)
+        values (${uuid()}, ${other}, 1, ${admin.userId}, 'k', repeat('x', 64 * 1024 * 1024 - 1024), 1)`;
+    }
+    const id = uuid();
+    const big = await A.put(id, { ...(await teamItem(team, id)), payloadEnc: "v1.AAAAAAAAAAAAAAAA." + "x".repeat(8_000) });
+    expect(big.status).toBe(400);
+    expect(((await big.json()) as { message: string }).message).toContain("quota");
+    // Another member is charged for their own items, not the admin's.
+    expect((await M.put(id, await teamItem(team, id))).status).toBe(201);
+    void member;
+  });
+
   it("two members editing from the same baseRevision: one 200, one 409 with current", async () => {
     const { A, M, team } = await world();
     const id = uuid();

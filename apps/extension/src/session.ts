@@ -394,8 +394,10 @@ export class ExtensionSession {
     return this.run(() => this.doLock());
   }
 
+  /** Clears a copied secret; never waits more than CLIPBOARD_WAIT_MS, so a stuck clear can't hold up the queue. */
   private clearCopied(): Promise<void> {
-    return (this.deps.clearClipboard ?? clearClipboardIfPending)().catch(() => undefined);
+    const clear = (this.deps.clearClipboard ?? clearClipboardIfPending)().catch(() => undefined);
+    return settleWithin(clear, CLIPBOARD_WAIT_MS).catch(() => undefined);
   }
 
   private async doLock(): Promise<void> {
@@ -404,15 +406,19 @@ export class ExtensionSession {
       this.dropAttempt();
       if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
     }
+    if (this.st.phase === "unlocked") {
+      // The phase changes first: a token write racing this lock sees "locked" and skips storage.session.
+      this.set({ ...this.st, phase: "locked" });
+      this.timerGen++;
+      this.acct?.lock();
+      this.accessToken = null;
+      // The key in session storage goes before the deadline does (eighth review): a background that stops in between
+      // must not find a key with no deadline and open the vault again.
+      await session.clearUnlocked();
+      await this.stopTimers();
+    }
+    // The clipboard last: a slow clear doesn't hold the lock up.
     await this.clearCopied();
-    if (this.st.phase !== "unlocked") return;
-    // The phase changes first: a token write racing this lock sees "locked" and skips storage.session.
-    this.set({ ...this.st, phase: "locked" });
-    this.timerGen++;
-    this.acct?.lock();
-    this.accessToken = null;
-    await this.stopTimers();
-    await session.clearUnlocked();
   }
 
   /** The auto-lock alarm: locks when the stored deadline has passed (a later `touch` moved it otherwise). */
@@ -531,9 +537,9 @@ export class ExtensionSession {
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
-    await this.clearCopied();
-    await attempt(() => this.stopTimers());
     await attempt(() => session.clearUnlocked());
+    await attempt(() => this.stopTimers());
+    await this.clearCopied();
     if (userId) {
       try {
         await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
@@ -843,6 +849,8 @@ async function closeAccount(account: VaultAccount): Promise<void> {
 
 /** How long a sign-out waits for the server before it finishes here anyway. */
 export const LOGOUT_WAIT_MS = 5_000;
+/** How long a lock or sign-out waits for the clipboard to be cleared before going on. */
+export const CLIPBOARD_WAIT_MS = 2_000;
 
 /** `p`, or a quiet end after `ms`: a server that never answers can't hold the sign-out (and every queued step) up. */
 async function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {

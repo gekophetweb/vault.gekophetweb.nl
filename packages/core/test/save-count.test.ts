@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { newItemPayload } from "../src/item.js";
-import { nextEditSeq, olderSave } from "../src/item.js";
+import { MAX_SAVE_COUNT, nextCount, nextEditSeq, olderSave } from "../src/item.js";
 import { olderFolderName, packFolderName, unpackFolderName } from "../src/folder.js";
 
 describe("item save count", () => {
@@ -39,5 +39,20 @@ describe("folder name save count", () => {
     expect(olderFolderName({ name: "a", seq: 2 }, { name: "b" })).toBe(true);
     expect(olderFolderName({ name: "a", seq: 2 }, { name: "b", seq: 2 })).toBe(false);
     expect(olderFolderName({ name: "a" }, { name: "b", seq: 1 })).toBe(false);
+  });
+});
+
+describe("save counts at the top (eighth review)", () => {
+  it("a count above MAX_SAVE_COUNT is no count: never newer than a real one, and the next save stays a safe integer", () => {
+    const huge = newItemPayload({ name: "x", editSeq: Number.MAX_SAFE_INTEGER });
+    const real = newItemPayload({ name: "y", editSeq: 5 });
+    expect(olderSave(real, huge)).toBe(true);
+    expect(olderSave(huge, real)).toBe(false);
+    expect(nextEditSeq(huge)).toBe(1);
+    const top = newItemPayload({ name: "z", editSeq: MAX_SAVE_COUNT });
+    expect(nextEditSeq(top)).toBe(MAX_SAVE_COUNT);
+    expect(() => newItemPayload({ ...top, editSeq: nextEditSeq(top) })).not.toThrow();
+    expect(olderFolderName({ name: "a", seq: 3 }, { name: "b", seq: Number.MAX_SAFE_INTEGER })).toBe(true);
+    expect(nextCount(Number.MAX_SAFE_INTEGER, 7)).toBe(8);
   });
 });

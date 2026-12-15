@@ -177,9 +177,13 @@ Every change to members or roles is a new signed list, made on an admin's device
   same number. The QR payload is `vault-safety:3:` and the 60 digits. *(v1 was one hash of both keys; v2, from the
   sixth security review, had unsalted halves in key byte order. Changed again in the seventh review, 2026-12-15: see
   the seventh-round section.)*
-- **Typed, not clicked.** When the check starts, each device picks **four groups at random from the other person's
-  half** (its own half comes from its own key and can't be wrong on this device), and asks its user to type them as
-  the other person reads them out; it compares with what it computed.
+- **Typed, not clicked.** Each device shows its user **their own code**: the 6 groups of the half made from their own
+  key, which they read out. When the check starts, it picks **four groups at random of the other person's code**
+  (groups 1–6 of it), and asks its user to type them as the other person reads them out from their own screen; it
+  compares with the half it computed for that person. *(Changed in the eighth security review, 2026-12-15: before, both
+  screens showed the whole 12-group number and named groups by their place in it, so a server that showed both people
+  one made-up person sorting after them both made the two numbers share that person's half, and both read it to each
+  other. Now each reads a code made from their own key, which only they hold.)*
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
@@ -491,3 +495,25 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   list the server held back (one confirming them before the removal) from a later invite by another admin. The admin
   device that removed them shows a warning on the team (`removed_member_back`) when a list it trusts has them again,
   until it locks; it removes nobody on its own. Confirming them again on that device ends the warning for them.
+
+## Security review changes, eighth round (2026-12-15)
+
+- **Each person reads their own code** (§5.4). In the seventh round's layout both screens showed the whole number and
+  asked for groups by their place in it. The server could name one made-up person (an id sorting after both, a key of
+  its own) to both sides: both numbers then shared that half, the asked groups were all in it, and both people read
+  the same digits to each other, so the check passed and the admin sealed the team key to the server. Now each screen
+  shows its own 6-group code, made from that device's own key, and asks groups 1–6 of the other person's code: what the
+  other person reads out comes from their real key, which the server can't make match. The QR still compares the whole
+  number.
+- **The server can't name you as your own admin.** A member's check refuses a confirming admin with the member's own
+  id or signing key (`roster_invalid`).
+- **The admin's miss level is per team**, not per member: the server picks which user id a new member has, so a new id
+  each time no longer starts the check at its lowest level again.
+- **"Don't confirm" shows again** at the top level (6 groups); it compared with 12.
+- **The "removed member is back" warning is kept on the device** (`removedBack` in the team cache, `TeamView.removedBack`),
+  not only in the team's last error, so a later error, a sync or a lock can't hide it. It ends when this admin confirms
+  or removes them, or says another admin invited them again (`dismissRemovedBack`). Opening their confirmation and
+  cancelling it no longer forgets the removal.
+- **The salt's claim depends on honest ids.** The user id in a half's salt is the one the server gives the device
+  being attacked, so one table for a fixed made-up id works against everyone's real half. That is about 2^62 table
+  entries for a 1-in-15 pass, which isn't practical; the seventh round's "2^83 work per user" holds only for real ids.

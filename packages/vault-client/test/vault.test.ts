@@ -280,6 +280,27 @@ describe("conflicts", () => {
     await expect(a.saveFolder(null, "X", null, { builtOn: start })).rejects.toThrow(/different folder/);
   });
 
+  it("a rename that wins a conflict keeps its name on a device that renamed more often (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const fid = await a.saveFolder(null, "Work", null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    // A renames twice (its count is now above B's); B, not synced since, renames last.
+    await a.saveFolder(fid, "One", null);
+    await a.sync();
+    await a.saveFolder(fid, "Two", null);
+    await a.sync();
+    await b.saveFolder(fid, "Mine", null);
+    await b.sync();
+    await a.sync();
+    await a.sync();
+    await b.sync();
+    expect(a.folders().find((f) => f.id === fid)!.name).toBe("Mine");
+    expect(b.folders().find((f) => f.id === fid)!.name).toBe("Mine");
+  });
+
   it("a coalesced put that conflicts yields one copy holding the latest local edit", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -724,6 +745,56 @@ describe("server purges, resets and rollbacks", () => {
     expect(conflictCopies(b)).toHaveLength(0);
   });
 
+  it("a save answered with this very content at a lower revision isn't taken: the edit is sent again (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    await a.saveItem(id, login("Two"), null);
+    await a.sync();
+    const two = structuredClone(api.itemRows.get(id)!);
+    const real = api.putItem.bind(api);
+    api.putItem = async (i, body) => {
+      // The server echoes what was sent at revision 1, and stores nothing.
+      return { ...structuredClone(two), id: i, wrappedItemKey: body.wrappedItemKey, payloadEnc: body.payloadEnc, revision: 1 };
+    };
+    await a.saveItem(id, login("Three"), null);
+    await a.sync();
+    expect(byName(a, "Three")?.id).toBe(id);
+    expect(a.status().lastError?.code).toBe("rolled_back");
+    api.putItem = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "Three")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a folder rename answered with the old name isn't taken: the rename is sent again (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const f = await a.saveFolder(null, "Old name", null);
+    await a.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    const real = api.putFolder.bind(api);
+    api.putFolder = async (i, body) => {
+      const dto = await real(i, body);
+      const kept = { ...dto, nameEnc: old.nameEnc };
+      api.folderRows.set(i, kept);
+      return structuredClone(kept);
+    };
+    await a.saveFolder(f, "New name", null);
+    await a.sync();
+    expect(a.folders().find((x) => x.id === f)?.name).toBe("New name");
+    api.putFolder = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(b.folders().find((x) => x.id === f)?.name).toBe("New name");
+  });
+
   it("a 409 whose current copy is an older save is built on, not made a conflict copy", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -766,7 +837,7 @@ describe("server purges, resets and rollbacks", () => {
     const api = new FakeApi();
     const storage = new MemoryStorage();
     const held = new Set<string>();
-    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (ids) => new Set(ids.filter((i) => held.has(i))) });
+    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (items) => new Set(items.map((i) => i.id).filter((i) => held.has(i))) });
     const x = await a.saveItem(null, login("X"), null);
     const y = await a.saveItem(null, login("Y"), null);
     await a.sync();
