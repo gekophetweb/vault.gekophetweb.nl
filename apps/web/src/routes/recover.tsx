@@ -7,7 +7,7 @@ import { SecretInput } from "../components/SecretInput";
 import { RecoveryKeyStep } from "../components/RecoveryKeyStep";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
-import type { RecoveryState } from "../session";
+import { RECOVERY_EXPIRED_MESSAGE, RECOVERY_TTL_MS, wipeRecovery, type RecoveryState } from "../session";
 import { useSession } from "../session-context";
 
 /** Forgotten master password: recovery key → new master password (→ TOTP code if 2FA is on). */
@@ -27,10 +27,25 @@ export function RecoverPage() {
 
   useEffect(
     () => () => {
-      rec.current?.accountKey.fill(0);
+      if (rec.current) wipeRecovery(rec.current);
     },
     [],
   );
+  // A recovery left open at the new password step ends (ninth review): its keys are wiped, and the form starts over.
+  useEffect(() => {
+    if (step !== "password") return;
+    const timer = setTimeout(() => {
+      if (rec.current) wipeRecovery(rec.current);
+      rec.current = null;
+      setPw("");
+      setPw2("");
+      setCode("");
+      setNeedCode(false);
+      setStep("key");
+      setError(RECOVERY_EXPIRED_MESSAGE);
+    }, RECOVERY_TTL_MS);
+    return () => clearTimeout(timer);
+  }, [step]);
 
   const checkKey = async (e: FormEvent) => {
     e.preventDefault();
@@ -42,6 +57,8 @@ export function RecoverPage() {
       setKey("");
       setStep("password");
     } catch (err) {
+      // A recovery key that didn't work doesn't wait in the form either (ninth review).
+      setKey("");
       setError(describeError(err));
     } finally {
       setBusy(false);

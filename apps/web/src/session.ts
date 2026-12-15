@@ -183,6 +183,8 @@ export type RecoveryState = {
   readonly email: string;
   readonly recoveryAuth: string;
   readonly accountKey: Uint8Array;
+  /** When the recovery key was taken: the new password is taken for RECOVERY_TTL_MS at most (ninth review). */
+  readonly at: number;
   rewrap: {
     password: string;
     material: Awaited<ReturnType<typeof rewrapForNewPassword>>;
@@ -190,6 +192,18 @@ export type RecoveryState = {
     recovery: Awaited<ReturnType<typeof createRecoveryMaterial>>;
   } | null;
 };
+
+/** How long a recovery waits for its new master password (ninth review): as long as a sign-in's 2FA step. */
+export const RECOVERY_TTL_MS = LOGIN_ATTEMPT_TTL_MS;
+/** `VaultError` code: the recovery took longer than RECOVERY_TTL_MS. */
+export const RECOVERY_EXPIRED = "recovery_expired";
+export const RECOVERY_EXPIRED_MESSAGE = "The recovery took too long. Enter your recovery key again.";
+
+/** Wipes a recovery's keys (it can't be finished after). */
+export function wipeRecovery(r: RecoveryState): void {
+  r.accountKey.fill(0);
+  r.rewrap = null;
+}
 
 export class WrongPasswordError extends VaultError {
   constructor() {
@@ -917,7 +931,7 @@ export class Session {
     const { wrappedAccountKeyRecovery } = await this.api.recoverChallenge({ email, recoveryAuth });
     try {
       const accountKey = await recoverAccount(recoveryKey, wrappedAccountKeyRecovery);
-      return { email, recoveryAuth, accountKey, rewrap: null };
+      return { email, recoveryAuth, accountKey, at: (this.deps.now ?? Date.now)(), rewrap: null };
     } catch (e) {
       if (e instanceof DecryptError) throw new WrongRecoveryKeyError();
       throw e;
@@ -930,6 +944,13 @@ export class Session {
    * any other failure, derives them again, so the server never gets keys for a stale password.
    */
   async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<{ recoveryKey: string }> {
+    // A recovery left open (the account key in memory, the next step only a new password away) ends: whoever comes
+    // to this screen later starts again with the recovery key (ninth review).
+    if ((this.deps.now ?? Date.now)() - r.at > RECOVERY_TTL_MS) {
+      wipeRecovery(r);
+      throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
+    }
+    if (r.accountKey.every((b) => b === 0)) throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
     if (!r.rewrap || r.rewrap.password !== newPassword) {
       r.rewrap = {
         password: newPassword,

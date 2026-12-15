@@ -236,6 +236,34 @@ describe("account-key rotation", () => {
     expect((await startAs(bearer((await loginOk(w.s, w.reg.authKey)).accessToken))).status).toBe(200);
   });
 
+  it("a session starting its key change again just after each hold ends never holds the account again (ninth review)", async () => {
+    const w = await world();
+    // Each session keeps its access token fresh (the same session throughout).
+    const session = async () => {
+      let tokens = await loginOk(w.s, w.reg.authKey);
+      return async () => {
+        const r = await w.s.post("/api/auth/refresh", { refreshToken: tokens.refreshToken });
+        expect(r.status).toBe(200);
+        tokens = { ...tokens, ...((await r.json()) as { accessToken: string; refreshToken: string }) };
+        return bearer(tokens.accessToken);
+      };
+    };
+    const thiefAuth = await session();
+    const ownerAuth = await session();
+    const startAs = async (auth: () => Promise<Record<string, string>>) => w.send("POST", "/api/account/key-rotation", {}, await auth());
+    const thief = thiefAuth;
+    expect((await startAs(thief)).status).toBe(200);
+    w.s.now.t += 15 * 60_000 + 1;
+    // Started again right after its hold ended: it keeps its first start, so it holds nothing.
+    expect((await startAs(thief)).status).toBe(200);
+    w.s.now.t += 60_000;
+    expect((await startAs(ownerAuth)).status).toBe(200);
+    // Now the owner's change holds, and the thief's session can't take it back.
+    expect((await startAs(thief)).status).toBe(409);
+    const answer = await startAs(thief);
+    expect(((await answer.json()) as { message: string }).message).toMatch(/sign out your other devices/);
+  });
+
   it("a key change whose session was signed out holds nothing (eighth review)", async () => {
     const w = await world();
     const thief = bearer((await loginOk(w.s, w.reg.authKey)).accessToken);

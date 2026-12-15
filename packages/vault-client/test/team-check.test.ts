@@ -325,8 +325,12 @@ describe("removing someone only invited (seventh review)", () => {
     await again.sync();
     expect(again.team(teamId)!.removedBack).toEqual([B]);
     expect(again.team(teamId)!.lastError?.code).toBe(REMOVED_MEMBER_BACK);
+    // Another removal of this device, not (yet) back: the dismissal keeps watching it (ninth review).
+    const OTHER = "0190a0a0-0000-7000-8000-0000000000e5";
+    (again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.set(teamId, new Set([OTHER]));
     // Dismissed by the admin: gone, and stays gone.
     await again.dismissRemovedBack(teamId);
+    expect([...((again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.get(teamId) ?? [])]).toEqual([OTHER]);
     expect(again.team(teamId)!.removedBack).toEqual([]);
     expect(again.team(teamId)!.lastError).toBeNull();
     await again.sync();
@@ -592,6 +596,28 @@ describe("the safety-number check", () => {
     expect(again.ask).toHaveLength(6);
     expect(await again.submit(readOut(again, first))).toBe(true);
     expect((await b.checkWithAdmin(teamId)).ask).toHaveLength(4);
+  });
+
+  it("an admin's raised level holds for the member who missed and for new ids; only their own pass lowers it (ninth review)", () => {
+    const levels = new CheckLevels();
+    void levels.forAdmin("t", "x").miss();
+    expect(levels.forAdmin("t", "x").size()).toBe(6);
+    // Another member, or the same person under a new id the server picked: still 6.
+    expect(levels.forAdmin("t", "y").size()).toBe(6);
+    // Confirming someone else doesn't lower it.
+    void levels.forAdmin("t", "y").pass();
+    expect(levels.forAdmin("t", "x").size()).toBe(6);
+    expect(levels.forAdmin("t", "z").size()).toBe(6);
+    // Another team is apart.
+    expect(levels.forAdmin("u", "x").size()).toBe(4);
+    // The member who missed passing lowers it.
+    void levels.forAdmin("t", "x").pass();
+    expect(levels.forAdmin("t", "z").size()).toBe(4);
+    // Stored and restored.
+    void levels.forAdmin("t", "x").miss();
+    const again = new CheckLevels();
+    again.load(levels.entries());
+    expect(again.forAdmin("t", "q").size()).toBe(6);
   });
 
   it("the member's level is per team: a server naming another admin after a miss doesn't reset it", async () => {

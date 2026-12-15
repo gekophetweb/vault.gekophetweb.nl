@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, isNull, lt, notLike, sql } from "drizzle-orm";
+import { and, isNotNull, isNull, lt, notLike, or, sql } from "drizzle-orm";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
-import { auditLog, users } from "./db/schema.js";
+import { auditLog, teams, users } from "./db/schema.js";
 import type { Db } from "./db/client.js";
 
 export type AuditEvent =
@@ -97,6 +97,12 @@ export type AuditAbout = { targetUserId?: string; detail?: string };
 
 /** How long an account's own events are kept. A team's log, and who was made operator, stay. */
 const PERSONAL_AUDIT_DAYS = 365;
+/**
+ * How long a team's log still names a deleted account by email (ninth review): long enough for its admins to see who
+ * did what before an account went, not for good. Events older than this lose the email once the account is gone, and
+ * the log of a team that no longer exists keeps none.
+ */
+export const DELETED_EMAIL_DAYS = 90;
 
 export async function purgeAudit(db: Db, now: Date): Promise<void> {
   await db.orm
@@ -108,6 +114,16 @@ export async function purgeAudit(db: Db, now: Date): Promise<void> {
         lt(auditLog.createdAt, new Date(now.getTime() - PERSONAL_AUDIT_DAYS * 86_400_000)),
       ),
     );
+  const old = new Date(now.getTime() - DELETED_EMAIL_DAYS * 86_400_000).toISOString();
+  const gone = sql`not exists (select 1 from ${teams} where ${teams.id} = ${auditLog.teamId})`;
+  await db.orm
+    .update(auditLog)
+    .set({ actorEmail: null })
+    .where(and(isNotNull(auditLog.actorEmail), or(and(isNull(auditLog.userId), sql`${auditLog.createdAt} < ${old}::timestamptz`), gone)));
+  await db.orm
+    .update(auditLog)
+    .set({ targetEmail: null })
+    .where(and(isNotNull(auditLog.targetEmail), or(and(isNull(auditLog.targetUserId), sql`${auditLog.createdAt} < ${old}::timestamptz`), gone)));
 }
 
 /** Same as audit, on any executor (e.g. inside a transaction). */

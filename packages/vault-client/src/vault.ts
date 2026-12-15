@@ -934,7 +934,9 @@ export class Vault {
         if (e instanceof VaultLockedError) return { error, pull: true, failure: false };
         // Waiting for the team's new key: not a failure, and the pull brings the rotated rows.
         if (e instanceof StaleKeyError) return { error, pull: true, failure: false };
-        const serverAnswered = codeOf(e) === "internal" || codeOf(e) === "rate_limited";
+        // A save answered behind what this device holds (rolled_back): the pull still runs, so a server restored from
+        // a backup is seen as one and the queued writes move onto it (ninth review); else the device stalled for good.
+        const serverAnswered = codeOf(e) === "internal" || codeOf(e) === "rate_limited" || (e instanceof VaultError && e.code === "rolled_back");
         return { error, pull: serverAnswered, failure: true };
       } finally {
         this.pushing = null;
@@ -1076,7 +1078,10 @@ export class Vault {
    * with nothing newer to compare it with. The save stays queued (sent again on the next sync) and the push stops here.
    */
   private notBehind(w: PendingWrite, dto: { revision: number }, held: { revision: number } | undefined): void {
-    const floor = Math.max(held?.revision ?? 0, w.baseRevision === null ? 0 : w.baseRevision + 1);
+    // A save must land above what it was built on. A trash or restore sends no base (one already done answers the row
+    // as is), so only the held copy counts (ninth review): its base can be a revision a restored server no longer has.
+    const built = w.op === "putItem" || w.op === "putFolder" ? w.baseRevision : null;
+    const floor = Math.max(held?.revision ?? 0, built === null ? 0 : built + 1);
     if (dto.revision >= floor) return;
     throw new VaultError(
       "rolled_back",

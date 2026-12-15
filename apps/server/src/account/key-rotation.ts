@@ -91,7 +91,9 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           .limit(1);
         if (s && s.createdAt.getTime() + SESSION_TTL_MS > now.getTime()) return null;
       }
-      const again = !!held && fresh && held.sessionId === sessionId;
+      // The same session starting again keeps its first start, also once the hold is over (ninth review): else it
+      // could start again just after each expiry and hold the account for good.
+      const again = !!held && held.sessionId === sessionId;
       await tx.delete(keyRotations).where(eq(keyRotations.userId, userId));
       const [r] = await tx
         .insert(keyRotations)
@@ -99,7 +101,14 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning({ id: keyRotations.id });
       return r!.id;
     });
-    if (id === null) return fail(c, 409, "conflict", "An account key change is running on another device; try again later");
+    if (id === null) {
+      return fail(
+        c,
+        409,
+        "conflict",
+        "An account key change is running on another device. Try again in 15 minutes, or sign out your other devices (Settings → Devices) if it isn't yours.",
+      );
+    }
     await audit(db, userId, "account_key_rotation_started", auditReq(c, config.preloginSecret));
     return c.json({ rotationId: id });
   });

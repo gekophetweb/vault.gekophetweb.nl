@@ -50,9 +50,20 @@ describe("save counts at the top (eighth review)", () => {
     expect(olderSave(huge, real)).toBe(false);
     expect(nextEditSeq(huge)).toBe(1);
     const top = newItemPayload({ name: "z", editSeq: MAX_SAVE_COUNT });
-    expect(nextEditSeq(top)).toBe(MAX_SAVE_COUNT);
+    expect(nextEditSeq(top)).toBe(1);
     expect(() => newItemPayload({ ...top, editSeq: nextEditSeq(top) })).not.toThrow();
     expect(olderFolderName({ name: "a", seq: 3 }, { name: "b", seq: Number.MAX_SAFE_INTEGER })).toBe(true);
     expect(nextCount(Number.MAX_SAFE_INTEGER, 7)).toBe(8);
+  });
+
+  it("a member's count just below the top doesn't freeze the count: the next saves count again from 1 (ninth review)", () => {
+    const planted = newItemPayload({ name: "m", editSeq: MAX_SAVE_COUNT - 1 });
+    const first = nextEditSeq(planted);
+    expect(first).toBe(1);
+    const a = newItemPayload({ name: "a", editSeq: first });
+    const b = newItemPayload({ name: "b", editSeq: nextEditSeq(a) });
+    // The later honest save is newer than the earlier one: a server serving `a` in place of `b` is caught.
+    expect(olderSave(b, a)).toBe(true);
+    expect(nextCount(MAX_SAVE_COUNT)).toBe(1);
   });
 });
