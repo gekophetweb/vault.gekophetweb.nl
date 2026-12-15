@@ -10,6 +10,8 @@ import {
   rekeyTeamFolderName,
   rekeyTeamItem,
   rotateTeam,
+  toB64url,
+  verifyEncryptionKey,
   type EncString,
   type RosterMember,
   type SignKeys,
@@ -41,6 +43,15 @@ export const REMOVAL_UNFINISHED = "removal_unfinished";
 export const REMOVED_MEMBER_BACK = "removed_member_back";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
+
+/** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
+const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {
+  try {
+    return verifyEncryptionKey(fromB64url(signPublicKey), userId, fromB64url(publicKey), keySig);
+  } catch {
+    return false;
+  }
+};
 
 const sameKey = (a: string, b: string): boolean => {
   try {
@@ -173,6 +184,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const removed = new Set([...(i.removed ?? [])].map((u) => u.toLowerCase()));
   const removing = new Set((i.signed?.removeUserIds ?? []).map((u) => u.toLowerCase()));
   const removingEmails: string[] = [];
+  /** Members whose new encryption key their own signing key vouches for: the next list carries it. */
+  const changedKeys = new Map<string, { publicKey: string; keySig: string }>();
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
     if (m.userId && removing.has(m.userId.toLowerCase())) {
@@ -188,8 +201,19 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       throw new VaultError(REMOVED_MEMBER_LISTED, "Someone you removed is still listed as a member of this team — key rotation stopped");
     }
     const confirmedKey = m.userId ? verified.get(m.userId.toLowerCase()) : undefined;
-    if (!m.userId || !m.publicKey || confirmedKey === undefined || !sameKey(confirmedKey, m.publicKey)) {
+    if (!m.userId || !m.publicKey || confirmedKey === undefined) {
       throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
+    }
+    if (!sameKey(confirmedKey, m.publicKey)) {
+      // A member who changed their encryption key (account-key new keypair design §3.4): taken only when their own
+      // signing key, the one in the list this device trusts, vouches for it. Never on the server's word.
+      const entry = i.signed?.roster.body.members.find((x) => x.userId.toLowerCase() === m.userId!.toLowerCase());
+      if (!entry || !m.keySig || !vouched(entry.signPublicKey, entry.userId, m.publicKey, m.keySig)) {
+        throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
+      }
+      changedKeys.set(entry.userId.toLowerCase(), { publicKey: m.publicKey, keySig: m.keySig });
+      recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
+      continue;
     }
     recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
   }
@@ -203,9 +227,9 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   }
   // The admin must be in their own rotation, with their own key: a server that leaves them out (of
   // the members view or the roster) would otherwise get them to hand the team to the others only.
-  const mine = verified.get(i.userId.toLowerCase());
-  const listed = recipients.some((r) => r.userId.toLowerCase() === i.userId.toLowerCase());
-  if (!listed || mine === undefined || !sameKey(mine, i.selfPublicKey)) {
+  // The key this rotation seals to for me: the listed one, or a new one of mine my signing key vouches for.
+  const mine = recipients.find((r) => r.userId.toLowerCase() === i.userId.toLowerCase());
+  if (!mine || verified.get(i.userId.toLowerCase()) === undefined || !sameKey(toB64url(mine.publicKey), i.selfPublicKey)) {
     throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
   }
   if (i.signed) {
@@ -272,7 +296,9 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   let signedFields: { rosterSeq?: number; removeUserIds?: string[] } = {};
   if (i.signed) {
     const next = new Set(recipients.map((r) => r.userId.toLowerCase()));
-    const entries: RosterMember[] = i.signed.roster.body.members.filter((m) => next.has(m.userId.toLowerCase()));
+    const entries: RosterMember[] = i.signed.roster.body.members
+      .filter((m) => next.has(m.userId.toLowerCase()))
+      .map((m) => ({ ...m, ...changedKeys.get(m.userId.toLowerCase()) }));
     const newRef: TeamRef = { teamId, keyVersion: body.keyVersion };
     try {
       const list = await nextRoster(i.signed.roster, entries, i.signed.signer, teamKey, newRef);

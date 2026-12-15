@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { v7 as uuid } from "uuid";
-import { createRecoveryMaterial, deriveRecoveryAuth, generateKey, rewrapForNewPassword } from "@vault/core";
+import {
+  createRecoveryMaterial,
+  createSignKeys,
+  createUserKeys,
+  deriveRecoveryAuth,
+  generateKey,
+  openTeamKey,
+  rewrapForNewPassword,
+  sealTeamKey,
+  signEncryptionKey,
+} from "@vault/core";
+import { makeTeam } from "./helpers/team.js";
 import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { purgeKeyRotations } from "../src/account/key-rotation.js";
@@ -10,8 +21,8 @@ const HEAD = "v1.AAAAAAAAAAAAAAAA.";
 const enc = (tag: string) => HEAD + tag;
 const WRONG = "d3JvbmcK";
 
-async function world() {
-  const s = setup(db);
+async function world(opts: Parameters<typeof setup>[1] = {}) {
+  const s = setup(db, opts);
   const reg = await registerAndVerify(s);
   const session = await loginOk(s, reg.authKey);
   const auth = bearer(session.accessToken);
@@ -74,7 +85,89 @@ const rows = (r: Awaited<ReturnType<typeof seed>>) => ({
   folders: [{ id: r.folder, nameEnc: enc("newfolder") }],
 });
 
+/** The account gets a signing key (vouching for its current encryption key) and a team of its own. */
+async function withSignKeyAndTeam(w: W) {
+  const sign = await createSignKeys(w.reg.acct.secrets.accountKey);
+  const keySig = signEncryptionKey(sign.keys, w.userId, w.reg.keys.publicKey);
+  expect((await w.send("PUT", "/api/account/sign-key", { ...sign.upload, keySig })).status).toBe(204);
+  const team = await makeTeam(w.s, { auth: w.auth, userId: w.userId, keys: w.reg.keys, authKey: w.reg.authKey });
+  return { sign, team };
+}
+
+/** A new keypair vouched for by `sign`, and `team`'s key sealed to it. */
+async function newKeypair(w: W, sign: Awaited<ReturnType<typeof createSignKeys>>, team: Awaited<ReturnType<typeof makeTeam>>) {
+  const fresh = await createUserKeys(generateKey());
+  return {
+    fresh,
+    fields: {
+      signPrivateKeyEnc: enc("newsign"),
+      publicKey: fresh.upload.publicKey,
+      keySig: signEncryptionKey(sign.keys, w.userId, fresh.keys.publicKey),
+      teamKeys: [{ teamId: team.id, keyVersion: 1, wrappedTeamKey: await sealTeamKey(team.key, fresh.keys.publicKey, team.ref, w.userId) }],
+    },
+  };
+}
+
+const keysRow = async (userId: string) => (await db.sql`select public_key, key_sig from user_keys where user_id = ${userId}`)[0]!;
+
+describe("account-key rotation: a new keypair (account-key new keypair design)", () => {
+  it("swaps the encryption key and every team key at once, and marks the teams as owing a key change", async () => {
+    const w = await world();
+    const { sign, team } = await withSignKeyAndTeam(w);
+    const [before] = await db.sql`select revision from teams where id = ${team.id}`;
+    const { fresh, fields } = await newKeypair(w, sign, team);
+    const id = await start(w);
+    const { body } = await commitBody(w, fields);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
+    const k = await keysRow(w.userId);
+    expect(k.public_key).toBe(fields.publicKey);
+    expect(k.key_sig).toBe(fields.keySig);
+    const [m] = await db.sql`select wrapped_team_key from team_members where team_id = ${team.id} and user_id = ${w.userId}`;
+    expect(await openTeamKey(fresh.keys, m!.wrapped_team_key, team.ref, w.userId)).toEqual(team.key);
+    const [t] = await db.sql`select rotation_pending, revision from teams where id = ${team.id}`;
+    expect(t!.rotation_pending).toBe(true);
+    expect(Number(t!.revision)).toBeGreaterThan(Number(before!.revision));
+  });
+
+  it("refuses a set of team keys that misses a team, adds one, or has an older key version: nothing changes", async () => {
+    const w = await world();
+    const { sign, team } = await withSignKeyAndTeam(w);
+    const old = await keysRow(w.userId);
+    const { fields } = await newKeypair(w, sign, team);
+    for (const teamKeys of [[], [...fields.teamKeys, { ...fields.teamKeys[0]!, teamId: uuid() }], [{ ...fields.teamKeys[0]!, keyVersion: 2 }]]) {
+      const id = await start(w);
+      const { body } = await commitBody(w, { ...fields, teamKeys });
+      expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(409);
+      expect(await keysRow(w.userId)).toEqual(old);
+    }
+  });
+
+  it("refuses a key the account's signing key didn't vouch for, and the fields one without the others", async () => {
+    const w = await world();
+    const { sign, team } = await withSignKeyAndTeam(w);
+    const old = await keysRow(w.userId);
+    const { fresh, fields } = await newKeypair(w, sign, team);
+    const other = await createSignKeys(generateKey());
+    const forged = { ...fields, keySig: signEncryptionKey(other.keys, w.userId, fresh.keys.publicKey) };
+    let id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, forged)).body)).status).toBe(400);
+    const { teamKeys: _t, ...partial } = fields;
+    id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, partial)).body)).status).toBe(400);
+    expect(await keysRow(w.userId)).toEqual(old);
+  });
+});
+
 describe("account-key rotation", () => {
+  it("row uploads are limited per account (tenth review)", async () => {
+    const w = await world({ rateLimits: { keyRotationRows: { limit: 2, windowMs: 3_600_000 } } });
+    const r = await seed(w);
+    const id = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(204);
+    expect((await w.send("PUT", `/api/account/key-rotation/${id}/rows`, rows(r))).status).toBe(429);
+  });
+
   it("swaps every personal row, the keys, the password material and the recovery key at once; signs out other devices", async () => {
     const w = await world();
     const other = await loginOk(w.s, w.reg.authKey);

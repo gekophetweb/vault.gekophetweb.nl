@@ -1,0 +1,112 @@
+# Vault — A New Encryption Keypair on Every Account-Key Change — Design
+
+Date: 2026-12-15
+Status: Approved by Jaap on 2026-12-15 (open question 1: yes)
+Builds on: `2026-11-26-password-vault-design.md` (§ Account-key rotation), `2026-11-27-teams-design.md`,
+`2026-12-09-personal-vaults-design.md`, `2026-12-11-signed-team-rosters-design.md`.
+Found by: the tenth security review (personal vault, finding 1).
+
+## 1. The problem
+
+"Re-encrypt vault" (Settings > Security) is for when someone may have had the vault open or held the recovery key.
+It moves My vault under a new account key, but keeps the user's **X25519 keypair**: the private key is only
+re-wrapped. Whoever had the old account key already decrypted that private key, so they still:
+
+- open every **extra personal vault** (a one-member team whose key is sealed to that X25519 key), its old items and
+  every item added later;
+- open every **team key sealed to the user later**, including the new key an admin makes to cut someone off.
+
+The settings text was corrected in the tenth review; this design closes the gap.
+
+## 2. Goals, non-goals
+
+Goals
+- After the change, the old account key (and the old X25519 private key) opens nothing new: no extra personal vault
+  item saved or re-encrypted afterwards, and no team key made afterwards.
+- Safety numbers and signed member lists stay valid: the **Ed25519 signing key does not change**.
+- The user's own devices don't mistake their own key change for an attack ("listed with other keys").
+- Other members' devices accept the new key only because the user's own signing key vouches for it, never on the
+  server's word.
+
+Non-goals (accepted limits)
+- What the old key holder already read or copied stays read.
+- A **real team's current key** stays known to them until an admin of that team changes it: they opened it before.
+  The change asks for that key change; it can't make it happen in teams where the user isn't an admin.
+- Accounts without a signing key yet (before signed lists) keep today's behaviour: their next unlock makes one, and
+  the change after that gets the new keypair.
+- Teams without a signed member list yet (v1) have nothing to vouch for the new key with. Access keeps working (the
+  commit sealed the team key to the new key), but an admin's key change there stops with MEMBER_KEY_MISMATCH (on the
+  user's own device: SELF_NOT_IN_ROTATION) instead of taking the server's word, and the team's error shows until an
+  admin signs its first member list. Signed lists are on by default, so this is only for teams not switched over.
+- A membership confirmed between the upload and the commit isn't in the commit's team keys: the commit answers 409
+  and the client starts again (its three tries), so the race only costs a retry.
+
+## 3. Design
+
+### 3.1 The commit swaps the keypair (core, api-client, server)
+
+- The client makes a **new X25519 keypair** and `keySig = signEncryptionKey(signKey, userId, newPublicKey)` with the
+  unchanged signing key, and wraps the new private key under the new account key (AAD `"private-key"`, as now).
+- For **every team where the user is a confirmed member**, it opens that team's current key with the old private key
+  and seals it again to the new public key (`sealTeamKey`, same AAD). Older key versions need nothing: key links
+  point backwards from the current key.
+- `POST /api/account/key-rotation/:id/commit` gets three optional fields (all or none):
+  `publicKey`, `keySig`, `teamKeys: { teamId, keyVersion, wrappedTeamKey }[]`. In the commit transaction the server
+  checks that `teamKeys` names exactly the user's confirmed memberships at their teams' current key versions (else
+  409, and the client starts again: a team key change landed meanwhile), then writes `user_keys.public_key`,
+  `key_sig`, `private_key_enc` and each `team_members.wrapped_team_key` together with everything it swaps today.
+  Each of those teams gets `rotation_pending = true`, so its admins' apps offer a key change.
+- Without the new fields the commit works as today (older clients).
+
+### 3.2 This device, right after (vault-client)
+
+After the commit the device reopens the account (as today), then, for each team:
+
+- **Extra personal vault** (sole admin): a team key change at once. Its new signed list carries the new public key
+  and `keySig`; every item gets a fresh item key. The old key holder can't open the new team key.
+- **Real team where the user is an admin:** the same key change, automatically (decided: open question 1).
+- **Real team where the user is a plain member:** nothing this device can do; the team shows "waiting for an admin to
+  change the team key" until a list with the new key arrives.
+
+Anything left undone (offline, an error) is found again at each sync: a list that names this user with **their own
+signing key and a different encryption key that key vouched for** is an outdated entry of theirs, owed a key change.
+
+### 3.3 Telling "my old key" from "a swapped key" (vault-client)
+
+Three checks compare the user's list entry with the device's own keys and today treat any difference as an attack:
+`warnIfListedWithOtherKeys` (LISTED_WITH_OTHER_KEYS), `verifyStartingList` (`not_me`) and the self check in
+`rotateWith` (SELF_NOT_IN_ROTATION). They change to:
+
+- same `signPublicKey`, different `publicKey`, `keySig` valid under that signing key → **my own former key**:
+  not an attack; the team is used as before and a key change is owed (§3.2);
+- different `signPublicKey`, or a `keySig` that doesn't verify → unchanged: a swapped key, refused.
+
+Only the holder of the user's Ed25519 private key can make such an entry, and that key never left the account key.
+
+### 3.4 Other admins' key changes (vault-client)
+
+`rotateWith` today stops with MEMBER_KEY_MISMATCH when the server's key for a member differs from the listed one.
+It changes to: when the server's `publicKey` differs but the server's `keySig` for it verifies under the member's
+**listed** `signPublicKey`, the new key is used: sealed to, and written into the next signed list with its `keySig`.
+Anything else still stops the key change.
+
+### 3.5 Web
+
+- Settings > Security text: the change now also covers extra personal vaults and the teams where the user is an
+  admin; teams where they aren't show what is left to an admin.
+- The result screen lists teams still waiting for an admin's key change.
+
+## 4. Tests
+
+- core: keypair + keySig round trip; former-key entry classified as own, other signing key as swapped.
+- server: commit with and without the new fields; a `teamKeys` set that misses a team, names a team they're not
+  confirmed in, or a stale key version → 409 and nothing changed; `rotation_pending` set.
+- vault-client (FakeServer): after the change a personal vault's key version goes up, the old private key opens
+  neither the new team key nor a new item; a member's team keeps working on their devices (no
+  LISTED_WITH_OTHER_KEYS) and an admin's next key change takes the new key; a server-made key without a valid
+  `keySig` still stops the key change.
+
+## 5. Open questions
+
+1. Real teams where the user is an **admin**: change their key automatically as part of the re-encryption?
+   **Decided: yes** (Jaap, 2026-12-15).

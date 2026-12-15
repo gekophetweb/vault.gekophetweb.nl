@@ -530,7 +530,14 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ links: out });
   });
 
-  app.patch("/:id", async (c) => {
+  // Each rename makes every member's devices sync and adds a log row that stays: limited per account (tenth review).
+  const renames = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.teamChange,
+    ...deps.rateLimits?.teamChange,
+    now: deps.clock,
+  });
+  app.patch("/:id", renames, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RenameTeamRequest);

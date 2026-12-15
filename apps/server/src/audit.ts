@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, isNotNull, isNull, lt, notLike, or, sql } from "drizzle-orm";
+import { and, isNotNull, isNull, like, lt, notLike, or, sql } from "drizzle-orm";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog, teams, users } from "./db/schema.js";
@@ -124,12 +124,24 @@ export async function purgeAudit(db: Db, now: Date): Promise<void> {
     .update(auditLog)
     .set({ targetEmail: null })
     .where(and(isNotNull(auditLog.targetEmail), or(and(isNull(auditLog.targetUserId), sql`${auditLog.createdAt} < ${old}::timestamptz`), gone)));
+  // Tenth review: an invite's detail is the invitee's address (someone who may never have had an account), and every
+  // team row keeps the network and browser it came from. Both go after the same time, and at once for a team that's gone.
+  const oldOrGone = or(sql`${auditLog.createdAt} < ${old}::timestamptz`, gone);
+  await db.orm
+    .update(auditLog)
+    .set({ detail: null })
+    .where(and(isNotNull(auditLog.teamId), isNotNull(auditLog.detail), like(auditLog.event, "team\\_invite%"), oldOrGone));
+  await db.orm
+    .update(auditLog)
+    .set({ ipHash: null, userAgent: null })
+    .where(and(isNotNull(auditLog.teamId), or(isNotNull(auditLog.ipHash), isNotNull(auditLog.userAgent)), oldOrGone));
 }
 
 /** Same as audit, on any executor (e.g. inside a transaction). */
 export async function auditIn(
   x: Insertable,
-  userId: string,
+  /** Null for an event the server did on its own (an invite dropped to make room for another). */
+  userId: string | null,
   event: AuditEvent,
   req: AuditReq | null,
   teamId?: string,
@@ -143,7 +155,7 @@ export async function auditIn(
     targetUserId: about?.targetUserId ?? null,
     detail: about?.detail?.slice(0, 320) ?? null,
     // A team row keeps who it was about by email too: the ids go null when an account is deleted.
-    actorEmail: teamId ? sql`(select ${users.email} from ${users} where ${users.id} = ${userId})` : null,
+    actorEmail: teamId && userId ? sql`(select ${users.email} from ${users} where ${users.id} = ${userId})` : null,
     targetEmail: teamId && about?.targetUserId ? sql`(select ${users.email} from ${users} where ${users.id} = ${about.targetUserId})` : null,
     ipHash,
     userAgent: req?.userAgent ?? null,

@@ -12,7 +12,9 @@ import {
   rekeyPrivateKey,
   rekeySignPrivateKey,
   rekeySpaceList,
+  replaceUserKeys,
   rewrapForNewPassword,
+  type HeldTeamKey,
 } from "@vault/core";
 import { materialApplied, replyLost } from "./key-change.js";
 import { personalCrypto } from "./space.js";
@@ -77,6 +79,8 @@ export type RotatedAccount = {
   wrappedAccountKey: string;
   authKey: string;
   userKeys: UserKeysDto;
+  /** True when the encryption keypair was replaced: the teams' own keys still need changing (see VaultAccount.afterNewKeypair). */
+  newKeypair: boolean;
 };
 
 const BATCH_CHARS = 400_000;
@@ -87,8 +91,10 @@ const ROW_OVERHEAD = 120;
 /**
  * Account-key rotation (password-vault design, "Account-key rotation"): moves everything the account key
  * encrypts under a new one. Every personal item (the trash too) gets a fresh item key, folder names and the
- * space list are sealed again, and both private keys are wrapped under the new key (the keypairs stay, so team
- * keys and safety numbers keep working). The rows go up in batches; the commit swaps it all in at once, with
+ * space list are sealed again. An account with a signing key also gets a new encryption keypair (account-key new
+ * keypair design §3.1), vouched for by that unchanged signing key, with each team key it holds sealed again to the
+ * new public key: whoever had the old account key had the old private key too. Without a signing key the keypair
+ * stays, re-wrapped. The signing key itself always stays, so safety numbers and signed lists keep working. The rows go up in batches; the commit swaps it all in at once, with
  * new password material (same password, new salt) and a new recovery key, and signs out the other devices.
  *
  * Works from a fresh full sync, not from this device's cache. Pending local writes must be pushed first: the
@@ -105,7 +111,10 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
   try {
     const material = await rewrapForNewPassword(newKey, i.password, i.kdf);
     const recovery = await createRecoveryMaterial(newKey);
-    const privateKeyEnc = await rekeyPrivateKey(i.accountKey, newKey, i.userKeys.privateKeyEnc);
+    const sign = i.userKeys.signPublicKey && i.userKeys.signPrivateKeyEnc
+      ? { signPublicKey: i.userKeys.signPublicKey, signPrivateKeyEnc: i.userKeys.signPrivateKeyEnc }
+      : null;
+    const keptPrivateKeyEnc = sign ? null : await rekeyPrivateKey(i.accountKey, newKey, i.userKeys.privateKeyEnc);
     const signPrivateKeyEnc = i.userKeys.signPrivateKeyEnc
       ? await rekeySignPrivateKey(i.accountKey, newKey, i.userKeys.signPrivateKeyEnc)
       : null;
@@ -120,6 +129,9 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       const spaceList = s.spaceList
         ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
         : null;
+      // Made again for each try: the teams, or their key versions, may have changed since the last one.
+      const keypair = sign ? await newKeypair(i, newKey, sign, s.teams ?? []) : null;
+      const privateKeyEnc = keypair?.privateKeyEnc ?? keptPrivateKeyEnc!;
       await i.beforeCommit?.();
       try {
         await i.api.commitKeyRotation(rotationId, {
@@ -135,6 +147,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
           privateKeyEnc,
           signPrivateKeyEnc,
           spaceList,
+          ...(keypair ? { publicKey: keypair.publicKey, keySig: keypair.keySig, teamKeys: keypair.teamKeys } : {}),
         });
       } catch (e) {
         if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
@@ -157,12 +170,39 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
         salt: material.salt,
         wrappedAccountKey: material.wrappedAccountKey,
         authKey: material.authKey,
-        userKeys: { ...i.userKeys, privateKeyEnc, ...(signPrivateKeyEnc ? { signPrivateKeyEnc } : {}) },
+        userKeys: {
+          ...i.userKeys,
+          privateKeyEnc,
+          ...(signPrivateKeyEnc ? { signPrivateKeyEnc } : {}),
+          ...(keypair ? { publicKey: keypair.publicKey, keySig: keypair.keySig } : {}),
+        },
+        newKeypair: keypair !== null,
       };
     }
   } catch (e) {
     newKey.fill(0);
     throw e;
+  }
+}
+
+/** The new keypair, and every team key of a confirmed membership in `teams` sealed again to it. */
+async function newKeypair(
+  i: RotateAccountKeyInput,
+  newKey: Uint8Array,
+  sign: { signPublicKey: string; signPrivateKeyEnc: string },
+  teams: readonly { id: string; status: string; keyVersion: number | null; wrappedTeamKey: string | null }[],
+) {
+  const held: HeldTeamKey[] = teams.flatMap((t) =>
+    t.status === "confirmed" && t.keyVersion !== null && t.wrappedTeamKey !== null
+      ? [{ teamId: t.id, keyVersion: t.keyVersion, wrappedTeamKey: t.wrappedTeamKey }]
+      : [],
+  );
+  try {
+    return await replaceUserKeys(i.accountKey, newKey, i.userId, { ...i.userKeys, ...sign }, held);
+  } catch (e) {
+    if (!(e instanceof DecryptError)) throw e;
+    // A team key sealed to a key that isn't this account's: it couldn't be carried over, and the server takes all or none.
+    throw new VaultError(ROTATION_REFUSED, "One of your teams' keys doesn't open with your key, so nothing was changed. Ask that team's admin to check your membership, then try again.");
   }
 }
 

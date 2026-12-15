@@ -39,7 +39,16 @@ export {
   type AccountSecrets,
   type AccountSetup,
 } from "./account.js";
-export { rekeyFolderName, rekeyItem, rekeyPrivateKey, rekeySignPrivateKey, rekeySpaceList } from "./account-rekey.js";
+export {
+  rekeyFolderName,
+  rekeyItem,
+  rekeyPrivateKey,
+  rekeySignPrivateKey,
+  rekeySpaceList,
+  replaceUserKeys,
+  type HeldTeamKey,
+  type ReplacedUserKeys,
+} from "./account-rekey.js";
 export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
 export {
   TotpSecretError,

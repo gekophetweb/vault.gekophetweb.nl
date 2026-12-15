@@ -1,9 +1,11 @@
 import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { folderAad } from "./folder.js";
 import { itemAad, itemKeyAad, type EncryptedItem } from "./item.js";
-import { SIGN_PRIVATE_KEY_AAD } from "./sign-keys.js";
+import { toB64url } from "./crypto/encoding.js";
+import { SIGN_PRIVATE_KEY_AAD, openSignKeys, signEncryptionKey } from "./sign-keys.js";
 import { spaceListAad } from "./space-list.js";
-import { PRIVATE_KEY_AAD } from "./user-keys.js";
+import { openTeamKey, sealTeamKey } from "./team.js";
+import { PRIVATE_KEY_AAD, createUserKeys, openUserKeys } from "./user-keys.js";
 
 /*
  * Account-key rotation: everything the account key encrypts, moved under a new one. Each helper opens the
@@ -58,7 +60,63 @@ export function rekeySpaceList(
   return reseal(oldAccountKey, newAccountKey, enc, spaceListAad(userId));
 }
 
-/** The X25519 private key: the keypair itself stays, so team keys sealed to it still open. */
+/** A team key of the account, sealed to its encryption key: one per team where it is a confirmed member. */
+export type HeldTeamKey = { teamId: string; keyVersion: number; wrappedTeamKey: string };
+
+export type ReplacedUserKeys = {
+  publicKey: string;
+  /** The new private key under the new account key. */
+  privateKeyEnc: EncString;
+  /** The new public key, vouched for by the account's unchanged signing key. */
+  keySig: string;
+  /** Every team key of `teams`, sealed again to the new public key (same team key, same version). */
+  teamKeys: HeldTeamKey[];
+};
+
+/**
+ * A new X25519 keypair for an account-key change (account-key new keypair design §3.1): whoever had the old
+ * account key also had the old private key, so keeping it would leave them every team key sealed to it. The new
+ * public key is signed with the unchanged signing key, so safety numbers and signed lists stay valid, and each
+ * team key the account holds now (`teams`) is sealed again to it. Throws DecryptError when the old keys don't open.
+ */
+export async function replaceUserKeys(
+  oldAccountKey: Uint8Array,
+  newAccountKey: Uint8Array,
+  userId: string,
+  current: { publicKey: string; privateKeyEnc: string; signPublicKey: string; signPrivateKeyEnc: string },
+  teams: readonly HeldTeamKey[],
+): Promise<ReplacedUserKeys> {
+  const old = await openUserKeys(oldAccountKey, current);
+  const sign = await openSignKeys(oldAccountKey, current).catch((e: unknown) => {
+    old.privateKey.fill(0);
+    throw e;
+  });
+  const fresh = await createUserKeys(newAccountKey);
+  try {
+    const teamKeys: HeldTeamKey[] = [];
+    for (const t of teams) {
+      const ref = { teamId: t.teamId, keyVersion: t.keyVersion };
+      const key = await openTeamKey(old, t.wrappedTeamKey, ref, userId);
+      try {
+        teamKeys.push({ ...t, wrappedTeamKey: await sealTeamKey(key, fresh.keys.publicKey, ref, userId) });
+      } finally {
+        key.fill(0);
+      }
+    }
+    return {
+      publicKey: toB64url(fresh.keys.publicKey),
+      privateKeyEnc: fresh.upload.privateKeyEnc,
+      keySig: signEncryptionKey(sign, userId, fresh.keys.publicKey),
+      teamKeys,
+    };
+  } finally {
+    old.privateKey.fill(0);
+    sign.privateKey.fill(0);
+    fresh.keys.privateKey.fill(0);
+  }
+}
+
+/** The X25519 private key re-wrapped, the keypair kept: for an account without a signing key (see replaceUserKeys). */
 export async function rekeyPrivateKey(oldAccountKey: Uint8Array, newAccountKey: Uint8Array, privateKeyEnc: string): Promise<EncString> {
   return rewrap(oldAccountKey, newAccountKey, privateKeyEnc, PRIVATE_KEY_AAD);
 }

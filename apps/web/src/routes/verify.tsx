@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { AuthShell, FormError } from "../components/AuthShell";
@@ -16,7 +16,11 @@ const NOT_THIS_SIGNUP =
 export function VerifyPage() {
   const session = useSession();
   const [params] = useSearchParams();
-  const token = params.get("token") ?? "";
+  // Read once: the address bar loses it at once (below), so it isn't left in the history or on screen.
+  const [token] = useState(() => params.get("token") ?? "");
+  useEffect(() => {
+    if (window.location.search) window.history.replaceState(window.history.state, "", window.location.pathname);
+  }, []);
   const [pw, setPw] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

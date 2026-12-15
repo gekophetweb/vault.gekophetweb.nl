@@ -9,7 +9,9 @@ import {
   plainServerMessage,
 } from "@vault/api-client";
 import {
+  DecryptError,
   VaultError,
+  openTeamKey,
   olderSave,
   type ItemPayload,
   createTeamKey,
@@ -1737,7 +1739,7 @@ export class VaultAccount {
    * stay listed as `suspended` (no access, not removed yet) and this throws; calling it again finishes it, and
    * `giveAccessBack` calls it off. Someone not in it who isn't
    * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
-   * missing from it is refused (ROSTER_INVALID), never removed without a rotation.
+   * missing from it (confirmed without being listed) is removed with a key change like a listed one.
    */
   /**
    * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
@@ -1755,9 +1757,10 @@ export class VaultAccount {
       const list = this.signedList(s, this.currentKey(teamId).ref)!;
       if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
         const { members } = await this.api.listMembers(teamId);
-        if (members.find((m) => m.userId?.toLowerCase() === id)?.status === "confirmed") {
-          throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list on this device; sync and try again");
-        }
+        // Confirmed on the server but not in the list this device trusts: they may hold the key (an admin confirmed
+        // them without listing them), so they go out with a key change like a listed member, below. Refusing here
+        // would leave them in for good, and every later key change would stop on them.
+        if (members.find((m) => m.userId?.toLowerCase() === id)?.status === "confirmed") return this.removeWithRotation(teamId, id, opts);
         await this.api.removeMember(teamId, userId);
         // Remembered: a list this device trusts later that has them (one the server held back) owes their removal.
         await this.exclusive(async () => {
@@ -1769,36 +1772,44 @@ export class VaultAccount {
         await this.refreshTeams();
         return;
       }
-      const stopped = await this.api.suspendMember(teamId, userId).then(
-        () => true,
-        (e: unknown) => {
-          // An older server has no such step, or they are no longer a member (see below).
-          if (e instanceof ApiError && e.status === 404) return false;
-          throw e;
-        },
-      );
-      // A 404 (an older server, or one that says they are gone) changes nothing below: they are in the list this
-      // device trusts, so the removal is remembered and a key change without them runs now, whatever the server says
-      // is owed. Someone who really left is "gone" to the server, which accepts their id in the removal list.
-      if (!stopped) await this.refreshTeams();
-      const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
-      // Remembered on this device until a key change without them succeeds (or access is given back): the server
-      // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
-      await this.rememberRemoval(teamId, removing);
-      const before = this.rotating.get(teamId);
-      if (before) await before.catch(() => undefined);
-      const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
-      const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
-      if (err) {
-        throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
-      }
-      await this.forgetRemoval(teamId, id);
-      return;
+      return this.removeWithRotation(teamId, id, opts);
     }
     await this.api.removeMember(teamId, userId);
     await this.rememberRemoval(teamId, [userId.toLowerCase()]);
     await this.refreshTeams();
     if (this.userKeys && this.owesRotation(this.spaces.get(teamId))) await this.rotate(teamId);
+  }
+
+  /** A signed team's removal of a member who may hold the key: their access stopped, then a key change without them. */
+  private async removeWithRotation(
+    teamId: string,
+    id: string,
+    opts: { alongWith?: readonly string[]; emails?: ReadonlyMap<string, string> },
+  ): Promise<void> {
+    const stopped = await this.api.suspendMember(teamId, id).then(
+      () => true,
+      (e: unknown) => {
+        // An older server has no such step, or they are no longer a member (see below).
+        if (e instanceof ApiError && e.status === 404) return false;
+        throw e;
+      },
+    );
+    // A 404 (an older server, or one that says they are gone) changes nothing below: they are in the list this
+    // device trusts, so the removal is remembered and a key change without them runs now, whatever the server says
+    // is owed. Someone who really left is "gone" to the server, which accepts their id in the removal list.
+    if (!stopped) await this.refreshTeams();
+    const removing = new Set([id, ...(opts.alongWith ?? []).map((x) => x.toLowerCase())]);
+    // Remembered on this device until a key change without them succeeds (or access is given back): the server
+    // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
+    await this.rememberRemoval(teamId, removing);
+    const before = this.rotating.get(teamId);
+    if (before) await before.catch(() => undefined);
+    const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
+    const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
+    if (err) {
+      throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
+    }
+    await this.forgetRemoval(teamId, id);
   }
 
   /**
@@ -1866,9 +1877,25 @@ export class VaultAccount {
     return removed;
   }
 
-  /** A team this user administers, with an open vault, that the server or a removal made here says needs a new key. */
+  /**
+   * A team this user administers, with an open vault, that the server or a removal made here says needs a new key,
+   * or whose trusted list still has this user's encryption key from before an account-key change (account-key new
+   * keypair design §3.2): whoever had the old account key holds that key, so a key change is owed whatever the
+   * server says.
+   */
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
-    return this.canRotate(s) && (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0);
+    return (
+      this.canRotate(s) &&
+      (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+    );
+  }
+
+  /** True when the list this device trusts for the team names this user with another encryption key than theirs now. */
+  private listedWithFormerKey(s: TeamSpace): boolean {
+    // The list as trusted here, without `signedList`'s checks: a device behind on the list owes nothing it can see yet.
+    const list = s.roster?.current() ?? null;
+    const mine = list?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
+    return !!mine && mine.publicKey !== this.keysDto.publicKey;
   }
 
   /** A team this user administers (`roleOf`: the trusted list's role, signed lists on), with an open vault. */
@@ -2479,8 +2506,9 @@ export class VaultAccount {
       for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
+      const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
       for (const d of cached.teams) {
-        const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
+        const keys = sealedKeys.filter((k) => k.teamId === d.id);
         const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])), this.floors.get(d.id) ?? 0);
         s.rejoin = this.tombstones.has(d.id);
         s.trustedAt = trustedAt.get(d.id) ?? null;
@@ -2502,11 +2530,43 @@ export class VaultAccount {
     });
   }
 
+  /**
+   * False when the cached sealed team keys were sealed to another encryption key than the account's now: an
+   * account-key change with a new keypair on another device (account-key new keypair design §3.2). They open nothing
+   * here any more, and keeping them would make the server's copy sealed to the new key look like a forged key.
+   */
+  private async heldKeysStillOpen(cached: CachedTeams): Promise<boolean> {
+    if (cached.sealedTo !== undefined) return cached.sealedTo === this.keysDto.publicKey;
+    const one = cached.sealedKeys[0];
+    if (!one || !this.userKeys) return true;
+    try {
+      const key = await openTeamKey(this.userKeys, one.wrappedTeamKey, { teamId: one.teamId, keyVersion: one.keyVersion }, this.userId);
+      key.fill(0);
+      return true;
+    } catch (err) {
+      if (err instanceof DecryptError) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Drops the held sealed keys, so each team takes its key as a new device does (checked against the space list's
+   * anchor). The highest version held stays the lowest one taken (the team's floor): the server can't use the drop
+   * to bring back an older key.
+   */
+  private forgetHeldKeys(cached: CachedTeams): CachedTeams["sealedKeys"] {
+    for (const k of cached.sealedKeys) {
+      this.floors.set(k.teamId, Math.max(this.floors.get(k.teamId) ?? 0, k.keyVersion));
+    }
+    return [];
+  }
+
   private saveCache(): Promise<void> {
     const v: CachedTeams = {
       userId: this.userId,
       teams: [...this.spaces.values()].map((s) => s.dto),
       sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+      sealedTo: this.keysDto.publicKey,
       known: [...this.known],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
       personal: [...this.personalIds],
