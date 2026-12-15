@@ -519,3 +519,24 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
   personal vault when its sync reached the server just now, and its copy is no older a save than the personal one.
   *Accepted:* a team member, working with the server, can still put content of their own under a moved item's id;
   members can edit team items anyway.
+
+## Security review changes, ninth round (2026-12-15)
+
+- **A key change can't make items bigger.** It re-encrypts the very bytes (rekeyTeamItem), so an item that comes back
+  more than 64 bytes bigger is refused (`quota`). Before, repeated key changes could grow a team to 64 MiB past the
+  eighth round's 256 MiB per account.
+- **Key change uploads.** The reservation is what the request says it sends (Content-Length, at most the team's limit);
+  a body must keep pace (after 5 s, at least its even share of the bytes reserved for the time gone by, all of it within
+  60 s) or it is cut off early; bodies up to 8 MiB have a 64 MiB lane of their own; one network runs two at once; and a
+  "server busy" answer no longer counts against the account's 60 key changes an hour. *Accepted:* a few accounts that
+  really upload at full speed can still fill the shared budget for big teams for a while.
+- **Team storage is charged to who makes an item bigger.** A save that grows an item is charged to the account saving
+  it, and the item counts as theirs from then on (`items.created_by`). A member can no longer fill another member's
+  256 MiB with their edits, and a creator who left or was deleted no longer blocks edits to their items.
+- **Invites to a full address.** When everyone there holds one invite, the invite of a sender whose account is gone or
+  newer than this sender's makes room, the newest first; else the invite is refused. Fresh sign-ups can no longer
+  block an address for older accounts.
+- **Activity log emails** of a deleted account are kept 90 days (`DELETED_EMAIL_DAYS`), then cleared; those of a team
+  that no longer exists are cleared at once. Personal rows never had them.
+- **Team syncs** are charged per member and team (see the vault spec's ninth round), so a team's own purges use up only
+  that team's syncs; emptying the trash is limited to 20 an hour per account.

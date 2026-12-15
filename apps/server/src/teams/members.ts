@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gt, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -255,13 +255,26 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         const held = new Map<string, number>([[userId, 1]]);
         for (const o of others) held.set(o.invitedBy ?? "", (held.get(o.invitedBy ?? "") ?? 0) + 1);
         const most = Math.max(...held.values());
-        // On a tie with the sender (eighth review), the sender's own oldest goes; with none of their own to drop (everyone
-        // holds one), the invite is refused: a newcomer never pushes out another team's invite.
+        // On a tie with the sender (eighth review), the sender's own oldest goes. With none of their own to drop (everyone
+        // holds one), the invite of a sender whose account is gone or newer than this sender's goes, the newest first
+        // (ninth review): so filling an address with fresh sign-ups blocks no older account. Else it is refused.
         let drop = others.find((o) => held.get(o.invitedBy ?? "") === most)!;
         if (held.get(userId) === most) {
           const mine = others.find((o) => o.invitedBy === userId);
-          if (!mine) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
-          drop = mine;
+          if (mine) drop = mine;
+          else {
+            const ids = [...new Set(others.map((o) => o.invitedBy).filter((x): x is string => x !== null))];
+            const ages = new Map(
+              (await t.select({ id: users.id, createdAt: users.createdAt }).from(users).where(inArray(users.id, [...ids, userId]))).map(
+                (u) => [u.id, u.createdAt.getTime()],
+              ),
+            );
+            const mineAt = ages.get(userId) ?? Number.POSITIVE_INFINITY;
+            const age = (o: (typeof others)[number]) => (o.invitedBy === null ? Number.POSITIVE_INFINITY : (ages.get(o.invitedBy) ?? Number.POSITIVE_INFINITY));
+            const newer = others.filter((o) => age(o) > mineAt).sort((a, b) => age(b) - age(a));
+            if (!newer[0]) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
+            drop = newer[0];
+          }
         }
         const [gone] = await t.delete(teamInvites).where(eq(teamInvites.id, drop.id)).returning({ teamId: teamInvites.teamId });
         if (gone) {

@@ -17,6 +17,8 @@ export type RateLimits = {
   rotate: RateLimitSpec;
   /** Team notes changes, per account (each body is up to the notes maximum). */
   teamNotes: RateLimitSpec;
+  /** Emptying a team's trash (ninth review): each one makes every member's next team sync a full one. */
+  teamEmptyTrash: RateLimitSpec;
   /** Account changes, per account: password, recovery key, 2FA, deletion, account-key change (each runs Argon2, mails or audits). */
   accountChange: RateLimitSpec;
   /** Reported exports, per account (each adds a row to the activity log). */
@@ -38,6 +40,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   roleChange: { limit: 60, windowMs: 3_600_000 },
   rotate: { limit: 60, windowMs: 3_600_000 },
   teamNotes: { limit: 60, windowMs: 3_600_000 },
+  teamEmptyTrash: { limit: 20, windowMs: 3_600_000 },
   exportLog: { limit: 60, windowMs: 3_600_000 },
   accountChange: { limit: 30, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
@@ -82,6 +85,8 @@ export function rateLimit(opts: {
   maxKeys?: number;
   /** Called on every sweep (tests). */
   onSweep?: () => void;
+  /** After the request: true gives the request back (it isn't counted), e.g. one a later step refused as busy. */
+  refund?: (c: Context) => boolean;
 }): MiddlewareHandler {
   const hits = new Map<string, number[]>();
   const now = opts.now ?? (() => new Date());
@@ -113,6 +118,11 @@ export function rateLimit(opts: {
       return c.json({ code: "rate_limited", message: "Too many requests", retryAfter }, 429);
     }
     await next();
+    if (opts.refund?.(c)) {
+      const kept = hits.get(key);
+      const at = kept?.lastIndexOf(t) ?? -1;
+      if (at >= 0) kept!.splice(at, 1);
+    }
   };
 }
 

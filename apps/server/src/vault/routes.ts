@@ -24,6 +24,8 @@ import {
   movedSince,
   openSpace,
   spaceColumns,
+  syncBase,
+  syncCost,
   syncQuery,
   syncSpace,
   wouldCycle,
@@ -73,7 +75,8 @@ const requireAccountKey = (space: Space, version: number | undefined): void => {
 
 /**
  * What one account's team items may take on the server, all its teams together (eighth review): each team has
- * QUOTA_CHARS, and one account may create MAX_TEAMS_PER_USER teams. Counted on who created each item.
+ * QUOTA_CHARS, and one account may create MAX_TEAMS_PER_USER teams. Counted on the account each item is charged to
+ * (items.created_by: who created it, or the last to make it bigger, ninth review).
  */
 export const TEAM_QUOTA_PER_USER = 256 * 1024 * 1024;
 
@@ -202,8 +205,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const q = syncQuery((n) => c.req.query(n));
     if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
-    const full = !q.since;
-    const done = await deps.syncGate!.enter(userId, full);
+    const done = await deps.syncGate!.enter(userId);
     if (!done) return syncBusy(c);
     try {
       const out = await db.orm.transaction(
@@ -217,7 +219,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
             .where(eq(users.id, userId))
             .limit(1);
           if (!u) return null;
-          const d = await syncSpace(tx, { kind: "personal", userId }, u, q.since, q.epoch);
+          const space: Space = { kind: "personal", userId };
+          // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
+          if (!deps.syncGate!.spend(userId, null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
+          const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,
             epoch: u.epoch,
@@ -232,7 +237,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         { isolationLevel: "repeatable read", accessMode: "read only" },
       );
       if (!out) return c.json({ code: "unauthorized", message: "Authentication required" }, 401);
-      if ((full || out.reset) && !deps.syncGate!.countFull(userId)) return syncBusy(c);
+      if (out === "busy") return syncBusy(c);
       return c.json(out);
     } finally {
       done();
@@ -268,13 +273,19 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       const after =
         use.used - (cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0) + b.payloadEnc.length + b.wrappedItemKey.length;
       if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      // An item is charged to one account (items.created_by). A save that makes it bigger is charged to whoever saves
+      // it (ninth review), and the item becomes theirs to count: a member can't fill someone else's quota with their
+      // edits, nor be stopped by the quota of a creator who left or was deleted. Saves that don't grow it change nothing.
+      let chargeTo: string | undefined;
       if (space.kind === "team") {
-        // Charged to whoever created the item (a new one: this account).
-        const who = cur ? cur.createdBy : c.get("userId");
+        const me = c.get("userId");
         const old = cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0;
-        const grows = b.payloadEnc.length + b.wrappedItemKey.length - old;
-        if (who && grows > 0 && (await teamBytesBy(tx, who)) + grows > TEAM_QUOTA_PER_USER) {
-          return invalid("Invalid request: quota exceeded");
+        const size = b.payloadEnc.length + b.wrappedItemKey.length;
+        if (!cur || size > old) {
+          const mine = !cur || cur.createdBy === me;
+          const adds = mine ? size - old : size;
+          if ((await teamBytesBy(tx, me)) + adds > TEAM_QUOTA_PER_USER) return invalid("Invalid request: quota exceeded");
+          if (cur && !mine) chargeTo = me;
         }
       }
       if (b.folderId !== null && !(await liveFolder(tx, space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
@@ -285,6 +296,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         revision: rev,
         updatedAt: now,
         ...keyColumn(space),
+        ...(chargeTo ? { createdBy: chargeTo } : {}),
       };
       if (cur) {
         const [row] = await tx.update(items).set(values).where(and(eq(items.id, id), itemsOf(space))).returning();

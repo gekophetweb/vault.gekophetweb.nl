@@ -102,6 +102,31 @@ export class CheckLevels {
     return this.level(`${teamId}\n*`);
   }
 
+  /**
+   * An admin's check with a member while confirming them (ninth review): the higher of the team's level and the
+   * member's. A miss raises both; a pass lowers them only when it is this member's own misses that it clears, so
+   * confirming someone else doesn't lower the level for a member whose key didn't match (nor a new id for them).
+   */
+  forAdmin(teamId: string, userId: string): CheckLevel {
+    const team = `${teamId}\n*admin`;
+    const member = `${teamId}\n${userId}`;
+    const top = ASK_SIZES.length - 1;
+    const at = (key: string) => this.misses.get(key) ?? 0;
+    return {
+      size: () => ASK_SIZES[Math.min(Math.max(at(team), at(member)), top)]!,
+      miss: () => {
+        this.misses.set(team, Math.min(at(team) + 1, top));
+        this.misses.set(member, Math.min(at(member) + 1, top));
+        return this.persist?.();
+      },
+      pass: () => {
+        if (!this.misses.delete(member)) return;
+        this.misses.delete(team);
+        return this.persist?.();
+      },
+    };
+  }
+
   private level(key: string): CheckLevel {
     const top = ASK_SIZES.length - 1;
     return {

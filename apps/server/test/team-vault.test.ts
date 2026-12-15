@@ -108,6 +108,35 @@ describe("team items: sync and conflicts", () => {
     void member;
   });
 
+  it("a save that makes someone else's team item bigger is charged to the one saving, who then holds it (ninth review)", async () => {
+    const { team, admin, member, A, M } = await world();
+    // The member is at their limit through items of theirs elsewhere.
+    for (let i = 0; i < 4; i++) {
+      const other = uuid();
+      await db.sql`insert into teams (id) values (${other})`;
+      await db.sql`insert into items (id, team_id, key_version, created_by, wrapped_item_key, payload_enc, revision)
+        values (${uuid()}, ${other}, 1, ${member.userId}, 'k', repeat('x', 64 * 1024 * 1024 - 1024), 1)`;
+    }
+    const id = uuid();
+    const made = await A.put(id, await teamItem(team, id));
+    expect(made.status).toBe(201);
+    const rev = (await json(made)).revision;
+    // Growing the admin's item: refused for the member, not counted against the admin.
+    const bigger = { ...(await teamItem(team, id, { baseRevision: rev })), payloadEnc: "v1.AAAAAAAAAAAAAAAA." + "x".repeat(8_000) };
+    const r = await M.put(id, bigger);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { message: string }).message).toContain("quota");
+    // The admin grows it: still theirs.
+    expect((await A.put(id, bigger)).status).toBe(200);
+    expect((await db.sql`select created_by from items where id = ${id}`)[0]!.created_by).toBe(admin.userId);
+    // A member with room grows it further: it becomes theirs.
+    await db.sql`delete from items where created_by = ${member.userId} and team_id <> ${team.id}`;
+    const rev2 = Number((await db.sql`select revision from items where id = ${id}`)[0]!.revision);
+    const biggest = { ...(await teamItem(team, id, { baseRevision: rev2 })), payloadEnc: "v1.AAAAAAAAAAAAAAAA." + "x".repeat(9_000) };
+    expect((await M.put(id, biggest)).status).toBe(200);
+    expect((await db.sql`select created_by from items where id = ${id}`)[0]!.created_by).toBe(member.userId);
+  });
+
   it("two members editing from the same baseRevision: one 200, one 409 with current", async () => {
     const { A, M, team } = await world();
     const id = uuid();

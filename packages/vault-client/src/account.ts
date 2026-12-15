@@ -1139,7 +1139,23 @@ export class VaultAccount {
 
   /** Forgets the `removedBack` warning of a team (the admin checked that someone invited them again). */
   async dismissRemovedBack(teamId: string): Promise<void> {
-    await this.forgetRemoval(teamId, null);
+    // Only the people warned about (ninth review): the other removals stay watched for a list held back from before.
+    await this.forgetBack(teamId);
+  }
+
+  /** Drops the team's removedBack (those people only), and saves. */
+  private forgetBack(teamId: string): Promise<void> {
+    return this.exclusive(async () => {
+      const back = this.removedBack.get(teamId);
+      if (!back) return;
+      const unlisted = this.removedUnlisted.get(teamId);
+      for (const u of back) unlisted?.delete(u);
+      if (unlisted?.size === 0) this.removedUnlisted.delete(teamId);
+      this.removedBack.delete(teamId);
+      this.view = null;
+      await this.saveCache();
+      this.emit();
+    });
   }
 
   /** Drops `userId` (null: everyone) from the team's removedUnlisted and removedBack, and saves. */
@@ -1300,9 +1316,9 @@ export class VaultAccount {
         passed = true;
         this.checkedMembers.set(`${teamId}\n${userId}`, toB64url(theirs));
       },
-      // Per team, not per member (eighth review): the server picks which user id a member has, so a new one each
-      // time must not start the check at its lowest level again.
-      this.checkLevels.for(teamId, "*admin"),
+      // Per team as well as per member (eighth and ninth review): the server picks which user id a member has, so a
+      // new one each time must not start the check at its lowest level again, nor may confirming another member.
+      this.checkLevels.forAdmin(teamId, userId),
     );
     const entry = { userId, publicKey: toB64url(pub), signPublicKey: toB64url(theirs), keySig };
     return Object.assign(check, {
