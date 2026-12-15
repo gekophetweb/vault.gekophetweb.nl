@@ -1,3 +1,4 @@
+import { syncBusy } from "../security/sync-gate.js";
 import { and, asc, count, eq, gt, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
@@ -5,7 +6,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
 import { totpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
-import { audit, auditIn, auditReq } from "../audit.js";
+import { auditIn, auditReq } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
@@ -21,11 +22,18 @@ import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
-import { rotateBodyLimit, rotateTeamIn } from "./rotate.js";
+import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
 const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
+/**
+ * Bytes of key change bodies the server may be reading at once, all accounts together (eighth review): each reserves its
+ * team's body limit before a byte is read, so neither a few big teams nor many small ones can make it buffer more.
+ */
+export const ROTATE_BYTES_IN_FLIGHT = 256 * 1024 * 1024;
+/** How long a key change body may take to arrive in full (408 after). */
+export const ROTATE_READ_MS = 60_000;
 
 type DtoRow = {
   id: string;
@@ -142,12 +150,60 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (access?.role !== "admin") return notFound(c);
     await next();
   };
-  // A rotation carries the whole team, so its limit is the team's storage quota (plus overhead).
-  const rotateLimit = bodyLimit({ maxSize: rotateBodyLimit(), onError: tooLarge });
-  // Notes up to their schema maximum must fit.
+  // A rotation carries the whole team, so its limit follows from what that team stores (teamRotateBodyLimit). Each one
+  // reserves that limit from ROTATE_BYTES_IN_FLIGHT before its body is read, so the server never buffers more than that
+  // for key changes at once; each account has one at a time and is charged for it first (oneAtATime, rotations run
+  // before this), so one account can't take the whole budget nor make slow uploads for free. Each body must arrive
+  // within ROTATE_READ_MS; a late one is cut off, and its bytes count until the read has really stopped.
+  let bytesNow = 0;
+  const rotateLimit: MiddlewareHandler<AuthEnv> = async (c, next) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const maxSize = await db.orm.transaction((t) => teamRotateBodyLimit(t, teamId));
+    if (bytesNow + maxSize > ROTATE_BYTES_IN_FLIGHT) {
+      c.header("Retry-After", "5");
+      return c.json({ code: "rate_limited", message: "The server is busy with other key changes", retryAfter: 5 }, 429);
+    }
+    bytesNow += maxSize;
+    let reading: Promise<unknown> | null = null;
+    try {
+      return await bodyLimit({ maxSize, onError: tooLarge })(c, async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<"late">((resolve) => {
+          timer = setTimeout(() => resolve("late"), ROTATE_READ_MS);
+        });
+        try {
+          // Read here (Hono keeps it for the handler), so a slow sender gives the reservation back.
+          reading = c.req.text();
+          if ((await Promise.race([reading, late])) === "late") {
+            // Stop reading: the connection goes, and with it what it would still have buffered.
+            (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
+            c.res = c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
+            return;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        await next();
+      });
+    } finally {
+      // Given back once the read has ended (or a second after it was cut off, whatever happens to it).
+      const read = reading as Promise<unknown> | null;
+      if (read) await Promise.race([read.catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
+      bytesNow -= maxSize;
+    }
+  };
+  // Notes up to their schema maximum must fit. Limited per account before anything is looked up or read (eighth
+  // review): any team creator is its admin, so the admin check alone stops no one.
   const notesLimit = bodyLimit({ maxSize: NOTES_BODY_BYTES, onError: tooLarge });
+  const notesChanges = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.teamNotes,
+    ...deps.rateLimits?.teamNotes,
+    now: deps.clock,
+  });
 
-  app.put("/:id/notes", adminFirst, notesLimit, async (c) => {
+  app.put("/:id/notes", notesChanges, adminFirst, notesLimit, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.PutTeamNotesRequest);
@@ -168,7 +224,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   // A rotation is up to a whole team in memory, and each signed one adds a member list that is kept: limited per
-  // account, and one body at a time per account.
+  // account, and one body at a time per account, both before anything is read or looked up (eighth review).
   const rotations = rateLimit({
     key: (c) => (c as Context<AuthEnv>).get("userId"),
     ...DEFAULT_RATE_LIMITS.rotate,
@@ -190,7 +246,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   };
 
-  app.post("/:id/rotate", adminFirst, rotations, oneAtATime, rotateLimit, async (c) => {
+  app.post("/:id/rotate", oneAtATime, rotations, adminFirst, rotateLimit, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);
@@ -252,6 +308,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
           keyVersion: 1,
           confirmedAt: deps.clock(),
         });
+        // In the same transaction: the team's log never misses how it began.
+        await auditIn(t, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
         return teamDto(t, userId, b.id);
       });
     } catch (e) {
@@ -259,7 +317,6 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       throw e;
     }
     if (out instanceof Response) return out;
-    await audit(db, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
     return c.json(out, 201);
   });
 
@@ -315,22 +372,30 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const q = syncQuery((n) => c.req.query(n));
     if (typeof q === "string") return fail(c, 400, "validation", `Invalid request: ${q}`);
     const userId = c.get("userId");
-    const out = await db.orm.transaction(
-      async (tx) => {
-        const access = await teamAccess(tx, userId, teamId);
-        if (!access) return null;
-        const [t] = await tx
-          .select({ revision: teams.revision, purged: teams.purgedRevision, epoch: teams.syncEpoch })
-          .from(teams)
-          .where(eq(teams.id, teamId));
-        if (!t) return null;
-        const d = await syncSpace(tx, { kind: "team", teamId, keyVersion: access.keyVersion }, t, q.since, q.epoch);
-        return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
-      },
-      { isolationLevel: "repeatable read", accessMode: "read only" },
-    );
-    if (!out) return notFound(c);
-    return c.json(out);
+    const full = !q.since;
+    const done = await deps.syncGate!.enter(userId, full);
+    if (!done) return syncBusy(c);
+    try {
+      const out = await db.orm.transaction(
+        async (tx) => {
+          const access = await teamAccess(tx, userId, teamId);
+          if (!access) return null;
+          const [t] = await tx
+            .select({ revision: teams.revision, purged: teams.purgedRevision, epoch: teams.syncEpoch })
+            .from(teams)
+            .where(eq(teams.id, teamId));
+          if (!t) return null;
+          const d = await syncSpace(tx, { kind: "team", teamId, keyVersion: access.keyVersion }, t, q.since, q.epoch);
+          return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      if (!out) return notFound(c);
+      if ((full || out.reset) && !deps.syncGate!.countFull(userId)) return syncBusy(c);
+      return c.json(out);
+    } finally {
+      done();
+    }
   });
 
   /** The key chain above `since` (default 0: all of it), for a member checking a newly sealed key. */
@@ -374,11 +439,11 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (cur?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
       return teamDto(t, userId, teamId);
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
-    await audit(db, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
     return c.json(out);
   });
 

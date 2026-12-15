@@ -280,6 +280,27 @@ describe("conflicts", () => {
     await expect(a.saveFolder(null, "X", null, { builtOn: start })).rejects.toThrow(/different folder/);
   });
 
+  it("a rename that wins a conflict keeps its name on a device that renamed more often (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const fid = await a.saveFolder(null, "Work", null);
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    // A renames twice (its count is now above B's); B, not synced since, renames last.
+    await a.saveFolder(fid, "One", null);
+    await a.sync();
+    await a.saveFolder(fid, "Two", null);
+    await a.sync();
+    await b.saveFolder(fid, "Mine", null);
+    await b.sync();
+    await a.sync();
+    await a.sync();
+    await b.sync();
+    expect(a.folders().find((f) => f.id === fid)!.name).toBe("Mine");
+    expect(b.folders().find((f) => f.id === fid)!.name).toBe("Mine");
+  });
+
   it("a coalesced put that conflicts yields one copy holding the latest local edit", async () => {
     const api = new FakeApi();
     const a = await open(api);
@@ -632,6 +653,229 @@ describe("server purges, resets and rollbacks", () => {
     const b = await open(api, new MemoryStorage());
     await b.sync();
     expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a normal sync that serves an older copy under a newer revision is caught by the save count: the newer copy goes back (sixth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    // No reset: the old ciphertext is served as a plain change, under a newer revision.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    expect(byName(a, "Old password")).toBeUndefined();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a purge reset that serves an older copy under a higher revision is caught too, and told (seventh review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    api.purgedRevision = api.revision;
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    expect(byName(a, "Old password")).toBeUndefined();
+    expect(a.status().lastError?.code).toBe("rolled_back");
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a rollback through the trash is caught: the trashed copy keeps the newer content, a restore sends it again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    // Served trashed, with the old content.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, deletedAt: new Date().toISOString(), revision: api.revision });
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)?.payload.name).toBe("New password");
+    // Then served live again, still old.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+  });
+
+  it("a save answered with other content than sent isn't taken: the next full pull sends the newer copy again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Old password"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    const real = api.putItem.bind(api);
+    api.putItem = async (i, body) => {
+      const dto = await real(i, body);
+      // The server keeps (and answers with) the old copy.
+      const kept = { ...dto, wrappedItemKey: old.wrappedItemKey, payloadEnc: old.payloadEnc };
+      api.itemRows.set(i, kept);
+      return structuredClone(kept);
+    };
+    await a.saveItem(id, login("New password"), null);
+    await a.sync();
+    expect(byName(a, "New password")?.id).toBe(id);
+    api.putItem = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "New password")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a save answered with this very content at a lower revision isn't taken: the edit is sent again (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    await a.saveItem(id, login("Two"), null);
+    await a.sync();
+    const two = structuredClone(api.itemRows.get(id)!);
+    const real = api.putItem.bind(api);
+    api.putItem = async (i, body) => {
+      // The server echoes what was sent at revision 1, and stores nothing.
+      return { ...structuredClone(two), id: i, wrappedItemKey: body.wrappedItemKey, payloadEnc: body.payloadEnc, revision: 1 };
+    };
+    await a.saveItem(id, login("Three"), null);
+    await a.sync();
+    expect(byName(a, "Three")?.id).toBe(id);
+    expect(a.status().lastError?.code).toBe("rolled_back");
+    api.putItem = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "Three")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a folder rename answered with the old name isn't taken: the rename is sent again (eighth review)", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const f = await a.saveFolder(null, "Old name", null);
+    await a.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    const real = api.putFolder.bind(api);
+    api.putFolder = async (i, body) => {
+      const dto = await real(i, body);
+      const kept = { ...dto, nameEnc: old.nameEnc };
+      api.folderRows.set(i, kept);
+      return structuredClone(kept);
+    };
+    await a.saveFolder(f, "New name", null);
+    await a.sync();
+    expect(a.folders().find((x) => x.id === f)?.name).toBe("New name");
+    api.putFolder = real;
+    await a.sync();
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(b.folders().find((x) => x.id === f)?.name).toBe("New name");
+  });
+
+  it("a 409 whose current copy is an older save is built on, not made a conflict copy", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    const old = structuredClone(api.itemRows.get(id)!);
+    await a.saveItem(id, login("Two"), null);
+    await a.sync();
+    // Rolled back on the server without this device pulling it yet.
+    api.revision += 1;
+    api.itemRows.set(id, { ...old, revision: api.revision });
+    await a.saveItem(id, login("Three"), null);
+    await a.sync();
+    expect(conflictCopies(a)).toHaveLength(0);
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(byName(b, "Three")?.id).toBe(id);
+    expect(conflictCopies(b)).toHaveLength(0);
+  });
+
+  it("a folder rename served older than held is caught by its save count and sent again", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const f = await a.saveFolder(null, "Old name", null);
+    await a.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    await a.saveFolder(f, "New name", null);
+    await a.sync();
+    api.revision += 1;
+    api.folderRows.set(f, { ...old, revision: api.revision });
+    await a.sync();
+    expect(a.folders().find((x) => x.id === f)?.name).toBe("New name");
+    await a.sync();
+    const b = await open(api, new MemoryStorage());
+    await b.sync();
+    expect(b.folders().find((x) => x.id === f)?.name).toBe("New name");
+  });
+
+  it("items the server calls moved stay unless a team of this user holds them (movedTo)", async () => {
+    const api = new FakeApi();
+    const storage = new MemoryStorage();
+    const held = new Set<string>();
+    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (items) => new Set(items.map((i) => i.id).filter((i) => held.has(i))) });
+    const x = await a.saveItem(null, login("X"), null);
+    const y = await a.saveItem(null, login("Y"), null);
+    await a.sync();
+    const real = api.sync.bind(api);
+    api.sync = async (since, epoch) => ({ ...(await real(since, epoch)), moved: [x, y] });
+    held.add(y);
+    api.revision += 1;
+    await a.sync();
+    expect(a.items().map((i) => i.id)).toEqual([x]);
+    expect(a.status().lastError?.code).toBe("moved_unconfirmed");
+  });
+
+  it("a purge that drops a live item this device held is told", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const id = await a.saveItem(null, login("Live"), null);
+    await a.sync();
+    api.itemRows.delete(id);
+    api.purgedRevision = ++api.revision;
+    await a.sync();
+    expect(a.items()).toEqual([]);
+    expect(a.status().lastError?.code).toBe("purged");
+    a.lock();
+    expect(a.status().lastError).toBeNull();
+  });
+
+  it("an edit made elsewhere is taken as it is: its save count is higher", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const b = await open(api, new MemoryStorage());
+    const id = await a.saveItem(null, login("One"), null);
+    await a.sync();
+    await b.sync();
+    await b.saveItem(id, login("Two"), null);
+    await b.sync();
+    await a.sync();
+    expect(byName(a, "Two")?.id).toBe(id);
+    expect(a.status().pending).toBe(0);
   });
 
   it("a server that refuses every new id doesn't keep one push saving the item under new ids for good", async () => {

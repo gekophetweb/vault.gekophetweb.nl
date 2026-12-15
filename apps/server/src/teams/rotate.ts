@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
@@ -19,6 +19,22 @@ export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota" | "last_ad
  */
 export const rotateBodyLimit = (): number =>
   QUOTA_CHARS + S.MAX_ITEMS_PER_USER * 128 + S.MAX_FOLDERS_PER_USER * (S.MAX_NAME_CHARS + 128) + S.MAX_NOTES_CHARS + 1024 * 1024;
+
+/**
+ * The rotate body limit of one team as it is now: a rotation re-encrypts every row to the same length, so its size
+ * follows from what the team stores, plus room for each folder name, the notes, the members and some growth
+ * meanwhile. Never above rotateBodyLimit(). An empty team gets a few MiB, not the size of a full one.
+ */
+export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<number> {
+  const [i] = await tx
+    // octet_length reads the stored size without unpacking each value (the columns are ASCII: the same number).
+    .select({ chars: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)`, n: count() })
+    .from(items)
+    .where(eq(items.teamId, teamId));
+  const [f] = await tx.select({ n: count() }).from(folders).where(eq(folders.teamId, teamId));
+  const rows = Number(i?.chars ?? 0) + (i?.n ?? 0) * 128 + (f?.n ?? 0) * (S.MAX_NAME_CHARS + 128);
+  return Math.min(rotateBodyLimit(), Math.ceil(rows * 1.25) + S.MAX_NOTES_CHARS + 2 * 1024 * 1024);
+}
 
 /** True when `got` is exactly the set `want`, each id once. */
 function sameSet(got: readonly string[], want: readonly string[]): boolean {

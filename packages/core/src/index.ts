@@ -56,10 +56,23 @@ export {
   reencryptItem,
   decryptItem,
   withPasswordChange,
+  nextEditSeq,
+  nextCount,
+  MAX_SAVE_COUNT,
+  olderSave,
   type ItemPayload,
   type EncryptedItem,
 } from "./item.js";
-export { encryptFolderName, decryptFolderName, compareFolderNames, FOLDER_LAST_PREFIX } from "./folder.js";
+export {
+  encryptFolderName,
+  decryptFolderName,
+  compareFolderNames,
+  FOLDER_LAST_PREFIX,
+  packFolderName,
+  unpackFolderName,
+  olderFolderName,
+  type FolderName,
+} from "./folder.js";
 export { randomInt } from "./generator/random.js";
 export {
   GeneratorOptionsError,
@@ -150,4 +163,4 @@ export {
   type RosterCheck,
   type StartingListOpts,
 } from "./signed-roster.js";
-export { safetyNumber, pickGroups, checkGroups, cryptoRandom, safetyQrPayload, checkQrPayload } from "./safety-number.js";
+export { safetyNumber, halfIndex, pickGroups, checkGroups, cryptoRandom, safetyQrPayload, checkQrPayload, type SafetyParty } from "./safety-number.js";

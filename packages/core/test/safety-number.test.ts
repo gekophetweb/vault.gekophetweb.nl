@@ -1,17 +1,41 @@
 import { describe, expect, it } from "vitest";
 import vectors from "../test-vectors/safety-number.json";
-import { checkGroups, checkQrPayload, cryptoRandom, pickGroups, safetyNumber, safetyQrPayload } from "../src/safety-number.js";
+import { checkGroups, checkQrPayload, cryptoRandom, halfIndex, pickGroups, safetyNumber, safetyQrPayload } from "../src/safety-number.js";
 
 const fromHex = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
 
 describe("safetyNumber", () => {
   it.each(vectors.vectors)("matches the frozen vector (%#)", async (v) => {
-    expect(await safetyNumber(fromHex(v.aHex), fromHex(v.bHex))).toEqual(v.number);
-    expect(await safetyNumber(fromHex(v.bHex), fromHex(v.aHex))).toEqual(v.number);
+    const a = { userId: v.aUser, key: fromHex(v.aHex) };
+    const b = { userId: v.bUser, key: fromHex(v.bHex) };
+    expect(await safetyNumber(a, b)).toEqual(v.number);
+    expect(await safetyNumber(b, a)).toEqual(v.number);
+  });
+
+  it("has one half per person: changing one key leaves the other person's six groups as they were", async () => {
+    const a = { userId: "a", key: new Uint8Array(32).fill(1) };
+    const b = { userId: "b", key: new Uint8Array(32).fill(2) };
+    const c = { userId: "b", key: new Uint8Array(32).fill(3) };
+    const ab = await safetyNumber(a, b);
+    const ac = await safetyNumber(a, c);
+    expect(halfIndex(a, b)).toBe(0);
+    expect(halfIndex(b, a)).toBe(1);
+    expect(ac.slice(0, 6)).toEqual(ab.slice(0, 6));
+    expect(ac.slice(6)).not.toEqual(ab.slice(6));
+  });
+
+  it("salts each half with its owner's user id: the same key gives another half for another user", async () => {
+    const key = new Uint8Array(32).fill(7);
+    const other = { userId: "zzz", key: new Uint8Array(32).fill(9) };
+    const one = await safetyNumber({ userId: "aaa", key }, other);
+    const two = await safetyNumber({ userId: "aab", key }, other);
+    expect(one.slice(0, 6)).not.toEqual(two.slice(0, 6));
+    expect(one.slice(6)).toEqual(two.slice(6));
   });
 
   it("is 12 groups of 5 digits", async () => {
-    const n = await safetyNumber(fromHex(vectors.vectors[0]!.aHex), fromHex(vectors.vectors[0]!.bHex));
+    const v = vectors.vectors[0]!;
+    const n = await safetyNumber({ userId: v.aUser, key: fromHex(v.aHex) }, { userId: v.bUser, key: fromHex(v.bHex) });
     expect(n).toHaveLength(12);
     for (const g of n) expect(g).toMatch(/^\d{5}$/);
   });
@@ -70,6 +94,24 @@ describe("pickGroups", () => {
     expect(c).not.toBe(d);
     expect(Math.max(c!, d!)).toBeLessThanOrEqual(11);
   });
+  it("with a half given, asks only from it, at most 6", () => {
+    for (let i = 0; i < 300; i++) {
+      expect(pickGroups(Math.random, 4, 1).every((g) => g >= 6 && g <= 11)).toBe(true);
+      expect(pickGroups(Math.random, 6, 0).sort((x, y) => x - y)).toEqual([0, 1, 2, 3, 4, 5]);
+    }
+    expect(() => pickGroups(Math.random, 7, 0)).toThrow(RangeError);
+  });
+
+  it("asks from both halves: an even n splits evenly, an odd one by at most one", () => {
+    for (let i = 0; i < 300; i++) {
+      for (const n of [2, 4, 8, 12, 3]) {
+        const got = pickGroups(Math.random, n);
+        const lo = got.filter((g) => g < 6).length;
+        expect(Math.abs(lo - (n - lo))).toBeLessThanOrEqual(n % 2);
+      }
+    }
+  });
+
   it("picks n distinct groups: two by default, 4, or all 12", () => {
     expect(pickGroups(Math.random)).toHaveLength(2);
     for (let i = 0; i < 300; i++) {
@@ -79,7 +121,7 @@ describe("pickGroups", () => {
       for (const n of four) expect(n >= 0 && n <= 11 && Number.isInteger(n)).toBe(true);
     }
     expect([...pickGroups(Math.random, 12)].sort((x, y) => x - y)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    expect(pickGroups(() => 0, 4)).toEqual([0, 1, 2, 3]);
+    expect(pickGroups(() => 0, 4)).toEqual([0, 1, 6, 7]);
     const high = pickGroups(() => 0.9999999999, 12);
     expect(new Set(high).size).toBe(12);
   });
@@ -104,7 +146,7 @@ describe("safety QR payload", () => {
   const number = vectors.vectors[0]!.number;
   it("round trips and detects mismatch", () => {
     const p = safetyQrPayload(number);
-    expect(p).toBe("vault-safety:1:" + number.join(""));
+    expect(p).toBe("vault-safety:3:" + number.join(""));
     expect(checkQrPayload(number, p)).toBe(true);
     expect(checkQrPayload(number, p.slice(0, -1) + "x")).toBe(false);
     expect(checkQrPayload(number, "vault-safety:2:" + number.join(""))).toBe(false);

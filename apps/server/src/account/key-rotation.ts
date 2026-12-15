@@ -13,7 +13,9 @@ import { guardedByEmail } from "../security/guard.js";
 import { nextRevision } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
-import { checkNewMaterial, recoverySet, totpGate } from "./routes.js";
+import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
+import { accountRateLimit } from "../security/rate-limit.js";
+import { SESSION_TTL_MS } from "../auth/tokens.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A rotation not committed within this long is dropped by the maintenance job. */
@@ -38,33 +40,66 @@ const onError = (err: unknown, c: Context) => {
  * and only if the vault didn't change since the rows were made. The account is at the next key version then, and
  * every personal write names the version it is under, so nothing lands under the old key afterwards either.
  */
+/** How long a started account key change of one session can't be dropped by another (see POST /key-rotation). */
+export const KEY_ROTATION_HOLD_MS = 15 * 60_000;
+
 export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db, config } = deps;
   const app = new Hono<AuthEnv>();
   app.onError(onError);
   app.use("/key-rotation", requireAuth(deps));
   app.use("/key-rotation/*", requireAuth(deps));
+  // Starting one writes and audits; a commit runs Argon2: one budget with the other account changes' size.
+  const changes = accountRateLimit("key-rotation", deps);
 
-  const ownRotation = async (userId: string, id: string): Promise<boolean> => {
+  /** The rotation `id` of `userId`, started by this very session (eighth review): no other session adds to it or commits it. */
+  const ownRotation = async (userId: string, id: string, sessionId: string): Promise<boolean> => {
     if (!UUID.test(id)) return false;
     const [r] = await db.orm
-      .select({ id: keyRotations.id })
+      .select({ id: keyRotations.id, sessionId: keyRotations.sessionId })
       .from(keyRotations)
       .where(and(eq(keyRotations.id, id), eq(keyRotations.userId, userId)))
       .limit(1);
-    return !!r;
+    return !!r && (r.sessionId === null || r.sessionId === sessionId);
   };
 
-  /** Starts a rotation; an unfinished one of the account (another device, or an abandoned try) is dropped. */
-  app.post("/key-rotation", async (c) => {
+  /**
+   * Starts a rotation; an unfinished one of the account is dropped: one this session started, or an abandoned one
+   * (older than KEY_ROTATION_HOLD_MS), or one whose session was signed out or expired. One another live session started
+   * a moment ago stays (409): a stolen session can't keep cancelling the owner's key change by starting its own. A
+   * session that starts again keeps its first start time (eighth review), so it can't hold the account for good, and the
+   * owner who signs that session out (or changes the password) can start at once.
+   */
+  app.post("/key-rotation", changes, async (c) => {
     const userId = c.get("userId");
+    const sessionId = c.get("sessionId");
     const id = await db.orm.transaction(async (tx) => {
       // The user row first, as the commit does: the two can't deadlock.
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+      const [held] = await tx
+        .select({ sessionId: keyRotations.sessionId, createdAt: keyRotations.createdAt })
+        .from(keyRotations)
+        .where(eq(keyRotations.userId, userId))
+        .limit(1);
+      const now = deps.clock();
+      const fresh = !!held && now.getTime() - held.createdAt.getTime() < KEY_ROTATION_HOLD_MS;
+      if (held && fresh && held.sessionId !== null && held.sessionId !== sessionId) {
+        const [s] = await tx
+          .select({ createdAt: sessions.createdAt })
+          .from(sessions)
+          .where(and(eq(sessions.id, held.sessionId), eq(sessions.userId, userId), isNull(sessions.revokedAt)))
+          .limit(1);
+        if (s && s.createdAt.getTime() + SESSION_TTL_MS > now.getTime()) return null;
+      }
+      const again = !!held && fresh && held.sessionId === sessionId;
       await tx.delete(keyRotations).where(eq(keyRotations.userId, userId));
-      const [r] = await tx.insert(keyRotations).values({ userId }).returning({ id: keyRotations.id });
+      const [r] = await tx
+        .insert(keyRotations)
+        .values({ userId, sessionId, createdAt: again ? held!.createdAt : now })
+        .returning({ id: keyRotations.id });
       return r!.id;
     });
+    if (id === null) return fail(c, 409, "conflict", "An account key change is running on another device; try again later");
     await audit(db, userId, "account_key_rotation_started", auditReq(c, config.preloginSecret));
     return c.json({ rotationId: id });
   });
@@ -74,7 +109,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.KeyRotationRowsRequest);
-    if (!(await ownRotation(userId, id))) return fail(c, 404, "not_found", "Not found");
+    if (!(await ownRotation(userId, id, c.get("sessionId")))) return fail(c, 404, "not_found", "Not found");
     const itemIds = [...new Set(b.items.map((r) => r.id))];
     const folderIds = [...new Set(b.folders.map((r) => r.id))];
     if (itemIds.length !== b.items.length || folderIds.length !== b.folders.length) {
@@ -118,7 +153,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
    * personal revision or the space list moved on since the rows were made, when a personal row has no
    * re-encrypted copy, or when the signing key appeared or went meanwhile: the client starts again.
    */
-  app.post("/key-rotation/:id/commit", async (c) => {
+  app.post("/key-rotation/:id/commit", changes, async (c) => {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.CommitKeyRotationRequest);
@@ -130,12 +165,12 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(eq(users.id, userId), isNull(users.deletedAt)))
       .limit(1);
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
-    if (!(await ownRotation(userId, id))) return fail(c, 404, "not_found", "Not found");
+    if (!(await ownRotation(userId, id, c.get("sessionId")))) return fail(c, 404, "not_found", "Not found");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
       if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      const gate = await totpGate(deps, c, u, b.totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       const recovery = await recoverySet(b.newRecovery);
@@ -143,7 +178,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         await db.orm.transaction(async (tx) => {
           // The row lock serializes this against every other write of the account: vault writes bump the revision,
           // credential writes check what they were verified against (lockUnchanged), as this one does.
-          await lockUnchanged(tx, u);
+          await lockUnchanged(tx, u, c.get("sessionId"));
           if (b.accountKeyVersion !== u.accountKeyVersion) throw new Stale();
           // Held too, so the daily purge can't take the staged rows from under the checks below.
           const own = await tx.select({ id: keyRotations.id }).from(keyRotations).where(eq(keyRotations.id, id)).for("update");

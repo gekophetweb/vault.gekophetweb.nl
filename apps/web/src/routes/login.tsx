@@ -45,6 +45,8 @@ export function LoginPage() {
       wipeAttempt(attempt);
       setNeedCode(false);
       setCode("");
+      // The master password doesn't wait in the form for whoever comes to this screen next.
+      setPw("");
       setError(LOGIN_EXPIRED_MESSAGE);
     }, LOGIN_ATTEMPT_TTL_MS);
     return () => clearTimeout(timer);

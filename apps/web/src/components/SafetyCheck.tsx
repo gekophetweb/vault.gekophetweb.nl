@@ -1,6 +1,6 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import QRCode from "qrcode";
-import type { CheckSession } from "@vault/vault-client";
+import { ASK_SIZES, type CheckSession } from "@vault/vault-client";
 import { describeError } from "../errors";
 
 /**
@@ -76,8 +76,8 @@ export function SafetyCheck({
       </p>
       {showNumber && (
         <>
-          <p className="hint">Read them your number:</p>
-          <ol className="mono fingerprint" aria-label={`Your number with ${otherName}`}>
+          <p className="hint">Read them your code:</p>
+          <ol className="mono fingerprint" aria-label={`Your code for ${otherName}`}>
             {session.groups.map((g, i) => (
               <li key={i}>{g}</li>
             ))}
@@ -95,7 +95,7 @@ export function SafetyCheck({
         </button>
       ) : (
         <>
-          <p className="hint">Ask {otherName} to read you these groups of their number, and type them:</p>
+          <p className="hint">Ask {otherName} to read you these groups of their code, and type them:</p>
           {ask.map((g, i) => (
             <div className="field" key={g}>
               <label htmlFor={`${id}-${g}`}>Group {g + 1}</label>
@@ -115,7 +115,7 @@ export function SafetyCheck({
               Those digits don&apos;t match. Ask again — you&apos;ll be asked for more groups.
             </p>
           )}
-          {missed && admin && ask.length === 12 && (
+          {missed && admin && ask.length === ASK_SIZES[ASK_SIZES.length - 1] && (
             <p className="notice notice-warn">If they still don&apos;t match, don&apos;t confirm: remove them and invite them again.</p>
           )}
           {error && (

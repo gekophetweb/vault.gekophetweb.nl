@@ -205,6 +205,46 @@ describe("account-key rotation", () => {
     expect(await db.sql`select 1 from key_rotation_rows`).toHaveLength(0);
   });
 
+  it("another session can't drop a key change started a moment ago; an abandoned one it can (seventh review)", async () => {
+    const w = await world();
+    const r = await seed(w);
+    const first = await start(w);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(204);
+    const other = bearer((await loginOk(w.s, w.reg.authKey)).accessToken);
+    const refused = await w.send("POST", "/api/account/key-rotation", {}, other);
+    expect(refused.status).toBe(409);
+    expect((await w.send("PUT", `/api/account/key-rotation/${first}/rows`, rows(r))).status).toBe(204);
+    w.s.now.t += 16 * 60_000;
+    const taken = await w.send("POST", "/api/account/key-rotation", {}, bearer((await loginOk(w.s, w.reg.authKey)).accessToken));
+    expect(taken.status).toBe(200);
+  });
+
+  it("a held key change holds only while its session lives, never past its first start, and only it adds rows (eighth review)", async () => {
+    const w = await world();
+    const r = await seed(w);
+    // A second session (say, a stolen one) starts a key change and keeps starting it again.
+    const thief = bearer((await loginOk(w.s, w.reg.authKey)).accessToken);
+    const startAs = async (auth?: Record<string, string>) => (auth ? w.send("POST", "/api/account/key-rotation", {}, auth) : w.send("POST", "/api/account/key-rotation", {}));
+    const first = (await (await startAs(thief)).json()) as { rotationId: string };
+    // Not the owner's session: it can't add rows to it.
+    expect((await w.send("PUT", `/api/account/key-rotation/${first.rotationId}/rows`, rows(r))).status).toBe(404);
+    expect((await startAs()).status).toBe(409);
+    w.s.now.t += 10 * 60_000;
+    expect((await startAs(thief)).status).toBe(200);
+    w.s.now.t += 6 * 60_000;
+    // 16 minutes after its first start: the restart didn't renew the hold.
+    expect((await startAs(bearer((await loginOk(w.s, w.reg.authKey)).accessToken))).status).toBe(200);
+  });
+
+  it("a key change whose session was signed out holds nothing (eighth review)", async () => {
+    const w = await world();
+    const thief = bearer((await loginOk(w.s, w.reg.authKey)).accessToken);
+    expect((await w.send("POST", "/api/account/key-rotation", {}, thief)).status).toBe(200);
+    expect((await w.send("POST", "/api/account/key-rotation", {})).status).toBe(409);
+    expect((await w.s.post("/api/auth/logout", {}, thief)).status).toBe(204);
+    expect((await w.send("POST", "/api/account/key-rotation", {})).status).toBe(200);
+  });
+
   it("needs the password (counted toward the lockout), a valid kdf, and the 2FA code when on", async () => {
     const w = await world();
     const id = await start(w);
@@ -301,9 +341,9 @@ describe("account-key rotation", () => {
   it("the maintenance purge drops rotations left over a day", async () => {
     const w = await world();
     await start(w);
-    await purgeKeyRotations(db, new Date(Date.now() + 3_600_000));
+    await purgeKeyRotations(db, new Date(w.s.now.t + 3_600_000));
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(1);
-    await purgeKeyRotations(db, new Date(Date.now() + 2 * 86_400_000));
+    await purgeKeyRotations(db, new Date(w.s.now.t + 2 * 86_400_000));
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
   });
 });

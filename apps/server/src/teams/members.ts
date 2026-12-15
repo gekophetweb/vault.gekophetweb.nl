@@ -32,6 +32,8 @@ const INVITE_MAILS_PER_SENDER = 2;
  */
 const INVITE_MAILS_HARD_CAP = 20;
 const INVITE_MAIL_WINDOW_MS = 24 * 3600 * 1000;
+/** Invite mails one account sends in a day, to every address together: the service can't be used to send spam. */
+export const INVITE_MAILS_PER_ACCOUNT = 50;
 /** Events per page of the team log. */
 const AUDIT_PAGE = 500;
 /** Signed member lists per page: each is up to 64 KiB, and the chain only grows. */
@@ -45,9 +47,16 @@ export class Stop {
 
 export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "last_admin" } | { outcome: "gone" };
 
-/** Open invites someone sent for a team go when they stop being its admin (removed, left or made a member). */
+/**
+ * Open invites someone sent for a team go when they stop being its admin (removed, left, suspended or made a member).
+ * Each is logged in the team (team_invite_dropped), so its admins can tell it from a revoke.
+ */
 export async function dropInvitesBy(tx: Tx, teamId: string, userId: string): Promise<void> {
-  await tx.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)));
+  const gone = await tx
+    .delete(teamInvites)
+    .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)))
+    .returning({ email: teamInvites.email });
+  for (const g of gone) await auditIn(tx, userId, "team_invite_dropped", null, teamId, { detail: `${g.email} (sender no longer an admin)` });
 }
 
 /** True when the team has an admin with access besides `userId`. */
@@ -95,8 +104,13 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
  * The memberships that count towards MAX_TEAMS_PER_USER: not ones someone is being removed from, which their apps
  * no longer show (so they couldn't leave them to make room).
  */
-/** Open invites one address may hold, from all teams together. */
+/**
+ * Open invites one address may hold, from all teams together. A full address makes room by dropping the oldest
+ * invite of whoever holds the most there, so a few accounts that fill it only push out their own invites.
+ */
 export const MAX_INVITES_PER_ADDRESS = 50;
+/** Open invites one inviting account may hold to one address, over all its teams. */
+export const MAX_INVITES_PER_SENDER_TO_ADDRESS = 5;
 
 export const activeMemberships = (userId: string) => and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt));
 
@@ -115,8 +129,14 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
       await tx.delete(teams).where(eq(teams.id, teamId));
       continue;
     }
+    const [m] = await tx
+      .select({ suspendedAt: teamMembers.suspendedAt })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
     if ((await removeMemberIn(tx, teamId, userId, email, now)).outcome === "last_admin") return false;
-    await auditIn(tx, userId, "team_left", req, teamId);
+    // Someone an admin was removing (suspended) doesn't get to have left instead: it stays a removal, of them.
+    if (m?.suspendedAt) await auditIn(tx, userId, "team_removed", req, teamId, { targetUserId: userId, detail: "account deleted while being removed" });
+    else await auditIn(tx, userId, "team_left", req, teamId);
   }
   return true;
 }
@@ -215,19 +235,51 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       const recipientHash = emailHash(deps.config.preloginSecret, `invite\n${email}`);
       // Other teams' invites to this address wait: the team lock doesn't cover the counts below.
       await lockOn(t, recipientHash);
-      // One address holds a bounded number of open invites (from every team), so many senders can't fill its list.
-      const [toAddress] = await t
-        .select({ n: count() })
+      // One address holds a bounded number of open invites (from every team), each sender only a few of them; a full
+      // address drops the oldest invite of the sender with the most there, so filling it blocks nobody else.
+      const others = await t
+        .select({ id: teamInvites.id, invitedBy: teamInvites.invitedBy, createdAt: teamInvites.createdAt })
         .from(teamInvites)
-        .where(and(eq(teamInvites.email, email), ne(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)));
-      if ((toAddress?.n ?? 0) >= MAX_INVITES_PER_ADDRESS) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
+        .where(and(eq(teamInvites.email, email), ne(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)))
+        .orderBy(teamInvites.createdAt);
+      if (others.filter((o) => o.invitedBy === userId).length >= MAX_INVITES_PER_SENDER_TO_ADDRESS) {
+        throw new Stop(fail(c, 400, "limit", "You have too many open invites to this address"));
+      }
+      // A refresh of this team's invite adds none: nothing to make room for. Else the new one counts as this sender's
+      // when finding who holds the most (their invite from this team included).
+      const [own] = await t
+        .select({ id: teamInvites.id })
+        .from(teamInvites)
+        .where(and(eq(teamInvites.email, email), eq(teamInvites.teamId, teamId), gt(teamInvites.expiresAt, now)));
+      if (!own && others.length >= MAX_INVITES_PER_ADDRESS) {
+        const held = new Map<string, number>([[userId, 1]]);
+        for (const o of others) held.set(o.invitedBy ?? "", (held.get(o.invitedBy ?? "") ?? 0) + 1);
+        const most = Math.max(...held.values());
+        // On a tie with the sender (eighth review), the sender's own oldest goes; with none of their own to drop (everyone
+        // holds one), the invite is refused: a newcomer never pushes out another team's invite.
+        let drop = others.find((o) => held.get(o.invitedBy ?? "") === most)!;
+        if (held.get(userId) === most) {
+          const mine = others.find((o) => o.invitedBy === userId);
+          if (!mine) throw new Stop(fail(c, 400, "limit", "This address has too many open invites"));
+          drop = mine;
+        }
+        const [gone] = await t.delete(teamInvites).where(eq(teamInvites.id, drop.id)).returning({ teamId: teamInvites.teamId });
+        if (gone) {
+          await auditIn(t, drop.invitedBy ?? userId, "team_invite_dropped", null, gone.teamId, { detail: `${email} (too many open invites to this address)` });
+        }
+      }
       await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
       const sent = await t
         .select({ teamId: teamInviteMails.teamId, sentBy: teamInviteMails.sentBy, sentAt: teamInviteMails.sentAt })
         .from(teamInviteMails)
         .where(eq(teamInviteMails.recipientHash, recipientHash));
       const teamHasOne = sent.some((m) => m.teamId === teamId);
+      const [byMe] = await t
+        .select({ n: count() })
+        .from(teamInviteMails)
+        .where(and(eq(teamInviteMails.sentBy, userId), gt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS))));
       const mail =
+        (byMe?.n ?? 0) < INVITE_MAILS_PER_ACCOUNT &&
         (sent.length < INVITE_MAILS_PER_DAY || (!teamHasOne && sent.length < INVITE_MAILS_HARD_CAP)) &&
         sent.filter((m) => m.sentBy === userId).length < INVITE_MAILS_PER_SENDER &&
         !sent.some((m) => m.teamId === teamId && now.getTime() - m.sentAt.getTime() < INVITE_REMAIL_MS);
@@ -623,8 +675,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       .select({
         id: auditLog.id,
         event: auditLog.event,
-        actorEmail: users.email,
-        targetEmail: target.email,
+        actorEmail: sql<string | null>`coalesce(${users.email}, ${auditLog.actorEmail})`,
+        targetEmail: sql<string | null>`coalesce(${target.email}, ${auditLog.targetEmail})`,
         detail: auditLog.detail,
         createdAt: auditLog.createdAt,
       })

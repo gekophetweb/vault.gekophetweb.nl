@@ -2,6 +2,8 @@ import { ApiError, type ApiClient, type KdfParamsDto, type UserKeysDto } from "@
 import {
   DecryptError,
   VaultError,
+  olderSave,
+  type ItemPayload,
   createRecoveryMaterial,
   decryptSpaceList,
   generateKey,
@@ -13,6 +15,7 @@ import {
   rewrapForNewPassword,
 } from "@vault/core";
 import { materialApplied, replyLost } from "./key-change.js";
+import { personalCrypto } from "./space.js";
 
 /** The part of the api client an account-key rotation needs. */
 export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
@@ -31,7 +34,7 @@ export type HeldVault = {
    * Live rows as the server last had them; `readable` when the current account key opens them. `content`: the row's
    * ciphertext as held, so a copy served at the same revision must be this very one.
    */
-  rows: { id: string; revision: number; readable: boolean; content?: string }[];
+  rows: { id: string; revision: number; readable: boolean; content?: string; /** The held copy's save count. */ count?: number }[];
   /** The newest space list version accepted from the server (0: none yet). */
   spaceListVersion: number;
 };
@@ -184,6 +187,12 @@ export function rowContent(r: { wrappedItemKey: string; payloadEnc: string } | {
 async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
   const refuse = (what: string) =>
     new VaultError(ROTATION_REFUSED, `The server's copy of your vault ${what}. Nothing was changed. Sync this device and try again.`);
+  const crypto = personalCrypto(i.accountKey);
+  // The save count of a served copy, when it opens (one that doesn't goes as it is, see uploadRows).
+  const countOf = new Map<string, () => Promise<number | undefined>>([
+    ...s.items.map((r) => [r.id, async () => (await crypto.decryptItem(r.id, r.wrappedItemKey, r.payloadEnc).catch(() => null))?.editSeq] as const),
+    ...s.folders.map((r) => [r.id, async () => (await crypto.decryptFolderName(r.id, r.nameEnc).catch(() => null))?.seq] as const),
+  ]);
   const served = new Map([
     ...s.items.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
     ...s.folders.map((r) => [r.id, { revision: r.revision, content: rowContent(r) }] as const),
@@ -194,6 +203,11 @@ async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<R
     // Same revision, other ciphertext: an older copy relabelled. Re-encrypted it would become the only copy.
     if (srv.revision === r.revision && r.content !== undefined && srv.content !== r.content) {
       throw refuse("doesn't match the one on this device");
+    }
+    // A newer revision with an older save inside (eighth review): re-encrypted, the rollback would be for good.
+    if (r.count !== undefined && srv.content !== r.content) {
+      const n = await countOf.get(r.id)!();
+      if (olderSave({ editSeq: r.count } as ItemPayload, { editSeq: n } as ItemPayload)) throw refuse("has an older copy of an item than this device");
     }
   }
   if (held.spaceListVersion > 0) {

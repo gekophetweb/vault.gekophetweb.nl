@@ -5,7 +5,7 @@
 // (@vault/core) both carry one, and the codes do not overlap in meaning. Only plain constants are taken from
 // @vault/api-client (MAX_TEAMS_PER_USER), so the limit message follows the server's limit.
 
-import { MAX_TEAMS_PER_USER } from "@vault/api-client";
+import { MAX_TEAMS_PER_USER, plainServerMessage } from "@vault/api-client";
 
 /** "2 minutes", "45 seconds", "1 hour". */
 export function formatWait(seconds: number): string {
@@ -57,6 +57,7 @@ export function describeError(e: unknown): string {
     case "internal":
       return "The server had a problem. Try again in a moment.";
     default:
-      return e.message;
+      // The server's own wording: one plain line without links, so a server can't put one to follow on screen.
+      return (e as { serverBody?: unknown }).serverBody === true ? plainServerMessage(e.message) : e.message;
   }
 }

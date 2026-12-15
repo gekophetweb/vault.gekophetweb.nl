@@ -93,6 +93,16 @@ export type CachedTeams = {
    * the team is rotated without them, whatever the server says. Absent in caches written before it.
    */
   removedMembers?: { teamId: string; userIds: string[] }[];
+  /**
+   * People removed without a key change because the list this device trusted didn't have them (only invited). A later
+   * trusted list that has them makes their removal owed (removedMembers): the server can't undo it by having hidden a
+   * list that confirmed them.
+   */
+  removedUnlisted?: { teamId: string; userIds: string[] }[];
+  /** Those of removedUnlisted a trusted list later had as members: the admin's warning (TeamView.removedBack). */
+  removedBack?: { teamId: string; userIds: string[] }[];
+  /** Per team, the lowest key version this device takes after it rejoined (TeamSpace.floor). */
+  versionFloors?: { teamId: string; keyVersion: number }[];
   /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */
   personal?: string[];
   /**

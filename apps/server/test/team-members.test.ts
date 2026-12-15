@@ -19,7 +19,7 @@ import { withTestDb } from "./helpers/db.js";
 import { confirmBody, rosterOf } from "./helpers/team.js";
 import { MAX_TEAM_MEMBERS } from "@vault/api-client";
 import { teamInviteMails, teamInvites, teamMembers, teams } from "../src/db/schema.js";
-import { MAX_INVITES_PER_ADDRESS } from "../src/teams/members.js";
+import { MAX_INVITES_PER_ADDRESS, MAX_INVITES_PER_SENDER_TO_ADDRESS } from "../src/teams/members.js";
 
 const { db } = withTestDb();
 
@@ -205,7 +205,7 @@ describe("team members", () => {
       const u = await newUser(s, email);
       for (let i = 0; i < n; i++) expect((await invite(s, u, (await makeTeam(s, u)).id, "target@example.com")).status).toBe(204);
     };
-    await inviteFrom("a@example.com", 7);
+    await inviteFrom("a@example.com", 5);
     expect(mails()).toBe(2);
     await inviteFrom("b@example.com", 1);
     expect(mails()).toBe(3);
@@ -567,7 +567,7 @@ describe("team members", () => {
     expect(await code(res)).toBe("limit");
   });
 
-it("the team audit survives the actor's account deletion; personal audit rows do not", async () => {
+it("the team audit survives the actor's account deletion, still naming them (eighth review); personal audit rows do not", async () => {
     const s = setup(db);
     const a1 = await newUser(s, "a1@example.com");
     const t = await makeTeam(s, a1);
@@ -584,8 +584,9 @@ it("the team audit survives the actor's account deletion; personal audit rows do
     expect(orphans.length).toBeGreaterThan(0);
     expect(orphans.every((r) => r.ip_hash === null && r.user_agent === null)).toBe(true);
     const events = await audit(s, a1, t.id);
-    const mine = events.filter((e) => e.actorEmail === null).map((e) => e.event);
+    const mine = events.filter((e) => e.actorEmail === "a2@example.com").map((e) => e.event);
     for (const e of ["team_invited", "team_confirmed", "team_removed", "team_left"]) expect(mine).toContain(e);
+    expect(events.some((e) => e.actorEmail === null)).toBe(false);
     expect(await db.sql`select 1 from audit_log where user_id is null and team_id is null`).toHaveLength(0);
   });
 
@@ -686,20 +687,114 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
   });
 
-  it("one address holds at most MAX_INVITES_PER_ADDRESS open invites from other teams", async () => {
+  it("a suspended member who deletes their account is logged as removed, not as having left (seventh review)", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth)).status).toBe(204);
+    expect((await call(s, "DELETE", "/api/account", bob.auth, { authKey: bob.authKey })).status).toBe(204);
+    expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_left'`).toHaveLength(0);
+    expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_removed'`).toHaveLength(1);
+    // Still named in the team's log (eighth review).
+    expect((await audit(s, admin, t.id)).find((e) => e.event === "team_removed")?.actorEmail).toBe("bob@example.com");
+  });
+
+  it("a full address drops the oldest invite of whoever holds the most there, so filling it blocks nobody else", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const spammer = await newUser(s, "spam@example.com");
     const t = await makeTeam(s, admin);
     const target = "target@example.com";
     const others = Array.from({ length: MAX_INVITES_PER_ADDRESS }, () => v7());
     for (const id of others) await db.orm.insert(teams).values({ id });
     const future = new Date(s.now.t + 86_400_000);
-    for (const id of others) await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future });
+    for (const [i, id] of others.entries()) {
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: spammer.userId, createdAt: new Date(s.now.t + i) });
+    }
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
+    const left = await db.sql`select team_id from team_invites where email = ${target}`;
+    expect(left).toHaveLength(MAX_INVITES_PER_ADDRESS);
+    expect(left.map((r) => r.team_id)).toContain(t.id);
+    expect(left.map((r) => r.team_id)).not.toContain(others[0]);
+  });
+
+  it("refreshing an invite to a full address drops nobody's; the sender's own invite there counts towards the most (seventh review)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const spammer = await newUser(s, "spam@example.com");
+    const victim = await newUser(s, "victim@example.com");
+    const t = await makeTeam(s, spammer);
+    const target = "target@example.com";
+    const future = new Date(s.now.t + 86_400_000);
+    // The spammer's own team already has an invite there; 4 more of theirs elsewhere, the rest a victim's.
+    await db.orm.insert(teamInvites).values({ teamId: t.id, email: target, expiresAt: future, invitedBy: spammer.userId, createdAt: new Date(s.now.t) });
+    for (let i = 0; i < MAX_INVITES_PER_ADDRESS - 1; i++) {
+      const id = v7();
+      await db.orm.insert(teams).values({ id });
+      const by = i < 4 ? spammer.userId : victim.userId;
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: by, createdAt: new Date(s.now.t + 1 + i) });
+    }
+    expect((await invite(s, spammer, t.id, target)).status).toBe(204);
+    expect(await db.sql`select 1 from team_invites where email = ${target}`).toHaveLength(MAX_INVITES_PER_ADDRESS);
+    expect(await db.sql`select 1 from team_invites where email = ${target} and invited_by = ${victim.userId}`).toHaveLength(MAX_INVITES_PER_ADDRESS - 5);
+    void admin;
+  });
+
+  it("an address full of one-invite senders refuses a new sender instead of dropping someone else's (eighth review)", async () => {
+    const many = { limit: 10_000, windowMs: 60_000 };
+    const s = setup(db, { rateLimits: { register: many, login: many, prelogin: many } });
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const future = new Date(s.now.t + 86_400_000);
+    const senders: string[] = [];
+    for (let i = 0; i < MAX_INVITES_PER_ADDRESS; i++) {
+      const sender = await newUser(s, `sender${i}@example.com`);
+      const id = v7();
+      senders.push(id);
+      await db.orm.insert(teams).values({ id });
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: sender.userId, createdAt: new Date(s.now.t + i) });
+    }
+    const r = await invite(s, admin, t.id, target);
+    expect(r.status).toBe(400);
+    expect(await code(r)).toBe("limit");
+    const left = await db.sql`select team_id from team_invites where email = ${target}`;
+    expect(left.map((x) => x.team_id).sort()).toEqual([...senders].sort());
+  });
+
+  it("an invite dropped for room is logged in its team", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const spammer = await newUser(s, "spam@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const others = Array.from({ length: MAX_INVITES_PER_ADDRESS }, () => v7());
+    for (const id of others) await db.orm.insert(teams).values({ id });
+    const future = new Date(s.now.t + 86_400_000);
+    for (const [i, id] of others.entries()) {
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: spammer.userId, createdAt: new Date(s.now.t + i) });
+    }
+    expect((await invite(s, admin, t.id, target)).status).toBe(204);
+    expect(await db.sql`select 1 from audit_log where event = 'team_invite_dropped' and team_id = ${others[0]!}`).toHaveLength(1);
+  });
+
+  it("one account holds at most MAX_INVITES_PER_SENDER_TO_ADDRESS open invites to one address", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const target = "target@example.com";
+    const future = new Date(s.now.t + 86_400_000);
+    for (let i = 0; i < MAX_INVITES_PER_SENDER_TO_ADDRESS; i++) {
+      const id = v7();
+      await db.orm.insert(teams).values({ id });
+      await db.orm.insert(teamInvites).values({ teamId: id, email: target, expiresAt: future, invitedBy: admin.userId });
+    }
     const r = await invite(s, admin, t.id, target);
     expect(r.status).toBe(400);
     expect(await code(r)).toBe("limit");
     // Expired ones don't count.
-    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where team_id = ${others[0]!}`;
+    await db.sql`update team_invites set expires_at = ${new Date(s.now.t - 1).toISOString()}::timestamptz where email = ${target}`;
     expect((await invite(s, admin, t.id, target)).status).toBe(204);
   });
 });

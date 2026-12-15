@@ -111,6 +111,8 @@ describe("team settings as an admin", () => {
     release();
     await waitFor(() => expect(w.session.account!.team(teamId)!.keyVersion).toBe(2));
     expect(w.session.account!.team(teamId)!.rotationPending).toBe(false);
+    // The team's pull of the re-keyed rows settles first (the block re-renders with them).
+    await w.session.syncAndWait();
     // Once it is changed: the same notice, with the items to change.
     await waitFor(() => {
       expect(passwords().getByText(notice)).toBeTruthy();
@@ -135,6 +137,7 @@ describe("team settings as an admin", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await region("Members").findByRole("button", { name: `Remove ${B_EMAIL}` }));
     await waitFor(() => expect(w.session.account!.team(teamId)!.rotationPending).toBe(false));
+    await w.session.syncAndWait();
     const router = await screen.findByRole("button", { name: "Mark Router as changed" });
     const wifi = await screen.findByRole("button", { name: "Mark Wifi as changed" });
     fireEvent.click(router);
@@ -180,7 +183,7 @@ describe("team settings as an admin", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await region("Members").findByRole("button", { name: `Finish removing ${B_EMAIL}` }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This also finishes removing c@example.com."));
-    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID] }));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID], emails: new Map([[B_ID, "b@example.com"], [C_ID, "c@example.com"]]) }));
     w.session.dispose();
   });
 

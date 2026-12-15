@@ -436,3 +436,88 @@ have had the vault open or held the recovery key. The master password stays.
   or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away.
 - **Accepted limit: Argon2 cost.** The client refuses settings below its floor, but within it the cost is the
   server's choice: a hostile server can keep it at the floor.
+
+## Security review changes, sixth round (2026-12-14)
+
+- **2FA codes on account changes are counted per account.** The password change, the recovery-key change, account
+  deletion, the account-key change and turning 2FA off share one per-account count of wrong codes (`account`), like
+  sign-in and recovery: after 5 they are locked for the account (`423`), from whatever network, and the owner gets one
+  mail ("Someone is trying to change your vault account").
+- **A limit per account on account changes.** Those routes, 2FA setup and starting an account-key change allow 30
+  requests an hour per account (`429`), so a stolen session can't keep the server hashing, mailing or auditing.
+- **Email confirmation links.** `/auth/verify-email` and its `/params` also have the per-/48 limit, and wrong passwords
+  for one link are counted from every network together: after 5 the link is locked for a while (`423`).
+- **A session signed out meanwhile** also stops turning 2FA on or off and the account-key commit (as the other account
+  changes already did).
+- **Recovery always makes a new recovery key.** `newRecovery` is required on `/auth/recover`: the key just used stops
+  working in the same step.
+- **Sign-out closes first.** The web app and the extension lock the vault (the extension also drops the key it keeps in
+  session storage and its timers) before they tell the server, and wait at most 5 seconds for the answer.
+- **Item rollbacks in a normal sync.** Each save of an item counts up `editSeq` inside its encrypted payload. A sync
+  that gets a copy with a lower count than the one this device holds (under a higher revision: the revision isn't
+  encrypted) keeps its own copy and sends it again, built on the served revision. Items no save counted yet (from
+  before this change) aren't checked; an older app keeps the count it got without raising it.
+- **Server text everywhere.** Server error text in the sync and team status lines, and on the phone, is shown as one
+  plain line of at most 200 characters without links or addresses (`plainServerMessage`, shared by the apps).
+- **Accepted limit: one salt for many accounts.** A hostile server can hand every new device the same salt at
+  pre-login; one password-guessing run then covers all the accounts that signed in with it. Fixing it needs a new key derivation
+  (salt bound to the address) and a migration of every account; noted for later.
+
+## Security review changes, seventh round (2026-12-15)
+
+- **Turning 2FA on or off is mailed.** Setup, turning it on and turning it off each send the owner a mail. With 2FA
+  on, recovery needs the code too, so an owner whose stolen session turned it on with someone else's app hears of it.
+- **Recovery is always mailed and logged.** `/auth/recover` writes `recovery_completed` and sends "Your vault was
+  recovered", also when the challenge step was skipped.
+- **A lock reached by guessing stays.** On the per-account 2FA counts, the owner's correct code starts the count over
+  only while no lock was reached; after one, only that attempt is given back and the doubling goes on.
+- **An account-key change can't be cancelled by another session.** One started by a session less than 15 minutes ago
+  can't be dropped by another session's start (`409`); an abandoned one can.
+- **Two confirmation links clicked at once** no longer deadlock: the user row is locked first.
+- **Sign-up mails per address:** at most 50 a day (was 100).
+- **Item rollbacks, everywhere.** The save count (`editSeq`) is checked on full re-downloads (resets) too, on trashed
+  copies (a trashed copy with older content keeps the newer content here and sends it again on restore), on the
+  server's answers to saves, restores and trashing (another id or other content is not taken; the next pull fetches
+  everything and finds it), and on a conflict answer (an older save there is built on, not made a conflict copy). A
+  copy without a count is now older than any counted one: every app writing now counts. A queued edit of a rolled-back
+  item is rebuilt on the served revision. What was found is shown in the sync status until the vault locks.
+- **Folder names have a save count too.** A renamed folder's name is encrypted with a count (a marked JSON of name and
+  count); names from older apps have none. A served name with a lower or no count than the one held is sent again.
+- **Items the server calls moved** into a team stay in the personal vault unless a team of this user really holds
+  them after a sync; otherwise the status says so.
+- **A purge that drops a live item** this device held is told in the status (it may have been deleted elsewhere).
+- **Web:** the master password leaves the sign-in form when the 2FA step expires; an unlock still running Argon2 stops
+  when the user is signed out (here or in another tab); a refresh answered after a sign-out in another tab doesn't
+  store its token again; a failed sign-in locks before it tells the server and waits at most 5 seconds.
+- **Extension:** a failed sign-in locks and drops the session-storage key before it tells the server, and waits at
+  most 5 seconds; during sign-out it is "locked", not "unlocked", while the server answers.
+- **Accepted limits.** Which folder an item is in, a folder's parent and whether a row is trashed are not encrypted:
+  a server can move items between folders, or trash them, unnoticed (trashing doesn't lose content). Protecting this
+  needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
+  day; the owner can sign up the next day.
+
+## Security review changes, eighth round (2026-12-15)
+
+- **A save answered at a lower revision isn't taken.** The server could echo this device's own content at a revision
+  below the one it held: the save was dropped and the older copy stayed with nothing newer to compare it with. An
+  answer (normal or through a 409) must now be at least the revision held and above the one the save was built on;
+  otherwise the save stays queued, the sync stops with `rolled_back`, and it is sent again on the next sync.
+- **Folder answers are checked like item answers.** A rename, trash or restore answered with another id, name or
+  parent keeps this device's copy and fetches everything on the next pull.
+- **An account-key change refuses an older save.** Held rows carry their save count, trashed rows included; a served
+  copy with a lower count (or none) at a newer revision stops the change (`rotation_refused`). Before, the older
+  copy was re-encrypted and became the only one.
+- **A rename that wins a conflict counts above the copy it overwrites**, so a device that renamed more often no longer
+  takes it for an older one and sends its own name back.
+- **Save counts stop at 2^52.** A higher count (written by a team member) counts as none: it can't make a copy that
+  always wins, nor make the next save fail.
+- **Sign-out shows the vault locked at once** on web and phone too (the extension did since the seventh round), while
+  the server is told. On the web, a failed logout no longer stops the cleanup of a failed sign-in (the refresh token
+  goes); a sign-out during the last step of an unlock wins; a sign-in as someone else in another tab closes this one.
+  The extension drops the key in session storage before the lock deadline, and clears the clipboard last, waiting at
+  most 2 s.
+- **Account-key changes.** Another session's change holds the account only while that session is live (not signed
+  out, not expired), and a session that starts again keeps its first start time. Only the session that started a
+  change can add rows to it or commit it.
+- **"Someone is trying your 2FA code" is mailed once** per run of guesses (when they first reach the lock), not on
+  every later lock.

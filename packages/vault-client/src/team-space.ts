@@ -197,9 +197,17 @@ export class TeamSpace {
   /** Who signed the first list holding this user (memory only; see `startingSigner`). */
   private firstSigner: string | undefined;
 
-  constructor(dto: TeamDto, sealed: Map<number, string> = new Map()) {
+  /**
+   * The lowest key version this device takes for the team: the highest it held before it was dropped (removed, then
+   * invited again). The sealed keys were wiped with it, so without this a server could hand a rejoined member an
+   * older key, one a member removed since holds (seventh review).
+   */
+  floor = 0;
+
+  constructor(dto: TeamDto, sealed: Map<number, string> = new Map(), floor = 0) {
     this.dto = dto;
     this.sealed = sealed;
+    this.floor = floor;
   }
 
   get id(): string {
@@ -221,7 +229,7 @@ export class TeamSpace {
   }
 
   private highest(): number {
-    return Math.max(this.confirmed ? this.version : 0, ...this.sealed.keys());
+    return Math.max(this.confirmed ? this.version : 0, this.floor, ...this.sealed.keys());
   }
 
   /** The current key and its ref, if opened. */

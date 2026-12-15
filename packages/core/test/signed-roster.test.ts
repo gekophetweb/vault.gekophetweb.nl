@@ -171,6 +171,13 @@ describe("verifyRosterStep", () => {
     expect(await verifyRosterStep(prev, next, generateKey())).toEqual({ ok: false, reason: "key_commit" });
   });
 
+  it("refuses another key at the same key version, even one that matches what the caller passes", async () => {
+    const prev = await first();
+    const other = generateKey();
+    const next = await nextOf(prev, {}, other);
+    expect(await verifyRosterStep(prev, next, other)).toEqual({ ok: false, reason: "key_commit" });
+  });
+
   it("refuses a keyVersion jump of 2", async () => {
     const prev = await first();
     const next = await nextOf(prev, { keyVersion: 3 });

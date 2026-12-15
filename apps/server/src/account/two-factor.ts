@@ -21,6 +21,8 @@ import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
+import { accountTotpGate, notifyTwoFactor } from "./routes.js";
+import { accountRateLimit } from "../security/rate-limit.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
@@ -93,6 +95,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db, config } = deps;
   const app = new Hono<AuthEnv>();
   const auth = requireAuth(deps);
+  const changes = accountRateLimit("2fa", deps);
 
   app.onError((err, c) => {
     if (err instanceof BadBody) return fail(c, 400, "validation", err.message);
@@ -115,7 +118,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
   const guarded = (c: Parameters<typeof fail>[0], u: User, run: () => Promise<GuardOutcome>) =>
     guardedByEmail(deps, c, u.email, u.id, run);
 
-  app.post("/2fa/setup", auth, async (c) => {
+  app.post("/2fa/setup", auth, changes, async (c) => {
     const { authKey } = await parseBody(c, S.TwoFactorSetupRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -132,6 +135,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
         .where(eq(users.id, u.id));
       await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
+      await notifyTwoFactor(deps, u.email, "setup");
       const otpauthUri = toOtpauthUri({
         secret,
         issuer: "Vault",
@@ -144,7 +148,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
-  app.post("/2fa/enable", auth, async (c) => {
+  app.post("/2fa/enable", auth, changes, async (c) => {
     const { code } = await parseBody(c, S.TwoFactorEnableRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -160,7 +164,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
       // A session stolen before 2FA went on must not outlive it: every other session is signed out.
       const rows = await db.orm.transaction(async (tx) => {
-        await lockUnchanged(tx, u);
+        await lockUnchanged(tx, u, c.get("sessionId"));
         const updated = await tx
           .update(users)
           .set({ totpLoginSecretEnc: pending, totpLoginPendingEnc: null, totpLoginLastStep: step })
@@ -173,11 +177,13 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: fail(c, 409, "conflict", "Setup changed, start again"), failed: false };
       }
       await audit(db, u.id, "2fa_enabled", auditReq(c, config.preloginSecret));
+      // With 2FA on, recovery needs the code too: an owner who didn't do this must hear of it.
+      await notifyTwoFactor(deps, u.email, "enabled");
       return { res: c.body(null, 204), failed: false };
     });
   });
 
-  app.post("/2fa/disable", auth, async (c) => {
+  app.post("/2fa/disable", auth, changes, async (c) => {
     const b = await parseBody(c, S.TwoFactorDisableRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -188,11 +194,11 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!u.totpLoginSecretEnc) {
         return { res: fail(c, 400, "validation", "Two-factor authentication is not enabled"), failed: false };
       }
-      if (!(await verifyLoginTotp(deps, { ...u, totpLoginSecretEnc: u.totpLoginSecretEnc }, b.code))) {
-        return { res: badCode(c), failed: true };
-      }
+      // The same per-account lock as the other account changes: guesses from many networks are counted together.
+      const gate = await accountTotpGate(deps, c, u, u.email, b.code, "account");
+      if (gate) return gate.failed ? { res: badCode(c), failed: true } : gate;
       await db.orm.transaction(async (tx) => {
-        await lockUnchanged(tx, u);
+        await lockUnchanged(tx, u, c.get("sessionId"));
         await tx
           .update(users)
           .set({ totpLoginSecretEnc: null, totpLoginPendingEnc: null, totpLoginLastStep: null })
@@ -200,6 +206,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         await revokeOtherSessions(tx, u.id, c.get("sessionId"), deps.clock());
       });
       await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
+      await notifyTwoFactor(deps, u.email, "disabled");
       return { res: c.body(null, 204), failed: false };
     });
   });

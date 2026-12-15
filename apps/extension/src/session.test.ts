@@ -125,6 +125,30 @@ describe("ExtensionSession", () => {
     expect(clear).toHaveBeenCalledTimes(2);
   });
 
+  it("a clipboard clear that hangs doesn't keep the vault open: the key goes first (eighth review)", async () => {
+    const server = await fakeServer();
+    let calledWithKey: boolean | null = null;
+    const clear = vi.fn(async () => {
+      calledWithKey = Object.keys(await browser.storage.session.get()).length > 0;
+      await new Promise(() => undefined);
+    });
+    const s = new ExtensionSession({ storage: freshStorage(), fetch: server.fetch, deviceName: "Chrome extension", clearClipboard: clear });
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    await s.account()!.personal.idle();
+    vi.useFakeTimers();
+    try {
+      const locking = s.lock();
+      await vi.waitFor(() => expect(clear).toHaveBeenCalled());
+      expect(calledWithKey).toBe(false);
+      expect(s.state().phase).toBe("locked");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await locking;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks for the 2FA code", async () => {
     const server = await fakeServer({ totp: "123456" });
     const s = newSession(server.fetch);
@@ -322,6 +346,30 @@ describe("ExtensionSession", () => {
     await signingIn;
     expect(s.state().phase).toBe("locked");
     expect(await browser.storage.session.get()).toEqual({});
+  });
+
+  it("sign-out drops the key in session storage before the server answers (sixth review)", async () => {
+    const server = await fakeServer();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let asked = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (pathOf(input) === "/api/auth/logout") {
+        asked = true;
+        await held;
+      }
+      return server.fetch(input, init);
+    });
+    const s = await signedIn(server, freshStorage(), fetch);
+    expect(await browser.storage.session.get()).not.toEqual({});
+    const signingOut = s.signOut();
+    await vi.waitFor(() => expect(asked).toBe(true));
+    expect(await browser.storage.session.get()).toEqual({});
+    // Not "unlocked" while waiting: timers and alarms see a closed vault (seventh review).
+    expect(s.state().phase).not.toBe("unlocked");
+    release();
+    await signingOut;
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null });
   });
 
   it("a refresh finishing during sign-out puts no token back", async () => {

@@ -439,7 +439,7 @@ type FakeUser = {
  * (`teamKeyLinks`), and hides keyVersion, rotationPending and memberCount from accepted members.
  * A confirm, role change or rotation with `rosterSeq` appends a signed list (`rosters`, `teamRosters`) under a
  * `seq` compare-and-swap (instead of the `baseRosterEnc` one); a rotation's `removeUserIds` go in the same
- * request (all or nothing; members of any status; one who isn't a member is a 409; the caller among them is a
+ * request (all or nothing; members of any status; one who isn't a member (left already) is skipped, as on the server; the caller among them is a
  * 400). With `requireSignedRosters` (on by default), an admin's DELETE of a confirmed member of a team with a
  * signed list is a 426, as in apps/server/src/teams/members.ts; other removals stay plain. Fetching a member's public key records the admin `confirmingAdmin` names to them.
  * Each user's encrypted space list is returned on every personal sync; its PUT is a compare-and-swap
@@ -807,7 +807,6 @@ export class FakeServer {
         // A signed removal (removeUserIds): those members go in this same request, all or nothing.
         const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
         if (removing.has(userId.toLowerCase())) throw this.verdict("validation", "Invalid request", 400);
-        if ([...removing].some((id) => !t.members.has(id))) this.conflict();
         const confirmed = [...t.members].filter(([id, m]) => m.status === "confirmed" && !removing.has(id)).map(([id]) => id);
         const same = (got: string[], want: string[]) =>
           got.length === want.length && new Set(got).size === got.length && want.every((x) => got.includes(x));

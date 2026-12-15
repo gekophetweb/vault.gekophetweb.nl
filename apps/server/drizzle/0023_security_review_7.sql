@@ -1,0 +1,1 @@
+ALTER TABLE "key_rotations" ADD COLUMN "session_id" uuid;

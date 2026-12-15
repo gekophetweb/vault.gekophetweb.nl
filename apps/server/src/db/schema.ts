@@ -287,6 +287,7 @@ export const items = pgTable(
   (t) => [
     index("items_user_revision_idx").on(t.userId, t.revision),
     index("items_team_revision_idx").on(t.teamId, t.revision),
+    index("items_created_by_idx").on(t.createdBy),
     check("items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
     // An item's folder is in its own space (see folders).
     foreignKey({ name: "items_folder_team_fk", columns: [t.folderId, t.teamId], foreignColumns: [folders.id, folders.teamId] }),
@@ -319,6 +320,12 @@ export const auditLog = pgTable(
     targetUserId: uuid("target_user_id").references(() => users.id, { onDelete: "set null" }),
     /** A short detail of the event: the new role, or the email of a sent or revoked invite. */
     detail: text("detail"),
+    /**
+     * Team rows: the actor's and the target's email when the row was written (eighth review), so a deleted account
+     * still shows who did what in the team's log. Null on personal rows.
+     */
+    actorEmail: text("actor_email"),
+    targetEmail: text("target_email"),
     ipHash: text("ip_hash"),
     userAgent: text("user_agent"),
     createdAt: ts("created_at").notNull().defaultNow(),
@@ -378,6 +385,8 @@ export const keyRotations = pgTable("key_rotations", {
     .notNull()
     .unique()
     .references(() => users.id, { onDelete: "cascade" }),
+  /** The session that started it: another one can't drop it while it is fresh (KEY_ROTATION_HOLD_MS). */
+  sessionId: uuid("session_id"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 

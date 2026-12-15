@@ -171,18 +171,26 @@ Every change to members or roles is a new signed list, made on an admin's device
 
 ### 5.4 The safety-number check (core, all three apps)
 
-- **Safety number for a pair:** `SHA-256("vault/safety/v1" ‖ sort(signPubA, signPubB))`, expanded with HKDF into
-  the digits (5 bytes per group, so every group is uniform), shown as 12 groups of 5 digits (60 digits). Both people see the same number. *(my call: a pairwise number
-  built from both keys, as in Signal, so one comparison covers both directions.)*
-- **Typed, not clicked.** When the check starts, each device picks **four of the 12 groups at random**
-  and asks its user to type them as the other person reads them out; it compares with what it computed.
+- **Safety number for a pair:** one half per person, the lower user id (lowercased) first: each half is
+  `PBKDF2-SHA256(signPub, salt "vault/safety/v3/half\n" + lowercased userId, 100 000 rounds)`, 30 bytes, shown as 6
+  groups of 5 digits (5 bytes per group, so every group is uniform); 12 groups (60 digits) in all. Both people see the
+  same number. The QR payload is `vault-safety:3:` and the 60 digits. *(v1 was one hash of both keys; v2, from the
+  sixth security review, had unsalted halves in key byte order. Changed again in the seventh review, 2026-12-15: see
+  the seventh-round section.)*
+- **Typed, not clicked.** Each device shows its user **their own code**: the 6 groups of the half made from their own
+  key, which they read out. When the check starts, it picks **four groups at random of the other person's code**
+  (groups 1–6 of it), and asks its user to type them as the other person reads them out from their own screen; it
+  compares with the half it computed for that person. *(Changed in the eighth security review, 2026-12-15: before, both
+  screens showed the whole 12-group number and named groups by their place in it, so a server that showed both people
+  one made-up person sorting after them both made the two numbers share that person's half, and both read it to each
+  other. Now each reads a code made from their own key, which only they hold.)*
   The groups are picked only after both keys are fixed, so a forged key would have to match the whole
   number, not a known part of it. *(Fixed positions, such as "the last 10 digits", would be ~33 bits: a
   forger could generate keys until those digits match.)* The phone app can also scan the other device's
   QR code, which compares the whole number. A device that computed a different number (the server
   swapped a key on either side) never matches; a wrong entry starts a new check with new groups, asking
-  more of them after each miss (4, then 8, then all 12; a pass resets it). *(Was 2/4/12; raised in the security
-  review of 2026-12-13: two groups are ~33 bits, which a forger with many tries could reach.)* The own number is
+  more of them after a miss (4, then all 6 of the other person's half; a pass resets it). *(Was 2/4/12, then 4/8/12
+  over both halves; changed in the seventh security review, 2026-12-15.)* The own number is
   shown while it is read out, then hidden while the other person's groups are typed, so the user can't copy it in. The level is stored on the
   device, so restarting the app doesn't reset it *(changed after final review)*.
 - **One conversation, both sides at once.** *(my call, after review: a second call per member would
@@ -383,7 +391,7 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
 
 - Canonical JSON with sorted keys as the signed format (§5.1).
 - `keyCommit` reuses the anchor HMAC rather than a new hash (§5.2).
-- Pairwise 60-digit safety number; two random groups of 5 typed per side, or a QR scan (§5.4).
+- Pairwise 60-digit safety number, one stretched half per key; random groups of 5 from both halves typed per side, or a QR scan (§5.4).
 - Each user signs their own X25519 key (`keySig`), so the check covers both keys (§5.1).
 - One conversation: the check happens before confirm, with a new endpoint an accepted member may call
   for the confirming admin's signing key (§5.4).
@@ -462,3 +470,50 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   itself listed with keys that aren't its own, never trusts that list, and tells the user to ask an admin to remove
   and invite them again.
 - **Small-order signing keys** never verify (`zip215: false`, RFC 8032 rules).
+
+## Security review changes, sixth round (2026-12-14)
+
+- **Safety numbers per key, stretched.** The number was one hash of both keys, so a server swapping both could search
+  for a collision between two numbers it controls (about 2^50 work for a 3% chance at 4 groups). Now each half comes
+  from one key alone (§5.4) and every group asked is split over both halves: the server must match each real half on
+  its own, and each key it tries costs 100 000 PBKDF2 rounds. Matching 3 of a half's 6 groups for both keys (a 4%
+  chance at 4 groups) is now about 2^67 work. Devices on an older app compute the old number, so a check between an
+  old and a new app never passes: both update first.
+- **A list at the same key version keeps its key commit.** `verifyRosterStep` refuses a step with the same key version
+  and a different `keyCommit` (`key_commit`), even one that matches the key the caller passes.
+
+## Security review changes, seventh round (2026-12-15)
+
+- **The check asks only the other person's half, salted with their user id** (§5.4, `vault/safety/v3`). In the sixth
+  round's layout a device's own half was always right, so only 2 of the 4 groups it asked counted against the one key
+  a server could swap there, and a half depended on the key alone: one table of keys worked against every user (about
+  2^48 work once for a 1-in-15 pass). Now all 4 groups asked come from the other person's half, and that half is
+  salted with their user id: matching 4 of its 6 groups is about 2^83 work for that one user (a 1-in-15 chance). A
+  miss asks all 6. The QR compares the whole number as before. Apps from before this compute another number: both
+  update before checking.
+- **Someone removed while only invited, back in a trusted list.** A list carries no time, so a device can't tell a
+  list the server held back (one confirming them before the removal) from a later invite by another admin. The admin
+  device that removed them shows a warning on the team (`removed_member_back`) when a list it trusts has them again,
+  until it locks; it removes nobody on its own. Confirming them again on that device ends the warning for them.
+
+## Security review changes, eighth round (2026-12-15)
+
+- **Each person reads their own code** (§5.4). In the seventh round's layout both screens showed the whole number and
+  asked for groups by their place in it. The server could name one made-up person (an id sorting after both, a key of
+  its own) to both sides: both numbers then shared that half, the asked groups were all in it, and both people read
+  the same digits to each other, so the check passed and the admin sealed the team key to the server. Now each screen
+  shows its own 6-group code, made from that device's own key, and asks groups 1–6 of the other person's code: what the
+  other person reads out comes from their real key, which the server can't make match. The QR still compares the whole
+  number.
+- **The server can't name you as your own admin.** A member's check refuses a confirming admin with the member's own
+  id or signing key (`roster_invalid`).
+- **The admin's miss level is per team**, not per member: the server picks which user id a new member has, so a new id
+  each time no longer starts the check at its lowest level again.
+- **"Don't confirm" shows again** at the top level (6 groups); it compared with 12.
+- **The "removed member is back" warning is kept on the device** (`removedBack` in the team cache, `TeamView.removedBack`),
+  not only in the team's last error, so a later error, a sync or a lock can't hide it. It ends when this admin confirms
+  or removes them, or says another admin invited them again (`dismissRemovedBack`). Opening their confirmation and
+  cancelling it no longer forgets the removal.
+- **The salt's claim depends on honest ids.** The user id in a half's salt is the one the server gives the device
+  being attacked, so one table for a fixed made-up id works against everyone's real half. That is about 2^62 table
+  entries for a 1-in-15 pass, which isn't practical; the seventh round's "2^83 work per user" holds only for real ids.

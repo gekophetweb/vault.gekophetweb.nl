@@ -33,6 +33,7 @@ import {
   type ItemPayload,
   type SignedRoster,
   type TeamNotes,
+  safetyQrPayload,
 } from "@vault/core";
 import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
@@ -1124,6 +1125,37 @@ describe("VaultAccount", () => {
       expect(c2.rejoinedTeams()).toEqual([teamId]);
     });
 
+    it("a rejoined member doesn't take a key older than the one it held before the drop (seventh review)", async () => {
+      const { w, a, c, storageC, teamId } = await dropped();
+      const t = w.server.team(teamId);
+      const atOne = structuredClone(t.members.get(C)!);
+      t.rotationPending = true;
+      await a.sync();
+      await a.rotate(teamId);
+      await c.sync();
+      expect(c.team(teamId)!.keyVersion).toBe(2);
+      // Dropped, then listed again with the version-1 key it really held once.
+      const real = t.members.get(C)!;
+      t.members.delete(C);
+      await c.sync();
+      expect(c.team(teamId)).toBeUndefined();
+      t.members.set(C, atOne);
+      t.space.keyVersion = 1;
+      await c.sync();
+      await c.acknowledgeTeam(teamId);
+      expect(c.team(teamId)?.keyVersion).not.toBe(1);
+      // After a reload too.
+      c.lock();
+      const c2 = await open(w, C, storageC);
+      await c2.sync();
+      expect(c2.team(teamId)?.keyVersion).not.toBe(1);
+      // The real current key is taken.
+      t.members.set(C, real);
+      t.space.keyVersion = 2;
+      await c2.sync();
+      expect(c2.team(teamId)!.keyVersion).toBe(2);
+    });
+
     it("a genuine re-invite after a removal works once the user acknowledges the team", async () => {
       const { w, a, c, teamId } = await dropped();
       await a.remove(teamId, C);
@@ -1563,6 +1595,30 @@ describe("VaultAccount", () => {
       expect(names(a2.team(teamId)!.vault.items())).toEqual(["Mine"]);
     });
 
+    it("a team that can't be reached confirms no move: the personal copy stays (eighth review)", async () => {
+      const w = world();
+      const a1 = await open(w, A);
+      const teamId = await a1.createTeam("Ops");
+      const id = await a1.personal.saveItem(null, login("Mine"), null);
+      await a1.sync();
+      let down = false;
+      const real = w.server.client(A);
+      const api = Object.assign({ ...real }, {
+        teamSync: (...args: Parameters<typeof real.teamSync>) => (down ? Promise.reject(new TypeError("offline")) : real.teamSync(...args)),
+      });
+      const a2 = await VaultAccount.open({ signedRosters: false, api, storage: new MemoryStorage(), userId: A, accountKey: w.keys[A]!, userKeys: w.server.user(A).keys });
+      await a2.sync();
+      expect(a2.team(teamId)).toBeDefined();
+      await a1.moveToTeam(id, teamId, null);
+      // The team cache here has the item; the team then can't be reached: a cached copy confirms nothing.
+      await a2.team(teamId)!.vault.sync();
+      expect(a2.team(teamId)!.vault.items().some((i) => i.id === id)).toBe(true);
+      down = true;
+      await a2.personal.sync();
+      expect(a2.personal.items().some((i) => i.id === id)).toBe(true);
+      expect(a2.personal.status().lastError?.code).toBe("moved_unconfirmed");
+    });
+
     it("an edit of a moved item pushed before the move is seen becomes a conflict copy", async () => {
       const w = world();
       const a1 = await open(w, A);
@@ -1792,8 +1848,7 @@ describe("VaultAccount", () => {
       await b.acceptInvite((await b.invites())[0]!.id);
       // The admin checks and confirms; the member's device never did its side.
       const check = await a.confirm(teamId, B);
-      const groups = check.groups;
-      expect(await check.submit(check.ask.map((i) => groups[i]!))).toBe(true);
+      expect(await check.submitQr(check.qr)).toBe(true);
       await check.commit();
       await b.sync();
       expect(b.team(teamId)).toBeUndefined();
@@ -1840,12 +1895,12 @@ describe("VaultAccount", () => {
 
       const signPub = (w: World, userId: string) => fromB64url(w.server.user(userId).keys!.signPublicKey!);
       /** A check that passes on this side only (as if the other person read the right digits out). */
-      const pass = async (s: CheckSession) => expect(await s.submit(s.ask.map((i) => s.groups[i]!))).toBe(true);
+      const pass = async (s: CheckSession) => expect(await s.submitQr(s.qr)).toBe(true);
       /** `member` and `admin` both do their side of the check, each typing what the other one shows. */
       async function checkBoth(admin: VaultAccount, member: VaultAccount, teamId: string, memberId: string) {
         const mine = await member.checkWithAdmin(teamId);
         const theirs = await admin.checkMember(teamId, memberId);
-        expect(theirs.groups).toEqual(mine.groups);
+        expect(theirs.qr).toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
       }
@@ -2321,8 +2376,8 @@ describe("VaultAccount", () => {
         await b2.sync();
         const theirs2 = await a2.checkMember(teamId, B);
         const mine2 = await b2.checkWithAdmin(teamId);
-        expect(theirs2.ask).toHaveLength(8);
-        expect(mine2.ask).toHaveLength(8);
+        expect(theirs2.ask).toHaveLength(6);
+        expect(mine2.ask).toHaveLength(6);
         // A pass resets it, also after a reload.
         expect(await mine2.submit(mine2.ask.map((i) => theirs2.groups[i]!))).toBe(true);
         expect(await theirs2.submit(theirs2.ask.map((i) => mine2.groups[i]!))).toBe(true);
@@ -2419,7 +2474,7 @@ describe("VaultAccount", () => {
         await b.sync();
         // B's own device refuses a starting list that holds a signing key that isn't B's.
         await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
-        expect(theirs.groups).not.toEqual(await safetyNumber(signPub(w, A), signPub(w, B)));
+        expect(theirs.qr).not.toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
 
         // The server (with a removed member's K1) signs seq 2 "as B" with the planted key, for a team key of its own.
         const forgedKey = createTeamKey();
@@ -2482,7 +2537,7 @@ describe("VaultAccount", () => {
         const mine = await b.checkWithAdmin(teamId);
         expect(mine.admin).toEqual({ userId: A, email: EMAIL[A] });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.groups).toEqual(mine.groups);
+        expect(theirs.qr).toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         const from = w.server.calls.length;
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
@@ -2513,13 +2568,13 @@ describe("VaultAccount", () => {
         const forged = await createSignKeys(generateKey());
         w.server.signKeyOverride.set(B, { signPublicKey: forged.upload.signPublicKey });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.groups).toEqual(await safetyNumber(signPub(w, A), signPub(w, B)));
+        expect(theirs.qr).toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
         const mine = await b.checkWithAdmin(teamId);
-        expect(mine.groups).toEqual(theirs.groups);
+        expect(mine.qr).toBe(theirs.qr);
         // A miss asks more groups in the admin's next session for that member.
         expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
-        expect((await a.checkMember(teamId, B)).ask).toHaveLength(8);
+        expect((await a.checkMember(teamId, B)).ask).toHaveLength(6);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         await b.sync();
         expect(b.team(teamId)!.trustState).toBe("trusted");
@@ -2753,7 +2808,7 @@ describe("VaultAccount", () => {
         await a2.sync();
         expect(a2.team(teamId)!.trustState).toBe("trusted");
         const check = await a2.checkMember(teamId, C);
-        expect(await check.submit(check.ask.map((i) => check.groups[i]!))).toBe(true);
+        expect(await check.submitQr(check.qr)).toBe(true);
         await a2.setRole(teamId, C, "admin");
         await a.sync();
         expect(trusted(a, teamId)!.body.seq).toBe(w.server.team(teamId).rosterSeq);
@@ -2802,7 +2857,7 @@ describe("VaultAccount", () => {
         // A new check with the admin who signed the newest list clears it.
         const recheck = await c.checkWithAdmin(teamId);
         expect(recheck.admin.userId).toBe(A);
-        expect(await recheck.submit(recheck.ask.map((i) => recheck.groups[i]!))).toBe(true);
+        expect(await recheck.submitQr(recheck.qr)).toBe(true);
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.teamsAwaitingCheck()).toEqual([]);
         await c.sync();
@@ -3060,15 +3115,28 @@ describe("VaultAccount", () => {
         expect(t.space.keyVersion).toBe(1);
       });
 
-      it("two removals that aren't finished are finished in one step, as the admin says", async () => {
+      it("a removal this device still owes goes along with the next one, even when the server gave access back (seventh review)", async () => {
         const { w, a, teamId } = await team3();
         const t = w.server.team(teamId);
         w.server.failRotations = 100;
         await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: "conflict" });
         w.server.failRotations = 0;
+        // The server quietly lifts B's suspension; removing C still removes B, who doesn't get the new key.
+        t.members.get(B)!.suspended = false;
+        await a.remove(teamId, C);
+        expect([t.members.has(B), t.members.has(C)]).toEqual([false, false]);
+        expect(t.space.keyVersion).toBe(2);
+      });
+
+      it("two removals that aren't finished, started elsewhere, are finished in one step, as the admin says", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        // Suspended by another admin's device: nothing remembered here.
+        t.members.get(B)!.suspended = true;
+        t.members.get(C)!.suspended = true;
+        await a.sync();
         // Each one's rotation stops at the other.
         await expect(a.remove(teamId, C)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
-        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: REMOVAL_UNFINISHED });
         expect([t.members.get(B)!.suspended, t.members.get(C)!.suspended]).toEqual([true, true]);
         await a.remove(teamId, B, { alongWith: [C] });
         expect([t.members.has(B), t.members.has(C)]).toEqual([false, false]);
@@ -3128,6 +3196,18 @@ describe("VaultAccount", () => {
         w.server.noSuspend = true;
         await a.remove(teamId, B);
         expect(w.server.team(teamId).members.has(B)).toBe(false);
+      });
+
+      it("a server that answers 404 and hides the member doesn't skip the key change, and they are listed for the passwords", async () => {
+        const { w, a, teamId } = await team3();
+        const t = w.server.team(teamId);
+        w.server.noSuspend = true;
+        w.server.hideFromMembers.add(B);
+        await a.remove(teamId, B, { emails: new Map([[B, "bee@example.com"]]) });
+        expect(t.space.keyVersion).toBe(2);
+        expect(t.members.has(B)).toBe(false);
+        const notes = await a.notes(teamId);
+        expect(notes.removals.map((r) => r.email)).toContain("bee@example.com");
       });
 
       it("a lock while something is signed or sealed sends nothing, not even after a quick unlock", async () => {
@@ -3353,7 +3433,7 @@ describe("VaultAccount", () => {
         await b0.acceptInvite((await b0.invites())[0]!.id);
         // The admin's side of the check passes; B's release-A device can't do its side (signed lists off).
         const check = await a.confirm(teamId, B);
-        expect(await check.submit(check.ask.map((i) => check.groups[i]!))).toBe(true);
+        expect(await check.submitQr(check.qr)).toBe(true);
         await expect(b0.checkWithAdmin(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
         await check.commit();
         await a.team(teamId)!.vault.saveItem(null, login("One"), null);
