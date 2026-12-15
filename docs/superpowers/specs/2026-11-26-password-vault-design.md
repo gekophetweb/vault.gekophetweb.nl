@@ -319,10 +319,13 @@ Settings > Security > **Re-encrypt vault** (web app) moves everything under a ne
 have had the vault open or held the recovery key. The master password stays.
 
 - **What moves.** Every personal item, the trash included, gets a fresh item key wrapped under the new account key;
-  folder names and the space list are sealed again; the X25519 and Ed25519 private keys are wrapped under the new
-  key. The keypairs themselves stay, so team keys sealed to the account and safety numbers keep working (a team's
-  own key is rotated by its admins, as before). The client re-encrypts the exact plaintext bytes, so fields and
-  space-list entries a newer client wrote survive.
+  folder names and the space list are sealed again; the Ed25519 private key is wrapped under the new key. The
+  X25519 keypair is replaced (2026-12-15, `2026-12-15-account-key-new-keypair-design.md`): the new public key goes
+  up with a `keySig` from the unchanged signing key, every confirmed membership's team key is sealed again to it,
+  and those teams are marked `rotation_pending`, so personal vaults and teams this user administers get a new team
+  key on the next sync and other teams when one of their admins next syncs. The signing key stays, so safety
+  numbers keep working. The client re-encrypts the exact plaintext bytes, so fields and space-list entries a newer
+  client wrote survive.
 - **How.** `POST /api/account/key-rotation` starts one (an unfinished one of the account is dropped). The client
   takes a full sync, re-encrypts and uploads the rows in batches (`PUT .../rows`, under the 512 KiB account body cap;
   a vault may hold 64 MiB), then commits (`POST .../commit`) with the password proof, the 2FA code when on, new

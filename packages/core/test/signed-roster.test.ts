@@ -236,10 +236,17 @@ describe("verifyStartingList", () => {
     });
   });
 
-  it("refuses when my keys differ from the ones listed", async () => {
+  it("takes me listed with an encryption key my own signing key vouched for: one I had before an account-key change", async () => {
     const prev = await first();
     const list = await nextOf(prev);
-    const other = { ...me(carol), publicKey: toB64url(x25519.getPublicKey(generateKey())) };
+    const now = { ...me(carol), publicKey: toB64url(x25519.getPublicKey(generateKey())) };
+    expect(await verifyStartingList(list, prev, teamKey, { checkedAdmin, me: now, mustAddMe: true })).toEqual({ ok: true });
+  });
+
+  it("refuses when the signing key listed for me isn't mine", async () => {
+    const prev = await first();
+    const list = await nextOf(prev);
+    const other = { ...me(carol), signPublicKey: toB64url(ed25519.getPublicKey(ed25519.utils.randomSecretKey())) };
     expect(await verifyStartingList(list, prev, teamKey, { checkedAdmin, me: other, mustAddMe: true })).toEqual({ ok: false, reason: "not_me" });
   });
 

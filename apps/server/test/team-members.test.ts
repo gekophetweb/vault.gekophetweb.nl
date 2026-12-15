@@ -838,7 +838,7 @@ describe("fifth review: removals, leaving and invites", () => {
     await invite(s, admin, t.id, "never@example.com");
     const gone = await makeTeam(s, admin);
     await invite(s, admin, gone.id, "other@example.com");
-    expect((await call(s, "DELETE", `/api/teams/${gone.id}`, admin.auth)).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${gone.id}`, admin.auth, { authKey: admin.authKey })).status).toBe(204);
     const row = (teamId: string, event: string) => db.sql`select detail, ip_hash, user_agent from audit_log where team_id = ${teamId} and event = ${event}`;
 
     await purgeAudit(db, new Date(Date.now() + 86_400_000));

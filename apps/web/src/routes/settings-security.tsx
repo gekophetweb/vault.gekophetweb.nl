@@ -9,7 +9,7 @@ import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { describeError } from "../errors";
-import { useAccount, useSession, useSessionState } from "../session-context";
+import { useAccount, useSession, useSessionState, useTeams } from "../session-context";
 
 export type AccountInfo = { email: string; twoFactorEnabled: boolean };
 
@@ -259,6 +259,22 @@ export function RecoveryKeySection({ twoFactorEnabled = false }: { twoFactorEnab
 
 // ---- account-key rotation ----
 
+/** Teams still waiting for an admin to change their key after a re-encryption (none: nothing shown). */
+function WaitingTeams({ teams }: { teams: readonly { id: string; name: string }[] }) {
+  if (teams.length === 0) return null;
+  return (
+    <div className="notice" role="status">
+      <p>Waiting for an admin to change the key of:</p>
+      <ul>
+        {teams.map((t) => (
+          <li key={t.id}>{t.name}</li>
+        ))}
+      </ul>
+      <p className="hint">This happens the next time one of their admins opens the vault app.</p>
+    </div>
+  );
+}
+
 /**
  * Re-encrypts the whole vault under a new account key (someone may have had it unlocked, or held the old recovery
  * key), with a new recovery key shown once afterwards. The master password stays; other devices are signed out.
@@ -276,6 +292,8 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
   const showCode = twoFactorEnabled || needCode;
   const { busy, error, run } = useAction();
   const id = useId();
+  // Teams where only an admin can change the key: whoever had the old key still knows the current one until then.
+  const waiting = useTeams().filter((t) => t.kind === "team" && t.role !== "admin" && t.rotationPending);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -298,6 +316,7 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
       {recoveryKey ? (
         <>
           <p>Your vault is re-encrypted and your other devices are signed out. Save your new recovery key: the old one no longer works.</p>
+          <WaitingTeams teams={waiting} />
           <RecoveryKeyBox
             recoveryKey={recoveryKey}
             email={email ?? ""}
@@ -312,10 +331,11 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
       ) : (
         <form onSubmit={submit} noValidate>
           <p className="hint">
-            Puts the items in your own vault under a new encryption key and makes a new recovery key. Do this if
-            someone may have had your vault open, or your recovery key. Your master password stays the same; your other
-            devices are signed out. Your other personal vaults and your teams keep their keys: someone who had your
-            vault open could still open those.
+            Puts your vaults under new encryption keys and makes a new recovery key. Do this if someone may have had your
+            vault open, or your recovery key. Your master password stays the same; your other devices are signed out.
+            Your other personal vaults and the teams you're an admin of get new keys too. In teams where you aren't an
+            admin, an admin's app changes the team key the next time it's open; until then, someone who had your vault
+            open could still read those teams.
           </p>
           <div className="field">
             <label htmlFor={`${id}-pw`}>Master password</label>
@@ -337,9 +357,12 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
           )}
           <Alert error={error} />
           {done && (
-            <p className="notice" role="status">
-              Your vault is re-encrypted.
-            </p>
+            <>
+              <p className="notice" role="status">
+                Your vault is re-encrypted.
+              </p>
+              <WaitingTeams teams={waiting} />
+            </>
           )}
           <button type="submit" className="btn" disabled={!pw || busy || (showCode && !code.trim())}>
             {busy ? "Re-encrypting…" : "Re-encrypt vault"}

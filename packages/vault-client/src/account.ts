@@ -9,7 +9,9 @@ import {
   plainServerMessage,
 } from "@vault/api-client";
 import {
+  DecryptError,
   VaultError,
+  openTeamKey,
   olderSave,
   type ItemPayload,
   createTeamKey,
@@ -1875,9 +1877,25 @@ export class VaultAccount {
     return removed;
   }
 
-  /** A team this user administers, with an open vault, that the server or a removal made here says needs a new key. */
+  /**
+   * A team this user administers, with an open vault, that the server or a removal made here says needs a new key,
+   * or whose trusted list still has this user's encryption key from before an account-key change (account-key new
+   * keypair design §3.2): whoever had the old account key holds that key, so a key change is owed whatever the
+   * server says.
+   */
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
-    return this.canRotate(s) && (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0);
+    return (
+      this.canRotate(s) &&
+      (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+    );
+  }
+
+  /** True when the list this device trusts for the team names this user with another encryption key than theirs now. */
+  private listedWithFormerKey(s: TeamSpace): boolean {
+    // The list as trusted here, without `signedList`'s checks: a device behind on the list owes nothing it can see yet.
+    const list = s.roster?.current() ?? null;
+    const mine = list?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
+    return !!mine && mine.publicKey !== this.keysDto.publicKey;
   }
 
   /** A team this user administers (`roleOf`: the trusted list's role, signed lists on), with an open vault. */
@@ -2488,8 +2506,9 @@ export class VaultAccount {
       for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
+      const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
       for (const d of cached.teams) {
-        const keys = cached.sealedKeys.filter((k) => k.teamId === d.id);
+        const keys = sealedKeys.filter((k) => k.teamId === d.id);
         const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])), this.floors.get(d.id) ?? 0);
         s.rejoin = this.tombstones.has(d.id);
         s.trustedAt = trustedAt.get(d.id) ?? null;
@@ -2511,11 +2530,43 @@ export class VaultAccount {
     });
   }
 
+  /**
+   * False when the cached sealed team keys were sealed to another encryption key than the account's now: an
+   * account-key change with a new keypair on another device (account-key new keypair design §3.2). They open nothing
+   * here any more, and keeping them would make the server's copy sealed to the new key look like a forged key.
+   */
+  private async heldKeysStillOpen(cached: CachedTeams): Promise<boolean> {
+    if (cached.sealedTo !== undefined) return cached.sealedTo === this.keysDto.publicKey;
+    const one = cached.sealedKeys[0];
+    if (!one || !this.userKeys) return true;
+    try {
+      const key = await openTeamKey(this.userKeys, one.wrappedTeamKey, { teamId: one.teamId, keyVersion: one.keyVersion }, this.userId);
+      key.fill(0);
+      return true;
+    } catch (err) {
+      if (err instanceof DecryptError) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Drops the held sealed keys, so each team takes its key as a new device does (checked against the space list's
+   * anchor). The highest version held stays the lowest one taken (the team's floor): the server can't use the drop
+   * to bring back an older key.
+   */
+  private forgetHeldKeys(cached: CachedTeams): CachedTeams["sealedKeys"] {
+    for (const k of cached.sealedKeys) {
+      this.floors.set(k.teamId, Math.max(this.floors.get(k.teamId) ?? 0, k.keyVersion));
+    }
+    return [];
+  }
+
   private saveCache(): Promise<void> {
     const v: CachedTeams = {
       userId: this.userId,
       teams: [...this.spaces.values()].map((s) => s.dto),
       sealedKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+      sealedTo: this.keysDto.publicKey,
       known: [...this.known],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
       personal: [...this.personalIds],

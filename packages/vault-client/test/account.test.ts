@@ -58,6 +58,7 @@ import {
   TEAM_TRUST_CONFLICT,
   TRUSTED_MEMBER_MISSING,
   USER_KEYS_CHANGED,
+  rotateAccountKey,
   VaultAccount,
   VaultLockedError,
   type AccountApi,
@@ -1775,6 +1776,94 @@ describe("VaultAccount", () => {
       await c.sync();
       return { w, a, b, c, storageA, storageC, teamId };
     }
+
+    describe("account-key change: a new keypair (account-key new keypair design)", () => {
+      const FAST = { alg: "argon2id" as const, memoryKiB: 1024, iterations: 1, parallelism: 1 };
+      /** `userId` re-encrypts their vault (with a new keypair); returns their old keys. */
+      async function reencrypt(w: World, userId: string) {
+        const before = w.server.user(userId).keys!;
+        const old = await openUserKeys(w.keys[userId]!, before);
+        const r = await rotateAccountKey({
+          api: w.server.client(userId),
+          userId,
+          email: EMAIL[userId]!,
+          accountKey: w.keys[userId]!,
+          accountKeyVersion: w.server.user(userId).accountKeyVersion,
+          askAgainMs: 0,
+          password: "correct horse battery staple",
+          kdf: FAST,
+          currentAuthKey: "x".repeat(43),
+          userKeys: before,
+        });
+        expect(r.newKeypair).toBe(true);
+        expect(r.userKeys.publicKey).not.toBe(before.publicKey);
+        expect(r.userKeys.signPublicKey).toBe(before.signPublicKey);
+        w.keys[userId] = r.accountKey;
+        return { old, r };
+      }
+      const listed = (list: SignedRoster | null, userId: string) => list?.body.members.find((m) => m.userId === userId);
+
+      it("a member's change: their team keeps working on their devices, and the admin's next key change takes the new key", async () => {
+        const { w, a, teamId } = await team3();
+        const { old, r } = await reencrypt(w, B);
+        expect(w.server.team(teamId).rotationPending).toBe(true);
+        // B's new device: the team opens with the key sealed again, and B's own former key in the list is no alarm.
+        const b2 = await openSigned(w, B);
+        await b2.sync();
+        expect(b2.team(teamId)).toBeDefined();
+        expect(b2.team(teamId)!.lastError).toBeNull();
+        expect(b2.team(teamId)!.vault.items().map((i) => i.payload.name)).toContain("One");
+        // A's next sync changes the key, sealed to B's new key and listing it.
+        await a.sync();
+        expect(a.team(teamId)!.lastError).toBeNull();
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        expect(listed(trusted(a, teamId), B)?.publicKey).toBe(r.userKeys.publicKey);
+        const sealedToB = w.server.team(teamId).members.get(B)!.wrappedTeamKey!;
+        await expect(openTeamKey(old, sealedToB, { teamId, keyVersion: 2 }, B)).rejects.toThrow();
+        await b2.sync();
+        expect(b2.team(teamId)!.keyVersion).toBe(2);
+        expect(b2.team(teamId)!.vault.items().map((i) => i.payload.name)).toContain("One");
+        expect(listed(trusted(b2, teamId), B)?.publicKey).toBe(r.userKeys.publicKey);
+      });
+
+      it("a new key the member's own signing key didn't vouch for still stops the key change", async () => {
+        const { w, a, teamId } = await team3();
+        const forgedPair = generateKeyPair();
+        const other = await createSignKeys(generateKey());
+        const keys = w.server.user(B).keys!;
+        w.server.user(B).keys = { ...keys, publicKey: toB64url(forgedPair.publicKey), keySig: signEncryptionKey(other.keys, B, forgedPair.publicKey) };
+        w.server.team(teamId).rotationPending = true;
+        await a.sync();
+        expect(a.team(teamId)!.lastError?.code).toBe("member_key_mismatch");
+        expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      });
+
+      it("a device of the account that was open before the change keeps its teams after signing in again", async () => {
+        const { w, b, teamId } = await team3();
+        const storageB = (b as unknown as { storage: MemoryStorage }).storage;
+        b.close();
+        await reencrypt(w, B);
+        // The same device, same storage: its held copies of the team key were sealed to B's former key.
+        const again = await openSigned(w, B, storageB);
+        await again.sync();
+        expect(again.team(teamId)).toBeDefined();
+        expect(again.team(teamId)!.lastError).toBeNull();
+        expect(again.team(teamId)!.vault.items().map((i) => i.payload.name)).toContain("One");
+      });
+
+      it("an admin's change: their teams get a new key at once, which their old key can't open", async () => {
+        const { w, teamId } = await team3();
+        const { old, r } = await reencrypt(w, A);
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(a2.team(teamId)!.lastError).toBeNull();
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        expect(listed(trusted(a2, teamId), A)?.publicKey).toBe(r.userKeys.publicKey);
+        const sealedToA = w.server.team(teamId).members.get(A)!.wrappedTeamKey!;
+        await expect(openTeamKey(old, sealedToA, { teamId, keyVersion: 2 }, A)).rejects.toThrow();
+        expect(a2.team(teamId)!.vault.items().map((i) => i.payload.name)).toContain("One");
+      });
+    });
 
     /** The calls `userId` made since `from` (an index into the server's call log). */
     const callsSince = (w: World, userId: string, from: number) => w.server.calls.slice(from).filter((x) => x.startsWith(`${userId} `));

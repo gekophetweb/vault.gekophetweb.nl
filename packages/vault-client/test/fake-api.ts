@@ -671,11 +671,32 @@ export class FakeServer {
           [...p.itemRows.keys()].some((id) => !r.items.has(id)) ||
           [...p.folderRows.keys()].some((id) => !r.folders.has(id));
         if (stale) throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
+        // A new keypair (account-key new keypair design §3.1): every confirmed membership's key, at its current version.
+        const mine = [...this.teams.values()].filter((t) => {
+          const m = t.members.get(userId);
+          return m?.status === "confirmed" && !m.suspended;
+        });
+        if (b.teamKeys) {
+          const given = new Map(b.teamKeys.map((t) => [t.teamId, t]));
+          if (given.size !== mine.length || mine.some((t) => given.get(t.id)?.keyVersion !== t.space.keyVersion)) {
+            throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
+          }
+        }
         const rev = ++p.revision;
         for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
         for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
         if (b.spaceList) u().spaceList = { enc: b.spaceList.enc, revision: list!.revision + 1 };
-        u().keys = { ...keys!, privateKeyEnc: b.privateKeyEnc, ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}) };
+        u().keys = {
+          ...keys!,
+          privateKeyEnc: b.privateKeyEnc,
+          ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
+          ...(b.publicKey && b.keySig ? { publicKey: b.publicKey, keySig: b.keySig } : {}),
+        };
+        for (const t of b.teamKeys ? mine : []) {
+          t.members.get(userId)!.wrappedTeamKey = b.teamKeys!.find((k) => k.teamId === t.id)!.wrappedTeamKey;
+          t.rotationPending = true;
+          t.space.revision++;
+        }
         this.keyRotationCommits.push({ userId, body: clone(b) });
         this.keyRotations.delete(rotationId);
         u().accountKeyVersion++;

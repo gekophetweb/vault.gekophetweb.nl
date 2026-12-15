@@ -79,6 +79,12 @@ export type CachedTeams = {
   teams: TeamDto[];
   sealedKeys: { teamId: string; keyVersion: number; wrappedTeamKey: string }[];
   /**
+   * The encryption (X25519) public key `sealedKeys` are sealed to. After an account-key change with a new keypair
+   * they no longer open, and are dropped on load (account-key new keypair design §3.2). Absent in caches written
+   * before it: a trial open decides.
+   */
+  sealedTo?: string;
+  /**
    * Teams this device created, saw an invite for or an accepted membership of, or the user
    * acknowledged. Any other team is shown as unverified. Absent in caches written before it.
    */
