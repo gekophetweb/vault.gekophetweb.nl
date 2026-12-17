@@ -4,6 +4,7 @@ import {
   checkTeamKeyAnchor,
   decryptTeamName,
   fromB64url,
+  verifyEncryptionKey,
   openTeamKey,
   rosterHash,
   signKeyHash,
@@ -19,6 +20,15 @@ import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, openList, type RosterListDt
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
+
+/** True when the entry's own signing key vouches for its encryption key: the user's, before an account-key change. */
+function ownFormerKey(entry: { publicKey: string; signPublicKey: string; keySig: string }, userId: string): boolean {
+  try {
+    return verifyEncryptionKey(fromB64url(entry.signPublicKey), userId, fromB64url(entry.publicKey), entry.keySig);
+  } catch {
+    return false;
+  }
+}
 
 /** What TeamSpace.activate needs from its account. */
 export type ActivateContext = {
@@ -501,7 +511,9 @@ export class TeamSpace {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
-      if (mine && (mine.publicKey !== me.publicKey || mine.signPublicKey !== me.signPublicKey)) {
+      // An encryption key my own signing key vouched for is one I had before an account-key change, not a swap
+      // (account-key new keypair design §3.3): an admin's next key change brings the current one.
+      if (mine && (mine.signPublicKey !== me.signPublicKey || (mine.publicKey !== me.publicKey && !ownFormerKey(mine, mine.userId)))) {
         this.untrusted(LISTED_WITH_OTHER_KEYS, at);
         return;
       }

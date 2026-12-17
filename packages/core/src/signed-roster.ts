@@ -161,7 +161,10 @@ export async function verifyStartingList(
   }
 
   const mine = list.body.members.find((m) => m.userId === me.userId);
-  if (!mine || mine.publicKey !== me.publicKey || mine.signPublicKey !== me.signPublicKey) {
+  // My signing key is what makes the entry mine. Its encryption key may be one I had before an account-key change
+  // (account-key new keypair design §3.3): keySigsValid above showed my signing key vouched for it, which nobody
+  // without that key can do. A key change by an admin then brings the current one.
+  if (!mine || mine.signPublicKey !== me.signPublicKey) {
     return { ok: false, reason: "not_me" };
   }
   // Fail closed: with nothing to compare against, "I was added" cannot be shown.

@@ -18,6 +18,12 @@ import {
   rekeyPrivateKey,
   rekeySignPrivateKey,
   rekeySpaceList,
+  replaceUserKeys,
+  createTeamKey,
+  sealTeamKey,
+  openTeamKey,
+  fromB64url,
+  verifyEncryptionKey,
   unwrapKey,
 } from "../src/index.js";
 import { itemKeyAad } from "../src/item.js";
@@ -73,5 +79,24 @@ describe("account-key rotation helpers", () => {
     const sign = await createSignKeys(oldKey);
     const signPrivateKeyEnc = await rekeySignPrivateKey(oldKey, newKey, sign.upload.signPrivateKeyEnc);
     expect(await openSignKeys(newKey, { signPublicKey: sign.upload.signPublicKey, signPrivateKeyEnc })).toEqual(sign.keys);
+  });
+
+  it("replaceUserKeys makes a new keypair, vouched for by the same signing key, and seals each team key again", async () => {
+    const { upload, keys } = await createUserKeys(oldKey);
+    const sign = await createSignKeys(oldKey);
+    const TEAM = "0190a000-0000-7000-8000-000000000004";
+    const ref = { teamId: TEAM, keyVersion: 3 };
+    const teamKey = createTeamKey();
+    const wrapped = await sealTeamKey(teamKey, keys.publicKey, ref, USER);
+    const out = await replaceUserKeys(oldKey, newKey, USER, { ...upload, ...sign.upload }, [{ ...ref, wrappedTeamKey: wrapped }]);
+    expect(out.publicKey).not.toBe(upload.publicKey);
+    const fresh = await openUserKeys(newKey, { publicKey: out.publicKey, privateKeyEnc: out.privateKeyEnc });
+    expect(verifyEncryptionKey(sign.keys.publicKey, USER, fromB64url(out.publicKey), out.keySig)).toBe(true);
+    expect(out.teamKeys).toHaveLength(1);
+    expect(out.teamKeys[0]!.keyVersion).toBe(3);
+    expect(await openTeamKey(fresh, out.teamKeys[0]!.wrappedTeamKey, ref, USER)).toEqual(teamKey);
+    // The old private key opens nothing new.
+    await expect(openTeamKey(keys, out.teamKeys[0]!.wrappedTeamKey, ref, USER)).rejects.toBeInstanceOf(DecryptError);
+    await expect(openUserKeys(oldKey, { publicKey: out.publicKey, privateKeyEnc: out.privateKeyEnc })).rejects.toBeInstanceOf(DecryptError);
   });
 });

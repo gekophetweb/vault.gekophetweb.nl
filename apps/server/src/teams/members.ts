@@ -278,7 +278,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         }
         const [gone] = await t.delete(teamInvites).where(eq(teamInvites.id, drop.id)).returning({ teamId: teamInvites.teamId });
         if (gone) {
-          await auditIn(t, drop.invitedBy ?? userId, "team_invite_dropped", null, gone.teamId, { detail: `${email} (too many open invites to this address)` });
+          // Done by the server, not by anyone in that team (tenth review): logged with no actor. The account whose
+          // invite made room isn't named either: they aren't in that team.
+          await auditIn(t, null, "team_invite_dropped", null, gone.teamId, { detail: `${email} (dropped automatically: too many open invites to this address)` });
         }
       }
       await t.delete(teamInviteMails).where(lt(teamInviteMails.sentAt, new Date(now.getTime() - INVITE_MAIL_WINDOW_MS)));
@@ -409,7 +411,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     });
   });
 
-  app.post("/:id/members/:userId/confirm", async (c) => {
+  // Each signed confirm adds a list to the team's chain for good: limited per account like role changes (tenth review).
+  const confirmLimit = rateLimit({
+    key: (c) => (c as Context<AuthEnv>).get("userId"),
+    ...DEFAULT_RATE_LIMITS.teamChange,
+    ...deps.rateLimits?.teamChange,
+    now: deps.clock,
+  });
+  app.post("/:id/members/:userId/confirm", confirmLimit, async (c) => {
     const teamId = uuidParam(c, "id");
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
@@ -431,7 +440,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .innerJoin(teams, eq(teams.id, teamMembers.teamId))
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
-      requireSigned(deps.config.requireSignedRosters, m, b.rosterSeq);
+      // Whatever REQUIRE_SIGNED_ROSTERS says: on a team with a signed list, a confirm without one would give someone the
+      // key without listing them, and the admins' apps could then neither remove them nor change the key.
+      requireSigned(true, m, b.rosterSeq);
       requireCurrentKey(m, b.keyVersion);
       if (b.rosterSeq !== undefined) {
         // A signed list: the seq compare-and-swap (under the team row lock taken by lockAsAdmin)
@@ -439,9 +450,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
       } else {
         // The roster is replaced only by one built on the current one, so two confirms cannot drop
-        // each other's member. Release-A compatibility: on a team that already has a signed list
-        // (only while REQUIRE_SIGNED_ROSTERS is off) this still updates teams.roster_enc but leaves
-        // team_rosters and roster_seq alone.
+        // each other's member. Only on a team with no signed list yet (see requireSigned above).
         if (b.baseRosterEnc !== m.rosterEnc) throw new Stop(fail(c, 409, "conflict", "The team's members changed"));
         await t.update(teams).set({ rosterEnc: b.rosterEnc }).where(eq(teams.id, teamId));
       }

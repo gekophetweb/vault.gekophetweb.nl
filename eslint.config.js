@@ -29,6 +29,10 @@ export default tseslint.config(
   { ignores: [".claude/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", ".superpowers/**", "e2e/out/**", "**/playwright-report/**", "**/test-results/**", "**/.output/**", "**/.wxt/**", "apps/mobile/android/**", "apps/mobile/ios/**", "apps/mobile/.expo/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
+  // `const { secret: _s, ...rest } = obj` is how we drop a field: the dropped name is meant to go unused.
+  {
+    rules: { "@typescript-eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }] },
+  },
   // Node scripts at the repo root.
   {
     files: ["scripts/**/*.mjs"],

@@ -121,6 +121,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "rekeySpaceList",
   "rekeyTeamFolderName",
   "rekeyTeamItem",
+  "replaceUserKeys",
   "rewrapForNewPassword",
   "rosterHash",
   "rotateTeam",

@@ -7,14 +7,15 @@ import { audit, auditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { hashSecret, verifySecret } from "../auth/password.js";
 import type { Db } from "../db/client.js";
-import { folders, items, keyRotationRows, keyRotations, sessions, userKeys, users } from "../db/schema.js";
+import { fromB64url, verifyEncryptionKey } from "@vault/core";
+import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
-import { nextRevision } from "../vault/revision.js";
+import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
-import { accountRateLimit } from "../security/rate-limit.js";
+import { accountRateLimit, DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,6 +52,13 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.use("/key-rotation/*", requireAuth(deps));
   // Starting one writes and audits; a commit runs Argon2: one budget with the other account changes' size.
   const changes = accountRateLimit("key-rotation", deps);
+  // Each upload rewrites rows and totals every row sent so far: limited per account, with room for a whole vault twice.
+  const uploads = rateLimit({
+    key: (c) => `${String(c.get("userId"))}|account|key-rotation-rows`,
+    ...DEFAULT_RATE_LIMITS.keyRotationRows,
+    ...deps.rateLimits?.keyRotationRows,
+    now: deps.clock,
+  });
 
   /** The rotation `id` of `userId`, started by this very session (eighth review): no other session adds to it or commits it. */
   const ownRotation = async (userId: string, id: string, sessionId: string): Promise<boolean> => {
@@ -114,7 +122,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /** Stores re-encrypted rows. Every id must be one of the account's personal rows (deleted ones included). */
-  app.put("/key-rotation/:id/rows", async (c) => {
+  app.put("/key-rotation/:id/rows", uploads, async (c) => {
     const userId = c.get("userId");
     const id = c.req.param("id");
     const b = await parseBody(c, S.KeyRotationRowsRequest);
@@ -168,6 +176,12 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.CommitKeyRotationRequest);
     const bad = checkNewMaterial(deps, b);
     if (bad) return fail(c, 400, "validation", bad);
+    // A new keypair (account-key new keypair design §3.1): all three fields or none, each team once.
+    const keypair = b.publicKey !== undefined || b.keySig !== undefined || b.teamKeys !== undefined;
+    const teamKeys = new Map((b.teamKeys ?? []).map((t) => [t.teamId.toLowerCase(), t]));
+    if (keypair && (b.publicKey === undefined || b.keySig === undefined || b.teamKeys === undefined || teamKeys.size !== b.teamKeys.length)) {
+      return fail(c, 400, "validation", "Invalid request: publicKey, keySig and teamKeys go together");
+    }
     const [u] = await db.orm
       .select()
       .from(users)
@@ -201,6 +215,13 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (b.spaceList && b.spaceList.baseRevision !== cur.spaceListRevision) throw new Stale();
           const [keys] = await tx.select().from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
           if (!keys || (keys.signPrivateKeyEnc === null) !== (b.signPrivateKeyEnc === null)) throw new Stale();
+          if (keypair) {
+            // Only the account's own signing key vouches for a new encryption key: others' devices accept it on that alone.
+            if (!keys.signPublicKey || !verifyEncryptionKey(fromB64url(keys.signPublicKey), userId, fromB64url(b.publicKey!), b.keySig!)) {
+              throw new BadKeys();
+            }
+            await swapTeamKeys(tx, userId, teamKeys);
+          }
           const left = await tx.execute<{ n: number }>(sql`
             SELECT
               (SELECT count(*) FROM ${items} i WHERE i.user_id = ${userId} AND NOT EXISTS (
@@ -238,7 +259,11 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             .where(eq(users.id, userId));
           await tx
             .update(userKeys)
-            .set({ privateKeyEnc: b.privateKeyEnc, ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}) })
+            .set({
+              privateKeyEnc: b.privateKeyEnc,
+              ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
+              ...(keypair ? { publicKey: b.publicKey!, keySig: b.keySig! } : {}),
+            })
             .where(eq(userKeys.userId, userId));
           // Other devices hold the old key: they sign in again (an unlock there also sees the new salt).
           await tx
@@ -251,6 +276,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (e instanceof Stale) {
           return { res: fail(c, 409, "conflict", "The vault changed meanwhile; start again"), failed: false };
         }
+        if (e instanceof BadKeys) return { res: fail(c, 400, "validation", "Invalid request: keySig"), failed: false };
         throw e;
       }
       const req = auditReq(c, config.preloginSecret);
@@ -262,6 +288,39 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   return app;
+}
+
+class BadKeys extends Error {}
+
+/**
+ * The account's team keys, sealed again to its new encryption key (design §3.1). `given` must name exactly the teams
+ * it is a confirmed member of (not ones it is being removed from) at their current key versions, else Stale: a key
+ * change or a confirm landed since the client read them. Each team's revision is bumped first, under its row lock, so
+ * an admin's key change built on the old public key is refused (409) and made again with the new one. Each team is
+ * marked as owing a key change: whoever had the old private key still has its current key.
+ */
+async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<void> {
+  // In id order: two of these, or one with a team's own writes, lock in the same order.
+  for (const teamId of [...given.keys()].sort()) {
+    if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
+  }
+  const held = await tx
+    .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNull(teamMembers.suspendedAt)));
+  if (held.length !== given.size) throw new Stale();
+  for (const h of held) {
+    const t = given.get(h.teamId.toLowerCase());
+    if (!t || t.keyVersion !== h.keyVersion) throw new Stale();
+    await tx
+      .update(teamMembers)
+      .set({ wrappedTeamKey: t.wrappedTeamKey, keyVersion: t.keyVersion })
+      .where(and(eq(teamMembers.teamId, h.teamId), eq(teamMembers.userId, userId)));
+  }
+  if (held.length > 0) {
+    await tx.update(teams).set({ rotationPending: true }).where(inArray(teams.id, held.map((h) => h.teamId)));
+  }
 }
 
 /** Whether every id is a row of the user's personal space (live or in the trash). */

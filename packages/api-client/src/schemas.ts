@@ -357,6 +357,17 @@ export const CommitKeyRotationRequest = z.object({
   /** The signing key's private half under the new key; null for an account that has no signing key yet. */
   signPrivateKeyEnc: EncStringIn.nullable(),
   spaceList: z.object({ enc: SpaceListEnc, baseRevision: z.number().int().nonnegative() }).nullable(),
+  /**
+   * A new encryption keypair (account-key new keypair design §3.1), all three or none: `privateKeyEnc` is then the
+   * new private key, `keySig` the unchanged signing key's signature over `publicKey`, and `teamKeys` every team key
+   * of the account's confirmed memberships, at the team's current version, sealed to `publicKey`.
+   */
+  publicKey: B64url32.optional(),
+  keySig: B64url64.optional(),
+  teamKeys: z
+    .array(z.object({ teamId: Uuid, keyVersion: z.number().int().positive(), wrappedTeamKey: SealedIn }))
+    .max(MAX_TEAMS_PER_USER)
+    .optional(),
 });
 export const CommitKeyRotationResponse = Empty;
 

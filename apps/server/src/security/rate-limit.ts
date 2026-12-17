@@ -17,8 +17,15 @@ export type RateLimits = {
   rotate: RateLimitSpec;
   /** Team notes changes, per account (each body is up to the notes maximum). */
   teamNotes: RateLimitSpec;
+  /** Team renames and member confirms, per account (tenth review): each makes every member sync, a confirm adds a list for good. */
+  teamChange: RateLimitSpec;
   /** Emptying a team's trash (ninth review): each one makes every member's next team sync a full one. */
   teamEmptyTrash: RateLimitSpec;
+  /**
+   * Account-key change uploads, per account (tenth review): each writes up to 512 KiB and totals the rows sent so far.
+   * A whole vault (64 MiB in ~400 KB batches) is about 170 of them.
+   */
+  keyRotationRows: RateLimitSpec;
   /** Account changes, per account: password, recovery key, 2FA, deletion, account-key change (each runs Argon2, mails or audits). */
   accountChange: RateLimitSpec;
   /** Reported exports, per account (each adds a row to the activity log). */
@@ -29,7 +36,7 @@ export type RateLimits = {
   feedbackMessage: RateLimitSpec;
 };
 
-/** Per client IP (role changes, team key changes, team notes and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -40,9 +47,11 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   roleChange: { limit: 60, windowMs: 3_600_000 },
   rotate: { limit: 60, windowMs: 3_600_000 },
   teamNotes: { limit: 60, windowMs: 3_600_000 },
+  teamChange: { limit: 60, windowMs: 3_600_000 },
   teamEmptyTrash: { limit: 20, windowMs: 3_600_000 },
   exportLog: { limit: 60, windowMs: 3_600_000 },
   accountChange: { limit: 30, windowMs: 3_600_000 },
+  keyRotationRows: { limit: 400, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
 };
