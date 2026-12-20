@@ -230,7 +230,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
             reset: d.reset,
             folders: d.folders.map(folderDto),
             items: d.items.map(itemDto),
-            teams: await myTeams(tx, userId),
+            teams: await myTeams(tx, userId, clientIp(c)),
             moved: await movedSince(tx, userId, d.base),
             spaceList: u.spaceListEnc === null ? null : { enc: u.spaceListEnc, revision: u.spaceListRevision },
           };

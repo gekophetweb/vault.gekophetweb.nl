@@ -59,6 +59,25 @@ describe("team IP allowlist: enforcement", () => {
     await expectRestricted(await req(member, "GET", `/api/teams/${team.id}/sync`));
   });
 
+  it("team list withholds the key outside the list", async () => {
+    const { req, member, team } = await world();
+    type T = { id: string; wrappedTeamKey: string | null; keyVersion: number | null; ipRestricted?: boolean };
+    const entry = async (path: string, ip?: string) => {
+      const r = await req(member, "GET", path, ip);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as { teams: T[] }).teams.find((x) => x.id === team.id)!;
+    };
+    for (const path of ["/api/teams", "/api/sync"]) {
+      const out = await entry(path, HOME);
+      expect(out.ipRestricted).toBe(true);
+      expect(out.wrappedTeamKey).toBeNull();
+      expect(out.keyVersion).toBe(1);
+      const ok = await entry(path, OFFICE);
+      expect(ok.ipRestricted).toBeUndefined();
+      expect(ok.wrappedTeamKey).toEqual(expect.any(String));
+    }
+  });
+
   it("empty list allows all", async () => {
     const { req, member, team } = await world([]);
     expect((await req(member, "GET", `/api/teams/${team.id}/sync`, HOME)).status).toBe(200);

@@ -18,6 +18,7 @@ import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, teamAccess } from "./access.js";
+import { ipAllowed } from "./ip-allowlist.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -121,6 +122,7 @@ type DtoRow = {
   rosterEnc: string | null;
   rosterSeq: number | null;
   memberCount: number;
+  ipAllowlist: string[];
 };
 
 /** Columns of one membership row joined with its team; accepted and confirmed members both count. */
@@ -135,12 +137,19 @@ const dtoColumns = {
   notesEnc: teams.notesEnc,
   rosterEnc: teams.rosterEnc,
   rosterSeq: teams.rosterSeq,
+  ipAllowlist: teams.ipAllowlist,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
-function toDto(r: DtoRow): S.TeamDto {
+/**
+ * One membership as the caller sees it from `ip`. Outside the team's allowlist a confirmed member gets no sealed team
+ * key and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key version would look
+ * like a rollback to the client).
+ */
+function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
   const confirmed = r.status === "confirmed";
   const admin = confirmed && r.role === "admin";
+  const blocked = confirmed && !ipAllowed(r.ipAllowlist, ip);
   return {
     id: r.id,
     nameEnc: confirmed ? r.nameEnc : null,
@@ -148,7 +157,7 @@ function toDto(r: DtoRow): S.TeamDto {
     status: confirmed ? "confirmed" : "accepted",
     // An accepted member learns nothing about the team beyond its id and their own role.
     keyVersion: confirmed ? r.keyVersion : null,
-    wrappedTeamKey: confirmed ? r.wrappedTeamKey : null,
+    wrappedTeamKey: confirmed && !blocked ? r.wrappedTeamKey : null,
     rotationPending: confirmed ? r.rotationPending : null,
     memberCount: confirmed ? r.memberCount : null,
     // The "passwords to change" list is for admins only.
@@ -157,11 +166,12 @@ function toDto(r: DtoRow): S.TeamDto {
     // Left out for a team with no signed list (the client reads absent as null, and the unsigned
     // shape stays byte-identical for release A) and for an accepted member, like the other team fields.
     ...(confirmed && r.rosterSeq !== null ? { rosterSeq: r.rosterSeq } : {}),
+    ...(blocked ? { ipRestricted: true } : {}),
   };
 }
 
 /** My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. */
-export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.TeamDto[]> {
+export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string | undefined): Promise<S.TeamDto[]> {
   const rows = await q
     .select(dtoColumns)
     .from(teamMembers)
@@ -169,18 +179,18 @@ export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.
     // Not one they are being removed from: their devices drop it now, not only once the key changed.
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
-  return rows.map(toDto);
+  return rows.map((r) => toDto(r, ip));
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
-async function teamDto(tx: Tx, userId: string, teamId: string): Promise<S.TeamDto | null> {
+async function teamDto(tx: Tx, userId: string, teamId: string, ip: string | undefined): Promise<S.TeamDto | null> {
   const [r] = await tx
     .select(dtoColumns)
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)))
     .limit(1);
-  return r ? toDto(r) : null;
+  return r ? toDto(r, ip) : null;
 }
 
 export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
@@ -366,7 +376,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: r.userId });
       }
       await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
-      return teamDto(t, userId, teamId);
+      return teamDto(t, userId, teamId, clientIp(c));
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
@@ -408,7 +418,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         });
         // In the same transaction: the team's log never misses how it began.
         await auditIn(t, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
-        return teamDto(t, userId, b.id);
+        return teamDto(t, userId, b.id, clientIp(c));
       });
     } catch (e) {
       if (isUniqueViolation(e)) return fail(c, 409, "conflict", "Team id already exists");
@@ -420,7 +430,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.get("/", async (c) => {
     const userId = c.get("userId");
-    const mine = await myTeams(db.orm, userId);
+    const mine = await myTeams(db.orm, userId, clientIp(c));
     const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
     const invites = me
       ? await db.orm
@@ -555,7 +565,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
-      return teamDto(t, userId, teamId);
+      return teamDto(t, userId, teamId, clientIp(c));
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);

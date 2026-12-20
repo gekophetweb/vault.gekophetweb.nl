@@ -538,6 +538,11 @@ export const TeamDto = z.object({
   rosterEnc: EncString.nullable().optional(),
   /** The `seq` of the current roster; null when the team has none. Absent on older servers. */
   rosterSeq: z.number().int().nullable().optional(),
+  /**
+   * True when this request came from outside the team's IP allowlist: `wrappedTeamKey` is then null and every team
+   * action answers 403 ip_restricted. Absent otherwise (and on older servers).
+   */
+  ipRestricted: z.boolean().optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
