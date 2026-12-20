@@ -177,7 +177,8 @@ export type LoginAttempt = {
 
 /**
  * Recovery after the recovery key checked out. `rewrap` (the new password's keys) is kept only to
- * re-send the same material with a TOTP code; it is tied to the exact password it was made from.
+ * re-send the same material with a TOTP code or after a lost reply. The password itself is not kept:
+ * a password given again is checked against `material` with one more Argon2 run.
  */
 export type RecoveryState = {
   readonly email: string;
@@ -186,7 +187,6 @@ export type RecoveryState = {
   /** When the recovery key was taken: the new password is taken for RECOVERY_TTL_MS at most (ninth review). */
   readonly at: number;
   rewrap: {
-    password: string;
     material: Awaited<ReturnType<typeof rewrapForNewPassword>>;
     /** The new recovery key sent with it (the one just used stops working). */
     recovery: Awaited<ReturnType<typeof createRecoveryMaterial>>;
@@ -198,6 +198,19 @@ export const RECOVERY_TTL_MS = LOGIN_ATTEMPT_TTL_MS;
 /** `VaultError` code: the recovery took longer than RECOVERY_TTL_MS. */
 export const RECOVERY_EXPIRED = "recovery_expired";
 export const RECOVERY_EXPIRED_MESSAGE = "The recovery took too long. Enter your recovery key again.";
+
+/** `VaultError` code: finishRecovery was asked to re-send kept keys, but none are kept (enter the new password again). */
+export const RECOVERY_PASSWORD_NEEDED = "recovery_password_needed";
+export const RECOVERY_PASSWORD_NEEDED_MESSAGE = "Enter your new master password again.";
+
+/** Whether `password` is the one `material` was made from: one Argon2 run with its salt and KDF. */
+async function sameRewrapPassword(material: RecoveryRewrap["material"], password: string): Promise<boolean> {
+  const { authKey, wrapKey } = await deriveLoginKeys(password, material.salt, material.kdf);
+  wrapKey.fill(0);
+  return authKey === material.authKey;
+}
+
+type RecoveryRewrap = NonNullable<RecoveryState["rewrap"]>;
 
 /** Wipes a recovery's keys (it can't be finished after). */
 export function wipeRecovery(r: RecoveryState): void {
@@ -940,10 +953,12 @@ export class Session {
 
   /**
    * Sets the new master password. The keys derived from it are re-used only to re-send the very
-   * same password with a TOTP code (`totp_required` / `totp_invalid`); a different password, or
-   * any other failure, derives them again, so the server never gets keys for a stale password.
+   * same password with a TOTP code (`totp_required` / `totp_invalid`) or after a lost reply; a
+   * different password, or any other failure, derives them again, so the server never gets keys for
+   * a stale password. `newPassword` null re-sends the kept keys (the TOTP step, where the form no
+   * longer holds the password); it throws RECOVERY_PASSWORD_NEEDED when none are kept.
    */
-  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<{ recoveryKey: string }> {
+  async finishRecovery(r: RecoveryState, newPassword: string | null, totpCode?: string): Promise<{ recoveryKey: string }> {
     // A recovery left open (the account key in memory, the next step only a new password away) ends: whoever comes
     // to this screen later starts again with the recovery key (ninth review).
     if ((this.deps.now ?? Date.now)() - r.at > RECOVERY_TTL_MS) {
@@ -951,9 +966,10 @@ export class Session {
       throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
     }
     if (r.accountKey.every((b) => b === 0)) throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
-    if (!r.rewrap || r.rewrap.password !== newPassword) {
+    if (newPassword === null) {
+      if (!r.rewrap) throw new VaultError(RECOVERY_PASSWORD_NEEDED, RECOVERY_PASSWORD_NEEDED_MESSAGE);
+    } else if (!r.rewrap || !(await sameRewrapPassword(r.rewrap.material, newPassword))) {
       r.rewrap = {
-        password: newPassword,
         material: await rewrapForNewPassword(r.accountKey, newPassword),
         recovery: await createRecoveryMaterial(r.accountKey),
       };

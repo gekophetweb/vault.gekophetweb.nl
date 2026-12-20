@@ -69,7 +69,12 @@ export async function exportEncrypted(data: ExportData, password: string, kdf: K
   assertExportKdf(kdf);
   const salt = randomBytes(SALT_BYTES);
   const key = await deriveMasterKey(password, salt, kdf);
-  const enc = await encrypt(key, utf8(JSON.stringify(data)), AAD);
+  let enc: string;
+  try {
+    enc = await encrypt(key, utf8(JSON.stringify(data)), AAD);
+  } finally {
+    key.fill(0);
+  }
   return JSON.stringify({ format: "vault-export", version: 1, kdf, salt: toB64url(salt), data: enc });
 }
 
@@ -106,7 +111,12 @@ export async function importEncrypted(json: string, password: string): Promise<E
     throw new ImportError("This is not a valid export file");
   }
   const key = await deriveMasterKey(password, salt, kdf as KdfParams);
-  const plain = await decrypt(key, enc, AAD);
+  let plain: Uint8Array;
+  try {
+    plain = await decrypt(key, enc, AAD);
+  } finally {
+    key.fill(0);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(fromUtf8(plain));

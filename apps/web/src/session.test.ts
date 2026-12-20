@@ -414,7 +414,10 @@ describe("Session recover", () => {
     const s = newSession(server);
     const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
     await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toBeInstanceOf(ApiError);
-    await s.finishRecovery(rec, "a brand new master password", "654321");
+    // The new password is not kept while the code is awaited: only the keys made from it.
+    expect(JSON.stringify(rec.rewrap)).not.toContain("a brand new master password");
+    expect(Object.keys(rec.rewrap!)).toEqual(["material", "recovery"]);
+    await s.finishRecovery(rec, null, "654321");
     const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover");
     expect(recs).toHaveLength(2);
     expect(recs[0]!.body.authKey).toBe(recs[1]!.body.authKey);
@@ -453,6 +456,31 @@ describe("fix round 1: session hardening", () => {
     await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
     const [a, b] = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
     expect(a!.authKey).not.toBe(b!.authKey);
+    // The same password given again (checked against the kept keys, not a kept copy of it) re-uses them.
+    await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
+    const c = server.state.requests.filter((r) => r.path === "/api/auth/recover").at(-1)!.body;
+    expect(c.authKey).toBe(b!.authKey);
+    expect(c.newRecovery).toEqual(b!.newRecovery);
+  });
+
+  it("recovery: re-sending without a password needs kept keys", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    await expect(s.finishRecovery(rec, null, "123456")).rejects.toMatchObject({ code: "recovery_password_needed" });
+    expect(server.state.requests.filter((r) => r.path === "/api/auth/recover")).toHaveLength(0);
+  });
+
+  it("recovery: after a lost reply the same password re-sends the same keys", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.failOnce.add("/api/auth/recover");
+    await expect(s.finishRecovery(rec, "the same new password")).rejects.toMatchObject({ code: "network" });
+    await s.finishRecovery(rec, "the same new password");
+    const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
+    expect(recs.at(-1)!.authKey).toBe(recs[0]!.authKey);
+    expect(rec.rewrap).toBeNull();
   });
 
   it("a failure after the server accepted the login revokes that session and resets to anon", async () => {

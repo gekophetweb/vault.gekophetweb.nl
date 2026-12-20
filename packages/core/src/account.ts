@@ -28,28 +28,51 @@ export type AccountSecrets = {
 
 export type AccountSetup = { registration: AccountRegistration; secrets: AccountSecrets };
 
+/** Argon2id + HKDF. The master key is wiped here; the caller owns (and wipes) the returned sub-keys. */
 async function deriveFromPassword(password: string, salt: Uint8Array, kdf: KdfParams) {
-  return deriveSubKeys(await deriveMasterKey(password, salt, kdf));
+  const masterKey = await deriveMasterKey(password, salt, kdf);
+  try {
+    return await deriveSubKeys(masterKey);
+  } finally {
+    masterKey.fill(0);
+  }
+}
+
+/** base64url of a raw auth key, wiping the raw bytes: only the encoded form ever leaves core. */
+function encodeAuthKey(authKey: Uint8Array): string {
+  try {
+    return toB64url(authKey);
+  } finally {
+    authKey.fill(0);
+  }
 }
 
 export async function createAccount(password: string, kdf: KdfParams = DEFAULT_KDF): Promise<AccountSetup> {
   const salt = randomBytes(SALT_BYTES);
   const { authKey, wrapKey: wk } = await deriveFromPassword(password, salt, kdf);
+  const encodedAuthKey = encodeAuthKey(authKey);
   const accountKey = generateKey();
-  const { upload: keysUpload, keys: userKeys } = await createUserKeys(accountKey);
   const recoveryBytes = randomBytes(32);
-  const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
-  return {
-    registration: {
-      kdf: { ...kdf },
-      salt: toB64url(salt),
-      authKey: toB64url(authKey),
-      wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
-      wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
-      keys: keysUpload,
-    },
-    secrets: { accountKey, recoveryKey: formatRecoveryKey(recoveryBytes), userKeys },
-  };
+  let recoveryWrap: Uint8Array | undefined;
+  try {
+    const { upload: keysUpload, keys: userKeys } = await createUserKeys(accountKey);
+    recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
+    return {
+      registration: {
+        kdf: { ...kdf },
+        salt: toB64url(salt),
+        authKey: encodedAuthKey,
+        wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
+        wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+        keys: keysUpload,
+      },
+      secrets: { accountKey, recoveryKey: formatRecoveryKey(recoveryBytes), userKeys },
+    };
+  } finally {
+    wk.fill(0);
+    recoveryWrap?.fill(0);
+    recoveryBytes.fill(0);
+  }
 }
 
 /** One Argon2 run: the auth key (b64url, for the server) and the raw wrap key (for openAccountKey). */
@@ -59,7 +82,7 @@ export async function deriveLoginKeys(
   kdf: KdfParams,
 ): Promise<{ authKey: string; wrapKey: Uint8Array }> {
   const { authKey, wrapKey: wk } = await deriveFromPassword(password, fromB64url(saltB64), kdf);
-  return { authKey: toB64url(authKey), wrapKey: wk };
+  return { authKey: encodeAuthKey(authKey), wrapKey: wk };
 }
 
 /** Unwraps the account key. Throws DecryptError when the password (wrap key) is wrong. */
@@ -78,12 +101,23 @@ export async function unlockAccount(
   wrappedAccountKey: string,
 ): Promise<{ accountKey: Uint8Array; authKey: string }> {
   const { authKey, wrapKey: wk } = await deriveLoginKeys(password, saltB64, kdf);
-  return { accountKey: await openAccountKey(wk, wrappedAccountKey), authKey };
+  try {
+    return { accountKey: await openAccountKey(wk, wrappedAccountKey), authKey };
+  } finally {
+    wk.fill(0);
+  }
 }
 
 export async function recoverAccount(recoveryKey: string, wrappedAccountKeyRecovery: string): Promise<Uint8Array> {
-  const recoveryWrap = await hkdf(parseRecoveryKey(recoveryKey), HKDF_INFO.recovery);
-  return unwrapKey(recoveryWrap, wrappedAccountKeyRecovery, ACCOUNT_KEY_AAD);
+  const recoveryBytes = parseRecoveryKey(recoveryKey);
+  let recoveryWrap: Uint8Array | undefined;
+  try {
+    recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
+    return await unwrapKey(recoveryWrap, wrappedAccountKeyRecovery, ACCOUNT_KEY_AAD);
+  } finally {
+    recoveryBytes.fill(0);
+    recoveryWrap?.fill(0);
+  }
 }
 
 export async function rewrapForNewPassword(
@@ -93,17 +127,26 @@ export async function rewrapForNewPassword(
 ): Promise<{ kdf: KdfParams; salt: string; authKey: string; wrappedAccountKey: EncString }> {
   const salt = randomBytes(SALT_BYTES);
   const { authKey, wrapKey: wk } = await deriveFromPassword(newPassword, salt, kdf);
-  return {
-    kdf: { ...kdf },
-    salt: toB64url(salt),
-    authKey: toB64url(authKey),
-    wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
-  };
+  try {
+    return {
+      kdf: { ...kdf },
+      salt: toB64url(salt),
+      authKey: encodeAuthKey(authKey),
+      wrappedAccountKey: await wrapKey(wk, accountKey, ACCOUNT_KEY_AAD),
+    };
+  } finally {
+    wk.fill(0);
+  }
 }
 
 /** Auth secret for the recovery path. The server stores only its Argon2id hash, so it can check a recovery key without being able to decrypt anything. */
 export async function deriveRecoveryAuth(recoveryKey: string): Promise<string> {
-  return toB64url(await hkdf(parseRecoveryKey(recoveryKey), HKDF_INFO.recoveryAuth));
+  const recoveryBytes = parseRecoveryKey(recoveryKey);
+  try {
+    return encodeAuthKey(await hkdf(recoveryBytes, HKDF_INFO.recoveryAuth));
+  } finally {
+    recoveryBytes.fill(0);
+  }
 }
 
 /**
@@ -116,10 +159,16 @@ export async function createRecoveryMaterial(
 ): Promise<{ recoveryKey: string; recoveryAuth: string; wrappedAccountKeyRecovery: EncString }> {
   const recoveryBytes = randomBytes(32);
   const recoveryKey = formatRecoveryKey(recoveryBytes);
-  const recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
-  return {
-    recoveryKey,
-    recoveryAuth: await deriveRecoveryAuth(recoveryKey),
-    wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
-  };
+  let recoveryWrap: Uint8Array | undefined;
+  try {
+    recoveryWrap = await hkdf(recoveryBytes, HKDF_INFO.recovery);
+    return {
+      recoveryKey,
+      recoveryAuth: await deriveRecoveryAuth(recoveryKey),
+      wrappedAccountKeyRecovery: await wrapKey(recoveryWrap, accountKey, ACCOUNT_KEY_AAD),
+    };
+  } finally {
+    recoveryBytes.fill(0);
+    recoveryWrap?.fill(0);
+  }
 }
