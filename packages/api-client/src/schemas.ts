@@ -586,6 +586,18 @@ export const RenameTeamRequest = z.object({
 });
 export const RenameTeamResponse = TeamDto;
 
+/** Most entries a team's IP allowlist may hold (the server checks this too). */
+export const MAX_IP_ALLOWLIST_ENTRIES = 100;
+/**
+ * `GET`/`PUT /api/teams/:id/ip-allowlist` (admin): the networks the team may be used from, as normalized CIDRs (empty:
+ * any), and the address the server sees this request come from (null when it can't tell).
+ */
+export const TeamIpAllowlistResponse = z.object({ entries: z.array(z.string()), yourIp: z.string().nullable() });
+/** Addresses (`203.0.113.7`) or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`); must include the caller's own address. */
+export const SetTeamIpAllowlistRequest = z.object({
+  entries: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES),
+});
+
 /**
  * `POST /api/teams/:id/rotate` (admin): the team re-keyed at `keyVersion` (current + 1). It must
  * cover exactly the confirmed members and every item and folder of the team, trash included, as of

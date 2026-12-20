@@ -18,7 +18,7 @@ import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, teamAccess } from "./access.js";
-import { ipAllowed } from "./ip-allowlist.js";
+import { ipAllowed, normalizeEntry } from "./ip-allowlist.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -570,6 +570,49 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
     return c.json(out);
+  });
+
+  // ---- IP allowlist (admins; admins are held to it too) ----
+
+  app.get("/:id/ip-allowlist", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const ip = clientIp(c);
+    const out = await db.orm.transaction(async (t) => {
+      if ((await teamAccess(t, c.get("userId"), teamId, ip))?.role !== "admin") return null;
+      const [r] = await t.select({ list: teams.ipAllowlist }).from(teams).where(eq(teams.id, teamId)).limit(1);
+      return r?.list ?? null;
+    });
+    if (!out) return notFound(c);
+    return c.json({ entries: out, yourIp: ip ?? null });
+  });
+
+  app.put("/:id/ip-allowlist", renames, async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const b = await parseBody(c, S.SetTeamIpAllowlistRequest);
+    const entries: string[] = [];
+    for (const raw of b.entries) {
+      const n = normalizeEntry(raw);
+      if (!n) return fail(c, 400, "validation", `Not an IP address or range: ${raw.trim().slice(0, 64)}`);
+      if (!entries.includes(n)) entries.push(n);
+    }
+    const ip = clientIp(c);
+    // An admin can't shut themselves (and so, often, every admin) out by mistake.
+    if (!ipAllowed(entries, ip)) {
+      return fail(c, 400, "would_lock_out", `The list must include the network you are on now (${ip ?? "unknown"})`);
+    }
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      // Under the team row lock, so a concurrent demotion or removal that commits first wins.
+      const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if (locked.length === 0 || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
+      await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.json({ entries, yourIp: ip ?? null });
   });
 
   app.delete("/:id", async (c) => {
