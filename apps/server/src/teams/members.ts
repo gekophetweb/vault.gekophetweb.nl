@@ -5,17 +5,17 @@ import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditIn, auditReq, type AuditReq } from "../audit.js";
+import { audit, auditIn, auditReq, clientIp, type AuditReq } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInviteMails, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { lockOn } from "../db/locks.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
 import { emailHash } from "../security/lockout.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { activeMember, teamAccess } from "./access.js";
+import { IpRestricted, activeMember, teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -175,6 +175,7 @@ function middleware(deps: AppDeps, app: Hono<AuthEnv>, tag: string): void {
   );
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof IpRestricted) return ipRestrictedResponse(c);
     console.error(`${tag} route error:`, e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -191,9 +192,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
    * cannot contend for the lock; the locked re-check closes the race with a concurrent demotion.
    */
   const lockAsAdmin = async (c: Context, t: Tx, userId: string, teamId: string): Promise<void> => {
-    if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+    if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
     if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
-    if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+    if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
   };
 
   const inviteLimit = ipRateLimit("invite", { ...DEFAULT_RATE_LIMITS.invite, ...deps.rateLimits?.invite }, deps.clock);
@@ -206,10 +207,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       // Locks the team (serializing the limit checks) without bumping its revision: invites are not synced.
       const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-      if (locked.length === 0 || (await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      if (locked.length === 0 || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       const [me] = await t.select({ email: users.email }).from(users).where(eq(users.id, userId));
       if (!me) throw new Stop(nf(c));
       await t.delete(teamInvites).where(and(eq(teamInvites.teamId, teamId), lte(teamInvites.expiresAt, now)));
@@ -316,7 +317,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (!access) return nf(c);
     const rows = await db.orm
       .select({
@@ -370,10 +371,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !inviteId) return nf(c);
     const userId = c.get("userId");
     const out = await inTx(deps, async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       // Again under the team row lock: a demotion that committed while this waited wins.
       await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(nf(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       const rows = await t
         .delete(teamInvites)
         .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.teamId, teamId)))
@@ -391,7 +392,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return nf(c);
     const [row] = await db.orm
       .select({ publicKey: userKeys.publicKey, signPublicKey: userKeys.signPublicKey, keySig: userKeys.keySig })
@@ -610,7 +611,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await db.orm.transaction(
       async (t) => {
-        if (!(await teamAccess(t, userId, teamId))) return null;
+        if (!(await teamAccess(t, userId, teamId, clientIp(c)))) return null;
         if (since === null) return "invalid" as const;
         return t
           .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
@@ -670,7 +671,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await db.orm.transaction(
       async (t) => {
-        if (!(await teamAccess(t, userId, teamId))) return null;
+        if (!(await teamAccess(t, userId, teamId, clientIp(c)))) return null;
         return t
           .select({ userId: teamMembers.userId, email: users.email })
           .from(teamMembers)
@@ -688,7 +689,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return nf(c);
     const before = c.req.query("before");
     if (before !== undefined && !UUID.test(before)) return fail(c, 400, "validation", "Invalid request: before");

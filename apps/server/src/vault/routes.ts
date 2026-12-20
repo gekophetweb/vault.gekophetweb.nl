@@ -6,14 +6,14 @@ import type { Context } from "hono";
 import type { z } from "zod";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditReq, clientIp } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
-import { BadBody, fail, parseBody } from "../http.js";
-import { teamAccess } from "../teams/access.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
+import { IpRestricted, teamAccess } from "../teams/access.js";
 import { myTeams } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
@@ -109,6 +109,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   for (const path of ["/sync", "/items/*", "/folders/*", "/audit/*"]) app.use(path, ...guard);
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof IpRestricted) return ipRestrictedResponse(c);
     console.error("vault route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -166,7 +167,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
   ): Promise<Response> =>
     run(c, async (tx) => {
-      const opened = await openSpace(tx, c.get("userId"), teamId);
+      const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
       if (opened === "not_found") throw notFound();
       return fn(tx, opened.rev, opened.space, deps.clock());
@@ -193,7 +194,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       return c.body(null, 204);
     }
     const team = teamId.toLowerCase();
-    const access = await db.orm.transaction((tx) => teamAccess(tx, userId, team));
+    const access = await db.orm.transaction((tx) => teamAccess(tx, userId, team, clientIp(c)));
     if (access?.role !== "admin") return fail(c, 404, "not_found", "Not found");
     await audit(db, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
     return c.body(null, 204);
@@ -355,9 +356,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
     const userId = c.get("userId");
     return run(c, async (tx) => {
-      const mine = await openSpace(tx, userId, undefined);
+      const mine = await openSpace(tx, userId, undefined, clientIp(c));
       if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
-      const team = await openSpace(tx, userId, b.teamId);
+      const team = await openSpace(tx, userId, b.teamId, clientIp(c));
       if (typeof team === "string") return notFound();
       const cur = await getItem(tx, mine.space, id);
       if (!cur) {

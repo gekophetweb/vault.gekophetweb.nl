@@ -62,6 +62,10 @@ export const API_ERROR_CODES = [
   "upgrade_required",
   /** 409: the write was encrypted under an account key that has since been replaced (a re-encryption of the vault). */
   "account_key_changed",
+  /** 403: the team only takes requests from the networks on its IP allowlist, and this one is not on it. */
+  "ip_restricted",
+  /** 400: saving this IP allowlist would leave out the caller's own address. */
+  "would_lock_out",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;

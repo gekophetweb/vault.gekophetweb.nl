@@ -11,13 +11,13 @@ import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
-import { teamAccess } from "./access.js";
+import { IpRestricted, teamAccess } from "./access.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -189,6 +189,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.use("*", requireAuth(deps));
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof IpRestricted) return ipRestrictedResponse(c);
     console.error("team route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -220,7 +221,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   const adminFirst: MiddlewareHandler<AuthEnv> = async (c, next) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
-    const access = await db.orm.transaction((t) => teamAccess(t, c.get("userId"), teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, c.get("userId"), teamId, clientIp(c)));
     if (access?.role !== "admin") return notFound(c);
     await next();
   };
@@ -305,10 +306,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.PutTeamNotesRequest);
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       // The bump serializes with a rotation, which carries the notes too: one of the two gets a 409.
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
-      const access = await teamAccess(t, userId, teamId);
+      const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
@@ -355,7 +356,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const removed: { email: string; userId: string }[] = [];
     const out = await inTx(async (t) => {
       removed.length = 0;
-      const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters, removed);
+      const r = await rotateTeamIn(t, userId, teamId, clientIp(c), b, deps.clock(), deps.config.requireSignedRosters, removed);
       if (r === "not_found") throw new Stop(notFound(c));
       if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
@@ -456,10 +457,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       const revision = await nextTeamRevision(t, teamId);
       if (revision === null) throw new Stop(notFound(c));
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       const removed = await purgeTeamTrash(t, teamId);
       // Every member's next sync is a full one, so the trash goes from their devices too.
       if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
@@ -482,7 +483,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     try {
       const out = await db.orm.transaction(
         async (tx) => {
-          const access = await teamAccess(tx, userId, teamId);
+          const access = await teamAccess(tx, userId, teamId, clientIp(c));
           if (!access) return null;
           const [t] = await tx
             .select({ revision: teams.revision, purged: teams.purgedRevision, epoch: teams.syncEpoch })
@@ -515,7 +516,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     // Access first, so an outsider gets the unknown-team 404 whatever the query.
     const out = await db.orm.transaction(
       async (tx) => {
-        if (!(await teamAccess(tx, userId, teamId))) return null;
+        if (!(await teamAccess(tx, userId, teamId, clientIp(c)))) return null;
         if (since === null) return "invalid" as const;
         return tx
           .select({ keyVersion: teamKeyLinks.keyVersion, linkEnc: teamKeyLinks.linkEnc })
@@ -544,12 +545,12 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
       // Admin-only; a member or an outsider is answered exactly like a missing team.
-      const access = await teamAccess(t, userId, teamId);
+      const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       // Re-read under the team row lock taken by the bump: a concurrent rotation may have changed it.
       // The role too: a demotion that committed while this waited wins.
-      const cur = await teamAccess(t, userId, teamId);
+      const cur = await teamAccess(t, userId, teamId, clientIp(c));
       if (cur?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
@@ -566,7 +567,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const { authKey, totpCode } = await parseBody(c, S.DeleteTeamRequest);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return notFound(c);
     const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
     if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
@@ -581,7 +582,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // committed while the password was checked wins, and the answer is the unknown-team 404.
       const deleted = await db.orm.transaction(async (t) => {
         const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-        if (locked.length === 0 || (await teamAccess(t, userId, teamId))?.role !== "admin") return false;
+        if (locked.length === 0 || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") return false;
         await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
         await t.delete(teams).where(eq(teams.id, teamId));
         return true;
