@@ -11,13 +11,14 @@ import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { guardedByEmail } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
-import { teamAccess } from "./access.js";
+import { IpRestricted, teamAccess } from "./access.js";
+import { ipAllowed, normalizeEntry } from "./ip-allowlist.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -121,6 +122,7 @@ type DtoRow = {
   rosterEnc: string | null;
   rosterSeq: number | null;
   memberCount: number;
+  ipAllowlist: string[];
 };
 
 /** Columns of one membership row joined with its team; accepted and confirmed members both count. */
@@ -135,12 +137,19 @@ const dtoColumns = {
   notesEnc: teams.notesEnc,
   rosterEnc: teams.rosterEnc,
   rosterSeq: teams.rosterSeq,
+  ipAllowlist: teams.ipAllowlist,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
-function toDto(r: DtoRow): S.TeamDto {
+/**
+ * One membership as the caller sees it from `ip`. Outside the team's allowlist a confirmed member gets no sealed team
+ * key and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key version would look
+ * like a rollback to the client).
+ */
+function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
   const confirmed = r.status === "confirmed";
   const admin = confirmed && r.role === "admin";
+  const blocked = confirmed && !ipAllowed(r.ipAllowlist, ip);
   return {
     id: r.id,
     nameEnc: confirmed ? r.nameEnc : null,
@@ -148,7 +157,7 @@ function toDto(r: DtoRow): S.TeamDto {
     status: confirmed ? "confirmed" : "accepted",
     // An accepted member learns nothing about the team beyond its id and their own role.
     keyVersion: confirmed ? r.keyVersion : null,
-    wrappedTeamKey: confirmed ? r.wrappedTeamKey : null,
+    wrappedTeamKey: confirmed && !blocked ? r.wrappedTeamKey : null,
     rotationPending: confirmed ? r.rotationPending : null,
     memberCount: confirmed ? r.memberCount : null,
     // The "passwords to change" list is for admins only.
@@ -157,11 +166,12 @@ function toDto(r: DtoRow): S.TeamDto {
     // Left out for a team with no signed list (the client reads absent as null, and the unsigned
     // shape stays byte-identical for release A) and for an accepted member, like the other team fields.
     ...(confirmed && r.rosterSeq !== null ? { rosterSeq: r.rosterSeq } : {}),
+    ...(blocked ? { ipRestricted: true } : {}),
   };
 }
 
 /** My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. */
-export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.TeamDto[]> {
+export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string | undefined): Promise<S.TeamDto[]> {
   const rows = await q
     .select(dtoColumns)
     .from(teamMembers)
@@ -169,18 +179,18 @@ export async function myTeams(q: Pick<Tx, "select">, userId: string): Promise<S.
     // Not one they are being removed from: their devices drop it now, not only once the key changed.
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
-  return rows.map(toDto);
+  return rows.map((r) => toDto(r, ip));
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
-async function teamDto(tx: Tx, userId: string, teamId: string): Promise<S.TeamDto | null> {
+async function teamDto(tx: Tx, userId: string, teamId: string, ip: string | undefined): Promise<S.TeamDto | null> {
   const [r] = await tx
     .select(dtoColumns)
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)))
     .limit(1);
-  return r ? toDto(r) : null;
+  return r ? toDto(r, ip) : null;
 }
 
 export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
@@ -189,6 +199,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.use("*", requireAuth(deps));
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof IpRestricted) return ipRestrictedResponse(c);
     console.error("team route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -220,7 +231,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   const adminFirst: MiddlewareHandler<AuthEnv> = async (c, next) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
-    const access = await db.orm.transaction((t) => teamAccess(t, c.get("userId"), teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, c.get("userId"), teamId, clientIp(c)));
     if (access?.role !== "admin") return notFound(c);
     await next();
   };
@@ -305,10 +316,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.PutTeamNotesRequest);
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       // The bump serializes with a rotation, which carries the notes too: one of the two gets a 409.
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
-      const access = await teamAccess(t, userId, teamId);
+      const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
@@ -355,7 +366,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const removed: { email: string; userId: string }[] = [];
     const out = await inTx(async (t) => {
       removed.length = 0;
-      const r = await rotateTeamIn(t, userId, teamId, b, deps.clock(), deps.config.requireSignedRosters, removed);
+      const r = await rotateTeamIn(t, userId, teamId, clientIp(c), b, deps.clock(), deps.config.requireSignedRosters, removed);
       if (r === "not_found") throw new Stop(notFound(c));
       if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
@@ -365,7 +376,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         await auditIn(t, userId, "team_removed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: r.userId });
       }
       await auditIn(t, userId, "team_rotated", auditReq(c, deps.config.preloginSecret), teamId);
-      return teamDto(t, userId, teamId);
+      return teamDto(t, userId, teamId, clientIp(c));
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
@@ -407,7 +418,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         });
         // In the same transaction: the team's log never misses how it began.
         await auditIn(t, userId, "team_created", auditReq(c, deps.config.preloginSecret), b.id);
-        return teamDto(t, userId, b.id);
+        return teamDto(t, userId, b.id, clientIp(c));
       });
     } catch (e) {
       if (isUniqueViolation(e)) return fail(c, 409, "conflict", "Team id already exists");
@@ -419,7 +430,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.get("/", async (c) => {
     const userId = c.get("userId");
-    const mine = await myTeams(db.orm, userId);
+    const mine = await myTeams(db.orm, userId, clientIp(c));
     const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
     const invites = me
       ? await db.orm
@@ -456,10 +467,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       const revision = await nextTeamRevision(t, teamId);
       if (revision === null) throw new Stop(notFound(c));
-      if ((await teamAccess(t, userId, teamId))?.role !== "admin") throw new Stop(notFound(c));
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       const removed = await purgeTeamTrash(t, teamId);
       // Every member's next sync is a full one, so the trash goes from their devices too.
       if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
@@ -482,7 +493,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     try {
       const out = await db.orm.transaction(
         async (tx) => {
-          const access = await teamAccess(tx, userId, teamId);
+          const access = await teamAccess(tx, userId, teamId, clientIp(c));
           if (!access) return null;
           const [t] = await tx
             .select({ revision: teams.revision, purged: teams.purgedRevision, epoch: teams.syncEpoch })
@@ -515,7 +526,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     // Access first, so an outsider gets the unknown-team 404 whatever the query.
     const out = await db.orm.transaction(
       async (tx) => {
-        if (!(await teamAccess(tx, userId, teamId))) return null;
+        if (!(await teamAccess(tx, userId, teamId, clientIp(c)))) return null;
         if (since === null) return "invalid" as const;
         return tx
           .select({ keyVersion: teamKeyLinks.keyVersion, linkEnc: teamKeyLinks.linkEnc })
@@ -544,21 +555,64 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
       // Admin-only; a member or an outsider is answered exactly like a missing team.
-      const access = await teamAccess(t, userId, teamId);
+      const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       // Re-read under the team row lock taken by the bump: a concurrent rotation may have changed it.
       // The role too: a demotion that committed while this waited wins.
-      const cur = await teamAccess(t, userId, teamId);
+      const cur = await teamAccess(t, userId, teamId, clientIp(c));
       if (cur?.role !== "admin") throw new Stop(notFound(c));
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
-      return teamDto(t, userId, teamId);
+      return teamDto(t, userId, teamId, clientIp(c));
     });
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
     return c.json(out);
+  });
+
+  // ---- IP allowlist (admins; admins are held to it too) ----
+
+  app.get("/:id/ip-allowlist", async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const ip = clientIp(c);
+    const out = await db.orm.transaction(async (t) => {
+      if ((await teamAccess(t, c.get("userId"), teamId, ip))?.role !== "admin") return null;
+      const [r] = await t.select({ list: teams.ipAllowlist }).from(teams).where(eq(teams.id, teamId)).limit(1);
+      return r?.list ?? null;
+    });
+    if (!out) return notFound(c);
+    return c.json({ entries: out, yourIp: ip ?? null });
+  });
+
+  app.put("/:id/ip-allowlist", renames, async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const b = await parseBody(c, S.SetTeamIpAllowlistRequest);
+    const entries: string[] = [];
+    for (const raw of b.entries) {
+      const n = normalizeEntry(raw);
+      if (!n) return fail(c, 400, "validation", `Not an IP address or range: ${raw.trim().slice(0, 64)}`);
+      if (!entries.includes(n)) entries.push(n);
+    }
+    const ip = clientIp(c);
+    // An admin can't shut themselves (and so, often, every admin) out by mistake.
+    if (!ipAllowed(entries, ip)) {
+      return fail(c, 400, "would_lock_out", `The list must include the network you are on now (${ip ?? "unknown"})`);
+    }
+    const userId = c.get("userId");
+    const out = await inTx(async (t) => {
+      // Under the team row lock, so a concurrent demotion or removal that commits first wins.
+      const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if (locked.length === 0 || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
+      await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));
+      await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.json({ entries, yourIp: ip ?? null });
   });
 
   app.delete("/:id", async (c) => {
@@ -566,7 +620,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const { authKey, totpCode } = await parseBody(c, S.DeleteTeamRequest);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId));
+    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return notFound(c);
     const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
     if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
@@ -581,7 +635,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // committed while the password was checked wins, and the answer is the unknown-team 404.
       const deleted = await db.orm.transaction(async (t) => {
         const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-        if (locked.length === 0 || (await teamAccess(t, userId, teamId))?.role !== "admin") return false;
+        if (locked.length === 0 || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") return false;
         await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
         await t.delete(teams).where(eq(teams.id, teamId));
         return true;

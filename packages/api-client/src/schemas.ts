@@ -62,6 +62,10 @@ export const API_ERROR_CODES = [
   "upgrade_required",
   /** 409: the write was encrypted under an account key that has since been replaced (a re-encryption of the vault). */
   "account_key_changed",
+  /** 403: the team only takes requests from the networks on its IP allowlist, and this one is not on it. */
+  "ip_restricted",
+  /** 400: saving this IP allowlist would leave out the caller's own address. */
+  "would_lock_out",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -534,6 +538,11 @@ export const TeamDto = z.object({
   rosterEnc: EncString.nullable().optional(),
   /** The `seq` of the current roster; null when the team has none. Absent on older servers. */
   rosterSeq: z.number().int().nullable().optional(),
+  /**
+   * True when this request came from outside the team's IP allowlist: `wrappedTeamKey` is then null and every team
+   * action answers 403 ip_restricted. Absent otherwise (and on older servers).
+   */
+  ipRestricted: z.boolean().optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
@@ -576,6 +585,18 @@ export const RenameTeamRequest = z.object({
   keyVersion: z.number().int().positive(),
 });
 export const RenameTeamResponse = TeamDto;
+
+/** Most entries a team's IP allowlist may hold (the server checks this too). */
+export const MAX_IP_ALLOWLIST_ENTRIES = 100;
+/**
+ * `GET`/`PUT /api/teams/:id/ip-allowlist` (admin): the networks the team may be used from, as normalized CIDRs (empty:
+ * any), and the address the server sees this request come from (null when it can't tell).
+ */
+export const TeamIpAllowlistResponse = z.object({ entries: z.array(z.string()), yourIp: z.string().nullable() });
+/** Addresses (`203.0.113.7`) or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`); must include the caller's own address. */
+export const SetTeamIpAllowlistRequest = z.object({
+  entries: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES),
+});
 
 /**
  * `POST /api/teams/:id/rotate` (admin): the team re-keyed at `keyVersion` (current + 1). It must

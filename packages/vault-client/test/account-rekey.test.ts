@@ -430,3 +430,28 @@ describe("a device that was offline during the rotation", () => {
     b.close();
   });
 });
+
+describe("rotateAccountKey: a team outside its approved networks", () => {
+  it("seals the team key this device holds to the new keypair, since the server withholds it", async () => {
+    const { server, oldKey, a, teamId } = await seeded();
+    server.team(teamId).ipRestricted = true;
+    const r = await rotateAccountKey({ ...input(server, oldKey), held: () => a.heldForRotation() });
+    expect(r.newKeypair).toBe(true);
+    a.close();
+
+    // Back on an approved network, a fresh device with the new key opens the team.
+    server.team(teamId).ipRestricted = false;
+    const b = await open(server, r.accountKey);
+    await b.sync();
+    expect(names(b.team(teamId)!.vault.items())).toEqual(["Shared"]);
+  });
+
+  it("without that key on this device, says to change the key from an approved network", async () => {
+    const { server, oldKey, a, teamId } = await seeded();
+    a.close();
+    server.team(teamId).ipRestricted = true;
+    const err = await rotateAccountKey(input(server, oldKey)).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: ROTATION_REFUSED, message: expect.stringMatching(/approved network/) });
+    expect(server.keyRotationCommits).toHaveLength(0);
+  });
+});

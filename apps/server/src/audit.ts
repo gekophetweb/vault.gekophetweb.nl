@@ -25,6 +25,7 @@ export type AuditEvent =
   | "session_revoked"
   | "team_created"
   | "team_renamed"
+  | "team_ip_allowlist_changed"
   | "team_deleted"
   | "team_invited"
   | "team_invite_revoked"

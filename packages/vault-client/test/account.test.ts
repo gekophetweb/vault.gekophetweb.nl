@@ -3555,3 +3555,25 @@ describe("VaultAccount", () => {
     });
   });
 });
+
+describe("VaultAccount: a team outside its IP allowlist", () => {
+  it("stays listed with its name and the key this device holds, marked ipRestricted, with no key warning", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const b = await open(w, B);
+    const teamId = await a.createTeam("Ops");
+    await join(a, b, B, teamId);
+    expect(b.team(teamId)!.ipRestricted).toBe(false);
+
+    w.server.team(teamId).ipRestricted = true;
+    await b.sync();
+    const t = b.team(teamId)!;
+    expect(t.ipRestricted).toBe(true);
+    expect(t.name).toBe("Ops");
+    expect(t.lastError).toBeNull();
+
+    w.server.team(teamId).ipRestricted = false;
+    await b.sync();
+    expect(b.team(teamId)!.ipRestricted).toBe(false);
+  });
+});

@@ -427,6 +427,11 @@ export function TeamsPage() {
                       {t.lastError.message}
                     </p>
                   )}
+                  {t.ipRestricted && (
+                    <p className="notice notice-warn" role="status">
+                      Only usable from approved networks. You're not on one right now.
+                    </p>
+                  )}
                 </div>
                 <div className="actions actions-tight">
                   <Link className="btn btn-small" to={{ pathname: "/vault", search: spaceSearch(t.id) }}>

@@ -39,6 +39,11 @@ export type HeldVault = {
   rows: { id: string; revision: number; readable: boolean; content?: string; /** The held copy's save count. */ count?: number }[];
   /** The newest space list version accepted from the server (0: none yet). */
   spaceListVersion: number;
+  /**
+   * The team keys this device holds, sealed to the current keypair: used for a team whose key the server withholds
+   * (a request from outside its IP allowlist), so a new keypair still carries it.
+   */
+  teamKeys?: readonly HeldTeamKey[];
 };
 
 export type RotateAccountKeyInput = {
@@ -130,7 +135,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
         ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
-      const keypair = sign ? await newKeypair(i, newKey, sign, s.teams ?? []) : null;
+      const keypair = sign ? await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? []) : null;
       const privateKeyEnc = keypair?.privateKeyEnc ?? keptPrivateKeyEnc!;
       await i.beforeCommit?.();
       try {
@@ -191,12 +196,21 @@ async function newKeypair(
   newKey: Uint8Array,
   sign: { signPublicKey: string; signPrivateKeyEnc: string },
   teams: readonly { id: string; status: string; keyVersion: number | null; wrappedTeamKey: string | null }[],
+  onDevice: readonly HeldTeamKey[],
 ) {
-  const held: HeldTeamKey[] = teams.flatMap((t) =>
-    t.status === "confirmed" && t.keyVersion !== null && t.wrappedTeamKey !== null
-      ? [{ teamId: t.id, keyVersion: t.keyVersion, wrappedTeamKey: t.wrappedTeamKey }]
-      : [],
-  );
+  const held: HeldTeamKey[] = [];
+  for (const t of teams) {
+    if (t.status !== "confirmed" || t.keyVersion === null) continue;
+    // Withheld outside the team's IP allowlist: the copy this device holds of that same version, if any.
+    const wrapped = t.wrappedTeamKey ?? onDevice.find((k) => k.teamId === t.id && k.keyVersion === t.keyVersion)?.wrappedTeamKey;
+    if (wrapped === undefined) {
+      throw new VaultError(
+        ROTATION_REFUSED,
+        "One of your teams can only be used from approved networks, and this device doesn't hold its current key. Nothing was changed. Change your key from an approved network.",
+      );
+    }
+    held.push({ teamId: t.id, keyVersion: t.keyVersion, wrappedTeamKey: wrapped });
+  }
   try {
     return await replaceUserKeys(i.accountKey, newKey, i.userId, { ...i.userKeys, ...sign }, held);
   } catch (e) {

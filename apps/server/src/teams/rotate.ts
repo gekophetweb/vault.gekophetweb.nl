@@ -59,16 +59,16 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
  * neither, they are ciphertext under team keys.
  */
-export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, ip: string | undefined, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
-  if ((await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
+  if ((await teamAccess(tx, userId, teamId, ip))?.role !== "admin") return "not_found";
   const [team] = await tx
     .select({ revision: teams.revision, keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
     .from(teams)
     .where(eq(teams.id, teamId))
     .for("update");
   // Re-checked under the lock: a demotion or removal that committed first is seen.
-  if (!team || (await teamAccess(tx, userId, teamId))?.role !== "admin") return "not_found";
+  if (!team || (await teamAccess(tx, userId, teamId, ip))?.role !== "admin") return "not_found";
   if (needsUpgrade(requireSigned, team, b.rosterSeq)) return "upgrade_required";
   if (b.baseRevision !== team.revision || b.keyVersion !== team.keyVersion + 1) return "conflict";
 
