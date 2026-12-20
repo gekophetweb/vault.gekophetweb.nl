@@ -162,6 +162,21 @@ describe("auth: register, verify, prelogin, login", () => {
     expect(fromB64url(a1.salt)).toHaveLength(16);
   });
 
+  it("prelogin for an unknown email answers the KDF most accounts have, not the built-in default (security review)", async () => {
+    const s = setup();
+    // FAST stands in for accounts made before a default bump: the bumped default would set unknown emails apart.
+    await registerAndVerify(s);
+    const pre = (await (await s.post("/api/auth/prelogin", { email: "nobody@x.com" })).json()) as { kdf: KdfParams };
+    expect(pre.kdf).toEqual(FAST);
+    // Refreshed now and then, not per request (a count of all accounts each time would be a cheap load to cause).
+    await db.sql`update users set kdf_params = ${JSON.stringify({ ...FAST, iterations: 2 })}::jsonb`;
+    const soon = (await (await s.post("/api/auth/prelogin", { email: "nobody@x.com" })).json()) as { kdf: KdfParams };
+    expect(soon.kdf).toEqual(FAST);
+    s.now.t += 3_600_000 + 1000;
+    const later = (await (await s.post("/api/auth/prelogin", { email: "nobody@x.com" })).json()) as { kdf: KdfParams };
+    expect(later.kdf).toEqual({ ...FAST, iterations: 2 });
+  });
+
   it("an unconfirmed sign-up answers like an unknown email: prelogin and login don't tell if it had an account", async () => {
     const s = setup();
     const pre = async () => (await s.post("/api/auth/prelogin", { email: EMAIL })).json();
@@ -483,16 +498,26 @@ describe("auth: refresh, logout, requireAuth", () => {
   };
   const revokedAt = async () => (await db.sql`select revoked_at from sessions`)[0]!.revoked_at;
 
-  it("rotating twice and then presenting the first token revokes the session", async () => {
+  it("rotating twice and then presenting the second token revokes the session", async () => {
     const { s, accessToken, refreshToken: t1 } = await loggedIn();
     const t2 = (await refresh(s, t1)).pair!;
     const t3 = (await refresh(s, t2.refreshToken)).pair!;
     s.now.t += 60_000;
-    expect((await refresh(s, t1)).status).toBe(401);
+    expect((await refresh(s, t2.refreshToken)).status).toBe(401);
     expect(await revokedAt()).not.toBeNull();
     expect((await refresh(s, t3.refreshToken)).status).toBe(401);
     expect((await s.post("/api/auth/logout", {}, bearer(accessToken))).status).toBe(401);
     expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(1);
+  });
+
+  it("a token older than the previous one is refused without revoking (only the previous hash is kept)", async () => {
+    const { s, refreshToken: t1 } = await loggedIn();
+    const t2 = (await refresh(s, t1)).pair!;
+    const t3 = (await refresh(s, t2.refreshToken)).pair!;
+    s.now.t += 60_000;
+    expect((await refresh(s, t1)).status).toBe(401);
+    expect(await revokedAt()).toBeNull();
+    expect((await refresh(s, t3.refreshToken)).status).toBe(200);
   });
 
   it("the previous token within 10s is answered 409 refresh_superseded without revoking the session", async () => {
@@ -535,11 +560,14 @@ describe("auth: refresh, logout, requireAuth", () => {
     expect(await revokedAt()).toBeNull();
   });
 
-  it("a wrong secret for an existing session revokes it", async () => {
+  it("a wrong secret for an existing session is refused but does not sign that device out", async () => {
+    // The session id is in every access token (expired ones too): knowing it must not be enough to revoke.
     const { s, refreshToken } = await loggedIn();
     const id = refreshToken.split(".")[0]!;
     expect((await refresh(s, id + ".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).status).toBe(401);
-    expect(await revokedAt()).not.toBeNull();
+    expect(await revokedAt()).toBeNull();
+    expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(0);
+    expect((await refresh(s, refreshToken)).status).toBe(200);
   });
 
   it("rejects access tokens signed with another algorithm or alg none", async () => {

@@ -14,6 +14,7 @@ import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import { syncGate, type SyncGate } from "./security/sync-gate.js";
+import { ProxyTrust } from "./security/proxy-trust.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
 
@@ -41,6 +42,12 @@ export function createApp(given: AppDeps): Hono {
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));
+  // Read by clientIp: which peers may name the client in cf-connecting-ip.
+  const proxyTrust = new ProxyTrust(deps.config.trustedProxies);
+  app.use("*", async (c, next) => {
+    c.set("proxyTrust", proxyTrust);
+    await next();
+  });
 
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.

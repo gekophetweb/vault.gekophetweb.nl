@@ -25,6 +25,9 @@ services:
       REGION: ${REGION:-}
       # Optional: "true" from release B of signed member lists on (docs/deploy.md, "Signed member lists").
       REQUIRE_SIGNED_ROSTERS: ${REQUIRE_SIGNED_ROSTERS:-}
+      # Only these peers may name the client in CF-Connecting-IP: the cloudflared container, looked up by name on
+      # the edge network (docs/deploy.md, "Client addresses"). Anything else that reaches app:3000 counts as itself.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES-cloudflared}
     depends_on:
       db:
         condition: service_healthy

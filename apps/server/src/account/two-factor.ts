@@ -19,7 +19,7 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { verifySecret } from "../auth/password.js";
 import { sessions, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
-import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { accountTotpGate, notifyTwoFactor } from "./routes.js";
 import { accountRateLimit } from "../security/rate-limit.js";
@@ -116,7 +116,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
   const badCode = (c: Parameters<typeof fail>[0]) => fail(c, 401, "totp_invalid", "Invalid code");
 
   const guarded = (c: Parameters<typeof fail>[0], u: User, run: () => Promise<GuardOutcome>) =>
-    guardedByEmail(deps, c, u.email, u.id, run);
+    guardedByEmail(deps, c, u.email, u.id, run, SIGNED_IN);
 
   app.post("/2fa/setup", auth, changes, async (c) => {
     const { authKey } = await parseBody(c, S.TwoFactorSetupRequest);

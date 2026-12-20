@@ -10,7 +10,7 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
-import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
 import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
@@ -186,7 +186,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   /**
@@ -211,7 +211,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyRecoveryKeyChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
@@ -374,7 +374,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
       }
       return { res: c.body(null, 204), failed: false, clear: true };
-    });
+    }, SIGNED_IN);
   });
 
   return app;

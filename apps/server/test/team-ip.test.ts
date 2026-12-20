@@ -153,6 +153,21 @@ describe("team IP allowlist: enforcement", () => {
     }
   });
 
+  it("team list withholds the admin's notes outside the list (security review)", async () => {
+    const { req, admin, team } = await world();
+    await db.orm.update(teams).set({ notesEnc: "notes-ciphertext" }).where(eq(teams.id, team.id));
+    type T = { id: string; notesEnc: string | null; nameEnc: string | null; rosterEnc: string | null };
+    const entry = async (path: string, ip: string) =>
+      ((await (await req(admin, "GET", path, ip)).json()) as { teams: T[] }).teams.find((x) => x.id === team.id)!;
+    for (const path of ["/api/teams", "/api/sync"]) {
+      const out = await entry(path, HOME);
+      expect(out.notesEnc).toBeNull();
+      expect(out.nameEnc).toEqual(expect.any(String));
+      expect(out.rosterEnc).toEqual(expect.any(String));
+      expect((await entry(path, OFFICE)).notesEnc).toBe("notes-ciphertext");
+    }
+  });
+
   it("blocks key changes, key links, member lists and the admin list", async () => {
     const { req, admin, member, team } = await world();
     await expectRestricted(await req(admin, "POST", `/api/teams/${team.id}/rotate`, HOME, {}));

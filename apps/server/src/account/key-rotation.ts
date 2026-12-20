@@ -10,7 +10,7 @@ import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
 import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
-import { guardedByEmail } from "../security/guard.js";
+import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
@@ -284,7 +284,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       await audit(db, userId, "recovery_key_changed", req);
       await notifyAccountKeyRotated(deps, u.email);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   return app;
@@ -295,21 +295,29 @@ class BadKeys extends Error {}
 /**
  * The account's team keys, sealed again to its new encryption key (design §3.1). `given` must name exactly the teams
  * it is a confirmed member of (not ones it is being removed from) at their current key versions, else Stale: a key
- * change or a confirm landed since the client read them. Each team's revision is bumped first, under its row lock, so
+ * change or a confirm landed since the client read them. Each of those teams' revision is then bumped, under its row lock, so
  * an admin's key change built on the old public key is refused (409) and made again with the new one. Each team is
  * marked as owing a key change: whoever had the old private key still has its current key.
  */
 async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<void> {
+  const memberships = () =>
+    tx
+      .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
+      .from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+      .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNull(teamMembers.suspendedAt)));
+  const sameTeams = (rows: { teamId: string }[]) => rows.length === given.size && rows.every((r) => given.has(r.teamId.toLowerCase()));
+  // Checked before any lock: a team the account is not in is never locked or bumped (it would hold up that team's
+  // writes, or wait on them, for someone who has no say in it).
+  const before = await memberships();
+  if (!sameTeams(before)) throw new Stale();
   // In id order: two of these, or one with a team's own writes, lock in the same order.
-  for (const teamId of [...given.keys()].sort()) {
+  for (const teamId of before.map((r) => r.teamId).sort()) {
     if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
   }
-  const held = await tx
-    .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
-    .from(teamMembers)
-    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
-    .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNull(teamMembers.suspendedAt)));
-  if (held.length !== given.size) throw new Stale();
+  // Again under the locks: a removal, suspension or key change may have landed in between.
+  const held = await memberships();
+  if (!sameTeams(held)) throw new Stale();
   for (const h of held) {
     const t = given.get(h.teamId.toLowerCase());
     if (!t || t.keyVersion !== h.keyVersion) throw new Stale();

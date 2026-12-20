@@ -46,6 +46,8 @@ export const SIGNUP_MAILS_HARD_CAP = 50;
 /** The network a sign-up comes from, for its mail limits: an IPv4 address, or an IPv6 /48 (a routed site). */
 const signupNetwork = ipNetwork;
 export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
+/** How long prelogin's answer for unknown emails (the most common KDF) is reused. */
+const FAKE_KDF_TTL_MS = 3600 * 1000;
 
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
 type PendingSignup = {
@@ -293,6 +295,34 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
+  /**
+   * The KDF an unknown email is answered with: the one most confirmed accounts have, not DEFAULT_KDF. Accounts keep
+   * the params they were made with, so after a default bump the built-in default would mark every older account as
+   * real. With the most common params only the minority (accounts on other params) stands out, and that is the
+   * least we can do without inventing params per email (which would change as accounts come and go, itself a tell).
+   * Counted at most once an hour, so prelogin can't be used to make the server count all accounts on every request.
+   */
+  let fakeKdfCache: { at: number; kdf: Promise<KdfParams> } | undefined;
+  const fakeKdf = (): Promise<KdfParams> => {
+    const now = deps.clock().getTime();
+    if (!fakeKdfCache || now - fakeKdfCache.at >= FAKE_KDF_TTL_MS) {
+      const kdf = db.orm
+        .select({ kdf: users.kdfParams })
+        .from(users)
+        .where(and(isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
+        .groupBy(users.kdfParams)
+        .orderBy(sql`count(*) desc`, sql`${users.kdfParams}::text`)
+        .limit(1)
+        .then(([row]) => (row ? (row.kdf as KdfParams) : { ...DEFAULT_KDF }));
+      fakeKdfCache = { at: now, kdf };
+      // A failed count is not kept: the next request tries again.
+      kdf.catch(() => {
+        if (fakeKdfCache?.kdf === kdf) fakeKdfCache = undefined;
+      });
+    }
+    return fakeKdfCache.kdf;
+  };
+
   app.post("/prelogin", ipRateLimit("prelogin", limits.prelogin, deps.clock), async (c) => {
     const { email: raw } = await parseBody(c, S.PreloginRequest);
     const email = normEmail(raw);
@@ -306,7 +336,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (u) return c.json({ kdf: u.kdf as KdfParams, salt: u.salt });
     // Deterministic fake salt: the same unknown email always gets the same answer.
     const salt = createHmac("sha256", config.preloginSecret).update(email).digest().subarray(0, 16);
-    return c.json({ kdf: { ...DEFAULT_KDF }, salt: salt.toString("base64url") });
+    return c.json({ kdf: await fakeKdf(), salt: salt.toString("base64url") });
   });
 
   app.post("/login", ipRateLimit("login", limits.login, deps.clock), networkRateLimit("login", limits.login, deps.clock), async (c) => {
@@ -436,12 +466,15 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       });
     }
 
-    // The token just replaced, presented again within the grace window: a benign concurrent refresh.
-    if (cur.prevRefreshTokenHash === h && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) {
-      return superseded();
-    }
+    // Not the token just replaced: a wrong secret, or one rotated out earlier (only the last hash is kept). Refused,
+    // nothing revoked: the session id is in every access token, expired ones too, so a guessed secret must not be
+    // enough to sign the device out.
+    if (cur.prevRefreshTokenHash !== h) return denied();
 
-    // Anything else (an older token, the previous one after the window, a wrong secret): assume theft.
+    // The token just replaced, presented again within the grace window: a benign concurrent refresh.
+    if (cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) return superseded();
+
+    // The token just replaced, after the window: a real secret used twice, so assume theft.
     await db.orm
       .update(sessions)
       .set({ revokedAt: now })

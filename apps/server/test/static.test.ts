@@ -10,7 +10,7 @@ import { testConfig } from "./helpers/config.js";
 
 const CSP =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; " +
-  "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+  "connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 // A unique sandbox per run: dist/ is served, secret-outside.txt sits next to it (outside the root).
 let base: string;
@@ -150,5 +150,18 @@ describe("static web app", () => {
     const prod = await app(dir, true).request("/");
     expect(prod.status).toBe(200);
     expect(prod.headers.get("strict-transport-security")).toBe("max-age=31536000; includeSubDomains");
+  });
+
+  it("adds upgrade-insecure-requests only in production, and not for a local host", async () => {
+    const dev = await app(dir).request("/", { headers: { host: "vault.example" } });
+    expect(dev.headers.get("content-security-policy")).toBe(CSP);
+    const prod = await app(dir, true).request("/", { headers: { host: "vault.example" } });
+    expect(prod.headers.get("content-security-policy")).toBe(`${CSP}; upgrade-insecure-requests`);
+    const api = await app(undefined, true).request("/api/nope", { headers: { host: "vault.example" } });
+    expect(api.headers.get("content-security-policy")).toBe(`${CSP}; upgrade-insecure-requests`);
+    for (const host of ["localhost:3000", "127.0.0.1:3000", "[::1]:3000", "localhost"]) {
+      const local = await app(dir, true).request("/", { headers: { host } });
+      expect(local.headers.get("content-security-policy"), host).toBe(CSP);
+    }
   });
 });
