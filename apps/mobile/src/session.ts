@@ -696,6 +696,20 @@ export class MobileSession {
     return this.data.mismatchedTeams();
   }
 
+  /** True while this phone waits for another of the user's devices to confirm it (its teams stay closed). */
+  deviceUnvouched(): boolean {
+    return this.data.deviceUnvouched();
+  }
+
+  /** The user has no other device to confirm this phone: its teams open. */
+  async vouchDevice(): Promise<void> {
+    try {
+      await this.data.vouchDevice();
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
   /** Checks a mismatched team again on this phone: no master password, nothing written to the synced list. */
   async checkTeamAgain(teamId: string): Promise<void> {
     try {

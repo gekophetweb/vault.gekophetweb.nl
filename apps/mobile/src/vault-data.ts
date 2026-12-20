@@ -97,6 +97,8 @@ export type AccountLike = {
   }[];
   checkTeamAgain(teamId: string): Promise<void>;
   resetTeamAnchor(teamId: string): Promise<void>;
+  deviceUnvouched(): boolean;
+  vouchThisDevice(): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
 
@@ -249,7 +251,25 @@ export class VaultData {
         ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable", adminEmail: t.checkAdminEmail }]
         : [],
     );
-    return awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+    const rows = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+    // A phone waiting to be confirmed by another device: its closed teams wait for that (`deviceUnvouched`), not a check.
+    return account.deviceUnvouched() ? rows.filter((t) => t.trustState !== "unverifiable") : rows;
+  }
+
+  /**
+   * True while this phone waits for another of the user's devices to confirm what it sees of the account
+   * (fresh-device rollback design): its teams stay closed until then.
+   */
+  deviceUnvouched(): boolean {
+    return this.account()?.deviceUnvouched() ?? false;
+  }
+
+  /** The user has no other device to confirm this phone: its teams open (the screen warned first). */
+  async vouchDevice(): Promise<void> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!account.deviceUnvouched()) throw new VaultError("not_waiting", "This phone isn't waiting to be confirmed");
+    await account.vouchThisDevice();
   }
 
   /** Starts the member's safety-number check with an admin of a team that `teamsToCheck` lists. */

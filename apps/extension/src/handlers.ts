@@ -120,6 +120,9 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       );
     teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
   }
+  // A browser waiting to be confirmed by another device: its closed teams wait for that, not for a check.
+  const deviceUnvouched = account?.deviceUnvouched() ?? false;
+  if (deviceUnvouched) teamsAwaitingCheck = teamsAwaitingCheck.filter((t) => t.trustState !== "unverifiable");
   return {
     ...session.state(),
     autoLockMinutes: await local.getAutoLockMinutes(),
@@ -128,6 +131,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsToConfirm,
     teamsToCheck,
     teamsAwaitingCheck,
+    deviceUnvouched,
     status: { pending, lastError },
   };
 }
@@ -203,6 +207,13 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
         throw new VaultError("unknown_team", "That team's key is not in question");
       }
       return account.checkTeamAgain(req.teamId);
+    }
+    case "vouchDevice": {
+      // The user has no other device to confirm this browser (the popup warned first).
+      const account = session.account();
+      if (!account) throw new VaultError("locked", "The vault is locked");
+      if (!account.deviceUnvouched()) throw new VaultError("not_waiting", "This browser isn't waiting to be confirmed");
+      return account.vouchThisDevice();
     }
     case "items":
       return items(session, req.query, req.tabUrl);

@@ -31,6 +31,23 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import type { AccountApi, KeyRotationApi, VaultApi } from "../src/index.js";
+import { SpaceListSync } from "../src/space-list-sync.js";
+
+/*
+ * Device vouching in tests (fresh-device rollback design). Most tests open "new devices" freely and aren't about
+ * vouching: unless a test file turns it off, a device that hasn't decided yet counts as vouched on its first list, as
+ * if another device had answered at once. test/fresh-device-rollback.test.ts turns it off and tests the real thing.
+ */
+let autoVouch = true;
+/** Whether new devices count as vouched at once (default true; per test file, as vitest isolates files). */
+export function autoVouchNewDevices(on: boolean): void {
+  autoVouch = on;
+}
+const realReceive = SpaceListSync.prototype.receive;
+SpaceListSync.prototype.receive = function (this: SpaceListSync, ...args: Parameters<SpaceListSync["receive"]>) {
+  if (autoVouch && this.vouchState() === "unknown" && args[2]?.witnessedAll !== undefined) this.vouchSelf();
+  return realReceive.apply(this, args);
+};
 
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];

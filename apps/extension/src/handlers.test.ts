@@ -171,6 +171,30 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
   });
 
+  it("says when this browser waits to be confirmed, hides its closed teams from the check list, and vouches only then", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    expect((await ask<PopupState>(s, { type: "state" })).deviceUnvouched).toBe(false);
+    // Not waiting: nothing to vouch for.
+    const refused = await handle(s, { type: "vouchDevice" }, own());
+    expect(refused).toMatchObject({ ok: false, code: "not_waiting" });
+
+    let unvouched = true;
+    vi.spyOn(acct, "deviceUnvouched").mockImplementation(() => unvouched);
+    vi.spyOn(acct, "teamsAwaitingCheck").mockReturnValue([{ id: "t3", trustState: "unverifiable" }]);
+    Object.defineProperty(acct, "signedRosters", { value: true });
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.deviceUnvouched).toBe(true);
+    expect(st.teamsAwaitingCheck).toEqual([]);
+    const vouch = vi.spyOn(acct, "vouchThisDevice").mockImplementation(async () => {
+      unvouched = false;
+    });
+    await ask(s, { type: "vouchDevice" });
+    expect(vouch).toHaveBeenCalledTimes(1);
+    expect((await ask<PopupState>(s, { type: "state" })).deviceUnvouched).toBe(false);
+  });
+
   it("lists teams waiting for a check or in conflict only when signed member lists are on", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

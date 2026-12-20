@@ -129,6 +129,20 @@ export type CachedTeams = {
    */
   spaceListReceived?: boolean;
   /**
+   * Device vouching (fresh-device rollback design): "unvouched" while this device waits for another of the account's
+   * devices to answer its question, "vouched" after. Absent: not decided yet, or a cache from before it (a cache that
+   * took a space list then counts as vouched).
+   */
+  spaceListVouch?: "unvouched" | "vouched" | "unknown";
+  /** The nonce this unvouched device asked the account's other devices to answer. */
+  spaceListChallenge?: string;
+  /**
+   * Teams created, or whose invite was accepted, on this device: their state was seen here, not only replayed by the
+   * server. Decides whether a device with no space list on the server is the account's first (fresh-device rollback
+   * design). Absent in caches written before it.
+   */
+  witnessed?: string[];
+  /**
    * Teams whose anchors disagreed in a merge on this device, with the anchor `at` they had then: shown
    * (TEAM_ANCHOR_CONFLICT) until that team's anchor changes (a reset or a new anchor).
    */

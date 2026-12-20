@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { VaultError } from "@vault/core";
-import { CHECK_REQUIRED, type CheckSession, type VaultAccount } from "@vault/vault-client";
+import { CHECK_REQUIRED, MEMBER_CHECK_NEEDED, type CheckSession, type VaultAccount } from "@vault/vault-client";
 import { installFastArgon2 } from "../test/fake-server";
 import { renderAt } from "../test/render";
 import { B_EMAIL, B_ID, sharedTeam, teamWorld } from "../test/teams";
@@ -336,6 +336,41 @@ describe("Team settings with signed lists", () => {
     await user.click(await screen.findByRole("button", { name: "Next: type their groups" }));
     expect(await screen.findByLabelText("Group 1")).toBeTruthy();
     expect(checkMember).toHaveBeenCalledWith(teamId, B_ID);
+    w.session.dispose();
+  });
+
+  it("a key change stopped for a member's check offers the check with them at once, without a reload", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    signed(account);
+    // Trusted, with whatever error the account records next (a stable array, as the app's store needs).
+    const orig = account.teams.bind(account);
+    let error: { code: string; message: string; at: string } | null = null;
+    let source: unknown = null;
+    let shownError: unknown = null;
+    let mapped: ReturnType<typeof orig> = [];
+    vi.spyOn(account, "teams").mockImplementation(() => {
+      const t = orig();
+      if (t !== source || error !== shownError) {
+        source = t;
+        shownError = error;
+        mapped = t.map((x) => ({ ...x, trustState: "trusted" as const, lastError: error }));
+      }
+      return mapped;
+    });
+    let awaitingMine: string[] = [];
+    vi.spyOn(account, "membersAwaitingMyCheck").mockImplementation(async () => awaitingMine);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await screen.findByLabelText(`Role of ${B_EMAIL}`);
+    await waitFor(() => expect(account.membersAwaitingMyCheck).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: `Check with ${B_EMAIL}` })).toBeNull();
+
+    // The rotation stops: B must be checked first. Key version and member count stay the same.
+    awaitingMine = [B_ID];
+    error = { code: MEMBER_CHECK_NEEDED, message: "Check with b@example.com before the key can change", at: new Date().toISOString() };
+    (account as unknown as { emit(): void }).emit();
+    expect(await screen.findByRole("button", { name: `Check with ${B_EMAIL}` })).toBeTruthy();
     w.session.dispose();
   });
 });

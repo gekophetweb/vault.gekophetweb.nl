@@ -84,9 +84,10 @@ function TeamSettings({ team }: { team: TeamView }) {
     // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
     if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
   }, [account, team.id]);
+  // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
     void load();
-  }, [load, team.keyVersion, team.memberCount]);
+  }, [load, team.keyVersion, team.memberCount, team.lastError?.code, team.lastError?.at]);
 
   const act = async (fn: () => Promise<void>): Promise<boolean> => {
     if (busy) return false;

@@ -227,6 +227,31 @@ describe("Main", () => {
     expect(screen.queryByRole("region", { name: "Teams waiting for your check" })).toBeNull();
   });
 
+  it("a browser waiting to be confirmed says so; 'I have no other device' warns before it vouches", async () => {
+    answer({ suggested: [], items: [] });
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    render(<Main state={unlocked({ deviceUnvouched: true })} onSettings={() => undefined} onStateChanged={changed} />);
+    const group = screen.getByRole("region", { name: "Confirm this browser" });
+    expect(within(group).getByText(/until another of your devices confirms this browser/)).toBeTruthy();
+    await user.click(within(group).getByRole("button", { name: "I have no other device" }));
+    expect(within(group).getByRole("alertdialog")).toBeTruthy();
+    expect(within(group).getByText(/Only continue if you aren.t signed in anywhere else/)).toBeTruthy();
+    expect(sendMock).not.toHaveBeenCalledWith({ type: "vouchDevice" });
+    await user.click(within(group).getByRole("button", { name: "Cancel" }));
+    expect(within(group).queryByRole("alertdialog")).toBeNull();
+    await user.click(within(group).getByRole("button", { name: "I have no other device" }));
+    await user.click(within(group).getByRole("button", { name: "I have no other device, open my teams" }));
+    expect(sendMock).toHaveBeenCalledWith({ type: "vouchDevice" });
+    await waitFor(() => expect(changed).toHaveBeenCalled());
+  });
+
+  it("shows no device notice on a confirmed browser", async () => {
+    answer({ suggested: [], items: [] });
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(screen.queryByRole("region", { name: "Confirm this browser" })).toBeNull();
+  });
+
   it("says '1 team needs your OK' in the singular and shows no banner when nothing waits", async () => {
     answer({ suggested: [], items: [] });
     const { unmount } = render(<Main state={unlocked({ teamsToConfirm: [{ id: "t9", name: "Team Red" }] })} onSettings={() => undefined} />);

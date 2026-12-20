@@ -9,12 +9,44 @@ import {
   type SpaceListEntry,
   type TeamKeyAnchor,
   type TeamTrust,
+  toB64url,
 } from "@vault/core";
 import type { CachedTeams } from "./storage.js";
 import type { SyncError } from "./vault.js";
 
 /** `SyncError` code: the server sent a space list older than one this device already accepted. */
 export const SPACE_LIST_ROLLBACK = "space_list_rollback";
+
+/*
+ * Device vouching (fresh-device rollback design, 2026-12-20). A brand-new device has nothing of its own to compare
+ * the server's space list with: the server can replay any older list of the account (or none). Such a device is
+ * "unvouched" until a list it accepts carries another device's answer to a nonce only it knows: that list was
+ * written by a vouched device after this one asked, so it is at least as new as what that device had then.
+ *
+ * Both travel as opaque entries (every client keeps them as they are, none reads them as trust): the question
+ * `device-check:<nonce>` = `{"c":1,"at":…}` and the answer `device-ack:<nonce>` = `{"a":1,"at":…}`. The server can't
+ * write either (the list is encrypted under the account key), nor have answered a nonce made after its replay.
+ */
+const CHALLENGE_PREFIX = "device-check:";
+const ACK_PREFIX = "device-ack:";
+
+/**
+ * Where this device stands (cached as `spaceListVouch`): "unknown" until a server with the list answered the first
+ * time, "unvouched" while it waits for another device's answer, "vouched" once its view of the account is anchored.
+ */
+export type VouchState = "unknown" | "unvouched" | "vouched";
+
+/** The cache fields of device vouching, spread into CachedTeams with the space list's (see `cacheFields`). */
+export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge">;
+
+/** What `receive` is told about the first contact. */
+export type ReceiveOptions = {
+  /**
+   * Every confirmed team the server lists was created, or its invite accepted, on this device (none listed: true).
+   * With no list on the server as well, this is the account's first device: it vouches for itself.
+   */
+  witnessedAll?: boolean;
+};
 
 /**
  * Encrypts and decrypts this user's space list, and nothing else. Keeps its own copy of the account
@@ -123,6 +155,10 @@ export class SpaceListSync {
   private trustConflictIds = new Map<string, string>();
   /** A server that has the list answered with one this device accepted, or with none yet (cached). */
   private got = false;
+  /** Device vouching (see `VouchState`; cached). */
+  private vouch: VouchState = "unknown";
+  /** The nonce this unvouched device asked the others to answer (cached). */
+  private challenge: string | null = null;
 
   constructor(
     crypto: SpaceListCrypto,
@@ -141,6 +177,10 @@ export class SpaceListSync {
     this.got = cached.spaceListReceived ?? cached.spaceListRevision !== undefined;
     this.conflicts = new Map((cached.anchorConflicts ?? []).map((c) => [c.teamId, c.at]));
     this.trustConflictIds = new Map((cached.trustConflicts ?? []).map((c) => [c.teamId, c.at]));
+    const v = cached;
+    // A cache from before vouching that took a list has a history of its own: it is not a fresh device.
+    this.vouch = v.spaceListVouch ?? (this.got ? "vouched" : "unknown");
+    this.challenge = this.vouch === "unvouched" ? (v.spaceListChallenge ?? null) : null;
   }
 
   /** The cache fields of the list (see CachedTeams). */
@@ -153,8 +193,12 @@ export class SpaceListSync {
     | "spaceListReceived"
     | "anchorConflicts"
     | "trustConflicts"
-  > {
+  > &
+    VouchCache {
     return {
+      // "unknown" isn't kept: a device with a history of lists then counts as vouched on the next load.
+      ...(this.vouch !== "unknown" ? { spaceListVouch: this.vouch } : {}),
+      ...(this.challenge !== null ? { spaceListChallenge: this.challenge } : {}),
       spaceList: this.list,
       spaceListVersion: this.accepted,
       ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
@@ -171,6 +215,28 @@ export class SpaceListSync {
    */
   received(): boolean {
     return this.got;
+  }
+
+  /**
+   * True while this device's view of the account can't be told from one the server replayed: a fresh device that no
+   * other device has answered yet, and the user hasn't vouched for. Nothing new is written to a team meanwhile.
+   */
+  unvouched(): boolean {
+    return this.vouch === "unvouched";
+  }
+
+  /** The device vouching state (see `VouchState`). */
+  vouchState(): VouchState {
+    return this.vouch;
+  }
+
+  /**
+   * Vouches for this device's view: an explicit user action ("I have no other device to confirm this one"). Its
+   * question stays in the list, where a vouched device still answers it; nothing more is asked.
+   */
+  vouchSelf(): void {
+    this.vouch = "vouched";
+    this.challenge = null;
   }
 
   entry(id: string): SpaceListEntry | undefined {
@@ -309,7 +375,7 @@ export class SpaceListSync {
    * trust (`local`) missing from the list is added (at now) and uploaded.
    * Nothing happens while locked.
    */
-  async receive(dto: SpaceListDto | null, local: LocalTrust): Promise<void> {
+  async receive(dto: SpaceListDto | null, local: LocalTrust, opts: ReceiveOptions = {}): Promise<void> {
     const crypto = this.crypto;
     if (!crypto) return;
     const firstRun = this.revision === undefined;
@@ -330,6 +396,9 @@ export class SpaceListSync {
         this.receiveError = refused;
         if (firstRun) this.list = this.withLocal(this.list, local);
         this.pending = true;
+        // An older list is still the account's own: a fresh device's question in it is answered, from our newer list.
+        if (remote) this.answer(remote);
+        this.vouchStep(null, opts, false);
         return;
       }
     }
@@ -352,7 +421,47 @@ export class SpaceListSync {
     for (const id of trustConflicts) this.noteTrustConflict(id);
     this.got = true;
     this.receiveError = null;
-    await this.apply(prev, next);
+    this.vouchStep(remote, opts, dto === null);
+    await this.apply(prev, this.list);
+  }
+
+  /**
+   * After a list came in (`remote`; null: none taken): an unknown device starts vouching (with no list on the server
+   * and `witnessedAll`, the account's first device vouches for itself); an unvouched one is vouched by an answer to
+   * its nonce in the list it took, else asks (again, if its question is missing); a vouched one answers every
+   * question its list holds.
+   */
+  private vouchStep(remote: SpaceList | null, opts: ReceiveOptions, none: boolean): void {
+    if (this.vouch === "unknown") {
+      // A caller that doesn't say (`witnessedAll` absent) doesn't take part: nothing is asked or answered.
+      if (opts.witnessedAll === undefined) return;
+      this.vouch = none && opts.witnessedAll ? "vouched" : "unvouched";
+    }
+    if (this.vouch === "unvouched") {
+      if (this.challenge !== null && remote && ACK_PREFIX + this.challenge in (remote.opaque ?? {})) {
+        this.vouchSelf();
+      } else if (this.challenge === null || !(CHALLENGE_PREFIX + this.challenge in (this.list.opaque ?? {}))) {
+        this.challenge ??= toB64url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+        this.addOpaque(CHALLENGE_PREFIX + this.challenge, { c: 1, at: this.now() });
+      }
+    }
+    if (this.vouch === "vouched") this.answer(this.list);
+  }
+
+  /** A vouched device answers every question in `from` that its own list doesn't answer yet. */
+  private answer(from: SpaceList): void {
+    if (this.vouch !== "vouched") return;
+    for (const id of Object.keys(from.opaque ?? {})) {
+      if (!id.startsWith(CHALLENGE_PREFIX)) continue;
+      const ack = ACK_PREFIX + id.slice(CHALLENGE_PREFIX.length);
+      if (!(ack in (this.list.opaque ?? {}))) this.addOpaque(ack, { a: 1, at: this.now() });
+    }
+  }
+
+  /** Adds an opaque entry to this device's list and marks the list for upload. */
+  private addOpaque(id: string, raw: { at: string } & Record<string, unknown>): void {
+    this.list = { ...this.list, version: Math.max(this.list.version, this.accepted) + 1, opaque: { ...this.list.opaque, [id]: raw } };
+    this.pending = true;
   }
 
   /** The first run on this device: its local trust missing from `list` added (at now). */
@@ -405,8 +514,9 @@ export class SpaceListSync {
           this.noteConflicts(conflicts);
           for (const id of trustConflicts) this.noteTrustConflict(id);
           this.accepted = remote.version;
+          this.vouchStep(remote, {}, false);
           await this.apply(prev, this.list);
-        }
+        } else if (remote) this.answer(remote);
       }
       return "retry";
     }

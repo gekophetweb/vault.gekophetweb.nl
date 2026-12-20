@@ -60,6 +60,7 @@ function data(opts: {
     signedRosters: opts.signed,
     teams: () => (opts.open ?? []).map((t) => ({ ...t, unverified: false, kind: "team", vault: {} })),
     teamsAwaitingCheck: () => opts.closed ?? [],
+    deviceUnvouched: () => false,
     checkWithAdmin,
   } as unknown as AccountLike;
   return { d: new VaultData(() => account), checkWithAdmin, checkSession };

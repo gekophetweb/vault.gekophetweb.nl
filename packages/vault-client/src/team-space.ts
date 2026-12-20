@@ -56,7 +56,18 @@ export type ActivateContext = {
   anchorConflict(teamId: string): boolean;
   /** Set while signed member lists are on (`signedRosters`): a team key is only taken from a trusted list. */
   signed?: SignedContext;
+  /**
+   * True while this device's view of the account isn't vouched for (SpaceListSync.unvouched: a fresh device no other
+   * device has answered, fresh-device rollback design): a team with no key held here takes none, and stays closed.
+   * Absent: never (an older server without the space list, or a caller that doesn't vouch).
+   */
+  unvouched?(): boolean;
 };
+
+/** SyncError code: no other device confirmed this device's view of the account yet; the team waits (closed). */
+export const DEVICE_UNVOUCHED = "device_unvouched";
+const DEVICE_UNVOUCHED_MESSAGE =
+  "This device hasn't been confirmed by another of your devices yet. Open the vault on another device (or confirm you have none) to open this team here.";
 
 /** What a team needs to trust its signed member lists (design §5.2–§5.5). */
 export type SignedContext = {
@@ -199,6 +210,8 @@ export class TeamSpace {
   seenSigned = false;
   /** In a trust conflict against the account's own check: shown as "unverifiable", closed all the same (R44). */
   private selfConflict = false;
+  /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
+  private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
   roster: RosterTrust | null = null;
   /**
@@ -324,6 +337,17 @@ export class TeamSpace {
       this.untrusted(`This team is listed with an older key (version ${this.version}) than the one held here`, ctx.clock().toISOString());
       return;
     }
+    this.unvouched = this.sealed.size === 0 && (ctx.unvouched?.() ?? false);
+    if (this.unvouched) {
+      // A first key here would rest on whatever state the server chose to replay (an older space list, member list
+      // and key): nothing is taken until the device is vouched for. A key held here only ever moves forward.
+      this.closeVault();
+      this.trustState = "unverifiable";
+      this.checkAdmin = undefined;
+      this.lastError = { code: DEVICE_UNVOUCHED, message: DEVICE_UNVOUCHED_MESSAGE, at: ctx.clock().toISOString() };
+      return;
+    }
+    if (this.lastError?.code === DEVICE_UNVOUCHED) this.lastError = null;
     try {
       await this.openKeys(ctx);
       const trust = ctx.signed?.trust(this.id);
@@ -393,7 +417,7 @@ export class TeamSpace {
    */
   /** Closed on this device for a reason `activate` closes it on besides the anchor and a list conflict. */
   closedHere(): boolean {
-    return this.selfConflict || this.closedForCheck();
+    return this.selfConflict || this.unvouched || this.closedForCheck();
   }
 
   private closedForCheck(): boolean {
