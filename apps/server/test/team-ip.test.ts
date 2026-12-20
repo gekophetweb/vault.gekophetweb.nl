@@ -13,8 +13,8 @@ const OFFICE = "10.1.1.1";
 const HOME = "203.0.113.9";
 const from = (u: U, ip?: string) => (ip ? { ...u.auth, "cf-connecting-ip": ip } : u.auth);
 
-async function world(list: string[] = ["10.0.0.0/8"]) {
-  const s = setup(db);
+async function world(list: string[] = ["10.0.0.0/8"], opts: Parameters<typeof setup>[1] = {}) {
+  const s = setup(db, opts);
   const w = await teamWorld(s);
   await db.orm.update(teams).set({ ipAllowlist: list }).where(eq(teams.id, w.team.id));
   const req = (u: U, method: string, path: string, ip?: string, body?: unknown) => call(s, method, path, from(u, ip), body);
@@ -63,6 +63,29 @@ describe("team IP allowlist: endpoints", () => {
     expect(await g.json()).toEqual(want);
     const audit = (await (await req(admin, "GET", `/api/teams/${team.id}/audit`, HOME)).json()) as { events: { event: string }[] };
     expect(audit.events.map((e) => e.event)).toContain("team_ip_allowlist_changed");
+  });
+
+  it("logs what the list became", async () => {
+    const { req, admin, team } = await world([]);
+    const detail = async () => {
+      const r = await req(admin, "GET", `/api/teams/${team.id}/audit`, HOME);
+      const { events } = (await r.json()) as { events: { event: string; detail?: string | null }[] };
+      return events.find((e) => e.event === "team_ip_allowlist_changed")?.detail;
+    };
+    await req(admin, "PUT", path(team.id), HOME, { entries: [HOME, "10.0.0.0/8"] });
+    expect(await detail()).toBe("203.0.113.9/32, 10.0.0.0/8");
+    await req(admin, "PUT", path(team.id), HOME, { entries: [] });
+    expect(await detail()).toBe("Any network");
+  });
+
+  it("refuses to save over a list another admin changed meanwhile", async () => {
+    const { req, admin, team } = await world([`${HOME}/32`]);
+    const stale = await req(admin, "PUT", path(team.id), HOME, { entries: [HOME, "10.0.0.0/8"], previous: [] });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: "conflict" });
+    expect(await (await req(admin, "GET", path(team.id), HOME)).json()).toMatchObject({ entries: [`${HOME}/32`] });
+    const fresh = await req(admin, "PUT", path(team.id), HOME, { entries: [HOME, "10.0.0.0/8"], previous: [`${HOME}/32`] });
+    expect(fresh.status).toBe(200);
   });
 
   it("an empty list turns the restriction off", async () => {
@@ -128,6 +151,38 @@ describe("team IP allowlist: enforcement", () => {
       expect(ok.ipRestricted).toBeUndefined();
       expect(ok.wrappedTeamKey).toEqual(expect.any(String));
     }
+  });
+
+  it("blocks key changes, key links, member lists and the admin list", async () => {
+    const { req, admin, member, team } = await world();
+    await expectRestricted(await req(admin, "POST", `/api/teams/${team.id}/rotate`, HOME, {}));
+    await expectRestricted(await req(member, "GET", `/api/teams/${team.id}/key-links`, HOME));
+    await expectRestricted(await req(member, "GET", `/api/teams/${team.id}/rosters`, HOME));
+    await expectRestricted(await req(member, "GET", `/api/teams/${team.id}/admins`, HOME));
+    expect((await req(member, "GET", `/api/teams/${team.id}/key-links`, OFFICE)).status).toBe(200);
+  });
+
+  it("blocks moving an item into the team", async () => {
+    const { req, member, team } = await world();
+    const id = uuid();
+    const e = await encryptTeamItem(team.key, team.ref, id, newItemPayload({ name: "x" }));
+    const body = { teamId: team.id, keyVersion: 1, folderId: null, ...e, baseRevision: 0 };
+    await expectRestricted(await req(member, "POST", `/api/items/${id}/move-to-team`, HOME, body));
+  });
+
+  it("still lets a member leave from outside the list", async () => {
+    const { req, member, team } = await world();
+    expect((await req(member, "DELETE", `/api/teams/${team.id}/members/${member.userId}`, HOME)).status).toBe(204);
+  });
+
+  it("blocked requests don't use up the rate limits", async () => {
+    const limit = { limit: 2, windowMs: 3_600_000 };
+    const { req, admin, team } = await world(["10.0.0.0/8"], { rateLimits: { teamChange: limit, teamNotes: limit } });
+    const body = { entries: ["10.0.0.0/8", HOME] };
+    for (let i = 0; i < 3; i++) {
+      await expectRestricted(await req(admin, "PUT", `/api/teams/${team.id}/ip-allowlist`, HOME, body));
+    }
+    expect((await req(admin, "PUT", `/api/teams/${team.id}/ip-allowlist`, OFFICE, { entries: ["10.0.0.0/8"] })).status).toBe(200);
   });
 
   it("empty list allows all", async () => {

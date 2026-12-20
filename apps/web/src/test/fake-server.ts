@@ -340,6 +340,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (/^\/api\/teams\/[^/]+\/ip-allowlist$/.test(url.pathname)) {
           if (init?.method === "PUT") {
             if (state.ipLockOut) return json(400, { code: "would_lock_out", message: `The list must include the network you are on now (${state.yourIp})` });
+            const previous = body.previous as string[] | undefined;
+            if (previous && previous.join(",") !== state.ipAllowlist.join(",")) {
+              return json(409, { code: "conflict", message: "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again." });
+            }
             state.ipAllowlist = (body.entries as string[]).map((e) => (e.includes("/") ? e : `${e}/32`));
           }
           return json(200, { entries: state.ipAllowlist, yourIp: state.yourIp });

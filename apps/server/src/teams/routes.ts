@@ -17,7 +17,7 @@ import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
-import { IpRestricted, teamAccess } from "./access.js";
+import { IpRestricted, blockedByIp, teamAccess } from "./access.js";
 import { ipAllowed, normalizeEntry } from "./ip-allowlist.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
@@ -308,6 +308,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.teamNotes,
     ...deps.rateLimits?.teamNotes,
     now: deps.clock,
+    refund: blockedByIp,
   });
 
   app.put("/:id/notes", notesChanges, adminFirst, notesLimit, async (c) => {
@@ -337,7 +338,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.rotate,
     ...deps.rateLimits?.rotate,
     now: deps.clock,
-    refund: (c) => busy.has(c),
+    refund: (c) => busy.has(c) || blockedByIp(c),
   });
   const rotatingNow = new Set<string>();
   const oneAtATime: MiddlewareHandler<AuthEnv> = async (c, next) => {
@@ -460,6 +461,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
     ...deps.rateLimits?.teamEmptyTrash,
     now: deps.clock,
+    refund: blockedByIp,
   });
 
   app.post("/:id/empty-trash", emptyTrashes, async (c) => {
@@ -547,6 +549,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.teamChange,
     ...deps.rateLimits?.teamChange,
     now: deps.clock,
+    refund: blockedByIp,
   });
   app.patch("/:id", renames, async (c) => {
     const teamId = idParam(c);
@@ -605,10 +608,20 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const out = await inTx(async (t) => {
       // Under the team row lock, so a concurrent demotion or removal that commits first wins.
-      const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-      if (locked.length === 0 || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
+      const [locked] = await t
+        .select({ list: teams.ipAllowlist })
+        .from(teams)
+        .where(eq(teams.id, teamId))
+        .for("update");
+      if (!locked || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
+      // Saved over a list the caller never saw (another admin was first): they reload and decide again.
+      if (b.previous && b.previous.join(",") !== locked.list.join(",")) {
+        throw new Stop(fail(c, 409, "conflict", "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again."));
+      }
       await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));
-      await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId);
+      await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId, {
+        detail: entries.length === 0 ? "Any network" : entries.join(", "),
+      });
       return true;
     });
     if (out instanceof Response) return out;

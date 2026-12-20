@@ -458,9 +458,12 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
   const [yourIp, setYourIp] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The list as last read from the server: a save over another admin's newer one is refused (409).
+  const [loaded, setLoaded] = useState<string[] | null>(null);
   const show = (r: { entries: string[]; yourIp: string | null }) => {
     setText(r.entries.join("\n"));
     setYourIp(r.yourIp);
+    setLoaded(r.entries);
   };
   useEffect(() => {
     let live = true;
@@ -479,9 +482,14 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     setError(null);
     try {
       const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
-      show(await session.api.setTeamIpAllowlist(teamId, { entries }));
+      show(await session.api.setTeamIpAllowlist(teamId, loaded ? { entries, previous: loaded } : { entries }));
     } catch (err) {
       setError(describeError(err));
+      // Another admin saved first: show their list, so the next save is a decision about it.
+      if (err instanceof ApiError && err.code === "conflict") {
+        const now = await session.api.teamIpAllowlist(teamId).catch(() => null);
+        if (now) show(now);
+      }
     } finally {
       setBusy(false);
     }

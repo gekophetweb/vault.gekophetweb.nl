@@ -9,6 +9,12 @@ export const activeMember = and(eq(teamMembers.status, "confirmed"), isNull(team
 export type TeamAccess = { role: "admin" | "member"; keyVersion: number };
 
 /**
+ * A rate limiter's `refund`: a request turned away by the IP allowlist isn't counted, so a member who tried from
+ * outside it still has their budget once back on an allowed network.
+ */
+export const blockedByIp = (c: { error?: unknown }): boolean => c.error instanceof IpRestricted;
+
+/**
  * Thrown by `teamAccess` for a member with access whose request comes from outside the team's IP allowlist. Route
  * error handlers answer it with `ipRestrictedResponse` (403). Only members learn of it: anyone else still gets 404.
  */

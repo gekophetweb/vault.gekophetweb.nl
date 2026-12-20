@@ -523,7 +523,7 @@ export class VaultAccount {
             rotationPending: (s.dto.rotationPending ?? false) || (this.removedMembers.get(s.id)?.size ?? 0) > 0,
             keyVersion: s.version,
             memberCount: s.dto.memberCount ?? 0,
-            ipRestricted: s.dto.ipRestricted ?? false,
+            ipRestricted: s.ipRestricted,
             vault: s.vault,
             lastError: s.lastError ? { ...s.lastError } : this.backError(s.id),
             removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),
