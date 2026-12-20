@@ -23,6 +23,8 @@ export type Request =
   | { type: "acknowledgeTeam"; teamId: string }
   | { type: "checkTeamAgain"; teamId: string }
   | { type: "vouchDevice" }
+  | { type: "renameVault"; id: string; name: string }
+  | { type: "deleteVault"; id: string; password: string; totpCode?: string }
   | { type: "items"; query: string; tabUrl: string | null }
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
@@ -40,7 +42,7 @@ export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", 
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "dismissNotice", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
 ]);
 
 export function isRequest(m: unknown): m is Request {

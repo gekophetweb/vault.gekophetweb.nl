@@ -154,6 +154,42 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t0", name: "Beta team" }]);
   });
 
+  it("renames and deletes an extra personal vault, and nothing else", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    const v = acct.personal;
+    addSpaces(
+      s,
+      [
+        { id: "p1", name: "Archive", unverified: false, kind: "personal", vault: Object.create(v) },
+        { id: "p0", name: "New", unverified: true, kind: "personal", vault: Object.create(v) },
+        { id: "t1", name: "Team", unverified: false, kind: "team", vault: Object.create(v) },
+      ],
+      v,
+    );
+    const rename = vi.spyOn(acct, "rename").mockResolvedValue();
+    const del = vi.spyOn(acct, "deleteTeam").mockResolvedValue();
+
+    await ask(s, { type: "renameVault", id: "p1", name: "  Old stuff " });
+    expect(rename).toHaveBeenCalledWith("p1", "Old stuff");
+    for (const id of ["personal", "t1", "p0", "nope"]) {
+      expect(await handle(s, { type: "renameVault", id, name: "X" }, own())).toMatchObject({ ok: false, code: "unknown_vault" });
+      expect(await handle(s, { type: "deleteVault", id, password: server.password }, own())).toMatchObject({ ok: false, code: "unknown_vault" });
+    }
+    expect(await handle(s, { type: "renameVault", id: "p1", name: "  " }, own())).toMatchObject({ ok: false, code: "invalid_argument" });
+    expect(rename).toHaveBeenCalledTimes(1);
+
+    expect(await handle(s, { type: "deleteVault", id: "p1", password: "wrong" }, own())).toMatchObject({ ok: false, code: "wrong_password" });
+    expect(del).not.toHaveBeenCalled();
+
+    await local.setVaultChoice("p1");
+    await ask(s, { type: "deleteVault", id: "p1", password: server.password, totpCode: "123456" });
+    expect(del).toHaveBeenCalledWith("p1", expect.any(String), "123456");
+    expect(del.mock.calls[0]![1]).not.toBe(server.password);
+    expect(await local.getVaultChoice()).toBe("all");
+  });
+
   it("counts an unverified personal vault to confirm once, even if also rejoined", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

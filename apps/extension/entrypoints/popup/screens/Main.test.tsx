@@ -281,6 +281,23 @@ describe("Main", () => {
     expect(within(select).getByRole("option", { name: "My vault" }).parentElement).toBe(select);
   });
 
+  it("offers vault settings only while an extra personal vault is chosen", async () => {
+    answer({ suggested: [], items: [] });
+    const onVaultSettings = vi.fn();
+    const vaults = [
+      { id: "personal", name: "My vault", kind: "main" as const },
+      { id: "p1", name: "Archive", kind: "personal" as const },
+      { id: "t1", name: "Team Blue", kind: "team" as const },
+    ];
+    const { rerender } = render(<Main state={unlocked({ vaults, vaultChoice: "p1" })} onSettings={() => undefined} onVaultSettings={onVaultSettings} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Vault settings" }));
+    expect(onVaultSettings).toHaveBeenCalledWith("p1");
+    for (const vaultChoice of ["all", "personal", "t1"]) {
+      rerender(<Main state={unlocked({ vaults, vaultChoice })} onSettings={() => undefined} onVaultSettings={onVaultSettings} />);
+      expect(screen.queryByRole("button", { name: "Vault settings" })).toBeNull();
+    }
+  });
+
   it("has no Fill button on a page that is not a web page", async () => {
     stubTab("chrome://extensions");
     answer({ suggested: [github], items: [github] });
