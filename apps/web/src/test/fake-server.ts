@@ -209,6 +209,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     /** What GET /api/teams/:id/audit answers (newest first), in pages of `teamAuditPage`. */
     teamAudit: [] as Json[],
     teamAuditPage: 100,
+    /** GET/PUT /api/teams/:id/ip-allowlist: the saved entries, the address the server sees, and whether a PUT locks out. */
+    ipAllowlist: [] as string[],
+    yourIp: "203.0.113.9" as string | null,
+    ipLockOut: false,
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
     feedback: {
       threads: [] as Json[],
@@ -333,6 +337,13 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           return state.isOperator ? adminFeedbackRoute(state.feedback, url, init, body) : json(404, { code: "not_found", message: "Not found" });
         }
         if (url.pathname.startsWith("/api/feedback")) return feedbackRoute(state.feedback, url, init, body);
+        if (/^\/api\/teams\/[^/]+\/ip-allowlist$/.test(url.pathname)) {
+          if (init?.method === "PUT") {
+            if (state.ipLockOut) return json(400, { code: "would_lock_out", message: `The list must include the network you are on now (${state.yourIp})` });
+            state.ipAllowlist = (body.entries as string[]).map((e) => (e.includes("/") ? e : `${e}/32`));
+          }
+          return json(200, { entries: state.ipAllowlist, yourIp: state.yourIp });
+        }
         if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) {
           const before = url.searchParams.get("before");
           const rest = before ? state.teamAudit.slice(state.teamAudit.findIndex((e) => e.id === before) + 1) : state.teamAudit;

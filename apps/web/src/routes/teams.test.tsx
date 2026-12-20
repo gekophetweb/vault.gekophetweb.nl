@@ -417,3 +417,16 @@ describe("item actions", () => {
     w.session.dispose();
   });
 });
+
+describe("teams list: a team outside its allowed networks", () => {
+  it("says it can only be used from approved networks", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    w.world.team(teamId).ipRestricted = true;
+    await w.session.syncAndWait();
+    renderAt(w.session, "/teams");
+    const row = within((await screen.findByText("Ops", { selector: "strong" })).closest("li")!);
+    expect(row.getByText("Only usable from approved networks. You're not on one right now.")).toBeTruthy();
+    w.session.dispose();
+  });
+});

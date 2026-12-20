@@ -196,6 +196,11 @@ export type TeamView = {
   rotationPending: boolean;
   keyVersion: number;
   memberCount: number;
+  /**
+   * True while the server says this device is outside the team IP allowlist: team requests answer 403 ip_restricted
+   * and no new team key is handed out. What this device already holds stays readable.
+   */
+  ipRestricted: boolean;
   vault: Vault;
   /** Why the last key rotation of this team (or opening or verifying its key) failed; null after a success. */
   lastError: SyncError | null;
@@ -518,6 +523,7 @@ export class VaultAccount {
             rotationPending: (s.dto.rotationPending ?? false) || (this.removedMembers.get(s.id)?.size ?? 0) > 0,
             keyVersion: s.version,
             memberCount: s.dto.memberCount ?? 0,
+            ipRestricted: s.dto.ipRestricted ?? false,
             vault: s.vault,
             lastError: s.lastError ? { ...s.lastError } : this.backError(s.id),
             removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),

@@ -18,6 +18,7 @@ type AuditEvent = { id?: string; event: string; actorEmail: string | null; targe
 const EVENT_LABELS: Record<string, string> = {
   team_created: "Team created",
   team_renamed: "Team renamed",
+  team_ip_allowlist_changed: "Allowed networks changed",
   team_invited: "Member invited",
   team_invite_revoked: "Invite withdrawn",
   team_invite_declined: "Invite declined",
@@ -125,6 +126,7 @@ function TeamSettings({ team }: { team: TeamView }) {
         You are {admin ? "an admin" : "a member"} of this team. {team.memberCount}{" "}
         {team.memberCount === 1 ? "member" : "members"}.
       </p>
+      {team.ipRestricted && <IpRestrictedNotice />}
       {team.rotationPending && (
         <p className="notice notice-warn" role="status">
           {admin
@@ -284,6 +286,7 @@ function TeamSettings({ team }: { team: TeamView }) {
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
           <PasswordsToChange account={account} team={team} pending={members.pendingRemovals ?? []} />
           <RenameBlock account={account} team={team} />
+          <IpAllowlistBlock teamId={team.id} />
           <TrashBlock account={account} team={team} />
           <ActivityBlock teamId={team.id} />
           <DeleteTeamBlock account={account} team={team} />
@@ -432,6 +435,70 @@ export function RenameBlock({ account, team, vault = false }: { account: VaultAc
         <Alert error={error} />
         <button type="submit" className="btn" disabled={busy || !name.trim() || name.trim() === team.name}>
           Rename
+        </button>
+      </form>
+    </Block>
+  );
+}
+
+/** Shown wherever a team is used from outside its IP allowlist (the server refuses it there). */
+function IpRestrictedNotice() {
+  return (
+    <p className="notice notice-warn" role="status">
+      This team can only be used from approved networks. You're not on one right now.
+    </p>
+  );
+}
+
+/** The networks the team may be used from (admins, who are held to it too). Empty: any network. */
+function IpAllowlistBlock({ teamId }: { teamId: string }) {
+  const session = useSession();
+  const id = useId();
+  const [text, setText] = useState("");
+  const [yourIp, setYourIp] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const show = (r: { entries: string[]; yourIp: string | null }) => {
+    setText(r.entries.join("\n"));
+    setYourIp(r.yourIp);
+  };
+  useEffect(() => {
+    let live = true;
+    session.api.teamIpAllowlist(teamId).then(
+      (r) => live && show(r),
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session, teamId]);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
+      show(await session.api.setTeamIpAllowlist(teamId, { entries }));
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Allowed networks">
+      <form onSubmit={submit} noValidate>
+        <div className="field">
+          <label htmlFor={`${id}-ips`}>IP addresses and ranges, one per line</label>
+          <textarea id={`${id}-ips`} rows={4} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+          <p className="hint">
+            Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
+          </p>
+        </div>
+        <Alert error={error} />
+        <button type="submit" className="btn" disabled={busy}>
+          Save
         </button>
       </form>
     </Block>
