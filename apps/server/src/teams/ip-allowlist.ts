@@ -3,9 +3,11 @@ import { BlockList, isIP } from "node:net";
 /** Most entries one team's allowlist may hold. */
 export const MAX_IP_ENTRIES = 100;
 
+const MAPPED = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i;
+
 /** `::ffff:1.2.3.4` (an IPv4 client on a dual-stack socket) as plain IPv4. */
 function unmap(ip: string): string {
-  const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  const m = MAPPED.exec(ip);
   return m ? m[1]! : ip;
 }
 
@@ -61,18 +63,45 @@ function bigToV6(n: bigint): string {
  */
 export function normalizeEntry(raw: string): string | null {
   const s = raw.trim();
-  const m = /^([^/\s]+)(?:\/(\d{1,3}))?$/.exec(s);
+  // No zone id (`fe80::1%eth0`): it names a link on one machine, never a network a client comes from.
+  const m = /^([^/\s%]+)(?:\/(\d{1,3}))?$/.exec(s);
   if (!m) return null;
   const addr = unmap(m[1]!);
   const family = isIP(addr);
   if (family === 0) return null;
   const bits = family === 4 ? 32 : 128;
-  const prefix = m[2] === undefined ? bits : Number(m[2]);
+  let prefix = m[2] === undefined ? bits : Number(m[2]);
+  // A mapped address (`::ffff:1.2.3.4/120`) has an IPv6 prefix: 96 bits of it are the mapping. One shorter than that
+  // would be a range far outside IPv4, so it is refused rather than read as an IPv4 prefix.
+  if (addr !== m[1] && m[2] !== undefined) {
+    if (prefix < 96 || prefix > 128) return null;
+    prefix -= 96;
+  }
   if (prefix > bits) return null;
   const all = (1n << BigInt(bits)) - 1n;
   const mask = prefix === 0 ? 0n : (all << BigInt(bits - prefix)) & all;
   const net = (family === 4 ? v4ToBig(addr) : v6ToBig(addr)) & mask;
   return `${family === 4 ? bigToV4(net) : bigToV6(net)}/${prefix}`;
+}
+
+/** Matchers of lists checked lately, by the list: a team is checked on every request, its list seldom changes. */
+const matchers = new Map<string, BlockList>();
+const MAX_MATCHERS = 1000;
+
+function matcher(list: readonly string[]): BlockList {
+  const key = list.join(",");
+  const hit = matchers.get(key);
+  if (hit) return hit;
+  const bl = new BlockList();
+  for (const e of list) {
+    const n = normalizeEntry(e);
+    if (!n) continue;
+    const [net, prefix] = n.split("/") as [string, string];
+    bl.addSubnet(net, Number(prefix), isIP(net) === 4 ? "ipv4" : "ipv6");
+  }
+  if (matchers.size >= MAX_MATCHERS) matchers.delete(matchers.keys().next().value as string);
+  matchers.set(key, bl);
+  return bl;
 }
 
 /**
@@ -82,15 +111,9 @@ export function normalizeEntry(raw: string): string | null {
 export function ipAllowed(list: readonly string[], ip: string | undefined): boolean {
   if (list.length === 0) return true;
   if (!ip) return false;
-  const addr = unmap(ip.trim());
+  // A link-local client address may carry its zone id (`fe80::1%eth0`); the address is what is matched.
+  const addr = unmap(ip.trim().replace(/%.*$/, ""));
   const family = isIP(addr);
   if (family === 0) return false;
-  const bl = new BlockList();
-  for (const e of list) {
-    const n = normalizeEntry(e);
-    if (!n) continue;
-    const [net, prefix] = n.split("/") as [string, string];
-    bl.addSubnet(net, Number(prefix), isIP(net) === 4 ? "ipv4" : "ipv6");
-  }
-  return bl.check(addr, family === 4 ? "ipv4" : "ipv6");
+  return matcher(list).check(addr, family === 4 ? "ipv4" : "ipv6");
 }

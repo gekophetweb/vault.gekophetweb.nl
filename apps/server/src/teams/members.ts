@@ -15,7 +15,7 @@ import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/t
 import { emailHash } from "../security/lockout.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { IpRestricted, activeMember, teamAccess } from "./access.js";
+import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -418,6 +418,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     ...DEFAULT_RATE_LIMITS.teamChange,
     ...deps.rateLimits?.teamChange,
     now: deps.clock,
+    refund: blockedByIp,
   });
   app.post("/:id/members/:userId/confirm", confirmLimit, async (c) => {
     const teamId = uuidParam(c, "id");
@@ -474,6 +475,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     ...DEFAULT_RATE_LIMITS.roleChange,
     ...deps.rateLimits?.roleChange,
     now: deps.clock,
+    refund: blockedByIp,
   });
   app.patch("/:id/members/:userId", roleLimit, async (c) => {
     const teamId = uuidParam(c, "id");

@@ -13,7 +13,7 @@ import { isUniqueViolation } from "../db/errors.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
-import { IpRestricted, teamAccess } from "../teams/access.js";
+import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
 import { myTeams } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
@@ -184,6 +184,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     ...DEFAULT_RATE_LIMITS.exportLog,
     ...deps.rateLimits?.exportLog,
     now: deps.clock,
+    refund: blockedByIp,
   });
   app.post("/audit/export", exportLimit, async (c) => {
     const { kind, teamId } = await parseBody(c, S.RecordExportRequest);

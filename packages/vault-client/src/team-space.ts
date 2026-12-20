@@ -160,6 +160,11 @@ export class TeamSpace {
   /** A team list entry with a newer key version, waiting to be verified against the key chain. */
   pending: TeamDto | null = null;
   /**
+   * Whether the server's latest entry says this device is outside the team IP allowlist. Taken from every offer, also
+   * one whose newer key waits in `pending` (a key changed while outside the list leaves `dto` on the older one).
+   */
+  ipRestricted: boolean;
+  /**
    * The team was dropped from this device before (VaultAccount's tombstones): no key is taken on
    * trust, and the team stays closed, until the user acknowledges it.
    */
@@ -216,6 +221,7 @@ export class TeamSpace {
 
   constructor(dto: TeamDto, sealed: Map<number, string> = new Map(), floor = 0) {
     this.dto = dto;
+    this.ipRestricted = dto.ipRestricted ?? false;
     this.sealed = sealed;
     this.floor = floor;
   }
@@ -264,6 +270,7 @@ export class TeamSpace {
    * a replaced sealed key.
    */
   offer(d: TeamDto, at: string): void {
+    this.ipRestricted = d.ipRestricted ?? false;
     if (d.status !== "confirmed") {
       this.dto = d;
       this.pending = null;

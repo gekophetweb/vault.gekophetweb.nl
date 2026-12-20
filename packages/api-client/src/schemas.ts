@@ -596,6 +596,8 @@ export const TeamIpAllowlistResponse = z.object({ entries: z.array(z.string()), 
 /** Addresses (`203.0.113.7`) or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`); must include the caller's own address. */
 export const SetTeamIpAllowlistRequest = z.object({
   entries: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES),
+  /** The list as the caller last read it: when the stored one differs (another admin saved meanwhile), 409 conflict. */
+  previous: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES).optional(),
 });
 
 /**

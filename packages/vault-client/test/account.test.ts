@@ -3576,4 +3576,26 @@ describe("VaultAccount: a team outside its IP allowlist", () => {
     await b.sync();
     expect(b.team(teamId)!.ipRestricted).toBe(false);
   });
+
+  it("is marked ipRestricted when the key changed while this device was outside the list", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const b = await open(w, B);
+    const teamId = await a.createTeam("Ops");
+    await join(a, b, B, teamId);
+    w.server.team(teamId).rotationPending = true;
+    await a.sync();
+    await a.rotate(teamId);
+    expect(w.server.team(teamId).space.keyVersion).toBe(2);
+    w.server.team(teamId).ipRestricted = true;
+    await b.sync();
+    expect(b.team(teamId)!.ipRestricted).toBe(true);
+
+    w.server.team(teamId).ipRestricted = false;
+    await b.sync();
+    const t = b.team(teamId)!;
+    expect(t.ipRestricted).toBe(false);
+    expect(t.keyVersion).toBe(2);
+    expect(t.lastError).toBeNull();
+  });
 });
