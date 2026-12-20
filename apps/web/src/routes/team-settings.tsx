@@ -495,6 +495,11 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
           <p className="hint">
             Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
           </p>
+          <p className="hint">
+            Admins are held to this list too, and nobody in the team can change it from outside it. Add both your IPv4 and
+            IPv6 address or range if your network has both, and avoid relying on an address that changes (most home
+            connections). If every admin is locked out, the server's operator has to clear the list.
+          </p>
         </div>
         <Alert error={error} />
         <button type="submit" className="btn" disabled={busy}>

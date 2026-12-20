@@ -724,7 +724,11 @@ export class VaultAccount {
 
   /** What this device holds of the personal vault, for `rotateAccountKey` to check the server's copy against. */
   heldForRotation(): HeldVault {
-    return { rows: this.personal.heldRows(), spaceListVersion: this.lists.acceptedVersion() };
+    return {
+      rows: this.personal.heldRows(),
+      spaceListVersion: this.lists.acceptedVersion(),
+      teamKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+    };
   }
 
   /** Called when the team list or a team's state changes (not for changes inside a vault). */

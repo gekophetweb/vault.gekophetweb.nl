@@ -336,6 +336,9 @@ describe("team settings: allowed networks", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
     expect(await block.findByText(/Your current IP: 203\.0\.113\.9/)).toBeTruthy();
+    // Locked out admins can't undo it: the block says how that happens.
+    expect(block.getByText(/Add both your IPv4 and IPv6 address/)).toBeTruthy();
+    expect(block.getByText(/an address that changes \(most home connections\)/)).toBeTruthy();
     const box = block.getByLabelText("IP addresses and ranges, one per line") as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toBe("10.0.0.0/8"));
     await user.clear(box);
