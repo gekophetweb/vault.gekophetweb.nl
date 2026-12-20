@@ -65,21 +65,34 @@ export function RecoverPage() {
     }
   };
 
-  const canSet = !busy && strengthOk(pw) && pw === pw2 && (!needCode || code.trim() !== "");
+  // At the code step the new password's keys are already made (and kept in the recovery): the form lets go of the
+  // password itself, so it doesn't sit in memory while the user finds their authenticator.
+  const canSet = !busy && (needCode ? code.trim() !== "" : strengthOk(pw) && pw === pw2);
   const setPassword = async (e: FormEvent) => {
     e.preventDefault();
     if (!canSet || !rec.current) return;
+    const r = rec.current;
     setBusy(true);
     setError(null);
     try {
-      const { recoveryKey } = await session.finishRecovery(rec.current, pw, needCode ? code.trim() : undefined);
+      const { recoveryKey } = await session.finishRecovery(r, needCode ? null : pw, needCode ? code.trim() : undefined);
       setPw("");
       setPw2("");
       setNewKey(recoveryKey);
       setStep("newKey");
     } catch (err) {
-      if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
-      else setError(describeError(err));
+      if (err instanceof ApiError && err.code === "totp_required") {
+        setPw("");
+        setPw2("");
+        setNeedCode(true);
+      } else {
+        // The kept keys were dropped (any failure but a wrong code or a lost reply): ask for the password again.
+        if (needCode && !r.rewrap) {
+          setNeedCode(false);
+          setCode("");
+        }
+        setError(describeError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -115,16 +128,21 @@ export function RecoverPage() {
     return (
       <AuthShell title="Choose a new master password" lead="Your recovery key checked out.">
         <form onSubmit={setPassword} noValidate>
-          <div className="field">
-            <label htmlFor="rec-pw">New master password</label>
-            <SecretInput id="rec-pw" value={pw} onChange={setPw} autoComplete="new-password" disabled={needCode} />
-            <StrengthMeter password={pw} />
-          </div>
-          <div className="field">
-            <label htmlFor="rec-pw2">Repeat new master password</label>
-            <SecretInput id="rec-pw2" value={pw2} onChange={setPw2} autoComplete="new-password" disabled={needCode} />
-            {pw2 && pw !== pw2 && <p className="field-error">The passwords don't match.</p>}
-          </div>
+          {!needCode && (
+            <>
+              <div className="field">
+                <label htmlFor="rec-pw">New master password</label>
+                <SecretInput id="rec-pw" value={pw} onChange={setPw} autoComplete="new-password" />
+                <StrengthMeter password={pw} />
+              </div>
+              <div className="field">
+                <label htmlFor="rec-pw2">Repeat new master password</label>
+                <SecretInput id="rec-pw2" value={pw2} onChange={setPw2} autoComplete="new-password" />
+                {pw2 && pw !== pw2 && <p className="field-error">The passwords don't match.</p>}
+              </div>
+            </>
+          )}
+          {needCode && <p>Two-step verification is on for this account. Enter a code to finish setting your new master password.</p>}
           {needCode && (
             <div className="field">
               <label htmlFor="rec-code">Code from your authenticator app</label>

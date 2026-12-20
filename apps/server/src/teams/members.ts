@@ -49,15 +49,21 @@ export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "las
 
 /**
  * Open invites someone sent for a team go when they stop being its admin (removed, left, suspended or made a member).
- * Each is logged in the team (team_invite_dropped), so its admins can tell it from a revoke.
+ * Each is logged in the team (team_invite_dropped), so its admins can tell it from a revoke: as `actor`, whoever made
+ * the change (the admin who demoted, removed or suspended the sender, or the sender leaving), about the sender.
  */
-export async function dropInvitesBy(tx: Tx, teamId: string, userId: string): Promise<void> {
+export async function dropInvitesBy(tx: Tx, teamId: string, sender: string, actor: Actor): Promise<void> {
   const gone = await tx
     .delete(teamInvites)
-    .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, userId)))
+    .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, sender)))
     .returning({ email: teamInvites.email });
-  for (const g of gone) await auditIn(tx, userId, "team_invite_dropped", null, teamId, { detail: `${g.email} (sender no longer an admin)` });
+  for (const g of gone) {
+    await auditIn(tx, actor.userId, "team_invite_dropped", actor.req, teamId, { targetUserId: sender, detail: `${g.email} (sender no longer an admin)` });
+  }
 }
+
+/** Who made a membership change, and their request (for the team log). */
+export type Actor = { userId: string; req: AuditReq };
 
 /** True when the team has an admin with access besides `userId`. */
 async function hasOtherAdmin(tx: Tx, teamId: string, userId: string): Promise<boolean> {
@@ -73,7 +79,7 @@ async function hasOtherAdmin(tx: Tx, teamId: string, userId: string): Promise<bo
  * count cannot race. Removing a confirmed member means the team key must rotate: that is recorded
  * on the team (rotation_pending, pending_removals) until an admin rotates.
  */
-export async function removeMemberIn(tx: Tx, teamId: string, userId: string, email: string, now: Date): Promise<Removal> {
+export async function removeMemberIn(tx: Tx, teamId: string, userId: string, email: string, now: Date, actor: Actor): Promise<Removal> {
   const [m] = await tx
     .select({ role: teamMembers.role, status: teamMembers.status })
     .from(teamMembers)
@@ -82,7 +88,7 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
   const wasConfirmed = m.status === "confirmed";
   if (m.role === "admin" && wasConfirmed && !(await hasOtherAdmin(tx, teamId, userId))) return { outcome: "last_admin" };
   await tx.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
-  await dropInvitesBy(tx, teamId, userId);
+  await dropInvitesBy(tx, teamId, userId, actor);
   if (wasConfirmed) {
     const [t] = await tx.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
     const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
@@ -133,7 +139,7 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
       .select({ suspendedAt: teamMembers.suspendedAt })
       .from(teamMembers)
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
-    if ((await removeMemberIn(tx, teamId, userId, email, now)).outcome === "last_admin") return false;
+    if ((await removeMemberIn(tx, teamId, userId, email, now, { userId, req })).outcome === "last_admin") return false;
     // Someone an admin was removing (suspended) doesn't get to have left instead: it stays a removal, of them.
     if (m?.suspendedAt) await auditIn(tx, userId, "team_removed", req, teamId, { targetUserId: userId, detail: "account deleted while being removed" });
     else await auditIn(tx, userId, "team_left", req, teamId);
@@ -506,7 +512,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      if (b.role === "member") await dropInvitesBy(t, teamId, target);
+      if (b.role === "member") await dropInvitesBy(t, teamId, target, { userId, req: auditReq(c, deps.config.preloginSecret) });
       // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
       // signed team leaves the chain alone: release-A compatibility while the flag is off.)
       if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
@@ -550,10 +556,11 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         if (m?.status === "confirmed") requireSigned(deps.config.requireSignedRosters, team, undefined);
       }
       const [u] = await t.select({ email: users.email }).from(users).where(eq(users.id, target));
-      const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now);
+      const req = auditReq(c, deps.config.preloginSecret);
+      const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now, { userId, req });
       if (r.outcome === "gone") throw new Stop(nf(c));
       if (r.outcome === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
-      await auditIn(t, userId, self ? "team_left" : "team_removed", auditReq(c, deps.config.preloginSecret), teamId, self ? undefined : { targetUserId: target });
+      await auditIn(t, userId, self ? "team_left" : "team_removed", req, teamId, self ? undefined : { targetUserId: target });
       return { email: u?.email ?? null };
     });
     if (out instanceof Response) return out;
@@ -594,7 +601,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ suspendedAt: on ? deps.clock() : null })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), on ? isNull(teamMembers.suspendedAt) : isNotNull(teamMembers.suspendedAt)));
-      if (on) await dropInvitesBy(t, teamId, target);
+      if (on) await dropInvitesBy(t, teamId, target, { userId, req: auditReq(c, deps.config.preloginSecret) });
       await auditIn(t, userId, on ? "team_suspended" : "team_restored", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
       return true;
     });

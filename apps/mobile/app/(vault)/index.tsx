@@ -8,6 +8,7 @@ import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
 import { useVaultData } from "../../src/ui/use-vault-data";
 import { ConfirmTeamsBanner } from "../../src/ui/ConfirmTeamsBanner";
+import { DeviceVouchBanner } from "../../src/ui/DeviceVouchBanner";
 import { TeamsToCheck } from "../../src/ui/TeamsToCheck";
 import { VaultSwitcher } from "../../src/ui/VaultSwitcher";
 
@@ -57,6 +58,7 @@ export default function VaultScreen() {
           <Button title="OK" onPress={() => session.dismissNotice()} />
         </View>
       )}
+      <DeviceVouchBanner />
       <ConfirmTeamsBanner />
       <TeamsToCheck />
       <VaultSwitcher />

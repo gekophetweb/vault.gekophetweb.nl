@@ -806,6 +806,29 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(rows[0]!.detail).toContain("dropped automatically");
   });
 
+  it("invites dropped with their sender's admin role are logged as the admin who acted, with the request (security review)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await invite(s, bob, t.id, "x1@example.com")).status).toBe(204);
+    expect((await invite(s, carol, t.id, "x2@example.com")).status).toBe(204);
+    // Demoted by admin, and removed by admin: either way the admin did it.
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "member" })).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth)).status).toBe(204);
+    const rows = await db.sql`select user_id, ip_hash, user_agent, target_user_id, detail from audit_log where event = 'team_invite_dropped' and team_id = ${t.id} order by detail`;
+    expect(rows).toHaveLength(2);
+    for (const [r, sender] of [[rows[0]!, bob], [rows[1]!, carol]] as const) {
+      expect(r.user_id).toBe(admin.userId);
+      expect(r.ip_hash).toEqual(expect.any(String));
+      expect(r.user_agent).toBe("vitest-agent");
+      expect(r.target_user_id).toBe(sender.userId);
+    }
+  });
+
   it("renaming a team and confirming members are limited per account (tenth review)", async () => {
     const s = setup(db, { rateLimits: { teamChange: { limit: 2, windowMs: 3_600_000 } } });
     const admin = await newUser(s, "admin@example.com");

@@ -24,6 +24,9 @@ services:
       # The URL the browser (and so the verification link) uses.
       APP_ORIGIN: http://vault.test:3000
       REQUIRE_SIGNED_ROSTERS: "true"
+      # No cloudflared here: the Playwright runner sends CF-Connecting-IP itself (team IP allowlist specs), so the
+      # header is believed from any peer, as without TRUSTED_PROXIES.
+      TRUSTED_PROXIES: ""
 
   # Only on `edge` (with app and the runner): the app sends mail over it and the runner reads the
   # Mailpit API on it. Not on `internal`, so the db network gains no new member.

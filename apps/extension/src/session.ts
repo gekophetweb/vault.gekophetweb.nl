@@ -389,6 +389,28 @@ export class ExtensionSession {
     }
   }
 
+  /**
+   * Re-authentication for a sensitive action (deleting a vault): checks the master password against this browser's
+   * cached account record (no network) and returns the `authKey` to send where the server needs proof. Throws
+   * WrongPasswordError for a wrong password.
+   */
+  async confirmPassword(password: string): Promise<string> {
+    const userId = this.st.userId;
+    const rec = this.st.phase === "unlocked" && userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, KDF_MIN);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    try {
+      (await openAccountKey(wrapKey, rec.wrappedAccountKey)).fill(0);
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    } finally {
+      wrapKey.fill(0);
+    }
+    return authKey;
+  }
+
   /** Locks the account and removes the account key and access token from `storage.session`. */
   lock(): Promise<void> {
     return this.run(() => this.doLock());

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { send, type PopupState } from "../../../src/messages";
+import { DeviceVouchNotice } from "./DeviceVouch";
 
 const NAMELESS_TEAM = "A team (name hidden until its key is trusted)";
 const CHECK_AGAIN_EXPLANATION =
@@ -73,6 +74,7 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
           </button>
         </p>
       )}
+      {state.deviceUnvouched && <DeviceVouchNotice onStateChanged={onStateChanged} />}
       {state.teamsAwaitingCheck.length > 0 && (
         <section className="teams-confirm" aria-labelledby="teams-awaiting-h">
           <h2 id="teams-awaiting-h" className="section-title">

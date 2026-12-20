@@ -300,8 +300,22 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
 - [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
 - [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
-- [ ] The tunnel is the only way in. The server trusts the `CF-Connecting-IP` header for the client address
-  (rate limits, sign-in lockout, known networks, audit). That is only safe because Cloudflare sets it and nothing
-  else can reach the app: with a published port, anyone could send their own header and dodge the limits.
+- [ ] The tunnel is the only way in. The server takes the client address from the `CF-Connecting-IP` header
+  (rate limits, sign-in lockout, known networks, team IP allowlists, audit), and only from the peers in
+  `TRUSTED_PROXIES` (see "Client addresses" below). `docker compose logs app` shows no `TRUSTED_PROXIES is not set` warning.
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.
+
+### Client addresses
+
+`TRUSTED_PROXIES` lists the peers whose `CF-Connecting-IP` header the app believes: IP addresses, CIDRs
+(`172.18.0.0/16`) or host names, comma-separated. `docker/compose.yml` sets it to `cloudflared` unless `.env` says
+otherwise: the app looks the container up on the `edge` network (again when cloudflared restarts with a new address),
+so nothing has to be pinned. A request from any other peer (something else on the Docker network, a port published
+by mistake) is counted at its own socket address, so it can't send its own header to dodge the limits or get past
+a team's IP allowlist. Cloudflare's tunnel can't add a secret header to the requests it forwards, which is why the
+check is on the peer address.
+
+Left empty (an empty `TRUSTED_PROXIES=` in `.env`), the header is believed from anyone, as before; the app then
+warns at start in production. That is only safe while the tunnel is the sole way in. If you run cloudflared under
+another service name or outside this stack, set `TRUSTED_PROXIES` to its name or address.

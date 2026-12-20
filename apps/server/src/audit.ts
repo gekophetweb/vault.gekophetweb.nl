@@ -4,6 +4,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog, teams, users } from "./db/schema.js";
 import type { Db } from "./db/client.js";
+import type { ProxyTrust } from "./security/proxy-trust.js";
 
 export type AuditEvent =
   | "login"
@@ -48,20 +49,38 @@ export type AuditEvent =
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
-/**
- * Client IP. Invariant: the only ingress is the Cloudflare tunnel (no host ports in production), so
- * cf-connecting-ip is set by Cloudflare and can be trusted. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
- * client-controlled and never used. Outside production we may fall back to the socket address.
- */
-export function clientIp(c: Context): string | undefined {
-  const cf = c.req.header("cf-connecting-ip")?.trim();
-  if (cf) return cf;
-  if (process.env.NODE_ENV === "production") return undefined;
+declare module "hono" {
+  interface ContextVariableMap {
+    /** Set for every request by createApp (TRUSTED_PROXIES). */
+    proxyTrust?: ProxyTrust;
+  }
+}
+
+const socketPeer = (c: Context): string | undefined => {
   try {
     return getConnInfo(c).remote.address;
   } catch {
     return undefined;
   }
+};
+
+/**
+ * Client IP: it keys the rate limits, the lockouts and the team IP allowlists. Only cf-connecting-ip (set by
+ * Cloudflare) is used; x-forwarded-for is client-controlled and never used. With TRUSTED_PROXIES set (production:
+ * the cloudflared container) the header counts only from those peers: anything else that reaches the app's port
+ * directly is taken at its own socket address, so it can't pick an address. Unset, the header is believed from
+ * anyone, which holds only while the tunnel is the sole way in. Outside production we fall back to the socket address.
+ */
+export function clientIp(c: Context): string | undefined {
+  const trust = c.get("proxyTrust");
+  if (trust?.configured) {
+    const peer = socketPeer(c);
+    if (!trust.trusts(peer)) return peer;
+  }
+  const cf = c.req.header("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  if (process.env.NODE_ENV === "production") return undefined;
+  return socketPeer(c);
 }
 
 export const auditReq = (c: Context, secret: string): AuditReq => ({

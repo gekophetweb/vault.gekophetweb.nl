@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
 import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MemberCheck } from "../components/TeamCheck";
+import { DeviceVouchBanner } from "../components/DeviceVouch";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -181,11 +182,13 @@ export function TeamsPage() {
       ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
-  const unverifiable = signed
-    ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
-        (id, i, all) => all.indexOf(id) === i,
-      )
-    : [];
+  // On a device waiting to be confirmed (DeviceVouchBanner) its closed teams wait for that, not for a check.
+  const unverifiable =
+    signed && !account.deviceUnvouched()
+      ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
+          (id, i, all) => all.indexOf(id) === i,
+        )
+      : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
 
   const act = async (fn: () => Promise<void>) => {
@@ -230,6 +233,8 @@ export function TeamsPage() {
           {error}
         </p>
       )}
+
+      <DeviceVouchBanner account={account} />
 
       {checking && (
         <Block title="Safety-number check">

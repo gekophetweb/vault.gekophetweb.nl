@@ -5,6 +5,7 @@ import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/s
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
+import type { AuditReq } from "../audit.js";
 import { removeMemberIn } from "./members.js";
 import { appendRoster, needsUpgrade } from "./rosters.js";
 
@@ -59,16 +60,16 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
  * neither, they are ciphertext under team keys.
  */
-export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, ip: string | undefined, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: AuditReq, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
-  if ((await teamAccess(tx, userId, teamId, ip))?.role !== "admin") return "not_found";
+  if ((await teamAccess(tx, userId, teamId, req.ip))?.role !== "admin") return "not_found";
   const [team] = await tx
     .select({ revision: teams.revision, keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
     .from(teams)
     .where(eq(teams.id, teamId))
     .for("update");
   // Re-checked under the lock: a demotion or removal that committed first is seen.
-  if (!team || (await teamAccess(tx, userId, teamId, ip))?.role !== "admin") return "not_found";
+  if (!team || (await teamAccess(tx, userId, teamId, req.ip))?.role !== "admin") return "not_found";
   if (needsUpgrade(requireSigned, team, b.rosterSeq)) return "upgrade_required";
   if (b.baseRevision !== team.revision || b.keyVersion !== team.keyVersion + 1) return "conflict";
 
@@ -76,7 +77,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, ip: s
   // exactly as DELETE does (the rotation below clears them); then `members` must equal who remains.
   for (const id of new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()))) {
     const [u] = await tx.select({ email: users.email }).from(users).where(eq(users.id, id));
-    const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now);
+    const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now, { userId, req });
     if (r.outcome === "last_admin") return "last_admin";
     // Gone already (left, or deleted their account): nothing to remove, but a list they appended may be replaced.
     if (r.outcome === "gone") continue;

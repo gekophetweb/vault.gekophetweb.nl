@@ -142,6 +142,36 @@ describe("account-key rotation: a new keypair (account-key new keypair design)",
     }
   });
 
+  it("refuses a team the account is not in without locking it (security review)", async () => {
+    const w = await world();
+    const { sign, team } = await withSignKeyAndTeam(w);
+    const foreign = await makeTeam(w.s, await newUser(w.s, "other@example.com"));
+    const { fields } = await newKeypair(w, sign, team);
+    const id = await start(w);
+    const { body } = await commitBody(w, { ...fields, teamKeys: [...fields.teamKeys, { ...fields.teamKeys[0]!, teamId: foreign.id }] });
+    // Someone else's team is busy (its row locked): naming it must not make this commit wait for it.
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const holder = db.sql.begin(async (sql) => {
+      await sql`select 1 from teams where id = ${foreign.id} for update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+    });
+    await locked;
+    try {
+      const res = await Promise.race([
+        w.send("POST", `/api/account/key-rotation/${id}/commit`, body),
+        new Promise<"waited">((r) => setTimeout(() => r("waited"), 3000)),
+      ]);
+      expect(res).not.toBe("waited");
+      expect((res as Response).status).toBe(409);
+    } finally {
+      release();
+      await holder;
+    }
+  });
+
   it("refuses a key the account's signing key didn't vouch for, and the fields one without the others", async () => {
     const w = await world();
     const { sign, team } = await withSignKeyAndTeam(w);

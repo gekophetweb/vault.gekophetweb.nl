@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { EMAIL, loginBody, loginOk, registerAndVerify, setup } from "./helpers/auth.js";
+import { EMAIL, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
+import { call, makeTeam } from "./helpers/team.js";
 import { testConfig } from "./helpers/config.js";
 import { withTestDb } from "./helpers/db.js";
 
@@ -198,5 +199,25 @@ describe("lockout", () => {
     expect(names).not.toContain("failed_logins");
     expect(names).not.toContain("locked_until");
     expect(names).toContain("totp_login_pending_enc");
+  });
+});
+
+describe("the email-wide lock and a signed-in owner (security review)", () => {
+  it("never refuses the owner's re-auth checks behind a session, on a network it never signed in from", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 } } });
+    const u = await newUser(s, EMAIL);
+    const { authKey } = u;
+    // The phone moved to a network the owner never signed in from: the known-network exemption does not apply.
+    const away = { ...u.auth, "cf-connecting-ip": "192.0.2.77" };
+    const team = await makeTeam(s, u);
+    for (let i = 0; i < 60; i++) {
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `198.51.100.${i + 1}` });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "192.0.2.1" })).status).toBe(423);
+    // The password is still checked (a wrong one is a 401), but the attacker's lock does not reach these.
+    expect((await s.post("/api/account/2fa/setup", { authKey: WRONG }, away)).status).toBe(401);
+    expect((await s.post("/api/account/2fa/setup", { authKey }, away)).status).toBe(200);
+    expect((await call(s, "DELETE", `/api/teams/${team.id}`, away, { authKey })).status).toBe(204);
+    expect((await call(s, "DELETE", "/api/account", away, { authKey })).status).toBe(204);
   });
 });

@@ -12,7 +12,7 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
-import { guardedByEmail } from "../security/guard.js";
+import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
@@ -143,8 +143,8 @@ const dtoColumns = {
 
 /**
  * One membership as the caller sees it from `ip`. Outside the team's allowlist a confirmed member gets no sealed team
- * key and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key version would look
- * like a rollback to the client).
+ * key, no admin notes and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key
+ * version would look like a rollback to the client).
  */
 function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
   const confirmed = r.status === "confirmed";
@@ -160,8 +160,9 @@ function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
     wrappedTeamKey: confirmed && !blocked ? r.wrappedTeamKey : null,
     rotationPending: confirmed ? r.rotationPending : null,
     memberCount: confirmed ? r.memberCount : null,
-    // The "passwords to change" list is for admins only.
-    notesEnc: admin ? r.notesEnc : null,
+    // The "passwords to change" list is for admins only, and not outside the allowlist: no device there may use the
+    // team, and unlike the name and member list nothing breaks without it (the client reads null as no notes).
+    notesEnc: admin && !blocked ? r.notesEnc : null,
     rosterEnc: confirmed ? r.rosterEnc : null,
     // Left out for a team with no signed list (the client reads absent as null, and the unsigned
     // shape stays byte-identical for release A) and for an accepted member, like the other team fields.
@@ -367,7 +368,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const removed: { email: string; userId: string }[] = [];
     const out = await inTx(async (t) => {
       removed.length = 0;
-      const r = await rotateTeamIn(t, userId, teamId, clientIp(c), b, deps.clock(), deps.config.requireSignedRosters, removed);
+      const r = await rotateTeamIn(t, userId, teamId, auditReq(c, deps.config.preloginSecret), b, deps.clock(), deps.config.requireSignedRosters, removed);
       if (r === "not_found") throw new Stop(notFound(c));
       if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
@@ -654,7 +655,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         return true;
       });
       return { res: deleted ? c.body(null, 204) : notFound(c), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   mountMemberRoutes(app, deps);

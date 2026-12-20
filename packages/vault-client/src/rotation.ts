@@ -43,6 +43,25 @@ export const REMOVAL_UNFINISHED = "removal_unfinished";
 export const REMOVED_MEMBER_BACK = "removed_member_back";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
+/**
+ * VaultError code (signed lists on): a member's encryption key changed, vouched for by the signing key the trusted list
+ * holds for them, but nobody checked that signing key (a member a team's first signed list took from the server,
+ * design §5.6.2): the server could have made it. The key change stops until an admin checks with them (`checkMember`).
+ */
+export const MEMBER_CHECK_NEEDED = "member_check_needed";
+
+/** MEMBER_CHECK_NEEDED, naming the member (`userId` as the trusted list has it). */
+export class MemberCheckNeededError extends VaultError {
+  constructor(
+    readonly userId: string,
+    email: string,
+  ) {
+    super(
+      MEMBER_CHECK_NEEDED,
+      `${email} has a new account key, and nobody has checked the safety number with them yet. Check with ${email} under Members; the team key is changed after that.`,
+    );
+  }
+}
 
 /** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
 const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {
@@ -92,6 +111,11 @@ export type RotateInput = {
     now: () => Date;
     /** Addresses of members being removed, by lowercased user id, for one the server no longer lists. */
     labels?: ReadonlyMap<string, string>;
+    /**
+     * True when an admin checked the signing key `entry` (of the trusted list) holds: asked only for a member whose
+     * encryption key changed. Absent: nobody's, so no key change is taken.
+     */
+    signKeyChecked?: (entry: RosterMember) => Promise<boolean>;
   };
   /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
   ready?: () => void;
@@ -211,6 +235,11 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       if (!entry || !m.keySig || !vouched(entry.signPublicKey, entry.userId, m.publicKey, m.keySig)) {
         throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
       }
+      // ...and only when that signing key is one an admin checked: a team's first signed list takes every member's
+      // signing key from the server, which could have made one of its own to vouch for a key of its own now. This
+      // admin's own entry is checked against this device's keys (SELF_NOT_IN_ROTATION, below).
+      const own = entry.userId.toLowerCase() === i.userId.toLowerCase();
+      if (!own && !(await i.signed!.signKeyChecked?.(entry))) throw new MemberCheckNeededError(entry.userId, m.email);
       changedKeys.set(entry.userId.toLowerCase(), { publicKey: m.publicKey, keySig: m.keySig });
       recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
       continue;
