@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError } from "@vault/api-client";
 import { newItemPayload } from "@vault/core";
@@ -424,9 +424,15 @@ describe("teams list: a team outside its allowed networks", () => {
     const teamId = await sharedTeam(w, "Ops");
     w.world.team(teamId).ipRestricted = true;
     await w.session.syncAndWait();
+    const invites = vi.spyOn(w.session.account!, "invites");
     renderAt(w.session, "/teams");
     const row = within((await screen.findByText("Ops", { selector: "strong" })).closest("li")!);
     expect(row.getByText("Only usable from approved networks. You're not on one right now.")).toBeTruthy();
+    // Let the page's own load finish before the session goes, so it doesn't set state after the test.
+    await waitFor(() => expect(invites).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.allSettled(invites.mock.results.map((r) => r.value as Promise<unknown>));
+    });
     w.session.dispose();
   });
 });
