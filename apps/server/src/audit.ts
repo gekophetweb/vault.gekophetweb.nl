@@ -19,6 +19,7 @@ export type AuditEvent =
   | "2fa_setup_started"
   | "account_key_rotation_started"
   | "account_key_rotated"
+  | "sign_key_replaced"
   | "2fa_enabled"
   | "2fa_disabled"
   | "export_plain"

@@ -372,6 +372,25 @@ export const CommitKeyRotationRequest = z.object({
     .array(z.object({ teamId: Uuid, keyVersion: z.number().int().positive(), wrappedTeamKey: SealedIn }))
     .max(MAX_TEAMS_PER_USER)
     .optional(),
+  /**
+   * A new signing key (signing key rotation): `signPrivateKeyEnc` is then the new key's and `keySig` (required, so the
+   * keypair fields above too) vouches for `publicKey` under this key, not the stored one.
+   */
+  signPublicKey: B64url32.optional(),
+  /**
+   * With a new signing key: for each team the account alone administers, the two member lists (signed by the old and
+   * the new key) appended at the team's next two `seq`s under its current key version.
+   */
+  handovers: z
+    .array(
+      z.object({
+        teamId: Uuid,
+        keyVersion: z.number().int().positive(),
+        lists: z.array(z.object({ seq: RosterSeq, rosterEnc: EncStringIn })).length(2),
+      }),
+    )
+    .max(MAX_TEAMS_PER_USER)
+    .optional(),
 });
 export const CommitKeyRotationResponse = Empty;
 
