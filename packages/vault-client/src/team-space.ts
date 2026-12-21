@@ -16,7 +16,7 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
+import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -91,6 +91,12 @@ export type SignedContext = {
    * known team yet); the device then stays rooted on that list in memory only, and tries again next time.
    */
   selfRooted(teamId: string, trust: TeamTrust): boolean;
+  /**
+   * The signing keys this account replaced (b64url, the space list's former keys). Set only while signing-key rotation
+   * is on (`rotateSignKey`): then an admin's hand-over waits for a check (RosterTrust), and this user's own entry under
+   * a former key isn't someone else's.
+   */
+  ownFormer?: () => ReadonlySet<string>;
 };
 
 /**
@@ -210,6 +216,11 @@ export class TeamSpace {
   seenSigned = false;
   /** In a trust conflict against the account's own check: shown as "unverifiable", closed all the same (R44). */
   private selfConflict = false;
+  /**
+   * Closed: the walk stopped at an admin's hand-over (design §4.4) and waits for the user's check with them. The key
+   * held here stays, but nothing is synced or written until a check roots a list past it.
+   */
+  private handover = false;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
   private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
@@ -364,7 +375,7 @@ export class TeamSpace {
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
-      if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.closedForCheck()) {
+      if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.handover || this.closedForCheck()) {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
         this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
@@ -417,7 +428,7 @@ export class TeamSpace {
    */
   /** Closed on this device for a reason `activate` closes it on besides the anchor and a list conflict. */
   closedHere(): boolean {
-    return this.selfConflict || this.unvouched || this.closedForCheck();
+    return this.selfConflict || this.handover || this.unvouched || this.closedForCheck();
   }
 
   private closedForCheck(): boolean {
@@ -465,8 +476,9 @@ export class TeamSpace {
    */
   private async syncRoster(ctx: ActivateContext, sc: SignedContext): Promise<void> {
     const at = () => ctx.clock().toISOString();
-    this.roster ??= new RosterTrust(this.id, sc.me);
+    this.roster ??= new RosterTrust(this.id, sc.me, sc.ownFormer ?? null);
     this.selfConflict = false;
+    this.handover = false;
     let trust = sc.trust(this.id);
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const derived = new Map<number, Uint8Array>();
@@ -513,7 +525,7 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
-      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, ctx.clock().toISOString());
+      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, sc.ownFormer?.() ?? new Set(), ctx.clock().toISOString());
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
         const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
@@ -531,20 +543,25 @@ export class TeamSpace {
   /**
    * A list under a team key held here that lists this user with keys that aren't theirs: someone swapped their key
    * (before the team's lists were signed, the server could), and whoever holds it gets the team's keys. The user is
-   * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me).
+   * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me). An entry under a signing
+   * key this account replaced (`former`), with the encryption key that key vouched for, is the user's own from before
+   * an account-key change, not a swap.
    */
   private async warnIfListedWithOtherKeys(
     lists: readonly RosterListDto[],
     me: { userId: string; publicKey: string; signPublicKey: string },
+    former: ReadonlySet<string>,
     at: string,
   ): Promise<void> {
+    const formerKeys = new Set([...former].map(canonicalKey).filter((k) => k !== null));
     for (const l of lists) {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
+      if (!mine || (formerKeys.has(canonicalKey(mine.signPublicKey) ?? "") && ownFormerKey(mine, mine.userId))) continue;
       // An encryption key my own signing key vouched for is one I had before an account-key change, not a swap
       // (account-key new keypair design §3.3): an admin's next key change brings the current one.
-      if (mine && (mine.signPublicKey !== me.signPublicKey || (mine.publicKey !== me.publicKey && !ownFormerKey(mine, mine.userId)))) {
+      if (mine.signPublicKey !== me.signPublicKey || (mine.publicKey !== me.publicKey && !ownFormerKey(mine, mine.userId))) {
         this.untrusted(LISTED_WITH_OTHER_KEYS, at);
         return;
       }
@@ -696,6 +713,12 @@ export class TeamSpace {
       }
       if (result.state === "waiting_check") {
         this.setWaiting(mine ? ctx.userId : result.admin, ctx.userId);
+        return;
+      }
+      if (result.state === "handover") {
+        // The re-check path (`checkWithAdmin`): the user checks the admin's new key, which roots the newest list.
+        this.handover = true;
+        this.setWaiting(result.admin, ctx.userId);
         return;
       }
       if (result.state === "broken") {

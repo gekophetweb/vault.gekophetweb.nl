@@ -151,6 +151,12 @@ export type AccountOptions = {
    * or gated, and no `trust` (nor dummy) is written; keys are taken by the old rules.
    */
   signedRosters?: boolean;
+  /**
+   * Every account-key change also replaces the signing key (signing-key rotation design). Off by default. On, an
+   * admin's hand-over in a team's list waits for the user's check with them, and this account's own hand-over is
+   * taken through the signing keys it replaced (the space list's former keys).
+   */
+  rotateSignKey?: boolean;
 };
 
 /** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
@@ -369,6 +375,8 @@ export class VaultAccount {
   private sign: SignKeys | null;
   private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
   readonly signedRosters: boolean;
+  /** AccountOptions.rotateSignKey. */
+  readonly rotateSignKey: boolean;
   private readonly spaces = new Map<string, TeamSpace>();
   private view: readonly TeamView[] | null = null;
   private readonly listeners = new Set<() => void>();
@@ -454,6 +462,7 @@ export class VaultAccount {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? true;
+    this.rotateSignKey = o.rotateSignKey ?? false;
     this.sign = sign;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
@@ -1021,10 +1030,16 @@ export class VaultAccount {
               verified: (id: string, roster: SignedRoster) => this.recordVerified(id, roster),
               // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
               selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
+              ...(this.ownFormer ? { ownFormer: this.ownFormer } : {}),
             },
           }
         : {}),
     };
+  }
+
+  /** The signing keys this account replaced (the space list's former keys); null while signing-key rotation is off. */
+  private get ownFormer(): (() => ReadonlySet<string>) | null {
+    return this.rotateSignKey ? () => this.lists.formerSignKeys() : null;
   }
 
   /** The account's check for a team (the space list's `trust`, team entries only). */
@@ -1306,7 +1321,7 @@ export class VaultAccount {
       this.lists.set(id, { state: "known", kind });
       if (first) {
         this.lists.setTrust(id, first.trust);
-        s.roster = new RosterTrust(id, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign!.publicKey) });
+        s.roster = new RosterTrust(id, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign!.publicKey) }, this.ownFormer);
         s.roster.rootAt(first.list, first.trust);
       }
       await this.saveCache();
@@ -1615,7 +1630,7 @@ export class VaultAccount {
           const before = this.lists.entry(teamId)?.trust;
           const trust: TeamTrust = { a: admin, k, s: list.body.seq, h, at: before ? this.nowAfter(before.at) : this.clock().toISOString() };
           if (!this.lists.setTrust(teamId, trust)) throw new VaultError("unknown_team", "Accept the invite to this team first");
-          space.roster ??= new RosterTrust(teamId, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) });
+          space.roster ??= new RosterTrust(teamId, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) }, this.ownFormer);
           space.roster.rootAt(list, trust);
           await this.activate(space);
           await this.saveCache();
@@ -1770,7 +1785,7 @@ export class VaultAccount {
         at: before ? this.nowAfter(before.at) : this.clock().toISOString(),
       };
       if (!s || !this.lists.setTrust(teamId, trust)) return;
-      s.roster ??= new RosterTrust(teamId, me);
+      s.roster ??= new RosterTrust(teamId, me, this.ownFormer);
       s.roster.rootAt(list, trust);
       await this.saveCache();
     });
