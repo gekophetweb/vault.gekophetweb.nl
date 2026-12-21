@@ -364,6 +364,33 @@ describe("teams", () => {
     expect((await del({ authKey: u.authKey, totpCode: await generateTotp(cfg, s.now.t) })).status).toBe(204);
   });
 
+  it("delete with 2FA: wrong codes from many networks lock account changes, and the owner is told once (review 4)", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const t = await makeTeam(s, u);
+    const setupRes = await s.post("/api/account/2fa/setup", { authKey: u.authKey }, u.auth);
+    const { secret } = (await setupRes.json()) as { secret: string };
+    const cfg = { secret, algorithm: "SHA1", digits: 6, period: 30 } as const;
+    expect((await s.post("/api/account/2fa/enable", { code: await generateTotp(cfg, s.now.t) }, u.auth)).status).toBe(204);
+    s.now.t += 31_000;
+    const del = (i: number, totpCode: string) =>
+      call(s, "DELETE", `/api/teams/${t.id}`, { ...u.auth, "cf-connecting-ip": `198.51.${i}.7` }, { authKey: u.authKey, totpCode });
+    for (let i = 0; i < 5; i++) expect(await code(await del(i, "000000"))).toBe("totp_invalid");
+    expect((await del(9, await generateTotp(cfg, s.now.t))).status).toBe(423);
+    expect(await db.sql`select 1 from teams where id = ${t.id}`).toHaveLength(1);
+    expect(s.mailer.sent.filter((m) => m.subject === "Someone is trying to change your vault account")).toHaveLength(1);
+  });
+
+  it("delete is rate limited per account (review 4)", async () => {
+    const s = setup(db, { rateLimits: { accountChange: { limit: 2, windowMs: 3_600_000 } } });
+    const u = await newUser(s, "a@example.com");
+    const t = await makeTeam(s, u);
+    const del = () => call(s, "DELETE", `/api/teams/${t.id}`, u.auth, { authKey: "wrong" });
+    expect((await del()).status).toBe(401);
+    expect((await del()).status).toBe(401);
+    expect((await del()).status).toBe(429);
+  });
+
   it("purgeDeleted purges team tombstones into the team's purged_revision, not the user's", async () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");
