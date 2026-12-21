@@ -160,7 +160,8 @@ dc exec -T db sh -c '
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" '"$latest"' &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
     -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
-    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;"' >/dev/null || fail "documented restore failed"
+    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"' >/dev/null || fail "documented restore failed"
 after=$(psql_db -d vault -c "select count(*) from items" | tr -d '\r')
 [ "$after" = "$want" ] || fail "items after restore: $after, expected $want"
 
@@ -169,6 +170,12 @@ teams=$(psql_db -d vault -c "select count(*) from teams" | tr -d '\r')
 [ "$teams" = "1" ] || fail "teams after restore: $teams, expected 1"
 stale=$(psql_db -d vault -c "select count(*) from teams where sync_epoch = 'before-restore'" | tr -d '\r')
 [ "$stale" = "0" ] || fail "$stale team(s) kept the sync epoch from before the restore"
+
+echo "== after the restore no session from the dump works"
+sessions=$(psql_db -d vault -c "select count(*) from sessions" | tr -d '\r')
+[ "${sessions:-0}" -ge 1 ] || fail "the dump holds no session, so this checks nothing"
+live=$(psql_db -d vault -c "select count(*) from sessions where revoked_at is null" | tr -d '\r')
+[ "$live" = "0" ] || fail "$live session(s) from the dump still work"
 
 echo "== after the restore a client with the old epoch gets reset:true"
 dc up -d --wait --wait-timeout 120 app || fail "app did not come back after the restore"
