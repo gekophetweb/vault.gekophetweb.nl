@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { decryptSpaceList, generateKey, newItemPayload, type ItemPayload, type SpaceList } from "@vault/core";
+import { decryptSpaceList, generateKey, generateKeyPair, newItemPayload, openSignKeys, signEncryptionKey, toB64url, type ItemPayload, type SpaceList } from "@vault/core";
 import type { SpaceListDto } from "@vault/api-client";
-import { DEVICE_UNVOUCHED, MemoryStorage, ROSTER_INVALID, VaultAccount } from "../src/index.js";
+import { DEVICE_UNVOUCHED, MEMBER_REKEY_NEEDED, MemoryStorage, ROSTER_INVALID, VaultAccount, rotateAccountKey } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer, autoVouchNewDevices } from "./fake-api.js";
@@ -366,5 +366,61 @@ describe("SpaceListSync vouching", () => {
     const withheld = new SpaceListSync(crypto(), async () => {}, at);
     await withheld.receive(null, local, { witnessedAll: false });
     expect(withheld.vouchState()).toBe("unvouched");
+  });
+});
+
+describe("hostile server: the old account key after a change that replaced the signing key (signing-key rotation)", () => {
+  const openFlagged = (w: World, userId: string): Promise<VaultAccount> =>
+    VaultAccount.open({
+      signedRosters: true,
+      rotateSignKey: true,
+      api: w.server.client(userId),
+      storage: new MemoryStorage(),
+      userId,
+      accountKey: w.keys[userId]!,
+      accountKeyVersion: w.server.user(userId).accountKeyVersion,
+      userKeys: w.server.user(userId).keys,
+    });
+
+  it("the old account key's holder can't get a new team key: a forged encryption key signed with the old signing key is refused", async () => {
+    const w = world();
+    const a = await openFlagged(w, A);
+    const b = await openFlagged(w, B);
+    const teamId = await a.createTeam("Ops");
+    await joinSigned(a, b, B, teamId);
+    // Whoever had B's old account key holds B's old signing key too.
+    const old = await openSignKeys(w.keys[B]!, w.server.user(B).keys as { signPublicKey: string; signPrivateKeyEnc: string });
+    const before = w.server.user(B).keys!;
+    const r = await rotateAccountKey({
+      api: w.server.client(B),
+      userId: B,
+      email: EMAIL[B]!,
+      accountKey: w.keys[B]!,
+      accountKeyVersion: w.server.user(B).accountKeyVersion,
+      askAgainMs: 0,
+      password: "correct horse battery staple",
+      kdf: { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 },
+      currentAuthKey: "x".repeat(43),
+      userKeys: before,
+      held: () => b.heldForRotation(),
+      rotateSignKey: true,
+      recordFormerSignKey: (k) => b.addFormerSignKey(k),
+      handovers: (next, oldSign) => b.handoverLists(next, oldSign),
+    });
+    expect(r.userKeys.signPublicKey).not.toBe(before.signPublicKey);
+    // B is no admin: nothing is handed over.
+    expect(w.server.keyRotationCommits[0]!.body.handovers).toBeUndefined();
+
+    // The server serves, for B, an encryption key the old key holder made, vouched for by the old (listed) signing key.
+    const forged = generateKeyPair();
+    w.server.user(B).keys = { ...r.userKeys, signPublicKey: before.signPublicKey!, publicKey: toB64url(forged.publicKey), keySig: signEncryptionKey(old, B, forged.publicKey) };
+    const from = w.server.calls.length;
+    await a.sync();
+    expect(a.team(teamId)!.lastError?.code).toBe(MEMBER_REKEY_NEEDED);
+    expect(w.server.calls.slice(from).filter((c) => c.startsWith(A) && c.includes("rotateTeam"))).toEqual([]);
+    expect(w.server.team(teamId).space.keyVersion).toBe(1);
+    // Nor is there anything to re-confirm: the signing key served is the one the list already holds.
+    await expect(a.reconfirm(teamId, B)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    expect(w.server.team(teamId).space.keyVersion).toBe(1);
   });
 });

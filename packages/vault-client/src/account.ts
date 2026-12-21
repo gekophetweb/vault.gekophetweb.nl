@@ -51,7 +51,7 @@ import {
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
 import { RosterTrust, nextRoster } from "./roster-trust.js";
-import type { HeldVault } from "./account-rekey.js";
+import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
 import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, rotateOnce, type RotateOutcome } from "./rotation.js";
@@ -166,6 +166,25 @@ export const USER_KEYS_CHANGED = "user_keys_changed";
 export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
 /** `VaultError` code: `signKeys()` while the signing key couldn't be uploaded at unlock (offline); the next unlock retries. */
 export const SIGN_KEYS_UNAVAILABLE = "sign_keys_unavailable";
+
+/**
+ * `VaultError` code: an account-key change with a new signing key can't hand a team over (signing-key rotation design
+ * §4.4): this user administers it, and this device holds no trusted list or no current key for it. Nothing was changed.
+ */
+export const HANDOVER_REFUSED = "handover_refused";
+
+/** HANDOVER_REFUSED, naming the team (`name`: empty when this device can't read it). */
+export class HandoverRefusedError extends VaultError {
+  constructor(
+    readonly teamId: string,
+    name: string,
+  ) {
+    super(
+      HANDOVER_REFUSED,
+      `You administer ${name ? `the team "${name}"` : "a team"} that isn't open on this device, so your new key can't be handed over there. Nothing was changed. Open the team on this device first, then try again.`,
+    );
+  }
+}
 
 /**
  * Throws SIGN_KEY_MISMATCH when `previous` (what this device last had from the server) held a signing key and
@@ -1829,6 +1848,71 @@ export class VaultAccount {
       if (own && canonicalKey(own.signPublicKey) !== mine) out.push(s.id);
     }
     return out;
+  }
+
+  /**
+   * Records `signPublicKey` (b64url) in the space list as a signing key this account replaced, and uploads the list
+   * (signing-key rotation design §4.4). An account-key change calls it before it re-keys the list, so the account's
+   * other devices take its hand-over lists; `rotateAccountKey` checks that the server's list holds it.
+   */
+  async addFormerSignKey(signPublicKey: string): Promise<void> {
+    await this.exclusive(async () => {
+      this.lists.addFormerSignKey(signPublicKey, this.clock().toISOString());
+      await this.saveCache();
+    });
+    await this.uploadSpaceList();
+  }
+
+  /**
+   * The hand-over lists of an account-key change that replaces the signing key (`rotateAccountKey`'s `handovers`;
+   * design §4.4), for every team whose trusted list names this user its only admin: nobody else can sign a list that
+   * takes in the new key. List 1, signed with `oldSign`, is the trusted list with only this user's own entry moved to
+   * `next`'s keys; list 2, signed with `next.signKeys`, has the same members. Both are checked with `verifyRosterStep`
+   * (`nextRoster`). Built on the team lists as the server has them now: they are fetched again first.
+   *
+   * HandoverRefusedError for a team that this user administers by the server's word but has no trusted list here
+   * (whether another admin could take over can't be told), or one whose current key or list this device can't use.
+   */
+  async handoverLists(next: NextAccountKeys, oldSign: SignKeys): Promise<HandoverDto[]> {
+    if (!this.signedRosters) return [];
+    this.requireUnlocked();
+    await this.refreshTeams();
+    const me = this.userId.toLowerCase();
+    const out: HandoverDto[] = [];
+    for (const s of [...this.spaces.values()]) {
+      if (!s.confirmed || !this.signedTeam(s)) continue;
+      const trusted = s.trustState === "trusted" ? (s.roster?.current() ?? null) : null;
+      const admins = trusted?.body.members.filter((m) => m.role === "admin");
+      const alone = admins ? admins.length === 1 && admins[0]!.userId.toLowerCase() === me : s.dto.role === "admin";
+      if (alone) out.push(await this.handover(s, next, oldSign));
+    }
+    return out;
+  }
+
+  /** The two hand-over lists of one team (see handoverLists). */
+  private async handover(s: TeamSpace, next: NextAccountKeys, oldSign: SignKeys): Promise<HandoverDto> {
+    try {
+      // Closed here, no key held, or no trusted list at the current key version: nothing to sign the lists on.
+      this.requireList(s.id, this.currentKey(s.id).ref);
+    } catch (e) {
+      if (e instanceof VaultLockedError) throw e;
+      throw new HandoverRefusedError(s.id, s.name);
+    }
+    const me = this.userId.toLowerCase();
+    return this.withKey(s.id, async (key, ref, ready) => {
+      const current = this.requireList(s.id, ref);
+      const members = current.body.members.map((m) =>
+        m.userId.toLowerCase() === me ? { ...m, signPublicKey: next.signPublicKey, publicKey: next.publicKey, keySig: next.keySig } : m,
+      );
+      const one = await nextRoster(current, members, { userId: this.userId, keys: oldSign }, key, ref);
+      const two = await nextRoster(one, members, { userId: this.userId, keys: next.signKeys }, key, ref);
+      const lists = [
+        { seq: one.body.seq, rosterEnc: await encryptSignedRoster(key, ref, one) },
+        { seq: two.body.seq, rosterEnc: await encryptSignedRoster(key, ref, two) },
+      ];
+      ready();
+      return { teamId: s.id, keyVersion: ref.keyVersion, lists };
+    });
   }
 
   /**

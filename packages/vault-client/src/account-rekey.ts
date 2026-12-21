@@ -11,13 +11,19 @@ import {
   rekeyItem,
   rekeySignPrivateKey,
   rekeySpaceList,
+  openSignKeys,
+  replaceAccountKeys,
   replaceUserKeys,
   rewrapForNewPassword,
   type HeldTeamKey,
+  type ReplacedAccountKeys,
+  type ReplacedUserKeys,
+  type SignKeys,
 } from "@vault/core";
 import { SIGN_KEYS_UNAVAILABLE } from "./account.js";
 import { materialApplied, replyLost } from "./key-change.js";
 import { personalCrypto } from "./space.js";
+import { FORMER_SIGN_KEY_PREFIX } from "./space-list-sync.js";
 
 /** The part of the api client an account-key rotation needs. */
 export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
@@ -29,6 +35,15 @@ export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRota
 export const ROTATION_REFUSED = "rotation_refused";
 /** `VaultError` code: the last request got no answer, and the server couldn't be asked whether it went through. */
 export const ROTATION_UNCERTAIN = "rotation_uncertain";
+
+/**
+ * The two hand-over lists of one team this account alone administers (signing-key rotation design §4.4): the first
+ * signed with the old signing key, the second with the new one, at the team's next two `seq`s under `keyVersion`.
+ */
+export type HandoverDto = { teamId: string; keyVersion: number; lists: { seq: number; rosterEnc: string }[] };
+
+/** The account's new keys, for the hand-over lists (`RotateAccountKeyInput.handovers`). */
+export type NextAccountKeys = { signKeys: SignKeys; signPublicKey: string; publicKey: string; keySig: string };
 
 /** What this device holds of the personal vault after a sync: the rotation must cover all of it. */
 export type HeldVault = {
@@ -71,6 +86,22 @@ export type RotateAccountKeyInput = {
   askAgainMs?: number;
   /** How often to start again when the vault changes meanwhile (409) before giving up. */
   attempts?: number;
+  /**
+   * Replace the signing key too (AccountOptions.rotateSignKey; signing-key rotation design §4.1). Off: the signing
+   * key stays and nothing else below is used.
+   */
+  rotateSignKey?: boolean;
+  /**
+   * With `rotateSignKey`: records the signing key being replaced (b64url) in the account's space list and uploads it
+   * (VaultAccount.addFormerSignKey), once, before anything starts. The space list the commit re-keys must hold it:
+   * the account's other devices take its hand-over lists only through it.
+   */
+  recordFormerSignKey?: (signPublicKey: string) => Promise<void>;
+  /**
+   * With `rotateSignKey`: the hand-over lists for every team this account alone administers
+   * (VaultAccount.handoverLists), made again for each try. `oldSign` is wiped as soon as they are made: never keep it.
+   */
+  handovers?: (next: NextAccountKeys, oldSign: SignKeys) => Promise<HandoverDto[]>;
 };
 
 export type RotatedAccount = {
@@ -99,6 +130,9 @@ const ROW_OVERHEAD = 120;
  * space list are sealed again. The account also gets a new encryption keypair (account-key new keypair design
  * §3.1), vouched for by its signing key, with each team key it holds sealed again to the new public key: whoever
  * had the old account key had the old private key too. Without a signing key it is refused (SIGN_KEYS_UNAVAILABLE).
+ * With `rotateSignKey` the signing key is replaced too (signing-key rotation design §4.1): whoever had the old account
+ * key can then no longer sign as the account. The old one signs only the hand-over lists of the teams this account
+ * alone administers (`handovers`), and is wiped right after; its public half goes in the space list first.
  * The rows go up in batches; the commit swaps it all in at once, with
  * new password material (same password, new salt) and a new recovery key, and signs out the other devices.
  *
@@ -123,21 +157,36 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be set up yet. Lock and unlock the vault while online, then try again.");
     }
     const sign = { signPublicKey: i.userKeys.signPublicKey, signPrivateKeyEnc: i.userKeys.signPrivateKeyEnc };
-    const signPrivateKeyEnc = await rekeySignPrivateKey(i.accountKey, newKey, sign.signPrivateKeyEnc);
+    const rotateSign = i.rotateSignKey === true;
+    // Kept, the signing key is only re-wrapped; replaced, each try makes a new one with the new keypair.
+    const keptSignEnc = rotateSign ? null : await rekeySignPrivateKey(i.accountKey, newKey, sign.signPrivateKeyEnc);
+    // On the server before the space list is synced and re-keyed below, so the re-keyed list holds it.
+    if (rotateSign) await i.recordFormerSignKey?.(sign.signPublicKey);
     const attempts = i.attempts ?? 3;
     for (let attempt = 1; ; attempt++) {
       const { rotationId } = await i.api.startKeyRotation();
       const s = await i.api.sync();
       const held = i.held?.();
       if (held) await checkHeld(i, held, s);
+      if (rotateSign) await checkFormerSignKey(i, sign.signPublicKey, s);
       const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
       await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
       const spaceList = s.spaceList
         ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
-      const keypair = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? []);
+      const keypair: ReplacedUserKeys | ReplacedAccountKeys = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? [], rotateSign);
       const privateKeyEnc = keypair.privateKeyEnc;
+      const replaced = "oldSign" in keypair ? keypair : null;
+      const signPrivateKeyEnc = replaced ? replaced.signPrivateKeyEnc : keptSignEnc!;
+      let handovers: HandoverDto[] = [];
+      try {
+        // The hand-overs too: their seqs follow the team's newest list, which may have moved since the last try.
+        if (replaced) handovers = await handoverLists(i, newKey, replaced);
+      } finally {
+        // The old signing key signs nothing else (design §4.4): wiped as soon as the lists are, whatever came of them.
+        replaced?.oldSign.privateKey.fill(0);
+      }
       await i.beforeCommit?.();
       try {
         await i.api.commitKeyRotation(rotationId, {
@@ -156,6 +205,8 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
           publicKey: keypair.publicKey,
           keySig: keypair.keySig,
           teamKeys: keypair.teamKeys,
+          ...(replaced ? { signPublicKey: replaced.signPublicKey } : {}),
+          ...(handovers.length > 0 ? { handovers } : {}),
         });
       } catch (e) {
         if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
@@ -184,6 +235,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
           signPrivateKeyEnc,
           publicKey: keypair.publicKey,
           keySig: keypair.keySig,
+          ...(replaced ? { signPublicKey: replaced.signPublicKey } : {}),
         },
         newKeypair: true,
       };
@@ -194,14 +246,18 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
   }
 }
 
-/** The new keypair, and every team key of a confirmed membership in `teams` sealed again to it. */
+/**
+ * The new keypair (with `rotateSign` a new signing key too, and the old one opened), and every team key of a
+ * confirmed membership in `teams` sealed again to it.
+ */
 async function newKeypair(
   i: RotateAccountKeyInput,
   newKey: Uint8Array,
   sign: { signPublicKey: string; signPrivateKeyEnc: string },
   teams: readonly { id: string; status: string; keyVersion: number | null; wrappedTeamKey: string | null }[],
   onDevice: readonly HeldTeamKey[],
-) {
+  rotateSign: boolean,
+): Promise<ReplacedUserKeys | ReplacedAccountKeys> {
   const held: HeldTeamKey[] = [];
   for (const t of teams) {
     if (t.status !== "confirmed" || t.keyVersion === null) continue;
@@ -216,11 +272,37 @@ async function newKeypair(
     held.push({ teamId: t.id, keyVersion: t.keyVersion, wrappedTeamKey: wrapped });
   }
   try {
-    return await replaceUserKeys(i.accountKey, newKey, i.userId, { ...i.userKeys, ...sign }, held);
+    const replace = rotateSign ? replaceAccountKeys : replaceUserKeys;
+    return await replace(i.accountKey, newKey, i.userId, { ...i.userKeys, ...sign }, held);
   } catch (e) {
     if (!(e instanceof DecryptError)) throw e;
     // A team key sealed to a key that isn't this account's: it couldn't be carried over, and the server takes all or none.
     throw new VaultError(ROTATION_REFUSED, "One of your teams' keys doesn't open with your key, so nothing was changed. Ask that team's admin to check your membership, then try again.");
+  }
+}
+
+/** The hand-over lists of this try (none without `handovers`), signed with the new signing key opened just for them. */
+async function handoverLists(i: RotateAccountKeyInput, newKey: Uint8Array, r: ReplacedAccountKeys): Promise<HandoverDto[]> {
+  if (!i.handovers) return [];
+  const signKeys = await openSignKeys(newKey, { signPublicKey: r.signPublicKey, signPrivateKeyEnc: r.signPrivateKeyEnc });
+  try {
+    return await i.handovers({ signKeys, signPublicKey: r.signPublicKey, publicKey: r.publicKey, keySig: r.keySig }, r.oldSign);
+  } finally {
+    signKeys.privateKey.fill(0);
+  }
+}
+
+/**
+ * The space list this try re-keys must name the signing key being replaced (`recordFormerSignKey`): without it the
+ * account's other devices would refuse its hand-over lists, and the teams it alone administers would close there.
+ */
+async function checkFormerSignKey(i: RotateAccountKeyInput, signPublicKey: string, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
+  const list = s.spaceList ? await decryptSpaceList(i.accountKey, i.userId, s.spaceList.enc).catch(() => null) : null;
+  if (!list || !(`${FORMER_SIGN_KEY_PREFIX}${signPublicKey}` in (list.opaque ?? {}))) {
+    throw new VaultError(
+      ROTATION_REFUSED,
+      "The server's list of your teams doesn't hold your current signing key yet. Nothing was changed. Sync this device and try again.",
+    );
   }
 }
 

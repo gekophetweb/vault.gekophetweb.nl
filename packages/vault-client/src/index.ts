@@ -38,6 +38,8 @@ export {
   SIGN_KEY_MISMATCH,
   assertSignKeyKept,
   SIGN_KEYS_UNAVAILABLE,
+  HANDOVER_REFUSED,
+  HandoverRefusedError,
   TEAM_ANCHOR_CONFLICT,
   TEAM_UNVERIFIED,
   USER_KEYS_CHANGED,
@@ -79,4 +81,13 @@ export {
   assertLoginMatchesPrelogin,
   type KeyChangeAnswer,
 } from "./key-change.js";
-export { ROTATION_REFUSED, ROTATION_UNCERTAIN, rotateAccountKey, type KeyRotationApi, type RotateAccountKeyInput, type RotatedAccount } from "./account-rekey.js";
+export {
+  ROTATION_REFUSED,
+  ROTATION_UNCERTAIN,
+  rotateAccountKey,
+  type HandoverDto,
+  type KeyRotationApi,
+  type NextAccountKeys,
+  type RotateAccountKeyInput,
+  type RotatedAccount,
+} from "./account-rekey.js";

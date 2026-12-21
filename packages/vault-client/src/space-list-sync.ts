@@ -36,7 +36,7 @@ const ACK_PREFIX = "device-ack:";
  * `{"at":…}` (signing key rotation, 2026-12-21). The account's other devices accept a hand-over list the old key
  * signed only because it is listed here; like any opaque entry it survives merges and older clients.
  */
-const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
+export const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
 
 /**
  * Where this device stands (cached as `spaceListVouch`): "unknown" until a server with the list answered the first
