@@ -693,7 +693,7 @@ export class TeamSpace {
     const need = !cur || d !== null || (this.dto.rosterSeq ?? 0) > cur.body.seq || (trust.s ?? 0) > cur.body.seq;
     if (need) {
       let result;
-      let lists: RosterListDto[] = [];
+      let lists: RosterListDto[];
       try {
         lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
