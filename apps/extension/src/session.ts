@@ -1,7 +1,7 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
 import { clearClipboardIfPending } from "./clipboard";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -27,7 +27,17 @@ export type SessionDeps = {
   deviceName?: string;
   /** Empties the clipboard at a lock or sign-out when a copied password is still on it (default: clipboard.ts). */
   clearClipboard?: () => Promise<void>;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * background.ts sets it from the build (`WXT_ROTATE_SIGN_KEY`). This app starts no account-key change itself.
+   */
+  rotateSignKey?: boolean;
 };
+
+/** Whether this build replaces the signing key with the account key: only with the variable as `1` or `true`. */
+export function rotateSignKeyFromEnv(value: string | undefined): boolean {
+  return value === "1" || value === "true";
+}
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
 type LoginAttempt = {
@@ -266,6 +276,8 @@ export class ExtensionSession {
       await this.tokenWrite(() => local.setRefreshToken(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -715,6 +727,7 @@ export class ExtensionSession {
           accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
+          ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
         });
         account = opened;
         this.acct = account;

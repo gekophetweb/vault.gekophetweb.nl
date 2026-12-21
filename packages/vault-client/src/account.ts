@@ -50,11 +50,11 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
-import { RosterTrust, nextRoster } from "./roster-trust.js";
-import type { HeldVault } from "./account-rekey.js";
+import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
+import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { MemberCheckNeededError, REMOVED_MEMBER_BACK, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
@@ -105,6 +105,7 @@ export type AccountApi = Pick<
   | "teamAdmins"
   | "teamRosters"
   | "confirmMember"
+  | "reconfirmMember"
   | "setMemberRole"
   | "removeMember"
   | "suspendMember"
@@ -151,6 +152,12 @@ export type AccountOptions = {
    * or gated, and no `trust` (nor dummy) is written; keys are taken by the old rules.
    */
   signedRosters?: boolean;
+  /**
+   * Every account-key change also replaces the signing key (signing-key rotation design). Off by default. On, an
+   * admin's hand-over in a team's list waits for the user's check with them, and this account's own hand-over is
+   * taken through the signing keys it replaced (the space list's former keys).
+   */
+  rotateSignKey?: boolean;
 };
 
 /** `VaultError` code: the account's keypair was created on another device meanwhile; sign in again. */
@@ -159,6 +166,36 @@ export const USER_KEYS_CHANGED = "user_keys_changed";
 export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
 /** `VaultError` code: `signKeys()` while the signing key couldn't be uploaded at unlock (offline); the next unlock retries. */
 export const SIGN_KEYS_UNAVAILABLE = "sign_keys_unavailable";
+
+/**
+ * `VaultError` code: an account-key change with a new signing key can't hand a team over (signing-key rotation design
+ * §4.4): this user administers it, and this device holds no trusted list or no current key for it. Nothing was changed.
+ */
+export const HANDOVER_REFUSED = "handover_refused";
+
+/** HANDOVER_REFUSED, naming the team (`name`: empty when this device can't read it). */
+export class HandoverRefusedError extends VaultError {
+  constructor(
+    readonly teamId: string,
+    name: string,
+  ) {
+    super(
+      HANDOVER_REFUSED,
+      `You administer ${name ? `the team "${name}"` : "a team"} that isn't open on this device, so your new key can't be handed over there. Nothing was changed. Open the team on this device first, then try again.`,
+    );
+  }
+}
+
+/**
+ * Throws SIGN_KEY_MISMATCH when `previous` (what this device last had from the server) held a signing key and
+ * `fresh` holds none. The server never removes one: a login answer without it would have this device make a new
+ * one, or open without one, and an account-key change then keep the old keypair (security review 2026-12-21).
+ */
+export function assertSignKeyKept(previous: UserKeysDto | null | undefined, fresh: UserKeysDto | null | undefined): void {
+  if (previous?.signPublicKey && fresh && !fresh.signPublicKey) {
+    throw new VaultError(SIGN_KEY_MISMATCH, "The server's answer left out your signing key. Don't trust this account's team lists.");
+  }
+}
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
 /**
@@ -358,6 +395,8 @@ export class VaultAccount {
   private sign: SignKeys | null;
   private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
   readonly signedRosters: boolean;
+  /** AccountOptions.rotateSignKey. */
+  readonly rotateSignKey: boolean;
   private readonly spaces = new Map<string, TeamSpace>();
   private view: readonly TeamView[] | null = null;
   private readonly listeners = new Set<() => void>();
@@ -432,8 +471,9 @@ export class VaultAccount {
    */
   private readonly checkedMembers = new Map<string, string>();
   /**
-   * Members whose new encryption key stopped a key change until an admin checks them (MEMBER_CHECK_NEEDED), per team:
-   * offered for a check (`membersAwaitingMyCheck`) on this device in this app run.
+   * Members whose new encryption key stopped a key change until an admin checks them (MEMBER_CHECK_NEEDED) or
+   * re-confirms them (RECONFIRM_NEEDED), per team, on this device in this app run: offered for a check
+   * (`membersAwaitingMyCheck`) with signing-key rotation off; with it on they wait for `reconfirm` (`membersToReconfirm`).
    */
   private readonly keyCheckNeeded = new Map<string, Set<string>>();
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
@@ -443,6 +483,7 @@ export class VaultAccount {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? true;
+    this.rotateSignKey = o.rotateSignKey ?? false;
     this.sign = sign;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
@@ -690,7 +731,8 @@ export class VaultAccount {
    * switched over, else the admin who confirmed them). The admin offers "Check with" only to them. Empty for a
    * team without a trusted list here, or when this user isn't an admin in it; shown only (the check itself is
    * `checkMember`). Also those whose new encryption key stopped this device's key change until it checks them
-   * (MEMBER_CHECK_NEEDED), whoever their check admin is. Sorted by user id.
+   * (MEMBER_CHECK_NEEDED), whoever their check admin is; not with signing-key rotation on, where a stopped key change
+   * waits for `reconfirm` instead (`membersToReconfirm` lists them). Sorted by user id.
    */
   async membersAwaitingMyCheck(teamId: string): Promise<string[]> {
     const s = this.spaces.get(teamId);
@@ -698,12 +740,47 @@ export class VaultAccount {
     if (!s || !ctx || !this.signedTeam(s) || s.trustState !== "trusted") return [];
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
-    const firsts = await s.firstSigners(ctx, (await this.api.teamRosters(teamId, 0)).rosters);
-    const needed = this.keyCheckNeeded.get(teamId);
+    const rosters = (await this.api.teamRosters(teamId, 0)).rosters;
+    const firsts = await s.firstSigners(ctx, rosters);
+    // With signing-key rotation on, `checkMember` can't end a stopped key change: those members go to `reconfirm`.
+    const needed = this.rotateSignKey ? undefined : this.keyCheckNeeded.get(teamId);
+    const again = await this.recheckAfterHandover(s, ctx, list, rosters);
     return list.body.members
       .map((m) => m.userId)
-      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u)))
+      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u) || again.has(u)))
       .sort();
+  }
+
+  /**
+   * With signing-key rotation on, the members of a signed team who have to check with this admin again after the
+   * admin's hand-over (design §4.4, §4.5 "Members need to check with you again"): everyone in the trusted list who was
+   * in the list just before this user's newest own hand-over, whoever let them in (`membersAwaitingMyCheck` offers them
+   * the check). Whether a member checked on their own device can't be known here (their check is kept only in their
+   * own space list): a member leaves this list once this admin's side of the check with them passed on this device in
+   * this app run (`checkMember`), and is listed again after a restart; checking again is harmless. Empty unless this
+   * user is an admin in the trusted list, and while signing-key rotation is off. Sorted by user id.
+   */
+  async membersToRecheckAfterHandover(teamId: string): Promise<string[]> {
+    const s = this.spaces.get(teamId);
+    const ctx = this.activateContext();
+    if (!this.rotateSignKey || !s || !ctx || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+    const list = s.roster?.current();
+    if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+    return [...(await this.recheckAfterHandover(s, ctx, list, (await this.api.teamRosters(teamId, 0)).rosters))].sort();
+  }
+
+  /** `membersToRecheckAfterHandover` for the trusted `list` and the team's `rosters` (empty with the flag off). */
+  private async recheckAfterHandover(s: TeamSpace, ctx: ActivateContext, list: SignedRoster, rosters: readonly RosterListDto[]): Promise<Set<string>> {
+    if (!this.rotateSignKey) return new Set();
+    const before = await s.beforeOwnHandover(ctx, rosters, this.userId);
+    const out = new Set<string>();
+    for (const m of list.body.members) {
+      if (m.userId === this.userId || !before.has(m.userId)) continue;
+      // This admin's side of the check with them passed here on the key the list holds.
+      if (this.checkedMembers.get(`${s.id}\n${m.userId}`) === m.signPublicKey) continue;
+      out.add(m.userId);
+    }
+    return out;
   }
 
   /**
@@ -1010,10 +1087,16 @@ export class VaultAccount {
               verified: (id: string, roster: SignedRoster) => this.recordVerified(id, roster),
               // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
               selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
+              ...(this.ownFormer ? { ownFormer: this.ownFormer } : {}),
             },
           }
         : {}),
     };
+  }
+
+  /** The signing keys this account replaced (the space list's former keys); null while signing-key rotation is off. */
+  private get ownFormer(): (() => ReadonlySet<string>) | null {
+    return this.rotateSignKey ? () => this.lists.formerSignKeys() : null;
   }
 
   /** The account's check for a team (the space list's `trust`, team entries only). */
@@ -1106,6 +1189,7 @@ export class VaultAccount {
                   now: this.clock,
                   ...(labels ? { labels } : {}),
                   signKeyChecked: (entry: RosterMember) => this.signKeyChecked(teamId, list, teamKey!.key, entry),
+                  rotateSignKey: this.rotateSignKey,
                 },
               }
             : {}),
@@ -1114,7 +1198,7 @@ export class VaultAccount {
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "unauthorized") throw err;
-        if (err instanceof MemberCheckNeededError) {
+        if (err instanceof MemberCheckNeededError || err instanceof ReconfirmNeededError) {
           const set = this.keyCheckNeeded.get(teamId) ?? new Set<string>();
           set.add(err.userId);
           this.keyCheckNeeded.set(teamId, set);
@@ -1295,7 +1379,7 @@ export class VaultAccount {
       this.lists.set(id, { state: "known", kind });
       if (first) {
         this.lists.setTrust(id, first.trust);
-        s.roster = new RosterTrust(id, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign!.publicKey) });
+        s.roster = new RosterTrust(id, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(sign!.publicKey) }, this.ownFormer);
         s.roster.rootAt(first.list, first.trust);
       }
       await this.saveCache();
@@ -1556,6 +1640,13 @@ export class VaultAccount {
     const invalid = () => new VaultError(ROSTER_INVALID, "This team's newest member list can't be checked here");
     if (!found) throw invalid();
     const { list } = found;
+    // Never a list older than the one this account verified (trust.s): the server could withhold the newer ones
+    // and have an honest check root the account on a list from before a removal, lowering its mark on every
+    // device. A list signed by this user would compare this device's half with itself.
+    if (this.belowVerified(teamId, list.body.seq) || list.body.signer === this.userId) {
+      found.key.fill(0);
+      throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
+    }
     const signer = list.body.members.find((m) => m.userId === list.body.signer);
     let adminKey: Uint8Array;
     try {
@@ -1590,10 +1681,14 @@ export class VaultAccount {
           const space = this.spaces.get(teamId);
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
           if (!space) throw new VaultError("not_found", "No such team");
+          // Again here: another device may have verified a newer list while the check ran.
+          if (this.belowVerified(teamId, list.body.seq)) {
+            throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
+          }
           const before = this.lists.entry(teamId)?.trust;
           const trust: TeamTrust = { a: admin, k, s: list.body.seq, h, at: before ? this.nowAfter(before.at) : this.clock().toISOString() };
           if (!this.lists.setTrust(teamId, trust)) throw new VaultError("unknown_team", "Accept the invite to this team first");
-          space.roster ??= new RosterTrust(teamId, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) });
+          space.roster ??= new RosterTrust(teamId, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) }, this.ownFormer);
           space.roster.rootAt(list, trust);
           await this.activate(space);
           await this.saveCache();
@@ -1604,6 +1699,12 @@ export class VaultAccount {
       this.checkLevels.forTeam(teamId),
     );
     return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+  }
+
+  /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
+  private belowVerified(teamId: string, seq: number): boolean {
+    const s = this.lists.entry(teamId)?.trust?.s;
+    return s !== undefined && seq < s;
   }
 
   /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
@@ -1621,7 +1722,8 @@ export class VaultAccount {
    * groups after each miss for this member (`ASK_SIZES`). Nothing is signed: a pass completes the conversation
    * (the member's own device keeps its trust), and lets this device make them an admin in this app run (`setRole`,
    * R35), and take a new encryption key their checked signing key vouches for (MEMBER_CHECK_NEEDED): a key change
-   * that stopped on them starts again. ROSTER_INVALID unless this user is an admin in that list and the member is in it; SIGNED_ROSTERS_OFF
+   * that stopped on them starts again (with signing-key rotation off: on, a member's new keys come only through
+   * `reconfirm`, so they keep waiting for that). ROSTER_INVALID unless this user is an admin in that list and the member is in it; SIGNED_ROSTERS_OFF
    * while signed lists are off.
    */
   async checkMember(teamId: string, userId: string): Promise<CheckSession> {
@@ -1642,15 +1744,319 @@ export class VaultAccount {
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
         this.checkedMembers.set(`${teamId}\n${member!.userId}`, member!.signPublicKey);
-        const needed = this.keyCheckNeeded.get(teamId);
-        if (needed?.delete(member!.userId)) {
-          if (needed.size === 0) this.keyCheckNeeded.delete(teamId);
-          // The key change that stopped on them: again now (its outcome goes to the team's `lastError`).
-          if (this.owesRotation(this.spaces.get(teamId))) void this.rotate(teamId).catch(() => undefined);
-        }
+        // With signing-key rotation on, a key change stops on a member only for a new signing key (RECONFIRM_NEEDED):
+        // a check of the listed one doesn't vouch for it, so they keep waiting for `reconfirm`.
+        if (!this.rotateSignKey) this.keyCheckDone(teamId, member!.userId);
       },
       this.checkLevels.for(teamId, member!.userId),
     );
+  }
+
+  /** A member no longer stops the team's key change (`keyCheckNeeded`): the one owed starts again. */
+  private keyCheckDone(teamId: string, userId: string): void {
+    const needed = this.keyCheckNeeded.get(teamId);
+    if (!needed?.delete(userId)) return;
+    if (needed.size === 0) this.keyCheckNeeded.delete(teamId);
+    // The key change that stopped on them: again now (its outcome goes to the team's `lastError`).
+    if (this.owesRotation(this.spaces.get(teamId))) void this.rotate(teamId).catch(() => undefined);
+  }
+
+  /**
+   * Members of a signed team's trusted list (not this user) whose account keys changed (signing-key rotation design
+   * §4.3): the admin members view serves another signing key for them than the list holds, and that key's `keySig`
+   * verifies the encryption key it serves. The admin's device re-confirms them (`reconfirm`). Only shown: the server
+   * could serve a key of its own, which the check in `reconfirm` refuses. Empty unless this user is an admin in the
+   * list, and while signing-key rotation is off. Sorted by user id.
+   */
+  async membersToReconfirm(teamId: string): Promise<string[]> {
+    const s = this.spaces.get(teamId);
+    if (!this.rotateSignKey || !s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+    const list = s.roster?.current();
+    if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+    const { members } = await this.api.listMembers(teamId);
+    return list.body.members
+      .filter((entry) => entry.userId !== this.userId && servesNewKeys(members, entry))
+      .map((entry) => entry.userId)
+      .sort();
+  }
+
+  /**
+   * The admin's re-confirm of a member whose account keys changed (signing-key rotation design §4.3): the
+   * safety-number check of this admin and the member's **new** signing key, as the admin members view serves it when
+   * this starts (its encryption key and `keySig` with it, which must verify: MEMBER_KEY_UNSIGNED otherwise). `commit()`
+   * throws CHECK_REQUIRED until a submit returned true in this unlock (VaultLockedError after a lock), then signs the
+   * next list with exactly those three keys in the member's entry (never what the server serves by then) and sends it;
+   * a 409 (the list changed meanwhile) reloads the team list and builds it once more. Once it is stored, a key change
+   * that stopped on the member (RECONFIRM_NEEDED) starts again.
+   *
+   * ROSTER_INVALID unless this user is an admin in the trusted list, the member is in it, and the members view serves
+   * another signing key for them than the list holds (the same one is never re-confirmed: the old account key could
+   * vouch for any encryption key under it). SIGNED_ROSTERS_OFF while signed lists or signing-key rotation are off.
+   */
+  async reconfirm(teamId: string, userId: string): Promise<CheckSession & { commit(): Promise<void> }> {
+    if (!this.signedRosters || !this.rotateSignKey) throw new VaultError(SIGNED_ROSTERS_OFF, "Re-confirming a member isn't on yet");
+    const { ref } = this.currentKey(teamId);
+    const list = this.requireList(teamId, ref);
+    if (list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") {
+      throw new VaultError(ROSTER_INVALID, "You're not an admin in this team's member list");
+    }
+    const id = userId.toLowerCase();
+    const listed = list.body.members.find((m) => m.userId.toLowerCase() === id && m.userId !== this.userId);
+    if (!listed) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
+    const view = (await this.api.listMembers(teamId)).members.find((m) => m.userId?.toLowerCase() === id && m.status === "confirmed");
+    const theirs = view?.signPublicKey ? safeB64url(view.signPublicKey) : null;
+    const pub = view?.publicKey ? safeB64url(view.publicKey) : null;
+    if (!theirs || !pub || !view?.keySig || !verifyEncryptionKey(theirs, listed.userId, pub, view.keySig)) {
+      throw new VaultError(MEMBER_KEY_UNSIGNED, "This member's new keys aren't signed. Ask them to update their app and unlock it.");
+    }
+    // The snapshot: the check runs on it, and the list carries it, whatever the server serves later.
+    const snapshot = { signPublicKey: toB64url(theirs), publicKey: toB64url(pub), keySig: view.keySig };
+    if (snapshot.signPublicKey === canonicalKey(listed.signPublicKey)) {
+      throw new VaultError(ROSTER_INVALID, "This member's signing key hasn't changed: there is nothing to re-confirm");
+    }
+    const gen = this.lockGen;
+    let passed = false;
+    const check = await startCheck(
+      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey) },
+      { userId: listed.userId, key: theirs },
+      async () => {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+        passed = true;
+        this.checkedMembers.set(`${teamId}\n${listed.userId}`, snapshot.signPublicKey);
+      },
+      this.checkLevels.for(teamId, listed.userId),
+    );
+    return Object.assign(check, {
+      commit: async () => {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+        if (!passed) throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you re-confirm them.");
+        await this.sendReconfirm(teamId, listed.userId, snapshot);
+        this.keyCheckDone(teamId, listed.userId);
+      },
+    });
+  }
+
+  /**
+   * Sends the next list with the member's entry carrying `keys` (`reconfirm`), built on the list this device trusts;
+   * on a 409 reloads the team list and builds it once more.
+   */
+  private async sendReconfirm(teamId: string, userId: string, keys: { signPublicKey: string; publicKey: string; keySig: string }): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.withKey(teamId, async (key, ref, ready) => {
+          const current = this.requireList(teamId, ref);
+          if (current.body.members.find((m) => m.userId === this.userId)?.role !== "admin") {
+            throw new VaultError(ROSTER_INVALID, "You're not an admin in this team's member list");
+          }
+          if (!current.body.members.some((m) => m.userId === userId)) {
+            throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
+          }
+          const members = current.body.members.map((m) => (m.userId === userId ? { ...m, ...keys } : m));
+          const next = await nextRoster(current, members, { userId: this.userId, keys: this.signKeys() }, key, ref);
+          const rosterEnc = await encryptSignedRoster(key, ref, next);
+          ready();
+          await this.api.reconfirmMember(teamId, userId, { rosterSeq: next.body.seq, keyVersion: ref.keyVersion, rosterEnc });
+        });
+        break;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
+        await this.refreshTeams();
+      }
+    }
+    // The new list is the team's now: pick it up.
+    await this.refreshTeams();
+  }
+
+  /**
+   * Teams whose trusted list names this user under another signing key than the account's now (signing-key rotation
+   * design §4.5): after a key change, until an admin re-confirms them ("Waiting for an admin to check your new key").
+   * They keep the team key they hold and take nothing new meanwhile. Also a team closed at another admin's hand-over
+   * whose newest list still names this user under a key this account replaced (two admins who both changed keys, the
+   * first one's device): the check with that admin can't pass until they re-confirm this user, and showing the code
+   * stores nothing, so the team stays closed until then. Empty while signing-key rotation is off.
+   */
+  teamsAwaitingReconfirm(): string[] {
+    if (!this.rotateSignKey || !this.sign) return [];
+    const mine = toB64url(this.sign.publicKey);
+    const former = new Set([...this.lists.formerSignKeys()].map(canonicalKey));
+    const out: string[] = [];
+    for (const s of this.spaces.values()) {
+      if (!this.signedTeam(s)) continue;
+      if (s.trustState === "waiting_check") {
+        const own = s.handoverOwnSignKey;
+        if (own !== null && own !== mine && former.has(own)) out.push(s.id);
+        continue;
+      }
+      if (s.trustState !== "trusted") continue;
+      const own = s.roster?.current()?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
+      if (own && canonicalKey(own.signPublicKey) !== mine) out.push(s.id);
+    }
+    return out;
+  }
+
+  /**
+   * The admins a member can show their code to for a re-confirm (`showCodeForReconfirm`): the admins of the newest
+   * member list of the team this device can open, other than this user, with their emails when the server gives them
+   * ("" otherwise). Sorted by user id. Empty while signing-key rotation or signed lists are off, or with no list here.
+   */
+  async reconfirmAdmins(teamId: string): Promise<{ userId: string; email: string }[]> {
+    if (!this.signedRosters || !this.rotateSignKey) return [];
+    const list = await this.newestListOf(teamId).catch((err: unknown) => {
+      if (err instanceof VaultLockedError || (err instanceof ApiError && err.code === "unauthorized")) throw err;
+      return null;
+    });
+    if (!list) return [];
+    const ids = list.body.members.filter((m) => m.role === "admin" && m.userId.toLowerCase() !== this.userId.toLowerCase()).map((m) => m.userId);
+    if (ids.length === 0) return [];
+    const emails = await this.teamAdminEmails(teamId);
+    return ids.sort().map((userId) => ({ userId, email: emails?.get(userId) ?? "" }));
+  }
+
+  /**
+   * The member's side of a re-confirm (signing-key rotation design §4.3), on a device of the user whose account keys
+   * changed: the safety-number check of this device's (new) signing key and the key of `adminUserId` in the newest
+   * member list of the team this device can open, while that admin runs `reconfirm` on theirs. Each reads out their own
+   * code (`groups`) and types the other's. A pass stores nothing here: only the admin's device acts on the check (it
+   * signs the list that takes in this user's new keys), so the list's word is enough to name the admin's key: a key
+   * the server made up only makes this side miss. That newest list may be past the one this device trusts (an admin's
+   * hand-over it waits for a check on), so a team closed here can still be re-confirmed.
+   *
+   * ROSTER_INVALID unless `adminUserId` is an admin in that list and isn't this user; `unknown_team` for a team the
+   * space list doesn't hold as a known team; SIGNED_ROSTERS_OFF while signed lists or signing-key rotation are off.
+   */
+  async showCodeForReconfirm(teamId: string, adminUserId: string): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+    if (!this.signedRosters || !this.rotateSignKey) throw new VaultError(SIGNED_ROSTERS_OFF, "Re-confirming isn't on yet");
+    const mine = new Uint8Array(this.signKeys().publicKey);
+    const gen = this.lockGen;
+    const id = adminUserId.toLowerCase();
+    const invalid = () => new VaultError(ROSTER_INVALID, "This person isn't an admin in the team's member list");
+    if (id === this.userId.toLowerCase()) throw invalid();
+    const list = await this.newestListOf(teamId);
+    const admin = list?.body.members.find((m) => m.userId.toLowerCase() === id && m.role === "admin");
+    const theirs = admin ? safeB64url(admin.signPublicKey) : null;
+    // A key equal to this device's own would compare this device's half with itself.
+    if (!admin || !theirs || toB64url(theirs) === toB64url(mine)) throw invalid();
+    const email = (await this.teamAdminEmails(teamId))?.get(admin.userId) ?? "";
+    const check = await startCheck(
+      { userId: this.userId, key: mine },
+      { userId: admin.userId, key: theirs },
+      async () => {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+      },
+      this.checkLevels.forTeam(teamId),
+    );
+    return Object.assign(check, { admin: { userId: admin.userId, email } });
+  }
+
+  /**
+   * The newest member list of a known team this device can open (`openListOf` "newest"), unverified; null when none
+   * opens. `unknown_team` for a team the space list doesn't hold as a known team.
+   */
+  private async newestListOf(teamId: string): Promise<SignedRoster | null> {
+    const e = this.lists.entry(teamId);
+    const s = this.spaces.get(teamId);
+    if (e?.state !== "known" || e.kind !== "team" || !s) throw new VaultError("unknown_team", "Accept the invite to this team first");
+    const ctx = this.activateContext();
+    if (!ctx) throw new VaultLockedError();
+    const { rosters } = await this.api.teamRosters(teamId, 0);
+    const found = await s.openListOf(ctx, rosters, "newest");
+    found?.key.fill(0);
+    return found?.list ?? null;
+  }
+
+  /** The team's admins by email (R38), kept for `emailOf`; null when they can't be fetched now. */
+  private async teamAdminEmails(teamId: string): Promise<ReadonlyMap<string, string> | null> {
+    const admins = await this.api.teamAdmins(teamId).catch(() => null);
+    if (!admins) return null;
+    const emails = new Map(admins.admins.map((x) => [x.userId, x.email] as const));
+    this.adminEmails.set(teamId, emails);
+    return emails;
+  }
+
+  /**
+   * Records `signPublicKey` (b64url) in the space list as a signing key this account replaced, and uploads the list
+   * (signing-key rotation design §4.4). An account-key change calls it before it re-keys the list, so the account's
+   * other devices take its hand-over lists; `rotateAccountKey` checks that the server's list holds it.
+   */
+  async addFormerSignKey(signPublicKey: string): Promise<void> {
+    await this.exclusive(async () => {
+      this.lists.addFormerSignKey(signPublicKey, this.clock().toISOString());
+      await this.saveCache();
+    });
+    await this.uploadSpaceList();
+  }
+
+  /**
+   * The hand-over lists of an account-key change that replaces the signing key (`rotateAccountKey`'s `handovers`;
+   * design §4.4), for every team whose trusted list names this user its only admin who can still sign
+   * (`onlyAdminWhoCanSign`: other admins whose own keys changed and weren't re-confirmed yet can't): nobody else can
+   * sign a list that takes in the new key. List 1, signed with `oldSign`, is the trusted list with only this user's own entry moved to
+   * `next`'s keys; list 2, signed with `next.signKeys`, has the same members. Both are checked with `verifyRosterStep`
+   * (`nextRoster`). Built on the team lists as the server has them now: they are fetched again first.
+   *
+   * HandoverRefusedError for a team that this user administers by the server's word but has no trusted list here
+   * (whether another admin could take over can't be told), or one whose current key or list this device can't use.
+   */
+  async handoverLists(next: NextAccountKeys, oldSign: SignKeys): Promise<HandoverDto[]> {
+    if (!this.signedRosters) return [];
+    this.requireUnlocked();
+    await this.refreshTeams();
+    const out: HandoverDto[] = [];
+    for (const s of [...this.spaces.values()]) {
+      if (!s.confirmed || !this.signedTeam(s)) continue;
+      const trusted = s.trustState === "trusted" ? (s.roster?.current() ?? null) : null;
+      // Without a trusted list here, the server's word on the role is all there is: an admin by it is refused in
+      // `handover` (fail-safe), as whether another admin could take over can't be told.
+      const alone = trusted ? await this.onlyAdminWhoCanSign(trusted) : s.dto.role === "admin";
+      if (alone) out.push(await this.handover(s, next, oldSign));
+    }
+    return out;
+  }
+
+  /**
+   * True when this user is an admin in the team's trusted `list` and no other admin in it can still sign the next
+   * list: each one's signing key in the server's members view differs from the listed one (their account keys changed
+   * and nobody re-confirmed them yet, design §4.4), or the view doesn't serve them. Such an admin's lists no longer
+   * verify, so without a hand-over from this user nobody could ever sign for the team again.
+   */
+  private async onlyAdminWhoCanSign(list: SignedRoster): Promise<boolean> {
+    const me = this.userId.toLowerCase();
+    const admins = list.body.members.filter((m) => m.role === "admin");
+    if (!admins.some((m) => m.userId.toLowerCase() === me)) return false;
+    const others = admins.filter((m) => m.userId.toLowerCase() !== me);
+    if (others.length === 0) return true;
+    const { members } = await this.api.listMembers(list.body.teamId);
+    return others.every((admin) => {
+      const view = members.find((x) => x.userId?.toLowerCase() === admin.userId.toLowerCase() && x.status === "confirmed");
+      const served = view?.signPublicKey ? safeB64url(view.signPublicKey) : null;
+      return !served || toB64url(served) !== canonicalKey(admin.signPublicKey);
+    });
+  }
+
+  /** The two hand-over lists of one team (see handoverLists). */
+  private async handover(s: TeamSpace, next: NextAccountKeys, oldSign: SignKeys): Promise<HandoverDto> {
+    try {
+      // Closed here, no key held, or no trusted list at the current key version: nothing to sign the lists on.
+      this.requireList(s.id, this.currentKey(s.id).ref);
+    } catch (e) {
+      if (e instanceof VaultLockedError) throw e;
+      throw new HandoverRefusedError(s.id, s.name);
+    }
+    const me = this.userId.toLowerCase();
+    return this.withKey(s.id, async (key, ref, ready) => {
+      const current = this.requireList(s.id, ref);
+      const members = current.body.members.map((m) =>
+        m.userId.toLowerCase() === me ? { ...m, signPublicKey: next.signPublicKey, publicKey: next.publicKey, keySig: next.keySig } : m,
+      );
+      const one = await nextRoster(current, members, { userId: this.userId, keys: oldSign }, key, ref);
+      const two = await nextRoster(one, members, { userId: this.userId, keys: next.signKeys }, key, ref);
+      const lists = [
+        { seq: one.body.seq, rosterEnc: await encryptSignedRoster(key, ref, one) },
+        { seq: two.body.seq, rosterEnc: await encryptSignedRoster(key, ref, two) },
+      ];
+      ready();
+      return { teamId: s.id, keyVersion: ref.keyVersion, lists };
+    });
   }
 
   /**
@@ -1742,7 +2148,7 @@ export class VaultAccount {
         at: before ? this.nowAfter(before.at) : this.clock().toISOString(),
       };
       if (!s || !this.lists.setTrust(teamId, trust)) return;
-      s.roster ??= new RosterTrust(teamId, me);
+      s.roster ??= new RosterTrust(teamId, me, this.ownFormer);
       s.roster.rootAt(list, trust);
       await this.saveCache();
     });
@@ -2498,6 +2904,7 @@ export class VaultAccount {
     if (this.closed) throw new VaultLockedError();
     const gen = this.lockGen;
     const stored = userKeys ?? this.keysDto;
+    assertSignKeyKept(this.keysDto, stored);
     const keys = await openUserKeys(accountKey, stored);
     let opened: { dto: UserKeysDto; sign: SignKeys | null };
     try {
@@ -2766,4 +3173,22 @@ function safeB64url(s: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+/** A b64url key in one spelling (as `toB64url` writes it), so two spellings of the same bytes compare equal. */
+function canonicalKey(s: string): string {
+  const bytes = safeB64url(s);
+  return bytes ? toB64url(bytes) : s;
+}
+
+/**
+ * True when the admin members view serves `entry`'s member (confirmed) under another signing key than the list
+ * holds, with a `keySig` by that key over the encryption key it serves: new account keys, to re-confirm.
+ */
+function servesNewKeys(view: MembersList["members"], entry: RosterMember): boolean {
+  const m = view.find((x) => x.userId?.toLowerCase() === entry.userId.toLowerCase() && x.status === "confirmed");
+  const sign = m?.signPublicKey ? safeB64url(m.signPublicKey) : null;
+  const pub = m?.publicKey ? safeB64url(m.publicKey) : null;
+  if (!sign || !pub || !m?.keySig || toB64url(sign) === canonicalKey(entry.signPublicKey)) return false;
+  return verifyEncryptionKey(sign, entry.userId, pub, m.keySig);
 }

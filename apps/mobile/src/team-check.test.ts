@@ -156,3 +156,72 @@ describe("VaultData team check", () => {
     await expect(d.startTeamCheck("t1")).rejects.toMatchObject({ code: "unknown_team" });
   });
 });
+
+describe("VaultData re-confirm (signing-key rotation): the member shows their code to an admin", () => {
+  function reconfirmData(opts: { signed?: boolean; waiting?: string[]; email?: string } = {}) {
+    const checkSession = session();
+    const showCodeForReconfirm = vi.fn(async (_teamId: string, userId: string) => Object.assign(checkSession, { admin: { userId, email: opts.email ?? "" } }));
+    const reconfirmAdmins = vi.fn(async () => [
+      { userId: "u1", email: "ann@example.com" },
+      { userId: "u2", email: "" },
+    ]);
+    const account = {
+      signedRosters: opts.signed ?? true,
+      teams: () => [{ id: "t1", name: "Crew", trustState: "trusted", unverified: false, kind: "team", vault: {} }],
+      teamsAwaitingReconfirm: () => opts.waiting ?? ["t1"],
+      reconfirmAdmins,
+      showCodeForReconfirm,
+    } as unknown as AccountLike;
+    return { d: new VaultData(() => account), showCodeForReconfirm, reconfirmAdmins };
+  }
+
+  it("lists the team's admins to show the code to, by email or as an admin of the team", async () => {
+    const { d } = reconfirmData();
+    expect(await d.reconfirmAdmins("t1")).toEqual([
+      { userId: "u1", label: "ann@example.com" },
+      { userId: "u2", label: "an admin of Crew" },
+    ]);
+  });
+
+  it("starts the member's side with the admin picked, for a team that waits for a re-confirm only", async () => {
+    const { d, showCodeForReconfirm } = reconfirmData({ email: "ann@example.com" });
+    const check = await d.startReconfirmCheck("t1", "u1");
+    expect(showCodeForReconfirm).toHaveBeenCalledWith("t1", "u1");
+    expect(check.adminLabel).toBe("ann@example.com");
+    expect(check.reconfirm).toBe(true);
+    expect(check.warning).toBeNull();
+    expect(check.groups).toHaveLength(12);
+    expect(await check.submit(["x"])).toBe(false);
+    expect(check.ask).toEqual([1, 3, 5, 9]);
+    await expect(d.startReconfirmCheck("t2", "u1")).rejects.toMatchObject({ code: "unknown_team" });
+    expect(showCodeForReconfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts it for a team closed here (another admin's hand-over) that the account lists as waiting for a re-confirm", async () => {
+    // Closed teams aren't in `teams()`: the account's list alone says the team waits.
+    const checkSession = session();
+    const showCodeForReconfirm = vi.fn(async (_teamId: string, userId: string) => Object.assign(checkSession, { admin: { userId, email: "b@example.com" } }));
+    const account = {
+      signedRosters: true,
+      teams: () => [],
+      teamsAwaitingReconfirm: () => ["t9"],
+      showCodeForReconfirm,
+    } as unknown as AccountLike;
+    const d = new VaultData(() => account);
+    expect(d.teamsAwaitingReconfirm()).toEqual([{ id: "t9", name: "A team" }]);
+    const check = await d.startReconfirmCheck("t9", "u2");
+    expect(showCodeForReconfirm).toHaveBeenCalledWith("t9", "u2");
+    expect(check.reconfirm).toBe(true);
+    expect(check.adminLabel).toBe("b@example.com");
+  });
+
+  it("nothing while locked or with signed lists off", async () => {
+    await expect(new VaultData(() => null).startReconfirmCheck("t1", "u1")).rejects.toMatchObject({ code: "locked" });
+    expect(await new VaultData(() => null).reconfirmAdmins("t1")).toEqual([]);
+    const { d, showCodeForReconfirm, reconfirmAdmins } = reconfirmData({ signed: false });
+    expect(await d.reconfirmAdmins("t1")).toEqual([]);
+    await expect(d.startReconfirmCheck("t1", "u1")).rejects.toMatchObject({ code: "unknown_team" });
+    expect(showCodeForReconfirm).not.toHaveBeenCalled();
+    expect(reconfirmAdmins).not.toHaveBeenCalled();
+  });
+});

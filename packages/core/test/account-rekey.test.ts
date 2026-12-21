@@ -19,6 +19,7 @@ import {
   rekeySignPrivateKey,
   rekeySpaceList,
   replaceUserKeys,
+  replaceAccountKeys,
   createTeamKey,
   sealTeamKey,
   openTeamKey,
@@ -98,5 +99,26 @@ describe("account-key rotation helpers", () => {
     // The old private key opens nothing new.
     await expect(openTeamKey(keys, out.teamKeys[0]!.wrappedTeamKey, ref, USER)).rejects.toBeInstanceOf(DecryptError);
     await expect(openUserKeys(oldKey, { publicKey: out.publicKey, privateKeyEnc: out.privateKeyEnc })).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("replaceAccountKeys: new signing key, keySig by it, team keys resealed; the old key is handed back open", async () => {
+    const { upload, keys } = await createUserKeys(oldKey);
+    const sign = await createSignKeys(oldKey);
+    const TEAM = "0190a000-0000-7000-8000-000000000004";
+    const ref = { teamId: TEAM, keyVersion: 2 };
+    const teamKey = createTeamKey();
+    const wrapped = await sealTeamKey(teamKey, keys.publicKey, ref, USER);
+    const current = { ...upload, ...sign.upload };
+    const r = await replaceAccountKeys(oldKey, newKey, USER, current, [{ ...ref, wrappedTeamKey: wrapped }]);
+    const fresh = await openSignKeys(newKey, { signPublicKey: r.signPublicKey, signPrivateKeyEnc: r.signPrivateKeyEnc });
+    expect(fresh.publicKey).toEqual(fromB64url(r.signPublicKey));
+    expect(r.signPublicKey).not.toBe(sign.upload.signPublicKey);
+    expect(verifyEncryptionKey(fromB64url(r.signPublicKey), USER, fromB64url(r.publicKey), r.keySig)).toBe(true);
+    expect(verifyEncryptionKey(sign.keys.publicKey, USER, fromB64url(r.publicKey), r.keySig)).toBe(false);
+    expect(r.oldSign.publicKey).toEqual(sign.keys.publicKey);
+    const newUser = await openUserKeys(newKey, { publicKey: r.publicKey, privateKeyEnc: r.privateKeyEnc });
+    expect(r.teamKeys).toHaveLength(1);
+    expect(await openTeamKey(newUser, r.teamKeys[0]!.wrappedTeamKey, ref, USER)).toEqual(teamKey);
+    await expect(replaceAccountKeys(generateKey(), newKey, USER, current, [])).rejects.toBeInstanceOf(DecryptError);
   });
 });

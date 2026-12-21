@@ -245,7 +245,10 @@ Every change to members or roles is a new signed list, made on an admin's device
   list, or finds a conflict, §5.5), the team goes back to "Waiting for your check" with the admin who
   signed the newest list. After the check, that list is the new starting list if it is signed by them
   and holds this member's own real keys (the "adds this member" rule doesn't apply to a re-check); the
-  new check replaces the stored trust.
+  new check replaces the stored trust. That list is never older than the one the account verified
+  (`trust.s`, §5.5), and never one this user signed: the server could otherwise withhold the newer lists and
+  have an honest check root the account on a list from before a removal, lowering its mark on every device
+  (security review 2026-12-21). The check then waits until the newer lists are served.
 - **Once per account, not per app.** The result goes into the synced space list (§5.5), so the
   user's other apps and devices open the team without asking again.
 

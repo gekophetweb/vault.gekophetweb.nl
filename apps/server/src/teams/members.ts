@@ -474,6 +474,33 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     return c.body(null, 204);
   });
 
+  // After a member changed their account keys, an admin who checked the new signing key signs a list that carries it.
+  // Shares the confirm budget: it adds a list to the chain for good just the same.
+  app.post("/:id/members/:userId/reconfirm", confirmLimit, async (c) => {
+    const teamId = uuidParam(c, "id");
+    const target = uuidParam(c, "userId");
+    if (!teamId || !target) return nf(c);
+    const b = await parseBody(c, S.ReconfirmMemberRequest);
+    const userId = c.get("userId");
+    const out = await inTx(deps, async (t) => {
+      await lockAsAdmin(c, t, userId, teamId);
+      // Nobody re-confirms themselves: the check is another admin's.
+      if (target === userId) throw new Stop(fail(c, 400, "validation", "Invalid request: you cannot re-confirm yourself"));
+      const [m] = await t
+        .select({ status: teamMembers.status, suspendedAt: teamMembers.suspendedAt, keyVersion: teams.keyVersion })
+        .from(teamMembers)
+        .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (!m || m.status !== "confirmed" || m.suspendedAt !== null) throw new Stop(nf(c));
+      requireCurrentKey(m, b.keyVersion);
+      await appendRoster(t, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId);
+      await auditIn(t, userId, "team_reconfirmed", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
+      return true;
+    });
+    if (out instanceof Response) return out;
+    return c.body(null, 204);
+  });
+
   // Each signed role change adds a list to the team's chain for good (and setting a role again is a legitimate one:
   // a server-side admin can still be a member in the signed list), so they are limited per account.
   const roleLimit = rateLimit({

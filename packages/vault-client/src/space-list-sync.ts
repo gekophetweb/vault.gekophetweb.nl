@@ -9,6 +9,7 @@ import {
   type SpaceListEntry,
   type TeamKeyAnchor,
   type TeamTrust,
+  fromB64url,
   toB64url,
 } from "@vault/core";
 import type { CachedTeams } from "./storage.js";
@@ -29,6 +30,13 @@ export const SPACE_LIST_ROLLBACK = "space_list_rollback";
  */
 const CHALLENGE_PREFIX = "device-check:";
 const ACK_PREFIX = "device-ack:";
+
+/**
+ * A signing key this account no longer uses travels as the opaque entry `former-sign-key:<b64url public key>` =
+ * `{"at":…}` (signing key rotation, 2026-12-21). The account's other devices accept a hand-over list the old key
+ * signed only because it is listed here; like any opaque entry it survives merges and older clients.
+ */
+export const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
 
 /**
  * Where this device stands (cached as `spaceListVouch`): "unknown" until a server with the list answered the first
@@ -456,6 +464,26 @@ export class SpaceListSync {
       const ack = ACK_PREFIX + id.slice(CHALLENGE_PREFIX.length);
       if (!(ack in (this.list.opaque ?? {}))) this.addOpaque(ack, { a: 1, at: this.now() });
     }
+  }
+
+  /** Records `signPublicKey` (b64url) as a signing key this account replaced at `at`, and marks the list for upload. */
+  addFormerSignKey(signPublicKey: string, at: string): void {
+    this.addOpaque(FORMER_SIGN_KEY_PREFIX + signPublicKey, { at });
+  }
+
+  /** The signing keys (b64url public keys) this account replaced; entries that aren't 32-byte b64url keys are left out. */
+  formerSignKeys(): ReadonlySet<string> {
+    const keys = new Set<string>();
+    for (const id of Object.keys(this.list.opaque ?? {})) {
+      if (!id.startsWith(FORMER_SIGN_KEY_PREFIX)) continue;
+      const key = id.slice(FORMER_SIGN_KEY_PREFIX.length);
+      try {
+        if (fromB64url(key).length === 32) keys.add(key);
+      } catch {
+        // Not a b64url string: ignored.
+      }
+    }
+    return keys;
   }
 
   /** Adds an opaque entry to this device's list and marks the list for upload. */

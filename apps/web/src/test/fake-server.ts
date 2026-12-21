@@ -270,6 +270,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.keysConflict) return json(409, { code: "conflict", message: "Keys exist" });
         state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
         return json(200, {});
+      case "/api/account/sign-key":
+        if (state.keys?.signPublicKey) return json(409, { code: "conflict", message: "Signing key exists" });
+        state.keys = { ...state.keys!, signPublicKey: body.signPublicKey, signPrivateKeyEnc: body.signPrivateKeyEnc, keySig: body.keySig };
+        return json(204, null);
       case "/api/auth/logout":
         return json(204, null);
       case "/api/auth/refresh":
@@ -379,7 +383,13 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           const rev = ++state.revision;
           for (const [id, row] of state.items) state.items.set(id, { ...row, ...rows.items.get(id)!, revision: rev });
           for (const [id, row] of state.folders) state.folders.set(id, { ...row, nameEnc: rows.folders.get(id)!.nameEnc, revision: rev });
-          state.keys = { ...state.keys!, privateKeyEnc: body.privateKeyEnc };
+          state.keys = {
+            ...state.keys!,
+            privateKeyEnc: body.privateKeyEnc,
+            ...(body.signPrivateKeyEnc ? { signPrivateKeyEnc: body.signPrivateKeyEnc } : {}),
+            ...(body.publicKey ? { publicKey: body.publicKey, keySig: body.keySig } : {}),
+            ...(body.signPublicKey ? { signPublicKey: body.signPublicKey } : {}),
+          };
           state.newSalt = String(body.salt);
           state.rotated = body;
           state.accountKeyVersion++;

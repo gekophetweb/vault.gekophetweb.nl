@@ -6,6 +6,7 @@ import {
   rosterHash,
   signKeyHash,
   signRoster,
+  toB64url,
   verifyRosterStep,
   verifyStartingList,
   type RosterMember,
@@ -22,7 +23,9 @@ export type RosterTrustResult =
   | { state: "trusted"; roster: SignedRoster }
   | { state: "waiting_check"; admin?: string }
   | { state: "conflict" }
-  | { state: "broken"; reason: string };
+  | { state: "broken"; reason: string }
+  /** The next list is `admin`'s hand-over (design §4.4): not taken until the user checks with them on the new key. */
+  | { state: "handover"; admin: string };
 
 /** `VaultError` code: the team's member list can't be read or trusted here, or the next one wouldn't follow from it. */
 export const ROSTER_INVALID = "roster_invalid";
@@ -31,6 +34,8 @@ export const ROSTER_UNTRUSTED = "roster_untrusted";
 
 /** `broken` reason: a list (or the key to open it) that the walk needs isn't there now; tried again later. */
 export const UNAVAILABLE = "unavailable";
+/** `broken` reason: this account's own hand-over list changes more than this user's own entry; it was not taken. */
+export const HANDOVER_CHANGED = "handover_changed";
 
 /** The check a list was rooted on: the same check is the same `a`, `k` and `at` (design §5.5). */
 const sameCheck = (x: TeamTrust, y: TeamTrust): boolean => x.a === y.a && x.k === y.k && x.at === y.at;
@@ -54,9 +59,14 @@ export class RosterTrust {
   /** `keyCommit` per key version, of every list verified since the root. */
   private readonly commits = new Map<number, string>();
 
+  /**
+   * `ownFormer`: the signing keys this account replaced (the space list's former keys), while signing-key rotation is
+   * on; null while it is off, and a change of the signer's own key then passes the walk as before.
+   */
   constructor(
     readonly teamId: string,
     private readonly me: { userId: string; publicKey: string; signPublicKey: string },
+    private readonly ownFormer: (() => ReadonlySet<string>) | null = null,
   ) {}
 
   /** The newest list trusted here (null: none yet). */
@@ -108,7 +118,8 @@ export class RosterTrust {
    * evidence: one that opens only under a key the server offered (it can seal any key to this user) is
    * `broken` "unavailable" (R44). A gap or a missing key just stops the walk; one that stops
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
-   * `trust`: waiting for the check.
+   * `trust`: waiting for the check. An admin's hand-over (`handoverStep`) stops the walk before it: `handover`, or
+   * `broken` "handover_changed" for this account's own one that changes more than its entry.
    */
   async adopt(
     lists: readonly RosterListDto[],
@@ -149,6 +160,9 @@ export class RosterTrust {
       // different history.
       if (!step.ok) return cur.body.seq < s ? conflictIf(l.keyVersion, key) : { state: "broken", reason: step.reason };
       if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return conflictIf(l.keyVersion, key);
+      const handover = this.handoverStep(cur, next);
+      if (handover === "refused") return { state: "handover", admin: next.body.signer };
+      if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
       this.cur = next;
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
     }
@@ -199,6 +213,43 @@ export class RosterTrust {
     return { state: "waiting_check", admin: trust.a };
   }
 
+  /**
+   * A hand-over (design §4.4): `next`'s signer has another signing key in its own entry than in `cur`. The step
+   * verifies under the old key, which whoever had the old account key holds too, so it is never taken on the list's
+   * word ("refused": a check with the signer on the new key roots a list past it). Only this account's own hand-over
+   * is taken, from a key it replaced (`ownFormer`) to the keys this device holds now, and only when it changes that
+   * entry and nothing else ("changed" otherwise: the old key could put anything else in it). Null: no hand-over, or
+   * one that is taken.
+   */
+  private handoverStep(cur: SignedRoster, next: SignedRoster): "refused" | "changed" | null {
+    if (!this.ownFormer) return null;
+    const signer = next.body.signer;
+    const before = canonicalKey(cur.body.members.find((m) => m.userId === signer)?.signPublicKey);
+    const after = canonicalKey(next.body.members.find((m) => m.userId === signer)?.signPublicKey);
+    if (before === after) return null;
+    if (signer !== this.me.userId || before === null || after === null || after !== canonicalKey(this.me.signPublicKey)) return "refused";
+    if (![...this.ownFormer()].some((k) => canonicalKey(k) === before)) return "refused";
+    return this.onlyOwnEntryChanged(cur, next) ? null : "changed";
+  }
+
+  /**
+   * True when `next` is `cur` with only this user's own entry moved to this device's keys: the same key version and
+   * commit, the same members and roles in the same order, every other entry unchanged, and this user's entry holding
+   * this device's encryption key (its signing key is checked by the caller; `keySig` by `verifyRosterStep`).
+   */
+  private onlyOwnEntryChanged(cur: SignedRoster, next: SignedRoster): boolean {
+    const a = cur.body;
+    const b = next.body;
+    if (a.keyVersion !== b.keyVersion || a.keyCommit !== b.keyCommit || a.members.length !== b.members.length) return false;
+    return a.members.every((x, i) => {
+      const y = b.members[i]!;
+      if (x.userId !== y.userId || x.role !== y.role) return false;
+      if (x.userId !== this.me.userId) return x.publicKey === y.publicKey && x.signPublicKey === y.signPublicKey && x.keySig === y.keySig;
+      const mine = canonicalKey(y.publicKey);
+      return mine !== null && mine === canonicalKey(this.me.publicKey);
+    });
+  }
+
   private open(l: RosterListDto, key: Uint8Array): Promise<SignedRoster | null> {
     return openList(this.teamId, l, key);
   }
@@ -211,6 +262,19 @@ export async function openList(teamId: string, l: RosterListDto, key: Uint8Array
   if (!list || !("body" in list)) return null;
   const b = list.body;
   return b.seq === l.seq && b.keyVersion === l.keyVersion && b.teamId === teamId ? list : null;
+}
+
+/**
+ * A b64url signing key in one spelling (null: none, or not b64url). Two strings can decode to the same 32 bytes,
+ * so keys are compared this way, never as given.
+ */
+export function canonicalKey(k: string | undefined): string | null {
+  if (k === undefined) return null;
+  try {
+    return toB64url(fromB64url(k));
+  } catch {
+    return null;
+  }
 }
 
 async function keyHashIs(signPublicKey: string, k: string): Promise<boolean> {

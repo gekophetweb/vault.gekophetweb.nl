@@ -852,6 +852,83 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(res.status).toBe(429);
   });
 
+  describe("re-confirm", () => {
+    type T = Awaited<ReturnType<typeof makeTeam>>;
+    const reconfirmPath = (t: T, u: U) => `/api/teams/${t.id}/members/${u.userId}/reconfirm`;
+    const reconfirmBody = async (t: T, seq: number) => ({
+      rosterSeq: seq,
+      keyVersion: t.ref.keyVersion,
+      rosterEnc: await encryptTeamRoster(t.key, t.ref, { members: [{ userId: `seq-${seq}`, publicKey: "x" }] }),
+    });
+    const memberRow = async (t: T, u: U) =>
+      (await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, u.userId)).then((r) => r.filter((m) => m.teamId === t.id)))[0]!;
+
+    it("an admin's re-confirm appends the list and is audited; the member's key and role are unchanged", async () => {
+      const s = setup(db);
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+      const before = await memberRow(t, bob);
+      const head = (await db.sql`select roster_seq as seq from teams where id = ${t.id}`)[0]!.seq as number | null;
+      const seq = (head ?? 0) + 1;
+
+      const body = await reconfirmBody(t, seq);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, body)).status).toBe(204);
+
+      const after = await memberRow(t, bob);
+      expect(after.wrappedTeamKey).toBe(before.wrappedTeamKey);
+      expect(after.role).toBe("admin");
+      expect(after.keyVersion).toBe(before.keyVersion);
+      const rows = await db.sql`select roster_enc, appended_by from team_rosters where team_id = ${t.id} and seq = ${seq}`;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.roster_enc).toBe(body.rosterEnc);
+      expect(rows[0]!.appended_by).toBe(admin.userId);
+      const ev = await db.sql`select event, target_user_id from audit_log where team_id = ${t.id} and event = 'team_reconfirmed'`;
+      expect(ev).toHaveLength(1);
+      expect(ev[0]!.target_user_id).toBe(bob.userId);
+    });
+
+    it("refused for a non-admin (404, like every admin route), an unconfirmed or suspended target (404), oneself (400), a stale seq (409)", async () => {
+      const s = setup(db);
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      const carol = await newUser(s, "carol@example.com");
+      await join(s, admin, t.id, carol, "carol@example.com");
+      const dan = await fullMember(s, admin, t, "dan@example.com");
+      await db.sql`update team_members set suspended_at = now() where team_id = ${t.id} and user_id = ${dan.userId}`;
+      const body = await reconfirmBody(t, 1);
+
+      expect((await call(s, "POST", reconfirmPath(t, admin), bob.auth, body)).status).toBe(404);
+      expect((await call(s, "POST", reconfirmPath(t, carol), admin.auth, body)).status).toBe(404);
+      expect((await call(s, "POST", reconfirmPath(t, dan), admin.auth, body)).status).toBe(404);
+      const self = await call(s, "POST", reconfirmPath(t, admin), admin.auth, body);
+      expect(self.status).toBe(400);
+      expect(await code(self)).toBe("validation");
+      // The chain's head is at most 1 here, so seq 9 is a gap and a stale one alike.
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 9))).status).toBe(409);
+      // Nothing of the refused requests was kept.
+      expect(await db.sql`select 1 from team_rosters where team_id = ${t.id} and seq = 9`).toHaveLength(0);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, { ...body, keyVersion: 2 })).status).toBe(409);
+    });
+
+    it("limited like confirms: the teamChange bucket is shared", async () => {
+      const s = setup(db, { rateLimits: { teamChange: { limit: 2, windowMs: 3_600_000 } } });
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      const carol = await newUser(s, "carol@example.com");
+      await join(s, admin, t.id, carol, "carol@example.com");
+      // One confirm (above) and one re-confirm use up the budget of two; the next confirm is refused.
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 1))).status).toBe(204);
+      const pk = (await (await call(s, "GET", `/api/teams/${t.id}/members/${carol.userId}/public-key`, admin.auth)).json()) as { publicKey: string };
+      const res = await call(s, "POST", `/api/teams/${t.id}/members/${carol.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, carol.userId, fromB64url(pk.publicKey)));
+      expect(res.status).toBe(429);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 2))).status).toBe(429);
+    });
+  });
+
   it("old team rows lose invitees' addresses, network and browser; a gone team's at once (tenth review)", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");

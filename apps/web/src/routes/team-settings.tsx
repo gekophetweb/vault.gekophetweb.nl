@@ -4,7 +4,7 @@ import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
 import { CHECK_REQUIRED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
-import { AdminMemberCheck } from "../components/TeamCheck";
+import { AdminMemberCheck, AdminReconfirmCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
@@ -70,6 +70,11 @@ function TeamSettings({ team }: { team: TeamView }) {
   const admin = team.role === "admin";
   const [members, setMembers] = useState<Members | null>(null);
   const [mine, setMine] = useState<readonly string[]>([]);
+  /** Members whose account key changed: this admin checks them again (`reconfirm`). */
+  const [toReconfirm, setToReconfirm] = useState<readonly string[]>([]);
+  const [reconfirming, setReconfirming] = useState<{ userId: string; email: string } | null>(null);
+  /** After this admin's own key change (a hand-over): members whose devices wait for a check with them again. */
+  const [toRecheck, setToRecheck] = useState<readonly string[]>([]);
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +88,9 @@ function TeamSettings({ team }: { team: TeamView }) {
     }
     // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
     if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
+    // Empty while signing-key rotation is off.
+    setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
+    setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -158,6 +166,17 @@ function TeamSettings({ team }: { team: TeamView }) {
       <Alert error={error} />
 
       <Block title="Members">
+        {canCheck && toRecheck.length > 0 && (
+          <div className="notice notice-warn" role="status">
+            <p>
+              <strong>Members need to check with you again</strong>
+            </p>
+            <p>
+              You changed your account key. Until each of them checks the safety number with you once more, their devices
+              keep the team key they hold and take nothing new. Use &ldquo;Check with&rdquo; next to each one.
+            </p>
+          </div>
+        )}
         {!members ? (
           <p className="hint">Loading…</p>
         ) : (
@@ -169,6 +188,8 @@ function TeamSettings({ team }: { team: TeamView }) {
                   {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
                   {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
+                  {m.userId && toReconfirm.includes(m.userId) && <span className="hint">New account key — check the safety number again</span>}
+                  {canCheck && m.userId && toRecheck.includes(m.userId) && <span className="hint">Needs to check with you again</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
                   <div className="actions actions-tight">
@@ -218,6 +239,17 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
                       </select>
+                    )}
+                    {canCheck && m.status === "confirmed" && !m.suspended && toReconfirm.includes(m.userId) && (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Check again with ${m.email}`}
+                        disabled={busy || reconfirming !== null}
+                        onClick={() => setReconfirming({ userId: m.userId!, email: m.email })}
+                      >
+                        Check again
+                      </button>
                     )}
                     {canCheck && m.status === "confirmed" && !m.suspended && mine.includes(m.userId) && (
                       <button
@@ -274,6 +306,21 @@ function TeamSettings({ team }: { team: TeamView }) {
             teamId={team.id}
             member={checkingMember}
             onClose={() => setCheckingMember(null)}
+          />
+        </Block>
+      )}
+
+      {reconfirming && (
+        <Block title="Safety-number check">
+          <AdminReconfirmCheck
+            key={reconfirming.userId}
+            account={account}
+            teamId={team.id}
+            member={reconfirming}
+            onClose={() => {
+              setReconfirming(null);
+              void load();
+            }}
           />
         </Block>
       )}

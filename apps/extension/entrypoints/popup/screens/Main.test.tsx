@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PopupError, send, type ItemRow as Row, type ItemsView } from "../../../src/messages";
 import { Main } from "./Main";
-import { itemRow, popupState, stubTab } from "./test-helpers";
+import { DEFAULT_SERVER, itemRow, popupState, stubTab } from "./test-helpers";
 
 vi.mock("../../../src/messages", async (orig) => ({ ...(await orig<object>()), send: vi.fn() }));
 const sendMock = vi.mocked(send);
@@ -552,5 +552,26 @@ describe("Main", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByRole("heading", { name: "example.com" })).toBeTruthy();
     expect(screen.getByText("ann")).toBeTruthy();
+  });
+});
+
+describe("Main: teams waiting for an admin to check the new key", () => {
+  it("says so per team, and points to the web app for the check with an admin (no button)", () => {
+    answer({ suggested: [], items: [] });
+    render(
+      <Main
+        state={unlocked({ teamsAwaitingReconfirm: [{ id: "t1", name: "Team Blue" }, { id: "t2", name: null }] })}
+        onSettings={() => undefined}
+      />,
+    );
+    const group = screen.getByRole("region", { name: "Teams waiting for an admin" });
+    expect(within(group).getByText("Team Blue")).toBeTruthy();
+    expect(within(group).getByText("A team")).toBeTruthy();
+    expect(within(group).getAllByText("Waiting for an admin to check your new key")).toHaveLength(2);
+    // The check itself runs in the web app (as for "Teams waiting for your check"): one link per team.
+    const links = within(group).getAllByRole("link", { name: "Open the web app to check with an admin" });
+    expect(links).toHaveLength(2);
+    expect(links.every((l) => l.getAttribute("href") === `${DEFAULT_SERVER}/teams`)).toBe(true);
+    expect(within(group).queryByRole("button")).toBeNull();
   });
 });

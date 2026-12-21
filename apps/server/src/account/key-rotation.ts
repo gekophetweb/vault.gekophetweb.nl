@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
 import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
+import { appendRoster } from "../teams/rosters.js";
 import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
@@ -182,6 +183,15 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (keypair && (b.publicKey === undefined || b.keySig === undefined || b.teamKeys === undefined || teamKeys.size !== b.teamKeys.length)) {
       return fail(c, 400, "validation", "Invalid request: publicKey, keySig and teamKeys go together");
     }
+    // A new signing key (signing key rotation) comes with the new keypair, vouched for by itself; hand-overs only with it, each team once.
+    const handovers = new Map((b.handovers ?? []).map((h) => [h.teamId.toLowerCase(), h]));
+    if (
+      (b.signPublicKey !== undefined && (!keypair || b.signPrivateKeyEnc === null)) ||
+      (b.handovers !== undefined && b.signPublicKey === undefined) ||
+      handovers.size !== (b.handovers ?? []).length
+    ) {
+      return fail(c, 400, "validation", "Invalid request: signPublicKey needs the new keypair, and hand-overs need signPublicKey");
+    }
     const [u] = await db.orm
       .select()
       .from(users)
@@ -217,10 +227,13 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (!keys || (keys.signPrivateKeyEnc === null) !== (b.signPrivateKeyEnc === null)) throw new Stale();
           if (keypair) {
             // Only the account's own signing key vouches for a new encryption key: others' devices accept it on that alone.
-            if (!keys.signPublicKey || !verifyEncryptionKey(fromB64url(keys.signPublicKey), userId, fromB64url(b.publicKey!), b.keySig!)) {
+            // With a new signing key that is the new one: the old key is what the change takes away from whoever had it.
+            const vouching = b.signPublicKey ?? keys.signPublicKey;
+            if (!vouching || !verifyEncryptionKey(fromB64url(vouching), userId, fromB64url(b.publicKey!), b.keySig!)) {
               throw new BadKeys();
             }
             await swapTeamKeys(tx, userId, teamKeys);
+            await appendHandovers(tx, userId, handovers);
           }
           const left = await tx.execute<{ n: number }>(sql`
             SELECT
@@ -262,6 +275,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             .set({
               privateKeyEnc: b.privateKeyEnc,
               ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
+              ...(b.signPublicKey ? { signPublicKey: b.signPublicKey } : {}),
               ...(keypair ? { publicKey: b.publicKey!, keySig: b.keySig! } : {}),
             })
             .where(eq(userKeys.userId, userId));
@@ -282,7 +296,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       const req = auditReq(c, config.preloginSecret);
       await audit(db, userId, "account_key_rotated", req);
       await audit(db, userId, "recovery_key_changed", req);
-      await notifyAccountKeyRotated(deps, u.email);
+      if (b.signPublicKey) await audit(db, userId, "sign_key_replaced", req);
+      await notifyAccountKeyRotated(deps, u.email, b.signPublicKey !== undefined);
       return { res: c.body(null, 204), failed: false };
     }, SIGNED_IN);
   });
@@ -331,6 +346,38 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
   }
 }
 
+/**
+ * The two hand-over lists of each team the account alone administers (signing key rotation), appended in the
+ * commit under the team locks `swapTeamKeys` holds. The account must be a confirmed admin of the team and the key
+ * version the team's current one; any refusal, a stale seq included, is Stale: the whole commit rolls back and the
+ * client starts again from the teams' new state.
+ */
+async function appendHandovers(
+  tx: Tx,
+  userId: string,
+  handovers: ReadonlyMap<string, { teamId: string; keyVersion: number; lists: { seq: number; rosterEnc: string }[] }>,
+): Promise<void> {
+  if (handovers.size === 0) return;
+  const admin = await tx
+    .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(
+      and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), eq(teamMembers.role, "admin"), isNull(teamMembers.suspendedAt)),
+    );
+  const current = new Map(admin.map((a) => [a.teamId.toLowerCase(), a.keyVersion]));
+  for (const h of [...handovers.values()].sort((a, b) => a.teamId.localeCompare(b.teamId))) {
+    if (current.get(h.teamId.toLowerCase()) !== h.keyVersion) throw new Stale();
+    for (const l of h.lists) {
+      try {
+        await appendRoster(tx, h.teamId, l.seq, h.keyVersion, l.rosterEnc, userId);
+      } catch {
+        throw new Stale();
+      }
+    }
+  }
+}
+
 /** Whether every id is a row of the user's personal space (live or in the trash). */
 async function allPersonal(db: Db, userId: string, itemIds: string[], folderIds: string[]): Promise<boolean> {
   if (itemIds.length > 0) {
@@ -356,12 +403,13 @@ export async function purgeKeyRotations(db: Db, now: Date): Promise<void> {
 }
 
 /** Tells the owner their account key and recovery key were replaced. Mail errors never change the response. */
-async function notifyAccountKeyRotated(deps: AppDeps, email: string): Promise<void> {
+async function notifyAccountKeyRotated(deps: AppDeps, email: string, signKeyReplaced: boolean): Promise<void> {
+  const more = signKeyReplaced ? "\n\nYour teammates will ask to check the safety number with you again." : "";
   try {
     await deps.mailer.send(
       email,
       "Your vault was re-encrypted",
-      "Your vault was just re-encrypted under a new account key, and a new recovery key was made; the old one no longer works. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support.",
+      "Your vault was just re-encrypted under a new account key, and a new recovery key was made; the old one no longer works. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support." + more,
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

@@ -188,6 +188,131 @@ describe("account-key rotation: a new keypair (account-key new keypair design)",
   });
 });
 
+describe("account-key rotation: a new signing key (signing key rotation)", () => {
+  /** A new keypair vouched for by a NEW signing key, plus hand-over lists for `team` at `seqs`. */
+  async function replacing(w: W, team: Awaited<ReturnType<typeof makeTeam>>, seqs: [number, number] | null) {
+    const sign = await createSignKeys(w.reg.acct.secrets.accountKey);
+    const fresh = await createUserKeys(generateKey());
+    return {
+      sign,
+      fresh,
+      fields: {
+        signPublicKey: sign.upload.signPublicKey,
+        signPrivateKeyEnc: enc("newsign"),
+        publicKey: fresh.upload.publicKey,
+        keySig: signEncryptionKey(sign.keys, w.userId, fresh.keys.publicKey),
+        teamKeys: [{ teamId: team.id, keyVersion: 1, wrappedTeamKey: await sealTeamKey(team.key, fresh.keys.publicKey, team.ref, w.userId) }],
+        ...(seqs
+          ? { handovers: [{ teamId: team.id, keyVersion: 1, lists: seqs.map((seq) => ({ seq, rosterEnc: enc(`handover${seq}`) })) }] }
+          : {}),
+      },
+    };
+  }
+  const signRow = async (userId: string) =>
+    (await db.sql`select sign_public_key, sign_private_key_enc, public_key, key_sig from user_keys where user_id = ${userId}`)[0]!;
+  const head = async (teamId: string) => Number((await db.sql`select roster_seq from teams where id = ${teamId}`)[0]!.roster_seq);
+  const accountKeyVersion = async (userId: string) => Number((await db.sql`select account_key_version from users where id = ${userId}`)[0]!.account_key_version);
+
+  it("a commit with a new signing key replaces it; keySig must verify under the new key, not the old", async () => {
+    const w = await world();
+    const { sign: old, team } = await withSignKeyAndTeam(w);
+    const before = await signRow(w.userId);
+    const { sign, fresh, fields } = await replacing(w, team, null);
+    // Made by the old key: refused exactly like a key the account's signing key didn't vouch for.
+    const forged = { ...fields, keySig: signEncryptionKey(old.keys, w.userId, fresh.keys.publicKey) };
+    let id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, forged)).body)).status).toBe(400);
+    expect(await signRow(w.userId)).toEqual(before);
+    expect(await accountKeyVersion(w.userId)).toBe(1);
+    id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, fields)).body)).status).toBe(204);
+    const after = await signRow(w.userId);
+    expect(after.sign_public_key).toBe(sign.upload.signPublicKey);
+    expect(after.sign_public_key).not.toBe(before.sign_public_key);
+    expect(after.sign_private_key_enc).toBe(fields.signPrivateKeyEnc);
+    expect(after.public_key).toBe(fields.publicKey);
+    expect(after.key_sig).toBe(fields.keySig);
+    expect(await db.sql`select 1 from audit_log where event = 'sign_key_replaced'`).toHaveLength(1);
+  });
+
+  it("refuses a new signing key without the keypair fields, or a hand-over without a new signing key", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const before = await signRow(w.userId);
+    const { fields } = await replacing(w, team, [2, 3]);
+    const { keySig: _k, ...noSig } = fields;
+    const { signPublicKey: _s, ...noKey } = fields;
+    for (const over of [noSig, noKey]) {
+      const id = await start(w);
+      expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, over)).body)).status).toBe(400);
+    }
+    expect(await signRow(w.userId)).toEqual(before);
+  });
+
+  it("hand-over lists are appended at the next two seqs under the team lock; a stale seq rolls the whole commit back", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const h = await head(team.id);
+    const before = await signRow(w.userId);
+    const bad = await replacing(w, team, [h + 2, h + 3]);
+    let id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, bad.fields)).body)).status).toBe(409);
+    expect(await accountKeyVersion(w.userId)).toBe(1);
+    expect(await signRow(w.userId)).toEqual(before);
+    expect(await head(team.id)).toBe(h);
+    const good = await replacing(w, team, [h + 1, h + 2]);
+    id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, good.fields)).body)).status).toBe(204);
+    const rs = await db.sql`select seq, key_version, roster_enc, appended_by from team_rosters where team_id = ${team.id} and seq > ${h} order by seq`;
+    expect(rs.map((r) => [Number(r.seq), Number(r.key_version), r.roster_enc, r.appended_by])).toEqual([
+      [h + 1, 1, enc(`handover${h + 1}`), w.userId],
+      [h + 2, 1, enc(`handover${h + 2}`), w.userId],
+    ]);
+    expect(await head(team.id)).toBe(h + 2);
+  });
+
+  it("a hand-over for a team the caller isn't an admin of is refused and changes nothing", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const foreign = await makeTeam(w.s, await newUser(w.s, "other@example.com"));
+    const before = await signRow(w.userId);
+    const { fields } = await replacing(w, team, [2, 3]);
+    const handovers = [{ teamId: foreign.id, keyVersion: 1, lists: [1, 2].map((seq) => ({ seq, rosterEnc: enc(`x${seq}`) })) }];
+    const id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, { ...fields, handovers })).body)).status).toBe(409);
+    expect(await head(foreign.id)).toBe(0);
+    expect(await signRow(w.userId)).toEqual(before);
+    expect(await accountKeyVersion(w.userId)).toBe(1);
+  });
+
+  it("a hand-over under another key version than the team's is refused", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const { fields } = await replacing(w, team, [2, 3]);
+    const handovers = [{ ...fields.handovers![0]!, keyVersion: 2 }];
+    const id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, { ...fields, handovers })).body)).status).toBe(409);
+    expect(await accountKeyVersion(w.userId)).toBe(1);
+  });
+
+  it("mails the owner that teammates will ask to check the safety number again", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const { fields } = await replacing(w, team, null);
+    const id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, fields)).body)).status).toBe(204);
+    expect(w.s.mailer.sent.at(-1)!.text).toContain("Your teammates will ask to check the safety number with you again.");
+  });
+
+  it("PUT /account/sign-key still can't replace an existing key", async () => {
+    const w = await world();
+    await withSignKeyAndTeam(w);
+    const other = await createSignKeys(w.reg.acct.secrets.accountKey);
+    const keySig = signEncryptionKey(other.keys, w.userId, w.reg.keys.publicKey);
+    expect((await w.send("PUT", "/api/account/sign-key", { ...other.upload, keySig })).status).toBe(409);
+  });
+});
+
 describe("account-key rotation", () => {
   it("row uploads are limited per account (tenth review)", async () => {
     const w = await world({ rateLimits: { keyRotationRows: { limit: 2, windowMs: 3_600_000 } } });

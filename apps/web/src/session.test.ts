@@ -1,11 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount, rewrapForNewPassword } from "@vault/core";
-import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, type KeyChangeAnswer } from "@vault/vault-client";
-import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
+import {
+  KEY_WENT_BACK,
+  OLD_PASSWORD_NEEDED,
+  PASSWORD_CHANGED_ELSEWHERE,
+  SIGN_KEY_MISMATCH,
+  type KeyChangeAnswer,
+} from "@vault/vault-client";
+import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, rotateSignKeyFromEnv, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
+
+// `rotateAccountKey` passes through to the real one unless a test swaps it (to look at what the session hands it).
+const rotation = vi.hoisted(() => ({ swap: null as null | ((i: never) => Promise<unknown>), real: null as null | ((i: never) => Promise<unknown>) }));
+vi.mock("@vault/vault-client", async (orig) => {
+  const m = await orig<typeof import("@vault/vault-client")>();
+  rotation.real = m.rotateAccountKey as never;
+  return { ...m, rotateAccountKey: (i: Parameters<typeof m.rotateAccountKey>[0]) => (rotation.swap ? rotation.swap(i as never) : m.rotateAccountKey(i)) };
+});
 
 let dbCounter = 0;
 const freshStorage = () => new IdbStorage(`vault-test-${++dbCounter}`);
@@ -787,6 +801,18 @@ describe("Session.rotateAccountKey", () => {
     s.dispose();
   });
 
+  it("a sign-in whose answer drops the signing key this device had is refused, and nothing is cached", async () => {
+    const { server, storage, s } = await signedIn();
+    const had = (await storage.getAccount(USER_ID))!.keys!;
+    expect(had.signPublicKey).toBeTruthy();
+    s.dispose();
+    server.state.keys = { publicKey: had.publicKey, privateKeyEnc: had.privateKeyEnc };
+    const again = newSession(server, storage);
+    await expect(again.completeLogin(await again.prepareLogin("a@example.com", server.password))).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(had);
+    again.dispose();
+  });
+
   it("refuses while changes on this device haven't reached the server, and starts nothing", async () => {
     const { server, s } = await signedIn();
     server.state.offline = true;
@@ -809,6 +835,87 @@ describe("Session.rotateAccountKey", () => {
     expect(server.state.rotated).toBeNull();
     expect(s.state().phase).toBe("unlocked");
     expect(s.vault).not.toBeNull();
+    s.dispose();
+  });
+});
+
+describe("rotateSignKeyFromEnv", () => {
+  it("is on only for 1 or true", () => {
+    expect(rotateSignKeyFromEnv({})).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "" })).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "false" })).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "1" })).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "true" })).toBe(true);
+    // The build in tests sets none.
+    expect(rotateSignKeyFromEnv(import.meta.env)).toBe(false);
+  });
+});
+
+describe("Session.rotateAccountKey with rotateSignKey", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+  afterEach(() => {
+    rotation.swap = null;
+  });
+
+  /** The team world's session (the account's teams and space list on the in-memory server), with the account's flag set. */
+  async function world(rotateSignKey: boolean) {
+    const w = await teamWorld();
+    Object.defineProperty(w.session.account!, "rotateSignKey", { value: rotateSignKey });
+    return { ...w, s: w.session };
+  }
+
+  it("opens the account with the build's flag", async () => {
+    const server = await fakeServer();
+    for (const flag of [true, false]) {
+      const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", rotateSignKey: flag });
+      await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+      expect(s.account!.rotateSignKey).toBe(flag);
+      s.dispose();
+    }
+  });
+
+  it("hands the key change the hand-overs and the former-key record, and the open account is closed and replaced after it", async () => {
+    const { server, s } = await world(true);
+    const old = s.account!;
+    const closed = vi.spyOn(old, "close");
+    const handovers = vi.spyOn(old, "handoverLists");
+    const former = vi.spyOn(old, "addFormerSignKey");
+    let seen: { rotateSignKey?: boolean; handovers?: unknown; recordFormerSignKey?: unknown } | null = null;
+    // The fake auth server has no space list to check the former key against: the real key change runs without the flag.
+    rotation.swap = async (i: never) => {
+      seen = i;
+      const { rotateSignKey: _a, handovers: _b, recordFormerSignKey: _c, ...rest } = i as Record<string, unknown>;
+      return rotation.real!(rest as never);
+    };
+    await s.rotateAccountKey(server.password);
+    expect(seen).toMatchObject({ rotateSignKey: true });
+    const input = seen as unknown as { handovers: (n: never, o: never) => Promise<unknown>; recordFormerSignKey: (k: string) => Promise<void> };
+    await input.recordFormerSignKey("former-key");
+    expect(former).toHaveBeenCalledWith("former-key");
+    await input.handovers({} as never, {} as never).catch(() => undefined);
+    expect(handovers).toHaveBeenCalled();
+    // The old account (and the old signing key in it) is gone: closed, and a new one holds the new keys.
+    expect(closed).toHaveBeenCalled();
+    expect(s.account).not.toBe(old);
+    expect(s.account).not.toBeNull();
+    expect(s.state().phase).toBe("unlocked");
+    s.dispose();
+  });
+
+  it("with the flag off the key change gets neither", async () => {
+    const { server, s } = await world(false);
+    let seen: Record<string, unknown> | null = null;
+    rotation.swap = async (i: never) => {
+      seen = i as Record<string, unknown>;
+      return rotation.real!(i);
+    };
+    await s.rotateAccountKey(server.password);
+    expect(seen).not.toBeNull();
+    expect(seen!.rotateSignKey).toBeUndefined();
+    expect(seen!.handovers).toBeUndefined();
+    expect(seen!.recordFormerSignKey).toBeUndefined();
     s.dispose();
   });
 });

@@ -702,6 +702,16 @@ export class FakeServer {
             throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
           }
         }
+        // As apps/server/src/account/key-rotation.ts: each hand-over goes on the team's next two seqs, at its current
+        // key version, by a confirmed admin; any one that doesn't fit is a 409 and nothing changes.
+        for (const h of b.handovers ?? []) {
+          const t = this.teams.get(h.teamId);
+          const m = t?.members.get(userId);
+          const next = (t?.rosterSeq ?? 0) + 1;
+          if (!t || m?.status !== "confirmed" || m.role !== "admin" || m.suspended || h.keyVersion !== t.space.keyVersion || h.lists[0]!.seq !== next || h.lists[1]!.seq !== next + 1) {
+            throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
+          }
+        }
         const rev = ++p.revision;
         for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
         for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
@@ -711,7 +721,14 @@ export class FakeServer {
           privateKeyEnc: b.privateKeyEnc,
           ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
           ...(b.publicKey && b.keySig ? { publicKey: b.publicKey, keySig: b.keySig } : {}),
+          ...(b.signPublicKey ? { signPublicKey: b.signPublicKey } : {}),
         };
+        for (const h of b.handovers ?? []) {
+          const t = this.teams.get(h.teamId)!;
+          for (const l of h.lists) t.rosters.push({ seq: l.seq, keyVersion: h.keyVersion, rosterEnc: l.rosterEnc, by: userId });
+          t.rosterSeq = h.lists[1]!.seq;
+          t.rosterEnc = h.lists[1]!.rosterEnc;
+        }
         for (const t of b.teamKeys ? mine : []) {
           t.members.get(userId)!.wrappedTeamKey = b.teamKeys!.find((k) => k.teamId === t.id)!.wrappedTeamKey;
           t.rotationPending = true;
@@ -1015,6 +1032,20 @@ export class FakeServer {
         t.rosterEnc = b.rosterEnc;
         m.status = "confirmed";
         m.wrappedTeamKey = b.wrappedTeamKey;
+        return {};
+      },
+      reconfirmMember: async (teamId, target, b) => {
+        log("reconfirmMember " + teamId);
+        // As apps/server/src/teams/members.ts: an admin, about a confirmed member who isn't suspended (not themselves),
+        // appends the next list at the team's key version; the member's sealed key and role stay.
+        const t = this.access(userId, teamId, true);
+        if (target === userId) throw this.verdict("validation", "Invalid request: you cannot re-confirm yourself", 400);
+        const m = t.members.get(target);
+        if (!m || m.status !== "confirmed" || m.suspended) this.notFound();
+        if (b.keyVersion !== t.space.keyVersion || b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
+        t.rosterSeq = b.rosterSeq;
+        t.rosterEnc = b.rosterEnc;
         return {};
       },
       setMemberRole: async (teamId, target, b) => {

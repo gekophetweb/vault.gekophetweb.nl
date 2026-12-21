@@ -531,3 +531,23 @@ describe("serverMessage", () => {
     expect(serverMessage("x".repeat(500))).toHaveLength(200);
   });
 });
+
+describe("popup state: teams waiting for a re-confirm", () => {
+  it("lists them with their names only when signed member lists are on", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const acct = s.account()!;
+    const teamVault = addTeam(s, { id: "t1", name: "Team Blue", unverified: false });
+    const open = { id: "t1", name: "Team Blue", unverified: false, kind: "team", vault: teamVault, trustState: "open" };
+    vi.spyOn(acct, "teams").mockImplementation(() => [open] as never);
+    vi.spyOn(acct, "realTeams").mockImplementation(() => [open] as never);
+    vi.spyOn(acct, "teamsAwaitingReconfirm").mockReturnValue(["t1", "t7"]);
+    Object.defineProperty(acct, "signedRosters", { value: false });
+    expect((await ask<PopupState>(s, { type: "state" })).teamsAwaitingReconfirm).toEqual([]);
+    Object.defineProperty(acct, "signedRosters", { value: true });
+    expect((await ask<PopupState>(s, { type: "state" })).teamsAwaitingReconfirm).toEqual([
+      { id: "t1", name: "Team Blue" },
+      { id: "t7", name: null },
+    ]);
+  });
+});

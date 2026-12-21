@@ -374,3 +374,166 @@ describe("Team settings with signed lists", () => {
     w.session.dispose();
   });
 });
+
+describe("Teams page with rotateSignKey: a new key waiting for an admin", () => {
+  it("each team in teamsAwaitingReconfirm says it waits for an admin to check the new key", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue([teamId]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams waiting for an admin" }));
+    expect(block.getByText("Ops")).toBeTruthy();
+    expect(block.getByText("Waiting for an admin to check your new key")).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it('"Check with" an admin shows this user\'s code for the re-confirm and checks theirs; Done after it passed', async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue([teamId]);
+    vi.spyOn(account, "reconfirmAdmins").mockResolvedValue([{ userId: B_ID, email: B_EMAIL }]);
+    const show = vi.spyOn(account, "showCodeForReconfirm").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams waiting for an admin" }));
+    await user.click(await block.findByRole("button", { name: `Check with ${B_EMAIL}` }));
+    expect(show).toHaveBeenCalledWith(teamId, B_ID);
+    expect(await screen.findByText(`Check with ${B_EMAIL}`, { selector: "h3" })).toBeTruthy();
+    await typeRight(user);
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Safety-number check" })).toBeNull());
+    w.session.dispose();
+  });
+
+  it("a team closed at another admin's hand-over that still waits for their re-confirm offers the check with them too", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    // Two admins who both changed keys: this device waits for its check with B, and B still has to re-confirm it.
+    vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "waiting_check", admin: B_ID, adminEmail: B_EMAIL }]);
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue([teamId]);
+    vi.spyOn(account, "reconfirmAdmins").mockResolvedValue([{ userId: B_ID, email: B_EMAIL }]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams waiting for an admin" }));
+    expect(block.getByText("Waiting for an admin to check your new key")).toBeTruthy();
+    expect(await block.findByRole("button", { name: `Check with ${B_EMAIL}` })).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Teams waiting for your check" })).getByText(`Waiting for your check with ${B_EMAIL}`)).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("nothing about it when no team waits", async () => {
+    const w = await teamWorld();
+    signed(w.session.account!);
+    await sharedTeam(w, "Ops");
+    renderAt(w.session, "/teams");
+    await screen.findByRole("region", { name: "Your teams" });
+    expect(screen.queryByText("Waiting for an admin to check your new key")).toBeNull();
+    w.session.dispose();
+  });
+});
+
+describe("Members (admin) with rotateSignKey: a member's new account key", () => {
+  it('"Check again" runs the check and commits; the member leaves the list', async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue({
+      members: [
+        { userId: B_ID, email: B_EMAIL, role: "member", status: "confirmed" },
+        { userId: "0190a000-0000-7000-8000-000000000001", email: "a@example.com", role: "admin", status: "confirmed" },
+      ],
+      invites: [],
+      pendingRemovals: [],
+    } as never);
+    let committed = false;
+    const commit = vi.fn(async () => {
+      committed = true;
+    });
+    const reconfirm = vi.spyOn(account, "reconfirm").mockResolvedValue(Object.assign(check(), { commit }) as never);
+    vi.spyOn(account, "membersToReconfirm").mockImplementation(async () => (committed ? [] : [B_ID]));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("New account key — check the safety number again")).toBeTruthy();
+    // Not offered the member check for the same person.
+    expect(screen.queryByRole("button", { name: `Check with ${B_EMAIL}` })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: `Check again with ${B_EMAIL}` }));
+    expect(reconfirm).toHaveBeenCalledWith(teamId, B_ID);
+    await screen.findByText(`Check with ${B_EMAIL}`);
+    // The list is sent only once the check passed.
+    expect(commit).not.toHaveBeenCalled();
+    await typeRight(user);
+    await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
+    await user.click(await screen.findByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByText("New account key — check the safety number again")).toBeNull());
+    expect(screen.queryByRole("button", { name: `Check again with ${B_EMAIL}` })).toBeNull();
+    w.session.dispose();
+  });
+
+  it('after the admin\'s hand-over: "Members need to check with you again", with Check with per member', async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue({
+      members: [{ userId: B_ID, email: B_EMAIL, role: "member", status: "confirmed" }],
+      invites: [],
+      pendingRemovals: [],
+    } as never);
+    vi.spyOn(account, "membersToRecheckAfterHandover").mockResolvedValue([B_ID]);
+    vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([B_ID]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("Members need to check with you again")).toBeTruthy();
+    expect(screen.getByText("Needs to check with you again")).toBeTruthy();
+    expect(screen.getByRole("button", { name: `Check with ${B_EMAIL}` })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("no such notice when nobody has to check again", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    const recheck = vi.spyOn(account, "membersToRecheckAfterHandover").mockResolvedValue([]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await waitFor(() => expect(recheck).toHaveBeenCalled());
+    expect(screen.queryByText("Members need to check with you again")).toBeNull();
+    w.session.dispose();
+  });
+
+  it("a re-confirm that fails to send shows its error and the member stays in the list", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue({
+      members: [{ userId: B_ID, email: B_EMAIL, role: "member", status: "confirmed" }],
+      invites: [],
+      pendingRemovals: [],
+    } as never);
+    const commit = vi.fn(async () => {
+      throw new VaultError("roster_invalid", "The member list changed. Try again.");
+    });
+    vi.spyOn(account, "reconfirm").mockResolvedValue(Object.assign(check(), { commit }) as never);
+    vi.spyOn(account, "membersToReconfirm").mockResolvedValue([B_ID]);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await screen.findByRole("button", { name: `Check again with ${B_EMAIL}` }));
+    await screen.findByText(`Check with ${B_EMAIL}`);
+    await typeRight(user);
+    expect(await screen.findByText("The member list changed. Try again.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
+    w.session.dispose();
+  });
+});

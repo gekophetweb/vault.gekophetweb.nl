@@ -10,6 +10,8 @@ services:
       target: runtime
       args:
         APP_VERSION: ${APP_VERSION:-}
+        # Optional: "1" or "true" turns on the signing-key change in the web build (docs/deploy.md).
+        VITE_ROTATE_SIGN_KEY: ${VITE_ROTATE_SIGN_KEY:-}
     restart: unless-stopped
     stop_grace_period: 20s
     environment:

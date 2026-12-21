@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -51,6 +51,11 @@ export type SessionDeps = {
   allowDevHttp: boolean;
   fetch?: typeof fetch;
   now?: () => number;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * _layout.tsx sets it from the build (`EXPO_PUBLIC_ROTATE_SIGN_KEY`, see rotate-sign-key.ts). This app starts no account-key change itself.
+   */
+  rotateSignKey?: boolean;
 };
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
@@ -364,6 +369,8 @@ export class MobileSession {
       await this.tokenWrite(() => this.setRefresh(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -683,6 +690,29 @@ export class MobileSession {
     return this.data.teamsToCheck();
   }
 
+  /** Teams waiting for an admin to check the user's new key after an account-key change; empty while signed member lists are off. */
+  teamsAwaitingReconfirm(): { id: string; name: string }[] {
+    return this.data.teamsAwaitingReconfirm();
+  }
+
+  /** The admins who can check the user's new key in a team `teamsAwaitingReconfirm` lists. */
+  async reconfirmAdmins(teamId: string): Promise<{ userId: string; label: string }[]> {
+    try {
+      return await this.data.reconfirmAdmins(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
+  /** Starts the user's side of an admin's re-confirm of their new key (they show their code, and check the admin's). */
+  async startReconfirmCheck(teamId: string, adminUserId: string): Promise<TeamCheck> {
+    try {
+      return await this.data.startReconfirmCheck(teamId, adminUserId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
   /** Starts the member's safety-number check with an admin of a team `teamsToCheck` lists. */
   async startTeamCheck(teamId: string): Promise<TeamCheck> {
     try {
@@ -988,6 +1018,7 @@ export class MobileSession {
           accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
+          ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
         });
         account = opened;
         this.acct = account;

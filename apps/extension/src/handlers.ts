@@ -93,6 +93,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   const teamsToConfirm: PopupState["teamsToConfirm"] = [];
   const teamsToCheck: PopupState["teamsToCheck"] = [];
   let teamsAwaitingCheck: PopupState["teamsAwaitingCheck"] = [];
+  let teamsAwaitingReconfirm: PopupState["teamsAwaitingReconfirm"] = [];
   let pending = 0;
   let lastError: string | null = null;
   if (account) {
@@ -127,6 +128,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
         t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState, adminEmail: t.checkAdminEmail }] : [],
       );
     teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
+    teamsAwaitingReconfirm = account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? null }));
   }
   // A browser waiting to be confirmed by another device: its closed teams wait for that, not for a check.
   const deviceUnvouched = account?.deviceUnvouched() ?? false;
@@ -139,6 +141,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsToConfirm,
     teamsToCheck,
     teamsAwaitingCheck,
+    teamsAwaitingReconfirm,
     deviceUnvouched,
     status: { pending, lastError },
   };
