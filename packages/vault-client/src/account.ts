@@ -453,8 +453,8 @@ export class VaultAccount {
   private readonly checkedMembers = new Map<string, string>();
   /**
    * Members whose new encryption key stopped a key change until an admin checks them (MEMBER_CHECK_NEEDED) or
-   * re-confirms them (RECONFIRM_NEEDED), per team: offered for a check (`membersAwaitingMyCheck`) on this device in
-   * this app run.
+   * re-confirms them (RECONFIRM_NEEDED), per team, on this device in this app run: offered for a check
+   * (`membersAwaitingMyCheck`) with signing-key rotation off; with it on they wait for `reconfirm` (`membersToReconfirm`).
    */
   private readonly keyCheckNeeded = new Map<string, Set<string>>();
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
@@ -712,7 +712,8 @@ export class VaultAccount {
    * switched over, else the admin who confirmed them). The admin offers "Check with" only to them. Empty for a
    * team without a trusted list here, or when this user isn't an admin in it; shown only (the check itself is
    * `checkMember`). Also those whose new encryption key stopped this device's key change until it checks them
-   * (MEMBER_CHECK_NEEDED), whoever their check admin is. Sorted by user id.
+   * (MEMBER_CHECK_NEEDED), whoever their check admin is; not with signing-key rotation on, where a stopped key change
+   * waits for `reconfirm` instead (`membersToReconfirm` lists them). Sorted by user id.
    */
   async membersAwaitingMyCheck(teamId: string): Promise<string[]> {
     const s = this.spaces.get(teamId);
@@ -721,7 +722,8 @@ export class VaultAccount {
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
     const firsts = await s.firstSigners(ctx, (await this.api.teamRosters(teamId, 0)).rosters);
-    const needed = this.keyCheckNeeded.get(teamId);
+    // With signing-key rotation on, `checkMember` can't end a stopped key change: those members go to `reconfirm`.
+    const needed = this.rotateSignKey ? undefined : this.keyCheckNeeded.get(teamId);
     return list.body.members
       .map((m) => m.userId)
       .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u)))

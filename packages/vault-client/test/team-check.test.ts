@@ -581,6 +581,8 @@ describe("the safety-number check", () => {
     const next = (await decryptAnyRoster(key, { teamId, keyVersion: 1 }, t.rosters[0]!.rosterEnc)) as SignedRoster;
     expect(next.body.seq).toBe(2);
     expect(await verifyRosterStep(first, next, key)).toEqual({ ok: true });
+    // Settle what the commit started, so it doesn't outlive the test.
+    await a.sync();
   });
 
   it("a miss asks all 6 groups of the other half; a new session for the same pair keeps the level; a pass resets it", async () => {
@@ -1155,9 +1157,36 @@ describe("re-confirming a member's new signing key (signing-key rotation, design
     const check = await a.checkMember(teamId, B);
     expect(await check.submit(readOut(check, await memberSide(w, teamId, fromB64url(old))))).toBe(true);
     expect(stoppedOnB(a, teamId)).toBe(true);
-    expect(await a.membersAwaitingMyCheck(teamId)).toContain(B);
     expect(await a.membersToReconfirm(teamId)).toEqual([B]);
     expect(w.server.team(teamId).space.keyVersion).toBe(1);
+  });
+
+  it("an admin who isn't the member's check admin offers them a re-confirm, not a check", async () => {
+    const { w, a, b, teamId } = await team();
+    // C: confirmed by A, then made an admin. B's check admin stays A (A signed the first list holding B).
+    const C = "0190a0a0-0000-7000-8000-0000000000c3";
+    w.server.addUser(C, "c@example.com");
+    w.keys[C] = generateKey();
+    const c = await openR(w, C);
+    await a.invite(teamId, "c@example.com");
+    await c.acceptInvite((await c.invites())[0]!.id);
+    await c.sync();
+    const confirmC = await a.confirm(teamId, C);
+    const side = await c.checkWithAdmin(teamId);
+    expect(await side.submitQr(confirmC.qr)).toBe(true);
+    expect(await confirmC.submitQr(side.qr)).toBe(true);
+    await confirmC.commit();
+    await a.setRole(teamId, C, "admin");
+    await a.sync();
+    await c.sync();
+    expect(await c.membersAwaitingMyCheck(teamId)).not.toContain(B);
+
+    await memberChangesKeys(w, b, teamId);
+    await c.sync();
+    expect(c.team(teamId)!.lastError?.code).toBe(RECONFIRM_NEEDED);
+    expect(stoppedOnB(c, teamId)).toBe(true);
+    expect(await c.membersAwaitingMyCheck(teamId)).not.toContain(B);
+    expect(await c.membersToReconfirm(teamId)).toEqual([B]);
   });
 
   it("refused without anything to re-confirm: the same signing key, someone not listed, or the flag off", async () => {
