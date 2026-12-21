@@ -300,7 +300,8 @@ Each phase gets its own implementation plan in `docs/superpowers/plans/`.
 - **Sign-up can't be squatted.** Registering an email that already has an unverified account no longer overwrites
   its credentials. The new credentials and keys wait in the verify token (at most 10 open sign-ups per account) and
   take effect only when that link is opened with the matching password; the other links then stop working.
-- **Known networks.** A successful sign-in remembers its email-and-network pair for 30 days. Failed attempts from
+- **Known networks.** A successful sign-in remembers its email-and-network pair for 90 days (longer than
+  a session's 30, so it still counts when the owner has to sign in again). Failed attempts from
   a known network don't count toward the email-wide lockout, so someone failing from elsewhere can't lock the owner
   out. Recovery doesn't touch the email-wide counter at all.
 - **Recovery replaces the recovery key.** A recovery sends a new recovery key with the new password, so the key
