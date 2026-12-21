@@ -45,8 +45,10 @@ export {
   rekeyPrivateKey,
   rekeySignPrivateKey,
   rekeySpaceList,
+  replaceAccountKeys,
   replaceUserKeys,
   type HeldTeamKey,
+  type ReplacedAccountKeys,
   type ReplacedUserKeys,
 } from "./account-rekey.js";
 export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
