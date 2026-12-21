@@ -351,7 +351,12 @@ async function ensureSignKeys(
  * verified here doesn't hold them as an admin (removed, demoted or never one), "other_admin" when the account checked
  * with someone else before.
  */
-export type AdminCheckWarning = "not_admin_before" | "other_admin";
+/**
+ * `admin_unconfirmed`: the admin this account checked with before, but on a list newer than the one it verified, and
+ * nothing on this device shows the chain from that one: they may have been removed since (security review 2026-12-21,
+ * finding 10).
+ */
+export type AdminCheckWarning = "not_admin_before" | "other_admin" | "admin_unconfirmed";
 
 /** A member's check with an admin (`checkWithAdmin`). */
 export type AdminCheck = CheckSession & { admin: { userId: string; email: string }; warning: AdminCheckWarning | null };
@@ -451,8 +456,6 @@ export class VaultAccount {
   private readonly writeTeamAnchors: boolean;
   /** The anchor conflict error last shown, kept while the conflicting ids stay the same (stable `at`). */
   private conflictError: { ids: string; error: SyncError } | null = null;
-  /** A personal sync came without a space list: an older server, which has none (first keys on trust). */
-  private listsUnsupported = false;
   /**
    * Teams reset here with no key kept (`resetTeamAnchor`), each with the anchor the reset replaces: the next
    * key offered is taken on trust, and only then is the new anchor written and uploaded (`finishResets`). A
@@ -909,7 +912,7 @@ export class VaultAccount {
 
   /**
    * The space list first (so the team list is judged by the trust it carries), then the team list.
-   * An older server sends neither (absent fields): nothing changes.
+   * An answer with neither (absent fields) changes nothing; team lists without the space list are reported.
    */
   private onPersonalSync(res: PersonalSyncResponse): Promise<void> {
     const { teams, spaceList } = res;
@@ -924,8 +927,9 @@ export class VaultAccount {
           { witnessedAll },
         );
       } else if (teams) {
-        // An older server: it has no space list, so no anchor will ever come (first keys on trust).
-        this.listsUnsupported = true;
+        // Every server has the space list. One that leaves it out could be hiding what it says about these teams, so
+        // no first key is taken on that (security review 2026-12-21, finding 2).
+        this.lists.missing();
       }
       if (teams) await this.applyTeams(teams);
       else if (spaceList !== undefined) this.emit();
@@ -1071,9 +1075,10 @@ export class VaultAccount {
       // A team reset here waits for its next key to take on trust: the anchor it replaced doesn't apply
       // until that key is anchored (a different real anchor that arrived since does).
       anchor: (id) => (this.pendingResetApplies(id) ? undefined : this.lists.entry(id)?.anchor),
-      listKnown: () => this.lists.received() || this.listsUnsupported,
+      listKnown: () => this.lists.received(),
       // A fresh device takes no first team key until another device (or the user) vouched for its view.
-      unvouched: () => !this.listsUnsupported && this.lists.unvouched(),
+      unvouched: () => this.lists.unvouched(),
+      vaultRekey: (id) => this.lists.vaultRekey(id),
       anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
       ...(this.signedRosters
         ? {
@@ -1167,7 +1172,8 @@ export class VaultAccount {
       const ready = this.unlockedSince();
       try {
         const teamKey = s.currentKey();
-        const list = teamKey ? this.signedList(s, teamKey.ref) : null;
+        const personal = this.isPersonal(teamId);
+        const list = teamKey && !personal ? this.signedList(s, teamKey.ref) : null;
         // A signed removal this device started and no key change finished yet: removed with this one, whatever the
         // server says is pending (it could have given them access back quietly).
         const signedRemoving = removing || (list && removed.size > 0) ? removed : undefined;
@@ -1193,6 +1199,7 @@ export class VaultAccount {
                 },
               }
             : {}),
+          ...(personal ? { personal: { record: (key: Uint8Array, ref: TeamRef) => this.recordVaultKey(teamId, key, ref) } } : {}),
           ready,
           apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
         });
@@ -1469,6 +1476,7 @@ export class VaultAccount {
             rosterEnc: await encryptSignedRoster(key, ref, next),
             baseRosterEnc: this.spaces.get(teamId)?.dto.rosterEnc ?? null,
             rosterSeq: next.body.seq,
+            publicKey: entry.publicKey,
           };
         });
         // This admin let them in again: no warning for them. Only once it is done: a cancelled confirm keeps it.
@@ -1490,6 +1498,7 @@ export class VaultAccount {
         keyVersion: ref.keyVersion,
         rosterEnc: await encryptTeamRoster(key, ref, roster),
         baseRosterEnc,
+        publicKey: entry.publicKey,
       };
     });
   }
@@ -1698,7 +1707,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, list.body.seq) });
   }
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
@@ -1707,12 +1716,16 @@ export class VaultAccount {
     return s !== undefined && seq < s;
   }
 
-  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
-  private adminCheckWarning(teamId: string, admin: string): AdminCheckWarning | null {
+  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`) on a list of `seq`, or null. */
+  private adminCheckWarning(teamId: string, admin: string, seq?: number): AdminCheckWarning | null {
     const last = this.spaces.get(teamId)?.roster?.current();
     if (last && last.body.members.find((m) => m.userId === admin)?.role !== "admin") return "not_admin_before";
     const trust = this.teamTrust(teamId);
-    return trust && trust.a !== admin ? "other_admin" : null;
+    if (trust && trust.a !== admin) return "other_admin";
+    // No list rooted here and one past the verified list offered: the walk that would show they are still an admin
+    // never ran (the server may be withholding the verified list).
+    if (!last && trust?.s !== undefined && seq !== undefined && seq > trust.s) return "admin_unconfirmed";
+    return null;
   }
 
   /**
@@ -2375,8 +2388,33 @@ export class VaultAccount {
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
     return (
       this.canRotate(s) &&
-      (s.dto.rotationPending === true || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
     );
+  }
+
+  /** True for a personal vault still on a key someone else may know since an account-key change, whatever the server says. */
+  private vaultKeyKnown(s: TeamSpace): boolean {
+    const rekey = this.lists.vaultRekey(s.id);
+    return !!rekey && s.version <= rekey.v;
+  }
+
+  /** A personal vault by the account's own space list (never by the server's member count). */
+  private isPersonal(id: string): boolean {
+    return this.lists.entry(id)?.kind === "personal";
+  }
+
+  /** Records a personal vault's new key in the space list, on the server before the key itself goes there. */
+  private async recordVaultKey(id: string, key: Uint8Array, ref: TeamRef): Promise<void> {
+    const h = await teamKeyAnchor(key, ref);
+    await this.exclusive(async () => {
+      this.lists.addVaultKey(id, ref.keyVersion, h);
+      await this.saveCache();
+    });
+    await this.uploadSpaceList();
+    if (this.lists.waiting()) {
+      const e = this.lists.lastError();
+      throw new VaultError(e?.code ?? "space_list", e?.message ?? "Your list of vaults couldn't be saved, so this vault's key was not changed yet");
+    }
   }
 
   /** True when the list this device trusts for the team names this user with another encryption key than theirs now. */
@@ -2389,7 +2427,7 @@ export class VaultAccount {
 
   /** A team this user administers (`roleOf`: the trusted list's role, signed lists on), with an open vault. */
   private canRotate(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
-    return !!s && !!s.vault && s.confirmed && this.roleOf(s) === "admin";
+    return !!s && !!s.vault && s.confirmed && (this.isPersonal(s.id) || this.roleOf(s) === "admin");
   }
 
   /** Leaves a team; it is wiped from this device at once, and dropped on the user's other devices. */
@@ -2470,7 +2508,7 @@ export class VaultAccount {
    * another device answers it; `vouchThisDevice` is for a user who has none.
    */
   deviceUnvouched(): boolean {
-    return !this.listsUnsupported && this.lists.unvouched();
+    return this.lists.unvouched();
   }
 
   /**

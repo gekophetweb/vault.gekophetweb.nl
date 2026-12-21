@@ -293,4 +293,11 @@ describe("webHref", () => {
     expect(webHref("ftp://x")).toBeNull();
     expect(webHref("localhost:8080/app")).toBe("https://localhost:8080/app");
   });
+
+  it("refuses a user name, password or backslash, which make it read like another site than it opens", () => {
+    expect(webHref("https://evil.example\\@bank.example/login")).toBeNull();
+    expect(webHref("https://bank.example@evil.example/")).toBeNull();
+    expect(webHref("bank.example:pw@evil.example")).toBeNull();
+    expect(webHref("https:\\\\evil.example")).toBeNull();
+  });
 });

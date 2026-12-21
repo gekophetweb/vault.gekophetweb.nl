@@ -150,6 +150,10 @@ export {
   type SpaceList,
   type SpaceListEntry,
   type SpaceListEncodeOptions,
+  VAULT_KEY_PREFIX,
+  VAULT_REKEY_PREFIX,
+  nextVaultRekey,
+  vaultRekeyVersion,
 } from "./space-list.js";
 export {
   createSignKeys,

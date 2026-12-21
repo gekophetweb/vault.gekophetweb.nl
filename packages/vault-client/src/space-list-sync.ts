@@ -1,5 +1,7 @@
 import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-client";
 import {
+  VAULT_KEY_PREFIX,
+  VAULT_REKEY_PREFIX,
   VaultError,
   decryptSpaceList,
   encryptSpaceList,
@@ -9,6 +11,8 @@ import {
   type SpaceListEntry,
   type TeamKeyAnchor,
   type TeamTrust,
+  nextVaultRekey,
+  vaultRekeyVersion,
   fromB64url,
   toB64url,
 } from "@vault/core";
@@ -17,6 +21,8 @@ import type { SyncError } from "./vault.js";
 
 /** `SyncError` code: the server sent a space list older than one this device already accepted. */
 export const SPACE_LIST_ROLLBACK = "space_list_rollback";
+/** `SyncError` code: the server left the space list out of its answer. Every server has it, so this is never normal. */
+export const SPACE_LIST_MISSING = "space_list_missing";
 
 /*
  * Device vouching (fresh-device rollback design, 2026-12-20). A brand-new device has nothing of its own to compare
@@ -434,6 +440,18 @@ export class SpaceListSync {
   }
 
   /**
+   * The server answered without the list (not "none yet", which is null). Nothing is taken from that: a device that
+   * never received one takes no first team key (`received`), one that did goes on with its own. Reported.
+   */
+  missing(): void {
+    this.receiveError = {
+      code: SPACE_LIST_MISSING,
+      message: "The server didn't send the list of your teams and vaults, so new ones stay closed on this device",
+      at: this.now(),
+    };
+  }
+
+  /**
    * After a list came in (`remote`; null: none taken): an unknown device starts vouching (with no list on the server
    * and `witnessedAll`, the account's first device vouches for itself); an unvouched one is vouched by an answer to
    * its nonce in the list it took, else asks (again, if its question is missing); a vouched one answers every
@@ -484,6 +502,31 @@ export class SpaceListSync {
       }
     }
     return keys;
+  }
+
+  /**
+   * The keys of the personal vault `id` that count after an account-key change (`VAULT_REKEY_PREFIX`): `v`, the last
+   * version someone else may know, and `keys`, the recorded newer ones as `<version>:<teamKeyAnchor>`. Undefined for a
+   * vault that owes nothing (no change since it was made), and for a team.
+   */
+  vaultRekey(id: string): { v: number; keys: ReadonlySet<string> } | undefined {
+    const opaque = this.list.opaque ?? {};
+    const v = vaultRekeyVersion(opaque[VAULT_REKEY_PREFIX + id]);
+    if (v === 0 || this.list.entries[id]?.kind !== "personal") return undefined;
+    const prefix = `${VAULT_KEY_PREFIX}${id}:`;
+    return { v, keys: new Set(Object.keys(opaque).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))) };
+  }
+
+  /** Records the key (`h`, its teamKeyAnchor) that is about to replace version `v - 1` of the personal vault `id`. */
+  addVaultKey(id: string, v: number, h: string): void {
+    const mark = VAULT_REKEY_PREFIX + id;
+    this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], v - 1, this.now()));
+    this.addOpaque(`${VAULT_KEY_PREFIX}${id}:${v}:${h}`, { at: this.now() });
+  }
+
+  /** True while local changes wait for an upload. */
+  waiting(): boolean {
+    return this.pending;
   }
 
   /** Adds an opaque entry to this device's list and marks the list for upload. */

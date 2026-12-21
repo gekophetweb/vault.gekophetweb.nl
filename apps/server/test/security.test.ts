@@ -171,10 +171,17 @@ describe("lockout", () => {
     // Recovery (a 256-bit secret) answers on a new network too: a wrong key is a 401, not a lock.
     const rec = await s.post("/api/auth/recover/challenge", { email: EMAIL, recoveryAuth: WRONG }, { "cf-connecting-ip": "192.0.2.2" });
     expect(rec.status).toBe(401);
-    // After 30 days without a sign-in there, the network is new again.
+    // A session ends 30 days after the sign-in: the owner who has to sign in again then is still let in ...
     s.now.t += 31 * 86_400_000;
     for (let i = 0; i < 60; i++) {
       await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `198.51.101.${i + 1}` });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "192.0.2.3" })).status).toBe(423);
+    expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(200);
+    // ... but after 90 days without a sign-in there, the network is new again.
+    s.now.t += 91 * 86_400_000;
+    for (let i = 0; i < 60; i++) {
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `198.51.102.${i + 1}` });
     }
     expect((await s.post("/api/auth/login", loginBody(authKey), owner)).status).toBe(423);
   });

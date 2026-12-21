@@ -2,6 +2,7 @@ import { ApiError, type TeamDto, type TeamKeyLinkDto } from "@vault/api-client";
 import {
   VaultError,
   checkTeamKeyAnchor,
+  teamKeyAnchor,
   decryptTeamName,
   fromB64url,
   verifyEncryptionKey,
@@ -59,9 +60,14 @@ export type ActivateContext = {
   /**
    * True while this device's view of the account isn't vouched for (SpaceListSync.unvouched: a fresh device no other
    * device has answered, fresh-device rollback design): a team with no key held here takes none, and stays closed.
-   * Absent: never (an older server without the space list, or a caller that doesn't vouch).
+   * Absent: never (a caller that doesn't vouch).
    */
   unvouched?(): boolean;
+  /**
+   * For a personal vault whose key may be known to someone else since an account-key change (SpaceListSync.vaultRekey):
+   * a key above version `v` is taken only when it is in `keys`. Its key links prove nothing, nor does a member list.
+   */
+  vaultRekey?(teamId: string): { v: number; keys: ReadonlySet<string> } | undefined;
 };
 
 /** SyncError code: no other device confirmed this device's view of the account yet; the team waits (closed). */
@@ -368,7 +374,9 @@ export class TeamSpace {
     try {
       await this.openKeys(ctx);
       const trust = ctx.signed?.trust(this.id);
-      if (ctx.signed && (this.isSigned(trust) || this.unanchoredFirstKey(ctx))) {
+      const rekey = ctx.vaultRekey?.(this.id);
+      // A recorded key of a personal vault is the account's own word: no member list (a server's) comes into it.
+      if (ctx.signed && !(rekey && this.offeredVersion() > rekey.v) && (this.isSigned(trust) || this.unanchoredFirstKey(ctx))) {
         await this.syncRoster(ctx, ctx.signed);
         // Remembered only on evidence a server without the team key can't fake (R42): a check, a verified list,
         // or a served list that opened under a key held here (`rootWithoutCheck`).
@@ -984,6 +992,11 @@ export class TeamSpace {
     if (!d || !d.wrappedTeamKey) return;
     const target = d.keyVersion ?? 0;
     const at = () => ctx.clock().toISOString();
+    if (!(await this.recorded(ctx, d))) {
+      // Kept pending: the record may still be on its way (this device's space list is behind).
+      this.untrusted("The server offered a key for this vault that none of your devices made; it was not taken", at());
+      return;
+    }
     const opened = [...this.keys.keys()].filter((v) => v < target);
     if (opened.length === 0) {
       const anchor = ctx.anchor(this.id);
@@ -1043,6 +1056,25 @@ export class TeamSpace {
     this.addKey(target, offered);
     this.dto = d;
     if (this.lastError?.code === TEAM_KEY_UNTRUSTED) this.lastError = null;
+  }
+
+  /** The key version the server offers now, or else the one in use. */
+  private offeredVersion(): number {
+    return this.pending?.keyVersion ?? this.version;
+  }
+
+  /** False for a key of a personal vault that must be recorded in the space list (ActivateContext.vaultRekey) and isn't. */
+  private async recorded(ctx: ActivateContext, d: TeamDto): Promise<boolean> {
+    const rekey = ctx.vaultRekey?.(this.id);
+    const ref = { teamId: this.id, keyVersion: d.keyVersion ?? 0 };
+    if (!rekey || ref.keyVersion <= rekey.v) return true;
+    const key = await openTeamKey(ctx.me, d.wrappedTeamKey!, ref, ctx.userId).catch(() => null);
+    if (!key) return false;
+    try {
+      return rekey.keys.has(`${ref.keyVersion}:${await teamKeyAnchor(key, ref)}`);
+    } finally {
+      key.fill(0);
+    }
   }
 
   /**

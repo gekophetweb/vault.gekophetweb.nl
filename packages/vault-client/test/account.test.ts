@@ -873,6 +873,17 @@ describe("VaultAccount", () => {
       expect(roster.members.map((m) => m.userId).sort()).toEqual([A, B, C, D, e].sort());
     });
 
+    it("a member who changes keys during the check is not confirmed with the old key (security review 2026-12-21, finding 6)", async () => {
+      const { w, a, teamId } = await team3();
+      const d = await open(w, D);
+      await a.invite(teamId, EMAIL[D]!);
+      await d.acceptInvite((await d.invites())[0]!.id);
+      const byA = await a.confirm(teamId, D);
+      w.server.user(D).keys = { ...w.server.user(D).keys!, publicKey: toB64url(generateKeyPair().publicKey) };
+      await expect(byA.commit()).rejects.toMatchObject({ code: "member_key_changed" });
+      expect(w.server.team(teamId).members.get(D)!.status).toBe("accepted");
+    });
+
     it("a public key the server substituted stops the rotation: no rotate call, a SyncError, still pending", async () => {
       const { w, a, teamId } = await team3();
       w.server.memberKeyOverride.set(C, toB64url(generateKeyPair().publicKey));
@@ -1280,19 +1291,19 @@ describe("VaultAccount", () => {
       await expect(c.moveToTeam(item, teamId, null)).rejects.toMatchObject({ code: "team_unverified" });
     });
 
-    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not (without the synced space list)", async () => {
+    it("teams created here or joined through an invite accepted here are verified; another device of the creator's doesn't open it (without the synced space list)", async () => {
       const w = world();
-      // An older server: no space list to carry the trust to the other device (see space-list.test.ts).
-      w.server.spaceLists = false;
       const a = await open(w, A);
       const c = await open(w, C);
       const teamId = await a.createTeam("Ops");
       expect(a.team(teamId)!.unverified).toBe(false);
       await join(a, c, C, teamId);
       expect(c.team(teamId)!.unverified).toBe(false);
+      // Without the space list nothing carries the trust to the other device (see space-list.test.ts): it takes no key.
+      w.server.spaceLists = false;
       const a2 = await open(w, A);
       await a2.sync();
-      expect(a2.team(teamId)!.unverified).toBe(true);
+      expect(a2.team(teamId)).toBeUndefined();
     });
   });
 
@@ -2360,6 +2371,21 @@ describe("VaultAccount", () => {
         expect(warn(teamId, B)).toBe("other_admin");
         expect(warn(teamId, C)).toBe("not_admin_before");
         expect(warn(teamId, D)).toBe("not_admin_before");
+      });
+
+      it("a check on a list past the verified one, with nothing rooted here, warns: the admin may have been removed since (security review 2026-12-21, finding 10)", async () => {
+        const { a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        await checkBoth(a, b, teamId, B);
+        const verified = (b as unknown as { teamTrust(t: string): { s?: number } | null }).teamTrust(teamId)!.s!;
+        const warn = (b as unknown as { adminCheckWarning(t: string, u: string, seq?: number): string | null }).adminCheckWarning.bind(b);
+        // Rooted here: the walk from the verified list already showed A is still an admin.
+        expect(warn(teamId, A, verified + 1)).toBeNull();
+        // Nothing rooted on this device (the server withheld the verified list): nothing shows the chain from it.
+        (b as unknown as { spaces: Map<string, { roster?: { clear(): void } }> }).spaces.get(teamId)!.roster!.clear();
+        expect(warn(teamId, A, verified + 1)).toBe("admin_unconfirmed");
+        expect(warn(teamId, A, verified)).toBeNull();
       });
 
       it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {

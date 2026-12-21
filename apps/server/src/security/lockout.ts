@@ -19,8 +19,12 @@ export const BASE_LOCK_S = 60;
 export const MAX_LOCK_S = 3600;
 /** The counter restarts when the last counted attempt is older than this. */
 export const DECAY_HOURS = 24;
-/** A network where the email signed in stays exempt from the email-wide lock this long after the last sign-in. */
-export const KNOWN_NETWORK_DAYS = 30;
+/**
+ * A network where the email signed in stays exempt from the email-wide lock this long after the last sign-in. Well over
+ * a session's 30 days (SESSION_TTL_MS), which start at the same moment: with as many days for both, the exemption is
+ * always gone when the owner has to sign in again, and someone who knows the address could keep them locked out.
+ */
+export const KNOWN_NETWORK_DAYS = 90;
 
 /**
  * Failures are tracked per email, not per user, so unknown emails behave exactly like known ones

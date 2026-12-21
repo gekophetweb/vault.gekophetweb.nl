@@ -128,3 +128,11 @@ describe("folderOutline", () => {
     expect(out.every((o) => o.depth === 0)).toBe(true);
   });
 });
+
+describe("search by URL host", () => {
+  it("matches the host a browser opens, not text after a backslash (security review 2026-12-21, finding 5)", () => {
+    const rows = [row({ name: "x", urls: ["https://evil.example\\@bank.example/login"] })];
+    expect(names(buildList(rows, "evil.example", null, NO_FOLDERS))).toEqual(["x"]);
+    expect(names(buildList(rows, "bank", null, NO_FOLDERS))).toEqual([]);
+  });
+});

@@ -58,6 +58,36 @@ describe("account-key rotation helpers", () => {
     await expect(rekeyItem(oldKey, newKey, ITEM, before.wrappedItemKey, before.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
   });
 
+  it("rekeySpaceList marks each known personal vault as owing a new key, and nothing else", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const now = "2026-01-02T00:00:00.000Z";
+    const enc = await encryptSpaceList(
+      oldKey,
+      USER,
+      {
+        version: 4,
+        entries: {
+          mine: { state: "known", kind: "personal", at },
+          again: { state: "known", kind: "personal", at },
+          gone: { state: "dropped", kind: "personal", at },
+          team: { state: "known", kind: "team", at },
+        },
+        // Marked before, by a device whose clock was ahead: the new mark still has to win a merge with it.
+        opaque: { newer: { x: 1, at }, "vault-rekey:again": { v: 2, at: "2026-01-03T00:00:00.000Z" } },
+      },
+      { padTrust: true },
+    );
+    const versions = new Map([["mine", 1], ["again", 3], ["gone", 1], ["team", 5]]);
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, versions, now));
+    expect(list.version).toBe(5);
+    expect(Object.keys(list.entries)).toEqual(["mine", "again", "gone", "team"]);
+    expect(list.opaque).toEqual({
+      newer: { x: 1, at },
+      "vault-rekey:mine": { v: 1, at: now },
+      "vault-rekey:again": { v: 3, at: "2026-01-03T00:00:00.001Z" },
+    });
+  });
+
   it("rekeyFolderName and rekeySpaceList keep the plaintext, bound to the same id", async () => {
     const name = await rekeyFolderName(oldKey, newKey, FOLDER, await encryptFolderName(oldKey, FOLDER, "Work"));
     expect(await decryptFolderName(newKey, FOLDER, name)).toBe("Work");

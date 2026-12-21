@@ -3,7 +3,7 @@ import { folderAad } from "./folder.js";
 import { itemAad, itemKeyAad, type EncryptedItem } from "./item.js";
 import { toB64url } from "./crypto/encoding.js";
 import { SIGN_PRIVATE_KEY_AAD, createSignKeys, openSignKeys, signEncryptionKey, type SignKeys } from "./sign-keys.js";
-import { spaceListAad } from "./space-list.js";
+import { markVaultRekeys, spaceListAad } from "./space-list.js";
 import { openTeamKey, sealTeamKey } from "./team.js";
 import { PRIVATE_KEY_AAD, createUserKeys, openUserKeys } from "./user-keys.js";
 
@@ -50,14 +50,25 @@ export async function rekeyFolderName(
   return reseal(oldAccountKey, newAccountKey, nameEnc, folderAad(folderId));
 }
 
-/** The encrypted space list (padding included, so its length still says nothing new). */
-export function rekeySpaceList(
+/**
+ * The encrypted space list (padding included, so its length still says nothing new), with each personal vault marked
+ * as owing a new key: `keyVersions` holds the vaults' key versions by lowercased id (see `VAULT_REKEY_PREFIX`).
+ */
+export async function rekeySpaceList(
   oldAccountKey: Uint8Array,
   newAccountKey: Uint8Array,
   userId: string,
   enc: string,
+  keyVersions: ReadonlyMap<string, number> = new Map(),
+  now: string = new Date().toISOString(),
 ): Promise<EncString> {
-  return reseal(oldAccountKey, newAccountKey, enc, spaceListAad(userId));
+  const aad = spaceListAad(userId);
+  const plaintext = await decrypt(oldAccountKey, enc, aad);
+  try {
+    return await encrypt(newAccountKey, keyVersions.size > 0 ? markVaultRekeys(plaintext, keyVersions, now) : plaintext, aad);
+  } finally {
+    plaintext.fill(0);
+  }
 }
 
 /** A team key of the account, sealed to its encryption key: one per team where it is a confirmed member. */

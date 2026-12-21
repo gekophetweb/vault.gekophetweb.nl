@@ -4,6 +4,8 @@ import { eq } from "drizzle-orm";
 import {
   createAccount,
   createTeamKey,
+  createUserKeys,
+  generateKey,
   decryptTeamRoster,
   deriveRecoveryAuth,
   encryptTeamName,
@@ -128,6 +130,31 @@ describe("team members", () => {
     expect(again.status).toBe(404);
     // A plain member cannot confirm or fetch keys.
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${admin.userId}/public-key`, bob.auth)).status).toBe(404);
+  });
+
+  it("confirm refuses a key that is no longer the member's: they changed it after the admin fetched it (security review 2026-12-21, finding 6)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await join(s, admin, t.id, bob, "bob@example.com");
+    expect((await call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key`, admin.auth)).status).toBe(200);
+    const body = { ...(await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey)), publicKey: toB64url(bob.keys.publicKey) };
+    // Bob replaces his keypair (an account-key change) while the admin checks the safety number.
+    const fresh = await createUserKeys(generateKey());
+    await db.sql`update user_keys set public_key = ${toB64url(fresh.keys.publicKey)} where user_id = ${bob.userId}`;
+    const res = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, body);
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("member_key_changed");
+    const [m] = await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, bob.userId));
+    expect(m!.status).toBe("accepted");
+    expect(m!.wrappedTeamKey).toBeNull();
+    // The key he has now is taken.
+    const ok = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, {
+      ...(await confirmBody(s, admin, t, bob.userId, fresh.keys.publicKey)),
+      publicKey: toB64url(fresh.keys.publicKey),
+    });
+    expect(ok.status).toBe(204);
   });
 
   it("confirm stores the roster it carries, in the same request, only when built on the current roster", async () => {
@@ -695,6 +722,31 @@ describe("fifth review: removals, leaving and invites", () => {
     expect((await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/suspend`, admin.auth)).status).toBe(204);
     expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth)).status).toBe(404);
     expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
+  });
+
+  it("a leave that waits on the team while an admin stops the member's access doesn't go through (security review 2026-12-21, finding 11)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    // The admin's suspend holds the team row; bob's leave reads his membership and then waits for that row.
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const suspend = db.sql.begin(async (sql) => {
+      await sql`select 1 from teams where id = ${t.id} for update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+      await sql`update team_members set suspended_at = now() where team_id = ${t.id} and user_id = ${bob.userId}`;
+    });
+    await locked;
+    const leave = call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth);
+    await new Promise((r) => setTimeout(r, 500));
+    release();
+    await suspend;
+    expect((await leave).status).toBe(404);
+    expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
+    expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_left'`).toHaveLength(0);
   });
 
   it("a suspended member who deletes their account is logged as removed, not as having left (seventh review)", async () => {

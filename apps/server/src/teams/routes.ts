@@ -6,7 +6,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
 import { totpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
-import { auditIn, auditReq } from "../audit.js";
+import { auditIn, auditReq, listDetail } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
@@ -620,8 +620,14 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         throw new Stop(fail(c, 409, "conflict", "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again."));
       }
       await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));
+      // What changed, not the whole list: a long list would be cut, and a network added at its end and removed
+      // again later would never show (security review 2026-12-21, finding 9).
+      const added = entries.filter((e) => !locked.list.includes(e));
+      const removed = locked.list.filter((e) => !entries.includes(e));
+      const head = entries.length === 0 ? [{ label: "Any network", items: [] }] : added.length > 0 ? [{ label: "Added", items: added }] : [];
+      const parts = [...head, ...(removed.length > 0 ? [{ label: head.length > 0 ? "removed" : "Removed", items: removed }] : [])];
       await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId, {
-        detail: entries.length === 0 ? "Any network" : entries.join(", "),
+        detail: parts.length > 0 ? listDetail(parts) : "No change",
       });
       return true;
     });

@@ -1,15 +1,16 @@
-import { and, eq, inArray, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditIn, auditReq, clientIp } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { hashSecret, verifySecret } from "../auth/password.js";
 import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
 import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
-import { BadBody, fail, parseBody } from "../http.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
+import { IpRestricted, teamAccess } from "../teams/access.js";
 import { appendRoster } from "../teams/rosters.js";
 import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -207,6 +208,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       const recovery = await recoverySet(b.newRecovery);
+      const req = auditReq(c, config.preloginSecret);
       try {
         await db.orm.transaction(async (tx) => {
           // The row lock serializes this against every other write of the account: vault writes bump the revision,
@@ -232,8 +234,13 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             if (!vouching || !verifyEncryptionKey(fromB64url(vouching), userId, fromB64url(b.publicKey!), b.keySig!)) {
               throw new BadKeys();
             }
-            await swapTeamKeys(tx, userId, teamKeys);
-            await appendHandovers(tx, userId, handovers);
+            // The member's own copy of each team key is resealed from any network: only the user's own row changes, and
+            // a leaked account key must be replaceable from wherever they are. The hand-over lists are team changes.
+            const owing = await swapTeamKeys(tx, userId, teamKeys);
+            await appendHandovers(tx, userId, clientIp(c), handovers);
+            // Other admins see why the team owes a key change, and who added lists to its chain.
+            for (const teamId of owing) await auditIn(tx, userId, "team_member_keys_changed", req, teamId);
+            for (const h of handovers.values()) await auditIn(tx, userId, "team_handover", req, h.teamId);
           }
           const left = await tx.execute<{ n: number }>(sql`
             SELECT
@@ -291,9 +298,9 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           return { res: fail(c, 409, "conflict", "The vault changed meanwhile; start again"), failed: false };
         }
         if (e instanceof BadKeys) return { res: fail(c, 400, "validation", "Invalid request: keySig"), failed: false };
+        if (e instanceof IpRestricted) return { res: ipRestrictedResponse(c), failed: false };
         throw e;
       }
-      const req = auditReq(c, config.preloginSecret);
       await audit(db, userId, "account_key_rotated", req);
       await audit(db, userId, "recovery_key_changed", req);
       if (b.signPublicKey) await audit(db, userId, "sign_key_replaced", req);
@@ -312,9 +319,11 @@ class BadKeys extends Error {}
  * it is a confirmed member of (not ones it is being removed from) at their current key versions, else Stale: a key
  * change or a confirm landed since the client read them. Each of those teams' revision is then bumped, under its row lock, so
  * an admin's key change built on the old public key is refused (409) and made again with the new one. Each team is
- * marked as owing a key change: whoever had the old private key still has its current key.
+ * marked as owing a key change: whoever had the old private key still has its current key. So is every team the
+ * account is suspended in: its key there stays sealed to the old keypair, and if access is given back the admin's
+ * key change is what seals the team key to the new one (security review 2026-12-21, finding 6).
  */
-async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<void> {
+async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<string[]> {
   const memberships = () =>
     tx
       .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
@@ -324,10 +333,16 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
   const sameTeams = (rows: { teamId: string }[]) => rows.length === given.size && rows.every((r) => given.has(r.teamId.toLowerCase()));
   // Checked before any lock: a team the account is not in is never locked or bumped (it would hold up that team's
   // writes, or wait on them, for someone who has no say in it).
+  const suspendedIn = () =>
+    tx
+      .select({ teamId: teamMembers.teamId })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNotNull(teamMembers.suspendedAt)));
   const before = await memberships();
   if (!sameTeams(before)) throw new Stale();
+  const suspended = (await suspendedIn()).map((r) => r.teamId);
   // In id order: two of these, or one with a team's own writes, lock in the same order.
-  for (const teamId of before.map((r) => r.teamId).sort()) {
+  for (const teamId of [...before.map((r) => r.teamId), ...suspended].sort()) {
     if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
   }
   // Again under the locks: a removal, suspension or key change may have landed in between.
@@ -341,20 +356,25 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
       .set({ wrappedTeamKey: t.wrappedTeamKey, keyVersion: t.keyVersion })
       .where(and(eq(teamMembers.teamId, h.teamId), eq(teamMembers.userId, userId)));
   }
-  if (held.length > 0) {
-    await tx.update(teams).set({ rotationPending: true }).where(inArray(teams.id, held.map((h) => h.teamId)));
+  // A suspension given back or a removal finished meanwhile: only the teams it is still suspended in.
+  const owing = [...held.map((h) => h.teamId), ...(await suspendedIn()).map((r) => r.teamId).filter((id) => suspended.includes(id))];
+  if (owing.length > 0) {
+    await tx.update(teams).set({ rotationPending: true }).where(inArray(teams.id, owing));
   }
+  return owing;
 }
 
 /**
  * The two hand-over lists of each team the account alone administers (signing key rotation), appended in the
  * commit under the team locks `swapTeamKeys` holds. The account must be a confirmed admin of the team and the key
  * version the team's current one; any refusal, a stale seq included, is Stale: the whole commit rolls back and the
- * client starts again from the teams' new state.
+ * client starts again from the teams' new state. A team that only takes requests from other networks than `ip` is
+ * IpRestricted, as for every other list the admin appends (security review 2026-12-21, finding 7).
  */
 async function appendHandovers(
   tx: Tx,
   userId: string,
+  ip: string | undefined,
   handovers: ReadonlyMap<string, { teamId: string; keyVersion: number; lists: { seq: number; rosterEnc: string }[] }>,
 ): Promise<void> {
   if (handovers.size === 0) return;
@@ -368,6 +388,7 @@ async function appendHandovers(
   const current = new Map(admin.map((a) => [a.teamId.toLowerCase(), a.keyVersion]));
   for (const h of [...handovers.values()].sort((a, b) => a.teamId.localeCompare(b.teamId))) {
     if (current.get(h.teamId.toLowerCase()) !== h.keyVersion) throw new Stale();
+    await teamAccess(tx, userId, h.teamId, ip);
     for (const l of h.lists) {
       try {
         await appendRoster(tx, h.teamId, l.seq, h.keyVersion, l.rosterEnc, userId);

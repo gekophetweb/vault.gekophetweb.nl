@@ -19,7 +19,7 @@ import {
   type SpaceList,
   type TeamKeyAnchor,
 } from "@vault/core";
-import { MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, VaultAccount } from "../src/index.js";
+import { SPACE_LIST_MISSING, MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, VaultAccount } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
 
@@ -331,7 +331,7 @@ describe("VaultAccount space list", () => {
     expect(c.rejoinedTeams()).toEqual([teamId]);
   });
 
-  it("older server: no list, no upload", async () => {
+  it("a server that leaves the list out: reported, nothing uploaded, a new device takes no team key", async () => {
     const w = world();
     w.server.spaceLists = false;
     const a = await open(w, A);
@@ -339,10 +339,10 @@ describe("VaultAccount space list", () => {
     const teamId = await a.createTeam("Ops");
     await a.sync();
     expect(puts(w, A)).toBe(0);
-    expect(a.spaceListError()).toBeNull();
+    expect(a.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
     const a2 = await open(w, A);
     await a2.sync();
-    expect(a2.team(teamId)?.unverified).toBe(true);
+    expect(a2.team(teamId)).toBeUndefined();
   });
 
   it("undecryptable list ignored and reported", async () => {
@@ -1240,7 +1240,7 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(storage.teamsSnapshot(A)!.sealedKeys).toEqual([]);
   });
 
-  it("an older server without lists: invites() waits for the first sync, which takes the first key on trust", async () => {
+  it("a server that leaves the list out: neither invites() nor the first sync takes a first key", async () => {
     const w = world();
     w.server.spaceLists = false;
     const a = await open(w, A);
@@ -1249,7 +1249,8 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     await n.invites();
     expect(n.team(teamId)).toBeUndefined();
     await n.sync();
-    expect(n.team(teamId)?.keyVersion).toBe(1);
+    expect(n.team(teamId)).toBeUndefined();
+    expect(spaceIn(n, teamId).keys.size).toBe(0);
   });
 
   it("a server that says there is no list yet counts as a list received (trust on first use)", async () => {

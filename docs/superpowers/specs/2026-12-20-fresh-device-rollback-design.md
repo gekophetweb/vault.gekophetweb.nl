@@ -120,7 +120,10 @@ signed in; otherwise open the vault there".
      `CachedTeams.witnessed`. It is never filled from the synced list or from an acknowledgement.
    - `onPersonalSync` passes `{ witnessedAll }` to `lists.receive`. It is true when every confirmed team in the
      answer is in `witnessed`.
-   - `activateContext()` gives `unvouched: () => !listsUnsupported && lists.unvouched()`.
+   - `activateContext()` gives `unvouched: () => lists.unvouched()`.
+   - An answer with teams but without `spaceList` is reported (`SPACE_LIST_MISSING`) and changes nothing: a device that
+     never received a list takes no first team key. It used to count as an older server, which switched the gate off for
+     the whole session, so a server could get around it by leaving the field out (security review 2026-12-21, finding 2).
    - `deviceUnvouched()` and `vouchThisDevice()` are public. `vouchThisDevice()` only acts while the device is
      unvouched. It saves the cache, reactivates the teams, uploads the list and syncs the teams.
 2. **`index.ts`** exports `DEVICE_UNVOUCHED` and `VouchState`. **`storage.ts`** types `spaceListVouch`,

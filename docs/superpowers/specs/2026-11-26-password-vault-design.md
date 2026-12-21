@@ -175,7 +175,10 @@ named `conflictOf` is an ordinary field.
 
 - Sign up with email and master password, then verify the email. Email goes through an SMTP provider set in `.env`.
 - Login: pre-login fetches the KDF settings and salt → the client derives `authKey` → the server returns
-  short-lived access tokens and a rotating refresh token, plus the wrapped account key.
+  short-lived access tokens and a rotating refresh token, plus the wrapped account key. A refresh token's secret is a
+  nonce and a server tag bound to its session: one the server issued that is older than the current one (the previous
+  one after its 10 s grace, or any earlier one) revokes the session; a secret without a valid tag is only refused, so a
+  guess can't sign a device out (security review 2026-12-21, finding 8).
 - Optional **TOTP 2FA for logging in to the vault itself**.
 - Rate limiting and lockout with backoff on login, pre-login and sign-up. The audit log records logins,
   password changes, 2FA changes and exports.
@@ -300,7 +303,8 @@ Each phase gets its own implementation plan in `docs/superpowers/plans/`.
 - **Sign-up can't be squatted.** Registering an email that already has an unverified account no longer overwrites
   its credentials. The new credentials and keys wait in the verify token (at most 10 open sign-ups per account) and
   take effect only when that link is opened with the matching password; the other links then stop working.
-- **Known networks.** A successful sign-in remembers its email-and-network pair for 30 days. Failed attempts from
+- **Known networks.** A successful sign-in remembers its email-and-network pair for 90 days (longer than
+  a session's 30, so it still counts when the owner has to sign in again). Failed attempts from
   a known network don't count toward the email-wide lockout, so someone failing from elsewhere can't lock the owner
   out. Recovery doesn't touch the email-wide counter at all.
 - **Recovery replaces the recovery key.** A recovery sends a new recovery key with the new password, so the key

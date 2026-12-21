@@ -510,14 +510,26 @@ describe("auth: refresh, logout, requireAuth", () => {
     expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(1);
   });
 
-  it("a token older than the previous one is refused without revoking (only the previous hash is kept)", async () => {
+  it("a token older than the previous one revokes the session: a thief can't rotate twice to hide the reuse (security review 2026-12-21, finding 8)", async () => {
     const { s, refreshToken: t1 } = await loggedIn();
     const t2 = (await refresh(s, t1)).pair!;
     const t3 = (await refresh(s, t2.refreshToken)).pair!;
     s.now.t += 60_000;
     expect((await refresh(s, t1)).status).toBe(401);
+    expect(await revokedAt()).not.toBeNull();
+    expect((await refresh(s, t3.refreshToken)).status).toBe(401);
+    expect(await db.sql`select 1 from audit_log where event = 'session_revoked'`).toHaveLength(1);
+  });
+
+  it("a secret the server never made is refused without revoking, whatever its length (only the session id is known)", async () => {
+    const { s, refreshToken: t1 } = await loggedIn();
+    const sid = t1.slice(0, t1.indexOf("."));
+    const secret = t1.slice(t1.indexOf(".") + 1);
+    for (const guess of [secret.replace(/^./, (c) => (c === "A" ? "B" : "A")), "A".repeat(43), "A".repeat(secret.length)]) {
+      expect((await refresh(s, `${sid}.${guess}`)).status).toBe(401);
+    }
     expect(await revokedAt()).toBeNull();
-    expect((await refresh(s, t3.refreshToken)).status).toBe(200);
+    expect((await refresh(s, t1)).status).toBe(200);
   });
 
   it("the previous token within 10s is answered 409 refresh_superseded without revoking the session", async () => {
