@@ -4,7 +4,14 @@ import { describeError } from "../errors";
 import { SafetyCheck } from "./SafetyCheck";
 
 /** `trusting`: passing makes the other person the admin this account trusts; `warning`: they weren't before. */
-type Loaded = { session: CheckSession; name: string; trusting?: boolean; warning?: AdminCheckWarning | null };
+type Loaded = {
+  session: CheckSession;
+  name: string;
+  trusting?: boolean;
+  warning?: AdminCheckWarning | null;
+  /** Run once the check passed (a re-confirm sends its list then); the panel is done only when it went through. */
+  commit?: () => Promise<void>;
+};
 
 const WARNINGS: Record<AdminCheckWarning, string> = {
   not_admin_before: "wasn't an admin of this team the last time this device checked its member list. Only go on if another admin told you they are one now.",
@@ -51,7 +58,19 @@ function CheckPanel({
       {loaded?.trusting && (
         <p>When the number matches, {loaded.name} becomes the admin you trust to say who is in this team.</p>
       )}
-      {loaded && <SafetyCheck session={loaded.session} otherName={loaded.name} onPassed={() => setPassed(true)} />}
+      {loaded && (
+        <SafetyCheck
+          session={loaded.session}
+          otherName={loaded.name}
+          onPassed={() => {
+            if (!loaded.commit) return setPassed(true);
+            loaded.commit().then(
+              () => setPassed(true),
+              (e: unknown) => setError(describeError(e)),
+            );
+          }}
+        />
+      )}
       <div className="actions">
         {passed ? (
           <button type="button" className="btn btn-primary" onClick={onClose}>
@@ -109,6 +128,29 @@ export function AdminMemberCheck({
     <CheckPanel
       onClose={onClose}
       start={async () => ({ session: await account.checkMember(teamId, member.userId), name: member.email })}
+    />
+  );
+}
+
+/** An admin's second check with a member whose account key changed (`reconfirm`): once it passed, their new key goes into the team's list. */
+export function AdminReconfirmCheck({
+  account,
+  teamId,
+  member,
+  onClose,
+}: {
+  account: VaultAccount;
+  teamId: string;
+  member: { userId: string; email: string };
+  onClose: () => void;
+}) {
+  return (
+    <CheckPanel
+      onClose={onClose}
+      start={async () => {
+        const s = await account.reconfirm(teamId, member.userId);
+        return { session: s, name: member.email, commit: () => s.commit() };
+      }}
     />
   );
 }

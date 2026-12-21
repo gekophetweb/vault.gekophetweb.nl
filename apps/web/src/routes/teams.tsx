@@ -190,6 +190,8 @@ export function TeamsPage() {
         )
       : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
+  // After this account's key change: teams whose list still names the old signing key until an admin checks the new one.
+  const reconfirmWait = signed ? account.teamsAwaitingReconfirm() : [];
 
   const act = async (fn: () => Promise<void>) => {
     if (busy) return;
@@ -280,6 +282,21 @@ export function TeamsPage() {
                 </li>
               );
             })}
+          </ul>
+        </Block>
+      )}
+
+      {reconfirmWait.length > 0 && (
+        <Block title="Teams waiting for an admin">
+          <ul className="device-list">
+            {reconfirmWait.map((id) => (
+              <li key={id}>
+                <div>
+                  <strong>{nameOf(id) ?? "A team"}</strong>
+                  <span className="hint">Waiting for an admin to check your new key</span>
+                </div>
+              </li>
+            ))}
           </ul>
         </Block>
       )}

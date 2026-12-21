@@ -388,6 +388,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
             privateKeyEnc: body.privateKeyEnc,
             ...(body.signPrivateKeyEnc ? { signPrivateKeyEnc: body.signPrivateKeyEnc } : {}),
             ...(body.publicKey ? { publicKey: body.publicKey, keySig: body.keySig } : {}),
+            ...(body.signPublicKey ? { signPublicKey: body.signPublicKey } : {}),
           };
           state.newSalt = String(body.salt);
           state.rotated = body;

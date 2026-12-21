@@ -259,6 +259,11 @@ export type SessionDeps = {
    * default applies: on (release B). main.tsx sets it from the build (`signedRostersFromEnv`).
    */
   signedRosters?: boolean;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * main.tsx sets it from the build (`rotateSignKeyFromEnv`).
+   */
+  rotateSignKey?: boolean;
 };
 
 /**
@@ -267,6 +272,11 @@ export type SessionDeps = {
  */
 export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
   return env.VITE_SIGNED_ROSTERS !== "false";
+}
+
+/** Whether this build replaces the signing key with the account key: only with `VITE_ROTATE_SIGN_KEY` as `1` or `true`. */
+export function rotateSignKeyFromEnv(env: { VITE_ROTATE_SIGN_KEY?: string }): boolean {
+  return env.VITE_ROTATE_SIGN_KEY === "1" || env.VITE_ROTATE_SIGN_KEY === "true";
 }
 
 type LastUser = { userId: string; email: string };
@@ -791,6 +801,14 @@ export class Session {
         currentAuthKey: authKey,
         ...(totpCode ? { totpCode } : {}),
         userKeys: account.userKeysDto(),
+        // With the signing key replaced too, the change needs the hand-overs and the former key's record (it refuses without).
+        ...(account.rotateSignKey
+          ? {
+              rotateSignKey: true,
+              handovers: (next, oldSign) => account.handoverLists(next, oldSign),
+              recordFormerSignKey: (k) => account.addFormerSignKey(k),
+            }
+          : {}),
       });
       return await this.openRotated(userId, rec, account, accountKey, rotated, ended);
     } catch (e) {
@@ -1120,6 +1138,7 @@ export class Session {
             accountKeyVersion,
             userKeys: keys,
             ...(this.deps.signedRosters === undefined ? {} : { signedRosters: this.deps.signedRosters }),
+            ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
           });
           this.account = account;
           this.vault = account.personal;
