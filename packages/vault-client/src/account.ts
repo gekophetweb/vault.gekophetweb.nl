@@ -1944,8 +1944,9 @@ export class VaultAccount {
 
   /**
    * The hand-over lists of an account-key change that replaces the signing key (`rotateAccountKey`'s `handovers`;
-   * design §4.4), for every team whose trusted list names this user its only admin: nobody else can sign a list that
-   * takes in the new key. List 1, signed with `oldSign`, is the trusted list with only this user's own entry moved to
+   * design §4.4), for every team whose trusted list names this user its only admin who can still sign
+   * (`onlyAdminWhoCanSign`: other admins whose own keys changed and weren't re-confirmed yet can't): nobody else can
+   * sign a list that takes in the new key. List 1, signed with `oldSign`, is the trusted list with only this user's own entry moved to
    * `next`'s keys; list 2, signed with `next.signKeys`, has the same members. Both are checked with `verifyRosterStep`
    * (`nextRoster`). Built on the team lists as the server has them now: they are fetched again first.
    *
@@ -1956,16 +1957,36 @@ export class VaultAccount {
     if (!this.signedRosters) return [];
     this.requireUnlocked();
     await this.refreshTeams();
-    const me = this.userId.toLowerCase();
     const out: HandoverDto[] = [];
     for (const s of [...this.spaces.values()]) {
       if (!s.confirmed || !this.signedTeam(s)) continue;
       const trusted = s.trustState === "trusted" ? (s.roster?.current() ?? null) : null;
-      const admins = trusted?.body.members.filter((m) => m.role === "admin");
-      const alone = admins ? admins.length === 1 && admins[0]!.userId.toLowerCase() === me : s.dto.role === "admin";
+      // Without a trusted list here, the server's word on the role is all there is: an admin by it is refused in
+      // `handover` (fail-safe), as whether another admin could take over can't be told.
+      const alone = trusted ? await this.onlyAdminWhoCanSign(trusted) : s.dto.role === "admin";
       if (alone) out.push(await this.handover(s, next, oldSign));
     }
     return out;
+  }
+
+  /**
+   * True when this user is an admin in the team's trusted `list` and no other admin in it can still sign the next
+   * list: each one's signing key in the server's members view differs from the listed one (their account keys changed
+   * and nobody re-confirmed them yet, design §4.4), or the view doesn't serve them. Such an admin's lists no longer
+   * verify, so without a hand-over from this user nobody could ever sign for the team again.
+   */
+  private async onlyAdminWhoCanSign(list: SignedRoster): Promise<boolean> {
+    const me = this.userId.toLowerCase();
+    const admins = list.body.members.filter((m) => m.role === "admin");
+    if (!admins.some((m) => m.userId.toLowerCase() === me)) return false;
+    const others = admins.filter((m) => m.userId.toLowerCase() !== me);
+    if (others.length === 0) return true;
+    const { members } = await this.api.listMembers(list.body.teamId);
+    return others.every((admin) => {
+      const view = members.find((x) => x.userId?.toLowerCase() === admin.userId.toLowerCase() && x.status === "confirmed");
+      const served = view?.signPublicKey ? safeB64url(view.signPublicKey) : null;
+      return !served || toB64url(served) !== canonicalKey(admin.signPublicKey);
+    });
   }
 
   /** The two hand-over lists of one team (see handoverLists). */

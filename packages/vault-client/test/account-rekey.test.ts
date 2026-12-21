@@ -15,6 +15,7 @@ import {
   decryptSpaceList,
   encryptSpaceList,
   generateKey,
+  halfIndex,
   newItemPayload,
   recoverAccount,
   unlockAccount,
@@ -545,15 +546,18 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     return { w, a, b, teamId, theirs };
   }
 
-  /** A changes the account key from device `a`; `seen` gets the old signing key it was handed (to see it wiped). */
-  async function change(w: World, a: VaultAccount, seen: SignKeys[] = []) {
-    const before = w.server.user(A).keys!;
+  /**
+   * `who` (A unless named) changes the account key from device `a`; `seen` gets the old signing key it was handed
+   * (to see it wiped).
+   */
+  async function change(w: World, a: VaultAccount, seen: SignKeys[] = [], who = A) {
+    const before = w.server.user(who).keys!;
     const r = await rotateAccountKey({
-      api: w.server.client(A),
-      userId: A,
-      email: EMAIL[A]!,
-      accountKey: w.keys[A]!,
-      accountKeyVersion: w.server.user(A).accountKeyVersion,
+      api: w.server.client(who),
+      userId: who,
+      email: EMAIL[who]!,
+      accountKey: w.keys[who]!,
+      accountKeyVersion: w.server.user(who).accountKeyVersion,
       askAgainMs: 0,
       password: PASSWORD,
       kdf: FAST,
@@ -567,7 +571,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
         return a.handoverLists(next, old);
       },
     });
-    w.keys[A] = r.accountKey;
+    w.keys[who] = r.accountKey;
     return { before, r };
   }
 
@@ -779,6 +783,55 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(await off.reconfirmAdmins(theirs)).toEqual([]);
     off.close();
     b.close();
+  });
+
+  it("two admins who both change keys before re-confirming each other: the second hands over, and re-confirms the first", async () => {
+    const { w, a, b, teamId } = await teams();
+    await a.setRole(teamId, B, "admin");
+    await a.sync();
+    await b.sync();
+    // A changes first: B is listed as an admin who can still sign, so A hands nothing over in "Ops".
+    await change(w, a);
+    expect(w.server.keyRotationCommits[0]!.body.handovers ?? []).toEqual([]);
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    await b.sync();
+    expect(await b.membersToReconfirm(teamId)).toEqual([A]);
+
+    // B changes before re-confirming A: A's listed key can't sign any more, so B is the only admin who can, and hands over.
+    await change(w, b, [], B);
+    expect(w.server.keyRotationCommits[1]!.body.handovers?.map((h) => h.teamId)).toContain(teamId);
+    b.close();
+    const b2 = await openR(w, B);
+    await b2.sync();
+    expect(b2.team(teamId)?.trustState).toBe("trusted");
+
+    // B's new device re-confirms A, A's new device showing A's code.
+    expect(await b2.membersToReconfirm(teamId)).toEqual([A]);
+    const adminSide = await b2.reconfirm(teamId, A);
+    const memberSide = await a2.showCodeForReconfirm(teamId, B);
+    expect(await memberSide.submit(readOut(memberSide, adminSide))).toBe(true);
+    expect(await adminSide.submit(readOut(adminSide, memberSide))).toBe(true);
+    await adminSide.commit();
+    await b2.sync();
+    expect(await b2.membersToReconfirm(teamId)).toEqual([]);
+    expect(b2.team(teamId)!.lastError).toBeNull();
+
+    // A's device waited on B's hand-over: a check with B on the newest list (which holds A's new keys) opens the team.
+    await a2.sync();
+    const check = await a2.checkWithAdmin(teamId);
+    // B reads out their half of the number with A.
+    const mine = { userId: A, key: a2.signKeys().publicKey };
+    const admin = { userId: B, key: b2.signKeys().publicKey };
+    const h = halfIndex(admin, mine);
+    const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
+    expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);
+    await a2.sync();
+    expect(a2.team(teamId)?.trustState).toBe("trusted");
+    expect(a2.teamsAwaitingReconfirm()).toEqual([]);
+    a2.close();
+    b2.close();
   });
 
   /** A change with the flag on but one callback left out: refused before anything is recorded, uploaded or started. */
