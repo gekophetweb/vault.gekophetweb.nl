@@ -2378,14 +2378,19 @@ describe("VaultAccount", () => {
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         await checkBoth(a, b, teamId, B);
-        const verified = (b as unknown as { teamTrust(t: string): { s?: number } | null }).teamTrust(teamId)!.s!;
-        const warn = (b as unknown as { adminCheckWarning(t: string, u: string, seq?: number): string | null }).adminCheckWarning.bind(b);
+        const { s: verified, h } = (b as unknown as { teamTrust(t: string): { s: number; h: string } }).teamTrust(teamId);
+        const warn = (b as unknown as { adminCheckWarning(t: string, u: string, list?: { seq: number; h: string }): string | null }).adminCheckWarning.bind(b);
+        const other = "X".repeat(43);
         // Rooted here: the walk from the verified list already showed A is still an admin.
-        expect(warn(teamId, A, verified + 1)).toBeNull();
+        expect(warn(teamId, A, { seq: verified + 1, h: other })).toBeNull();
         // Nothing rooted on this device (the server withheld the verified list): nothing shows the chain from it.
         (b as unknown as { spaces: Map<string, { roster?: { clear(): void } }> }).spaces.get(teamId)!.roster!.clear();
-        expect(warn(teamId, A, verified + 1)).toBe("admin_unconfirmed");
-        expect(warn(teamId, A, verified)).toBeNull();
+        expect(warn(teamId, A, { seq: verified + 1, h: other })).toBe("admin_unconfirmed");
+        expect(warn(teamId, A, { seq: verified, h })).toBeNull();
+        // Another list with the verified one's number is another history (review 4).
+        expect(warn(teamId, A, { seq: verified, h: other })).toBe("admin_unconfirmed");
+        // The server names the admin, with no list at all (review 4).
+        expect(warn(teamId, A)).toBe("admin_unconfirmed");
       });
 
       it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {
@@ -3128,6 +3133,22 @@ describe("VaultAccount", () => {
         expect(trusted(b2, teamId)!.body.seq).toBe(2);
       });
 
+      it("a member the server lists as accepted again is warned when it names the admin checked with before (review 4)", async () => {
+        const { w, a, c, teamId } = await team3();
+        expect((await serverTrust(w, C, teamId))!.s).toBeDefined();
+        await a.remove(teamId, C);
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+        await a.invite(teamId, EMAIL[C]!);
+        await c.acceptInvite((await c.invites()).find((i) => i.teamId === teamId)!.id);
+        const check = await a.confirm(teamId, C);
+        // Nothing here shows A is still an admin in the lists after the one this account verified.
+        const mine = await c.checkWithAdmin(teamId);
+        expect(mine).toMatchObject({ admin: { userId: A }, warning: "admin_unconfirmed" });
+        // Only a warning: a real re-invite still goes through.
+        expect(await mine.submit(mine.ask.map((i) => check.groups[i]!))).toBe(true);
+      });
+
       it("another device's s that the chain reaches with a different hash is a conflict; a new check clears it", async () => {
         const { w, a, c, teamId } = await team3();
         const seq = trusted(c, teamId)!.body.seq;
@@ -3151,6 +3172,8 @@ describe("VaultAccount", () => {
         // A new check with the admin who signed the newest list clears it.
         const recheck = await c.checkWithAdmin(teamId);
         expect(recheck.admin.userId).toBe(A);
+        // Two histories: the one offered may be from an admin removed in the other (review 4).
+        expect(recheck.warning).toBe("admin_unconfirmed");
         expect(await recheck.submitQr(recheck.qr)).toBe(true);
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.teamsAwaitingCheck()).toEqual([]);

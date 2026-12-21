@@ -352,9 +352,9 @@ async function ensureSignKeys(
  * with someone else before.
  */
 /**
- * `admin_unconfirmed`: the admin this account checked with before, but on a list newer than the one it verified, and
- * nothing on this device shows the chain from that one: they may have been removed since (security review 2026-12-21,
- * finding 10).
+ * `admin_unconfirmed`: the admin this account checked with before, but nothing on this device connects the check to the
+ * list the account verified last (another list, two histories, or an admin only named by the server): they may have
+ * been removed since (security review 2026-12-21, finding 10; login and teams review 4).
  */
 export type AdminCheckWarning = "not_admin_before" | "other_admin" | "admin_unconfirmed";
 
@@ -1707,7 +1707,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, list.body.seq) });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, { seq: list.body.seq, h }) });
   }
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
@@ -1716,16 +1716,21 @@ export class VaultAccount {
     return s !== undefined && seq < s;
   }
 
-  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`) on a list of `seq`, or null. */
-  private adminCheckWarning(teamId: string, admin: string, seq?: number): AdminCheckWarning | null {
+  /**
+   * What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. `list`: the one the check
+   * roots the team on; none when the server only named the admin (`confirmingAdmin`).
+   */
+  private adminCheckWarning(teamId: string, admin: string, list?: { seq: number; h: string }): AdminCheckWarning | null {
     const last = this.spaces.get(teamId)?.roster?.current();
     if (last && last.body.members.find((m) => m.userId === admin)?.role !== "admin") return "not_admin_before";
     const trust = this.teamTrust(teamId);
     if (trust && trust.a !== admin) return "other_admin";
-    // No list rooted here and one past the verified list offered: the walk that would show they are still an admin
-    // never ran (the server may be withholding the verified list).
-    if (!last && trust?.s !== undefined && seq !== undefined && seq > trust.s) return "admin_unconfirmed";
-    return null;
+    // This account verified a list (`s`/`h`), and that they are an admin in it or after it shows only when it is the
+    // one offered, or the walk here got to it without meeting another history. Otherwise the server may be hiding
+    // the list that removed them.
+    if (trust?.s === undefined || (list?.seq === trust.s && list.h === trust.h)) return null;
+    const reached = !!last && last.body.seq >= trust.s && !this.lists.trustConflicts().includes(teamId);
+    return reached ? null : "admin_unconfirmed";
   }
 
   /**

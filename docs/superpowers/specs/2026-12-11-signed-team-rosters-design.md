@@ -382,7 +382,9 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   trusts that admin's signature, so the two together can sign more lists for that device alone. It ends when
   the device sees the real list (a conflict, and a new check). The same holds for a check: the right digits prove
   who a person is, not that they are still an admin. The apps warn when the admin to check with wasn't an admin
-  in the last list verified on the device, or isn't the one the account checked with before.
+  in the last list verified on the device, isn't the one the account checked with before, or is that one while nothing
+  on the device connects the check to the list the account verified last (`trust.s`/`h`): also when the server only
+  names the admin, as after a (real or made-up) removal and new invite.
 - **Members who never checked.** A device that never saw a signed list of a team and has no check for it can't tell
   a team that was never switched over from one whose lists the server hides: it stays on the old rules until it sees
   one. Once seen, the device remembers it, also after the team is dropped and comes back. Checking once

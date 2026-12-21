@@ -70,7 +70,7 @@ export type CheckSessionLike = {
 export type TeamCheck = CheckSessionLike & { readonly adminLabel: string; readonly warning: string | null; readonly reconfirm?: boolean };
 const CHECK_WARNINGS = {
   admin_unconfirmed:
-    "is the admin you checked with before, but this phone can't confirm they are still an admin: the member list you checked isn't available here. Only go on if another admin told you they still are one.",
+    "is the admin you checked with before, but this phone can't confirm they are still an admin: they may have been removed. Only go on if another admin told you they still are one.",
   not_admin_before: "wasn't an admin of this team the last time this phone checked its member list. Only go on if another admin told you they are one now.",
   other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
 } as const;

@@ -15,7 +15,7 @@ type Loaded = {
 
 const WARNINGS: Record<AdminCheckWarning, string> = {
   admin_unconfirmed:
-    "is the admin you checked with before, but this device can't confirm they are still an admin: the member list you checked isn't available here. Only go on if another admin told you they still are one.",
+    "is the admin you checked with before, but this device can't confirm they are still an admin: they may have been removed. Only go on if another admin told you they still are one.",
   not_admin_before: "wasn't an admin of this team the last time this device checked its member list. Only go on if another admin told you they are one now.",
   other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
 };
