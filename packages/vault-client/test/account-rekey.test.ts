@@ -834,6 +834,64 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     b2.close();
   });
 
+  it("after a hand-over, the admin is offered a check with every member listed before it, also those another admin let in", async () => {
+    const { w, a, b, teamId, theirs } = await teams();
+    // "Theirs": B lets C in, makes A an admin, and leaves; A is its only admin now, and C's check admin was B.
+    const C = "0190a0a0-0000-7000-8000-0000000000c3";
+    EMAIL[C] = "c@example.com";
+    w.server.addUser(C, EMAIL[C]);
+    w.keys[C] = generateKey();
+    const c = await openR(w, C);
+    await join(b, c, C, theirs);
+    await b.setRole(theirs, A, "admin");
+    await b.leave(theirs);
+    await a.sync();
+    await c.sync();
+    expect(await a.membersAwaitingMyCheck(theirs)).toEqual([]);
+    expect(await a.membersToRecheckAfterHandover(theirs)).toEqual([]);
+
+    await change(w, a);
+    expect(w.server.keyRotationCommits[0]!.body.handovers?.map((h) => h.teamId).sort()).toEqual([teamId, theirs].sort());
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    // Everyone listed before the hand-over checks with A again: B in "Ops", C in "Theirs" (whom B let in).
+    expect(await a2.membersToRecheckAfterHandover(teamId)).toEqual([B]);
+    expect(await a2.membersToRecheckAfterHandover(theirs)).toEqual([C]);
+    expect(await a2.membersAwaitingMyCheck(theirs)).toEqual([C]);
+
+    // C checks with A on the new key: once A's side passed here, C is no longer listed as one to check again.
+    await c.sync();
+    const member = await c.checkWithAdmin(theirs);
+    const admin = await a2.checkMember(theirs, C);
+    expect(await member.submit(readOut(member, admin))).toBe(true);
+    expect(await admin.submit(readOut(admin, member))).toBe(true);
+    expect(await a2.membersToRecheckAfterHandover(theirs)).toEqual([]);
+    await c.sync();
+    expect(c.team(theirs)?.trustState).toBe("trusted");
+    a2.close();
+    b.close();
+    c.close();
+  });
+
+  it("flag off or without a hand-over: nobody to check again", async () => {
+    const { w, a, teamId } = await teams();
+    expect(await a.membersToRecheckAfterHandover(teamId)).toEqual([]);
+    a.close();
+    const off = await VaultAccount.open({
+      signedRosters: true,
+      api: w.server.client(A),
+      storage: new MemoryStorage(),
+      userId: A,
+      accountKey: w.keys[A]!,
+      accountKeyVersion: w.server.user(A).accountKeyVersion,
+      userKeys: w.server.user(A).keys,
+    });
+    await off.sync();
+    expect(await off.membersToRecheckAfterHandover(teamId)).toEqual([]);
+    off.close();
+  });
+
   /** A change with the flag on but one callback left out: refused before anything is recorded, uploaded or started. */
   async function missing(leaveOut: "handovers" | "recordFormerSignKey") {
     const { w, a } = await teams();

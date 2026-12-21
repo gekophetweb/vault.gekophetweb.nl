@@ -911,6 +911,34 @@ export class TeamSpace {
   }
 
   /**
+   * The members (not `userId`) of the list just before `userId`'s newest own hand-over in `lists` (signing-key rotation
+   * design §4.4: a list signed by them whose own entry holds another signing key than the list before it), opened with
+   * the keys held here; empty without one. Their devices wait for a check with `userId` on the new key. Nothing is
+   * verified: it is shown only.
+   */
+  async beforeOwnHandover(ctx: ActivateContext, lists: readonly RosterListDto[], userId: string): Promise<Set<string>> {
+    const d = this.dto.wrappedTeamKey ? this.dto : null;
+    const derived = new Map<number, Uint8Array>();
+    const id = userId.toLowerCase();
+    const own = (l: SignedRoster) => canonicalKey(l.body.members.find((m) => m.userId.toLowerCase() === id)?.signPublicKey);
+    let prev: SignedRoster | null = null;
+    let out = new Set<string>();
+    try {
+      for (const l of [...lists].sort((x, y) => x.seq - y.seq)) {
+        const key = await this.keyFor(ctx, l.keyVersion, d, derived).catch(() => null);
+        const list = key ? await openList(this.id, l, key) : null;
+        if (list && prev && prev.body.seq === list.body.seq - 1 && list.body.signer.toLowerCase() === id && own(prev) !== own(list)) {
+          out = new Set(prev.body.members.map((m) => m.userId).filter((u) => u.toLowerCase() !== id));
+        }
+        prev = list;
+      }
+      return out;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
    * Who signed the first list holding this user (`openListOf` "first_with_me"), to show while the user hasn't
    * checked; kept once found. Undefined when it can't be told (yet).
    */

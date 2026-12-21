@@ -461,6 +461,39 @@ describe("Members (admin) with rotateSignKey: a member's new account key", () =>
     w.session.dispose();
   });
 
+  it('after the admin\'s hand-over: "Members need to check with you again", with Check with per member', async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue({
+      members: [{ userId: B_ID, email: B_EMAIL, role: "member", status: "confirmed" }],
+      invites: [],
+      pendingRemovals: [],
+    } as never);
+    vi.spyOn(account, "membersToRecheckAfterHandover").mockResolvedValue([B_ID]);
+    vi.spyOn(account, "membersAwaitingMyCheck").mockResolvedValue([B_ID]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("Members need to check with you again")).toBeTruthy();
+    expect(screen.getByText("Needs to check with you again")).toBeTruthy();
+    expect(screen.getByRole("button", { name: `Check with ${B_EMAIL}` })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("no such notice when nobody has to check again", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    const recheck = vi.spyOn(account, "membersToRecheckAfterHandover").mockResolvedValue([]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await waitFor(() => expect(recheck).toHaveBeenCalled());
+    expect(screen.queryByText("Members need to check with you again")).toBeNull();
+    w.session.dispose();
+  });
+
   it("a re-confirm that fails to send shows its error and the member stays in the list", async () => {
     const w = await teamWorld();
     const account = w.session.account!;

@@ -73,6 +73,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   /** Members whose account key changed: this admin checks them again (`reconfirm`). */
   const [toReconfirm, setToReconfirm] = useState<readonly string[]>([]);
   const [reconfirming, setReconfirming] = useState<{ userId: string; email: string } | null>(null);
+  /** After this admin's own key change (a hand-over): members whose devices wait for a check with them again. */
+  const [toRecheck, setToRecheck] = useState<readonly string[]>([]);
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +90,7 @@ function TeamSettings({ team }: { team: TeamView }) {
     if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
     // Empty while signing-key rotation is off.
     setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
+    setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -163,6 +166,17 @@ function TeamSettings({ team }: { team: TeamView }) {
       <Alert error={error} />
 
       <Block title="Members">
+        {canCheck && toRecheck.length > 0 && (
+          <div className="notice notice-warn" role="status">
+            <p>
+              <strong>Members need to check with you again</strong>
+            </p>
+            <p>
+              You changed your account key. Until each of them checks the safety number with you once more, their devices
+              keep the team key they hold and take nothing new. Use &ldquo;Check with&rdquo; next to each one.
+            </p>
+          </div>
+        )}
         {!members ? (
           <p className="hint">Loading…</p>
         ) : (
@@ -175,6 +189,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                   {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
                   {m.userId && toReconfirm.includes(m.userId) && <span className="hint">New account key — check the safety number again</span>}
+                  {canCheck && m.userId && toRecheck.includes(m.userId) && <span className="hint">Needs to check with you again</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
                   <div className="actions actions-tight">

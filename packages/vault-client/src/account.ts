@@ -50,7 +50,7 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
-import { RosterTrust, nextRoster } from "./roster-trust.js";
+import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
@@ -740,13 +740,47 @@ export class VaultAccount {
     if (!s || !ctx || !this.signedTeam(s) || s.trustState !== "trusted") return [];
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
-    const firsts = await s.firstSigners(ctx, (await this.api.teamRosters(teamId, 0)).rosters);
+    const rosters = (await this.api.teamRosters(teamId, 0)).rosters;
+    const firsts = await s.firstSigners(ctx, rosters);
     // With signing-key rotation on, `checkMember` can't end a stopped key change: those members go to `reconfirm`.
     const needed = this.rotateSignKey ? undefined : this.keyCheckNeeded.get(teamId);
+    const again = await this.recheckAfterHandover(s, ctx, list, rosters);
     return list.body.members
       .map((m) => m.userId)
-      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u)))
+      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u) || again.has(u)))
       .sort();
+  }
+
+  /**
+   * With signing-key rotation on, the members of a signed team who have to check with this admin again after the
+   * admin's hand-over (design §4.4, §4.5 "Members need to check with you again"): everyone in the trusted list who was
+   * in the list just before this user's newest own hand-over, whoever let them in (`membersAwaitingMyCheck` offers them
+   * the check). Whether a member checked on their own device can't be known here (their check is kept only in their
+   * own space list): a member leaves this list once this admin's side of the check with them passed on this device in
+   * this app run (`checkMember`), and is listed again after a restart; checking again is harmless. Empty unless this
+   * user is an admin in the trusted list, and while signing-key rotation is off. Sorted by user id.
+   */
+  async membersToRecheckAfterHandover(teamId: string): Promise<string[]> {
+    const s = this.spaces.get(teamId);
+    const ctx = this.activateContext();
+    if (!this.rotateSignKey || !s || !ctx || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+    const list = s.roster?.current();
+    if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+    return [...(await this.recheckAfterHandover(s, ctx, list, (await this.api.teamRosters(teamId, 0)).rosters))].sort();
+  }
+
+  /** `membersToRecheckAfterHandover` for the trusted `list` and the team's `rosters` (empty with the flag off). */
+  private async recheckAfterHandover(s: TeamSpace, ctx: ActivateContext, list: SignedRoster, rosters: readonly RosterListDto[]): Promise<Set<string>> {
+    if (!this.rotateSignKey) return new Set();
+    const before = await s.beforeOwnHandover(ctx, rosters, this.userId);
+    const out = new Set<string>();
+    for (const m of list.body.members) {
+      if (m.userId === this.userId || !before.has(m.userId)) continue;
+      // This admin's side of the check with them passed here on the key the list holds.
+      if (this.checkedMembers.get(`${s.id}\n${m.userId}`) === m.signPublicKey) continue;
+      out.add(m.userId);
+    }
+    return out;
   }
 
   /**
