@@ -11,7 +11,7 @@ import {
   sealTeamKey,
   signEncryptionKey,
 } from "@vault/core";
-import { makeTeam } from "./helpers/team.js";
+import { call, confirm, join, makeTeam } from "./helpers/team.js";
 import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { purgeKeyRotations } from "../src/account/key-rotation.js";
@@ -127,6 +127,27 @@ describe("account-key rotation: a new keypair (account-key new keypair design)",
     const [t] = await db.sql`select rotation_pending, revision from teams where id = ${team.id}`;
     expect(t!.rotation_pending).toBe(true);
     expect(Number(t!.revision)).toBeGreaterThan(Number(before!.revision));
+  });
+
+  it("a team the account is suspended in owes a key change too: its key there is sealed to the old keypair (security review 2026-12-21, finding 6)", async () => {
+    const w = await world();
+    const { sign, team } = await withSignKeyAndTeam(w);
+    const admin = await newUser(w.s, "admin@example.com");
+    const other = await makeTeam(w.s, admin);
+    const me = { auth: w.auth, userId: w.userId, keys: w.reg.keys, authKey: w.reg.authKey } as Parameters<typeof confirm>[3];
+    await join(w.s, admin, other.id, me, EMAIL);
+    await confirm(w.s, admin, other, me);
+    expect((await call(w.s, "POST", `/api/teams/${other.id}/members/${w.userId}/suspend`, admin.auth)).status).toBe(204);
+    const { fields } = await newKeypair(w, sign, team);
+    const id = await start(w);
+    const { body } = await commitBody(w, fields);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
+    const [t] = await db.sql`select rotation_pending from teams where id = ${other.id}`;
+    expect(t!.rotation_pending).toBe(true);
+    // Given access back, the account opens the team once the admin's key change seals the key to its new keypair.
+    expect((await call(w.s, "DELETE", `/api/teams/${other.id}/members/${w.userId}/suspend`, admin.auth)).status).toBe(204);
+    const [t2] = await db.sql`select rotation_pending from teams where id = ${other.id}`;
+    expect(t2!.rotation_pending).toBe(true);
   });
 
   it("refuses a set of team keys that misses a team, adds one, or has an older key version: nothing changes", async () => {
@@ -269,6 +290,55 @@ describe("account-key rotation: a new signing key (signing key rotation)", () =>
       [h + 2, 1, enc(`handover${h + 2}`), w.userId],
     ]);
     expect(await head(team.id)).toBe(h + 2);
+  });
+
+  it("a hand-over from a network the team doesn't allow is refused and changes nothing (security review 2026-12-21, finding 7)", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const h = await head(team.id);
+    const before = await signRow(w.userId);
+    await db.sql`update teams set ip_allowlist = '{198.51.100.0/24}' where id = ${team.id}`;
+    const { fields } = await replacing(w, team, [h + 1, h + 2]);
+    const id = await start(w);
+    const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, fields)).body, { ...w.auth, "cf-connecting-ip": "203.0.113.9" });
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { code: string }).code).toBe("ip_restricted");
+    expect(await head(team.id)).toBe(h);
+    expect(await signRow(w.userId)).toEqual(before);
+    expect(await accountKeyVersion(w.userId)).toBe(1);
+  });
+
+  it("the team log says when a member's keys changed and when an admin handed over (security review 2026-12-21, finding 7)", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const h = await head(team.id);
+    const { fields } = await replacing(w, team, [h + 1, h + 2]);
+    const id = await start(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, fields)).body)).status).toBe(204);
+    const ev = await db.sql`select event, user_id from audit_log where team_id = ${team.id} and event in ('team_member_keys_changed', 'team_handover') order by event`;
+    expect(ev.map((e) => [e.event, e.user_id])).toEqual([
+      ["team_handover", w.userId],
+      ["team_member_keys_changed", w.userId],
+    ]);
+  });
+
+  it("a commit with as many large hand-overs as the schema allows is read, not refused as too large (security review 2026-12-21, finding 12)", async () => {
+    const w = await world();
+    const { team } = await withSignKeyAndTeam(w);
+    const { fields } = await replacing(w, team, [2, 3]);
+    // Twenty teams with two big lists each: far past 512 KiB, inside what CommitKeyRotationRequest allows.
+    const big = enc("x".repeat(85_000));
+    const handovers = Array.from({ length: 20 }, () => ({ teamId: uuid(), keyVersion: 1, lists: [{ seq: 2, rosterEnc: big }, { seq: 3, rosterEnc: big }] }));
+    const id = await start(w);
+    const { body } = await commitBody(w, { ...fields, handovers });
+    expect(JSON.stringify(body).length).toBeGreaterThan(3_000_000);
+    const res = await w.send("POST", `/api/account/key-rotation/${id}/commit`, body);
+    // Read and checked: those teams aren't the account's, so the commit is refused as stale, not as too large.
+    expect(res.status).toBe(409);
+    const huge = await w.send("POST", `/api/account/key-rotation/${id}/commit`, { ...body, pad: "x".repeat(5 * 1024 * 1024) });
+    expect(huge.status).toBe(413);
+    // Every other account route keeps the small limit.
+    expect((await w.send("PUT", "/api/account/sign-key", { pad: "x".repeat(600 * 1024) })).status).toBe(413);
   });
 
   it("a hand-over for a team the caller isn't an admin of is refused and changes nothing", async () => {

@@ -351,7 +351,12 @@ async function ensureSignKeys(
  * verified here doesn't hold them as an admin (removed, demoted or never one), "other_admin" when the account checked
  * with someone else before.
  */
-export type AdminCheckWarning = "not_admin_before" | "other_admin";
+/**
+ * `admin_unconfirmed`: the admin this account checked with before, but on a list newer than the one it verified, and
+ * nothing on this device shows the chain from that one: they may have been removed since (security review 2026-12-21,
+ * finding 10).
+ */
+export type AdminCheckWarning = "not_admin_before" | "other_admin" | "admin_unconfirmed";
 
 /** A member's check with an admin (`checkWithAdmin`). */
 export type AdminCheck = CheckSession & { admin: { userId: string; email: string }; warning: AdminCheckWarning | null };
@@ -1471,6 +1476,7 @@ export class VaultAccount {
             rosterEnc: await encryptSignedRoster(key, ref, next),
             baseRosterEnc: this.spaces.get(teamId)?.dto.rosterEnc ?? null,
             rosterSeq: next.body.seq,
+            publicKey: entry.publicKey,
           };
         });
         // This admin let them in again: no warning for them. Only once it is done: a cancelled confirm keeps it.
@@ -1492,6 +1498,7 @@ export class VaultAccount {
         keyVersion: ref.keyVersion,
         rosterEnc: await encryptTeamRoster(key, ref, roster),
         baseRosterEnc,
+        publicKey: entry.publicKey,
       };
     });
   }
@@ -1700,7 +1707,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, list.body.seq) });
   }
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
@@ -1709,12 +1716,16 @@ export class VaultAccount {
     return s !== undefined && seq < s;
   }
 
-  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
-  private adminCheckWarning(teamId: string, admin: string): AdminCheckWarning | null {
+  /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`) on a list of `seq`, or null. */
+  private adminCheckWarning(teamId: string, admin: string, seq?: number): AdminCheckWarning | null {
     const last = this.spaces.get(teamId)?.roster?.current();
     if (last && last.body.members.find((m) => m.userId === admin)?.role !== "admin") return "not_admin_before";
     const trust = this.teamTrust(teamId);
-    return trust && trust.a !== admin ? "other_admin" : null;
+    if (trust && trust.a !== admin) return "other_admin";
+    // No list rooted here and one past the verified list offered: the walk that would show they are still an admin
+    // never ran (the server may be withholding the verified list).
+    if (!last && trust?.s !== undefined && seq !== undefined && seq > trust.s) return "admin_unconfirmed";
+    return null;
   }
 
   /**

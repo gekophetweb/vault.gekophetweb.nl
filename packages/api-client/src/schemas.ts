@@ -66,6 +66,8 @@ export const API_ERROR_CODES = [
   "ip_restricted",
   /** 400: saving this IP allowlist would leave out the caller's own address. */
   "would_lock_out",
+  /** 409 on confirm: the member's keys changed after the admin fetched them; the check starts again. */
+  "member_key_changed",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -726,6 +728,12 @@ export const ConfirmMemberRequest = z.object({
   baseRosterEnc: EncStringIn.nullable(),
   /** The `seq` of `rosterEnc`. */
   rosterSeq: RosterSeq.optional(),
+  /**
+   * The member's public key the team key is sealed to, as the admin checked it. Another current key answers 409
+   * member_key_changed, so a key change between the check and the confirm never leaves the team key sealed to the
+   * retired key. Optional for older clients.
+   */
+  publicKey: B64url32.optional(),
 });
 export const ConfirmMemberResponse = Empty;
 

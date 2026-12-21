@@ -65,7 +65,7 @@ describe("team IP allowlist: endpoints", () => {
     expect(audit.events.map((e) => e.event)).toContain("team_ip_allowlist_changed");
   });
 
-  it("logs what the list became", async () => {
+  it("logs what each change added and removed", async () => {
     const { req, admin, team } = await world([]);
     const detail = async () => {
       const r = await req(admin, "GET", `/api/teams/${team.id}/audit`, HOME);
@@ -73,9 +73,25 @@ describe("team IP allowlist: endpoints", () => {
       return events.find((e) => e.event === "team_ip_allowlist_changed")?.detail;
     };
     await req(admin, "PUT", path(team.id), HOME, { entries: [HOME, "10.0.0.0/8"] });
-    expect(await detail()).toBe("203.0.113.9/32, 10.0.0.0/8");
+    expect(await detail()).toBe("Added 203.0.113.9/32, 10.0.0.0/8");
+    await req(admin, "PUT", path(team.id), HOME, { entries: [HOME, "192.168.0.0/16"] });
+    expect(await detail()).toBe("Added 192.168.0.0/16; removed 10.0.0.0/8");
     await req(admin, "PUT", path(team.id), HOME, { entries: [] });
-    expect(await detail()).toBe("Any network");
+    expect(await detail()).toBe("Any network; removed 203.0.113.9/32, 192.168.0.0/16");
+  });
+
+  it("a network added at the end of a long list is still in the log, and a cut list says so (security review 2026-12-21, finding 9)", async () => {
+    const { req, admin, team } = await world([]);
+    const detail = async () => {
+      const r = await req(admin, "GET", `/api/teams/${team.id}/audit`, HOME);
+      const { events } = (await r.json()) as { events: { event: string; detail?: string | null }[] };
+      return events.find((e) => e.event === "team_ip_allowlist_changed")?.detail;
+    };
+    const long = [HOME, ...Array.from({ length: 60 }, (_, i) => `10.0.${i}.0/24`)];
+    expect((await req(admin, "PUT", path(team.id), HOME, { entries: long })).status).toBe(200);
+    expect(await detail()).toMatch(/^Added 203\.0\.113\.9\/32, 10\.0\.0\.0\/24, .* \(\+\d+ more\)$/);
+    expect((await req(admin, "PUT", path(team.id), HOME, { entries: [...long, "198.51.100.0/24"] })).status).toBe(200);
+    expect(await detail()).toBe("Added 198.51.100.0/24");
   });
 
   it("refuses to save over a list another admin changed meanwhile", async () => {

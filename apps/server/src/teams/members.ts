@@ -434,6 +434,14 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
+      // The member's user row first, like every path that takes a user and a team: an account-key change of theirs
+      // (which locks it) then lands wholly before or after this, never between the key check below and the write.
+      const [k] = await t
+        .select({ publicKey: userKeys.publicKey })
+        .from(users)
+        .leftJoin(userKeys, eq(userKeys.userId, users.id))
+        .where(eq(users.id, target))
+        .for("no key update", { of: users });
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
         .select({
@@ -448,6 +456,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .innerJoin(teams, eq(teams.id, teamMembers.teamId))
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
       if (!m || m.status !== "accepted") throw new Stop(nf(c));
+      if (b.publicKey !== undefined && b.publicKey !== k?.publicKey) {
+        throw new Stop(fail(c, 409, "member_key_changed", "Their keys changed after you opened the confirmation. Check the safety number with them again."));
+      }
       // Whatever REQUIRE_SIGNED_ROSTERS says: on a team with a signed list, a confirm without one would give someone the
       // key without listing them, and the admins' apps could then neither remove them nor change the key.
       requireSigned(true, m, b.rosterSeq);
@@ -570,6 +581,13 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
         if (!m || m.suspendedAt !== null) throw new Stop(nf(c));
         if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
+        // Again under the team lock: an admin's suspend may have committed while this waited for it (security review
+        // 2026-12-21, finding 11).
+        const [again] = await t
+          .select({ suspendedAt: teamMembers.suspendedAt })
+          .from(teamMembers)
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
+        if (!again || again.suspendedAt !== null) throw new Stop(nf(c));
       } else {
         await lockAsAdmin(c, t, userId, teamId);
         // Removing a confirmed member is a list change (only confirmed members are in signed lists);

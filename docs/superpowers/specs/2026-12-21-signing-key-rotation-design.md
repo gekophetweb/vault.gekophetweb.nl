@@ -143,6 +143,12 @@ the old one. So:
     device can't tell whether another admin could take over, so it trusts the server's role and refuses
     (fail-safe: the change stops before anything is committed; open the team on this device, or let another admin
     take over, first).
+  - The server enforces the IP allowlist on hand-overs too: a commit with a hand-over for a team that doesn't take
+    requests from the caller's network is refused (403 `ip_restricted`) and changes nothing. Each hand-over and each
+    team whose key was resealed get a team log entry (`team_handover`, `team_member_keys_changed`). The member's own
+    resealed copy of a team key is taken from any network (security review 2026-12-21, finding 7).
+  - The commit has its own body limit, two lists of the largest size for every team the account may administer
+    alone (`KEY_ROTATION_COMMIT_BYTES`); other account routes keep 512 KiB (finding 12).
   - The user's other devices accept their own hand-over through the former signing key, which the same commit
     records in the encrypted space list as `former-sign-key:<b64url public key>` (value `{ at }`, in `opaque`).
   - The old key holder can sign a handover list too. The server can then serve either. That is why members never

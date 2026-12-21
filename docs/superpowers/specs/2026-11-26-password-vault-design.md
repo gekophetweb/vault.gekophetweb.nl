@@ -175,7 +175,10 @@ named `conflictOf` is an ordinary field.
 
 - Sign up with email and master password, then verify the email. Email goes through an SMTP provider set in `.env`.
 - Login: pre-login fetches the KDF settings and salt → the client derives `authKey` → the server returns
-  short-lived access tokens and a rotating refresh token, plus the wrapped account key.
+  short-lived access tokens and a rotating refresh token, plus the wrapped account key. A refresh token's secret is a
+  nonce and a server tag bound to its session: one the server issued that is older than the current one (the previous
+  one after its 10 s grace, or any earlier one) revokes the session; a secret without a valid tag is only refused, so a
+  guess can't sign a device out (security review 2026-12-21, finding 8).
 - Optional **TOTP 2FA for logging in to the vault itself**.
 - Rate limiting and lockout with backoff on login, pre-login and sign-up. The audit log records logins,
   password changes, 2FA changes and exports.

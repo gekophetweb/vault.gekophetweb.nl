@@ -37,6 +37,10 @@ export type AuditEvent =
   | "team_accepted"
   | "team_confirmed"
   | "team_reconfirmed"
+  /** A member's account-key change resealed their copy of the team key; the team owes a key change. */
+  | "team_member_keys_changed"
+  /** An admin's signing-key change appended its two hand-over lists to the team's chain. */
+  | "team_handover"
   | "team_role_changed"
   | "team_removed"
   | "team_left"
@@ -48,6 +52,41 @@ export type AuditEvent =
   | "team_export_encrypted"
   | "operator_granted"
   | "operator_revoked";
+
+/** The longest `detail` an event keeps. */
+export const AUDIT_DETAIL_MAX = 320;
+
+/**
+ * A detail made of lists (`Added a, b; removed c`) that fits AUDIT_DETAIL_MAX: as many items as fit, in order, then
+ * "(+N more)", so a cut list never reads as complete.
+ */
+export function listDetail(parts: readonly { label: string; items: readonly string[] }[]): string {
+  const total = parts.reduce((n, p) => n + p.items.length, 0);
+  const render = (budget: number): { text: string; shown: number } => {
+    let shown = 0;
+    const out: string[] = [];
+    for (const p of parts) {
+      if (p.items.length === 0) {
+        if (p.label) out.push(p.label);
+        continue;
+      }
+      const kept: string[] = [];
+      for (const item of p.items) {
+        if (shown >= budget) break;
+        kept.push(item);
+        shown++;
+      }
+      if (kept.length > 0) out.push(`${p.label} ${kept.join(", ")}`);
+    }
+    return { text: out.join("; "), shown };
+  };
+  for (let budget = total; budget >= 0; budget--) {
+    const { text, shown } = render(budget);
+    const full = shown === total ? text : `${text} (+${total - shown} more)`;
+    if (full.length <= AUDIT_DETAIL_MAX) return full;
+  }
+  return `(${total} changes)`;
+}
 
 export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
 
@@ -175,7 +214,7 @@ export async function auditIn(
     teamId: teamId ?? null,
     event,
     targetUserId: about?.targetUserId ?? null,
-    detail: about?.detail?.slice(0, 320) ?? null,
+    detail: about?.detail?.slice(0, AUDIT_DETAIL_MAX) ?? null,
     // A team row keeps who it was about by email too: the ids go null when an account is deleted.
     actorEmail: teamId && userId ? sql`(select ${users.email} from ${users} where ${users.id} = ${userId})` : null,
     targetEmail: teamId && about?.targetUserId ? sql`(select ${users.email} from ${users} where ${users.id} = ${about.targetUserId})` : null,

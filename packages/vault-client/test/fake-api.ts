@@ -1022,6 +1022,10 @@ export class FakeServer {
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "accepted") this.notFound();
+        // As the server: a key the member no longer has (they changed it after the admin fetched it).
+        if (b.publicKey !== undefined && b.publicKey !== this.user(target).keys?.publicKey) {
+          throw this.verdict("member_key_changed", "Their keys changed after you opened the confirmation", 409);
+        }
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
         if (b.rosterSeq !== undefined) {
           // A signed list: the seq compare-and-swap replaces the baseRosterEnc one (as the server does).
