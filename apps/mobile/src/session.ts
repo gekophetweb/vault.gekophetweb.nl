@@ -51,6 +51,11 @@ export type SessionDeps = {
   allowDevHttp: boolean;
   fetch?: typeof fetch;
   now?: () => number;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * _layout.tsx sets it from the build (`EXPO_PUBLIC_ROTATE_SIGN_KEY`, see rotate-sign-key.ts). This app starts no account-key change itself.
+   */
+  rotateSignKey?: boolean;
 };
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
@@ -685,6 +690,11 @@ export class MobileSession {
     return this.data.teamsToCheck();
   }
 
+  /** Teams waiting for an admin to check the user's new key after an account-key change; empty while signed member lists are off. */
+  teamsAwaitingReconfirm(): { id: string; name: string }[] {
+    return this.data.teamsAwaitingReconfirm();
+  }
+
   /** Starts the member's safety-number check with an admin of a team `teamsToCheck` lists. */
   async startTeamCheck(teamId: string): Promise<TeamCheck> {
     try {
@@ -990,6 +1000,7 @@ export class MobileSession {
           accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
+          ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
         });
         account = opened;
         this.acct = account;

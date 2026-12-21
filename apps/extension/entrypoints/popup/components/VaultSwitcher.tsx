@@ -103,6 +103,21 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
           </ul>
         </section>
       )}
+      {state.teamsAwaitingReconfirm.length > 0 && (
+        <section className="teams-confirm" aria-labelledby="teams-reconfirm-h">
+          <h2 id="teams-reconfirm-h" className="section-title">
+            Teams waiting for an admin
+          </h2>
+          <ul className="plain-list">
+            {state.teamsAwaitingReconfirm.map((t) => (
+              <li key={t.id} className="team-row">
+                <span>{t.name ?? "A team"}</span>
+                <span className="hint">Waiting for an admin to check your new key</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {state.teamsToConfirm.length > 0 && reviewing && (
         <section className="teams-confirm" aria-labelledby="teams-confirm-h">
           <h2 id="teams-confirm-h" className="section-title">

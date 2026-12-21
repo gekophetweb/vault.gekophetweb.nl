@@ -3,7 +3,7 @@ import { browser } from "wxt/browser";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
 import { KEY_WENT_BACK, VaultAccount } from "@vault/vault-client";
-import { ExtensionSession, deviceName } from "./session";
+import { ExtensionSession, deviceName, rotateSignKeyFromEnv } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -772,5 +772,37 @@ describe("ExtensionSession: changing server mid sign-in", () => {
     const before = server.fetch.mock.calls.length;
     await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
     expect(server.fetch.mock.calls.slice(before).map((c) => String(c[0]))).not.toContain("https://usa.vault.example.test/api/auth/login");
+  });
+});
+
+describe("rotateSignKey", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("is on only for 1 or true", () => {
+    expect(rotateSignKeyFromEnv(undefined)).toBe(false);
+    expect(rotateSignKeyFromEnv("")).toBe(false);
+    expect(rotateSignKeyFromEnv("false")).toBe(false);
+    expect(rotateSignKeyFromEnv("1")).toBe(true);
+    expect(rotateSignKeyFromEnv("true")).toBe(true);
+    // The build in tests sets none.
+    expect(rotateSignKeyFromEnv(import.meta.env.WXT_ROTATE_SIGN_KEY)).toBe(false);
+  });
+
+  it("reaches the account the session opens, and is off when left out", async () => {
+    const server = await fakeServer();
+    for (const flag of [true, false, undefined]) {
+      const s = new ExtensionSession({
+        storage: freshStorage(),
+        fetch: server.fetch,
+        deviceName: "Chrome extension",
+        ...(flag === undefined ? {} : { rotateSignKey: flag }),
+      });
+      await s.ready;
+      await s.signIn(EMAIL, server.password);
+      expect(s.account()!.rotateSignKey).toBe(flag ?? false);
+      await s.account()!.personal.idle();
+    }
   });
 });

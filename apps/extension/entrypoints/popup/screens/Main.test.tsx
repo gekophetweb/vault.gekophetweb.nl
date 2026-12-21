@@ -554,3 +554,20 @@ describe("Main", () => {
     expect(screen.getByText("ann")).toBeTruthy();
   });
 });
+
+describe("Main: teams waiting for an admin to check the new key", () => {
+  it("says so per team, with no link or button", () => {
+    answer({ suggested: [], items: [] });
+    render(
+      <Main
+        state={unlocked({ teamsAwaitingReconfirm: [{ id: "t1", name: "Team Blue" }, { id: "t2", name: null }] })}
+        onSettings={() => undefined}
+      />,
+    );
+    const group = screen.getByRole("region", { name: "Teams waiting for an admin" });
+    expect(within(group).getByText("Team Blue")).toBeTruthy();
+    expect(within(group).getByText("A team")).toBeTruthy();
+    expect(within(group).getAllByText("Waiting for an admin to check your new key")).toHaveLength(2);
+    expect(within(group).queryByRole("link")).toBeNull();
+  });
+});

@@ -47,6 +47,7 @@ class FakeAccount implements AccountLike {
   ) {}
   signedRosters = false;
   teamsAwaitingCheck: AccountLike["teamsAwaitingCheck"] = () => [];
+  teamsAwaitingReconfirm: AccountLike["teamsAwaitingReconfirm"] = () => [];
   unvouched = false;
   deviceUnvouched = () => this.unvouched;
   vouchThisDevice = vi.fn(async () => {

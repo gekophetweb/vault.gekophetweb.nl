@@ -18,9 +18,16 @@ export function TeamsToCheck() {
   const t = useTheme();
   useVaultData();
   const teams = session.teamsToCheck();
-  if (teams.length === 0) return null;
+  const reconfirm = session.teamsAwaitingReconfirm();
+  if (teams.length === 0 && reconfirm.length === 0) return null;
   return (
     <View style={{ gap: 8 }}>
+      {reconfirm.map((team) => (
+        <View key={`reconfirm-${team.id}`} style={{ gap: 6, padding: 12, borderRadius: SIZES.r, backgroundColor: t.bg, borderWidth: 1, borderColor: t.accent }}>
+          <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{team.name}</Text>
+          <Hint>Waiting for an admin to check your new key</Hint>
+        </View>
+      ))}
       {teams.map((team) => (
         <View key={team.id} style={{ gap: 6, padding: 12, borderRadius: SIZES.r, backgroundColor: t.bg, borderWidth: 1, borderColor: t.accent }}>
           <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>{team.name}</Text>

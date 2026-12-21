@@ -142,9 +142,10 @@ describe("team-check screen", () => {
 });
 
 describe("vault list: teams waiting for a check", () => {
-  async function list(awaiting: FakeSession["awaiting"]) {
+  async function list(awaiting: FakeSession["awaiting"], reconfirmWait: FakeSession["reconfirmWait"] = []) {
     const fake = new FakeSession({ phase: "unlocked" });
     fake.awaiting = awaiting;
+    fake.reconfirmWait = reconfirmWait;
     await render(
       <SessionProvider session={fake.asSession()}>
         <ClipboardProvider guard={fakeGuard() as never}>
@@ -166,6 +167,13 @@ describe("vault list: teams waiting for a check", () => {
     expect(buttons).toHaveLength(2);
     await fireEvent.press(buttons[1]!);
     expect(mockPush).toHaveBeenCalledWith({ pathname: "/team-check", params: { team: "t2" } });
+  });
+
+  it("lists a team waiting for an admin to check the new key, with no button", async () => {
+    await list([], [{ id: "t5", name: "Crew" }]);
+    expect(screen.getByText("Crew")).toBeTruthy();
+    expect(screen.getByText("Waiting for an admin to check your new key")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
   });
 
   it("lists a team that can't be verified here with its line and no Check now (R37)", async () => {

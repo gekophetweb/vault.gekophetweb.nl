@@ -77,6 +77,7 @@ export type AccountLike = {
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
   teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
+  teamsAwaitingReconfirm(): string[];
   checkWithAdmin(teamId: string): Promise<
     CheckSessionLike & { admin: { userId: string; email: string }; warning: keyof typeof CHECK_WARNINGS | null }
   >;
@@ -254,6 +255,17 @@ export class VaultData {
     const rows = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
     // A phone waiting to be confirmed by another device: its closed teams wait for that (`deviceUnvouched`), not a check.
     return account.deviceUnvouched() ? rows.filter((t) => t.trustState !== "unverifiable") : rows;
+  }
+
+  /**
+   * Teams that still name the user's former signing key after an account-key change, until an admin checks the new
+   * one (signed member lists on; empty otherwise). The admins do the check: nothing to do on the phone.
+   */
+  teamsAwaitingReconfirm(): { id: string; name: string }[] {
+    const account = this.account();
+    if (!account?.signedRosters) return [];
+    const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
+    return account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? "A team" }));
   }
 
   /**

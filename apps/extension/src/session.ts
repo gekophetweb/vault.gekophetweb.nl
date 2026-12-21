@@ -27,7 +27,17 @@ export type SessionDeps = {
   deviceName?: string;
   /** Empties the clipboard at a lock or sign-out when a copied password is still on it (default: clipboard.ts). */
   clearClipboard?: () => Promise<void>;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * background.ts sets it from the build (`WXT_ROTATE_SIGN_KEY`). This app starts no account-key change itself.
+   */
+  rotateSignKey?: boolean;
 };
+
+/** Whether this build replaces the signing key with the account key: only with the variable as `1` or `true`. */
+export function rotateSignKeyFromEnv(value: string | undefined): boolean {
+  return value === "1" || value === "true";
+}
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
 type LoginAttempt = {
@@ -717,6 +727,7 @@ export class ExtensionSession {
           accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
+          ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
         });
         account = opened;
         this.acct = account;
