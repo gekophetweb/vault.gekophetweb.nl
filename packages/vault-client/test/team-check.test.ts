@@ -10,11 +10,13 @@ import {
   openSignKeys,
   openTeamKey,
   openUserKeys,
+  rosterHash,
   safetyNumber,
   signEncryptionKey,
   signKeyHash,
   toB64url,
   verifyRosterStep,
+  type RosterMember,
   type SignKeys,
   type SignedRoster,
 } from "@vault/core";
@@ -30,6 +32,7 @@ import {
   type CheckSession,
   REMOVED_MEMBER_BACK,
   ROSTER_INVALID,
+  RosterTrust,
 } from "../src/index.js";
 import { CheckLevels, checkSession, startCheck } from "../src/team-check.js";
 import { nextRoster } from "../src/roster-trust.js";
@@ -889,6 +892,71 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     const other = await openR(w, A);
     await other.sync();
     expect(other.team(teamId)).toBeUndefined();
+  });
+
+  const E = "0190a0a0-0000-7000-8000-0000000000e5";
+  /** A member entry for `userId` under a signing key the old key holder made (keySig valid, the list verifies). */
+  const madeUp = async (userId: string, publicKey: string, role: RosterMember["role"]): Promise<RosterMember> => {
+    const { keys } = await createSignKeys(generateKey());
+    return { userId, publicKey, signPublicKey: toB64url(keys.publicKey), keySig: signEncryptionKey(keys, userId, fromB64url(publicKey)), role };
+  };
+
+  /**
+   * A list after the newest one, signed with A's old key, that moves A's entry to the new keys and also makes `change`
+   * (`bump`: under a new team key of version 2). Not put on the server.
+   */
+  async function ownHandoverWith(w: World, teamId: string, rot: Awaited<ReturnType<typeof newSignKeys>>, change: (m: RosterMember[]) => Promise<RosterMember[]>, bump = false) {
+    const t = w.server.team(teamId);
+    const key = await serverKey(w, teamId, A, 1);
+    const current = (await decryptAnyRoster(key, { teamId, keyVersion: 1 }, t.rosters[t.rosters.length - 1]!.rosterEnc)) as SignedRoster;
+    const swapped = current.body.members.map((m) => (m.userId === A ? { ...m, signPublicKey: toB64url(rot.keys.publicKey), keySig: rot.keySig } : m));
+    const members = (await change(swapped)).sort((x, y) => (x.userId < y.userId ? -1 : 1));
+    const nextKey = bump ? generateKey() : key;
+    const ref = { teamId, keyVersion: bump ? 2 : 1 };
+    const list = await nextRoster(current, members, { userId: A, keys: rot.old }, nextKey, ref);
+    return { current, key, nextKey, list, ref };
+  }
+
+  it("the admin's own other device refuses a hand-over made with the old key that also adds a member", async () => {
+    const { w, a, teamId } = await team();
+    const rot = await newSignKeys(w, A);
+    lists(a).addFormerSignKey(toB64url(rot.old.publicKey), new Date().toISOString());
+    await a.sync();
+    const { list, ref, nextKey } = await ownHandoverWith(w, teamId, rot, async (m) => [...m, await madeUp(E, toB64url(generateKey()), "admin")]);
+    const rosterEnc = await encryptSignedRoster(nextKey, ref, list);
+    const t = w.server.team(teamId);
+    t.rosters.push({ seq: list.body.seq, keyVersion: 1, rosterEnc, by: A });
+    t.rosterSeq = list.body.seq;
+    t.rosterEnc = rosterEnc;
+    w.server.user(A).keys = rot.dto;
+    const other = await openR(w, A);
+    await other.sync();
+    const space = (other as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(teamId)!;
+    // Refused (handover_changed) like any list that doesn't follow: the team stays on the list it trusts, without E.
+    expect(space.roster?.current()?.body.seq).toBe(2);
+    expect(space.roster?.current()?.body.members.map((m) => m.userId)).toEqual([A, B]);
+  });
+
+  it("an own hand-over is taken only when it changes nothing but the own entry", async () => {
+    const { w, teamId } = await team();
+    const rot = await newSignKeys(w, A);
+    const b = w.server.user(B).keys!;
+    const cases: [string, (m: RosterMember[]) => Promise<RosterMember[]>, boolean, string][] = [
+      ["unchanged", async (m) => m, false, "trusted"],
+      ["another member's keys swapped", async (m) => Promise.all(m.map((x) => (x.userId === B ? madeUp(B, b.publicKey, "member") : x))), false, "broken"],
+      ["a role changed", async (m) => m.map((x) => (x.userId === B ? { ...x, role: "admin" as const } : x)), false, "broken"],
+      ["the key version bumped", async (m) => m, true, "broken"],
+    ];
+    for (const [name, change, bump, state] of cases) {
+      const { current, key, nextKey, list, ref } = await ownHandoverWith(w, teamId, rot, change, bump);
+      const me = { userId: A, publicKey: rot.dto.publicKey, signPublicKey: toB64url(rot.keys.publicKey) };
+      const rt = new RosterTrust(teamId, me, () => new Set([toB64url(rot.old.publicKey)]));
+      const trust = { a: A, k: await signKeyHash(rot.old.publicKey), s: current.body.seq, h: await rosterHash(current), at: "2026-12-21T00:00:00.000Z" };
+      rt.rootAt(current, trust);
+      const l = { seq: list.body.seq, keyVersion: ref.keyVersion, rosterEnc: await encryptSignedRoster(nextKey, ref, list) };
+      const result = await rt.adopt([l], async (v) => (v === ref.keyVersion ? nextKey : key), trust, () => true);
+      expect(result, name).toMatchObject(state === "broken" ? { state, reason: "handover_changed" } : { state });
+    }
   });
 
   /**
