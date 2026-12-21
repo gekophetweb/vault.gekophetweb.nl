@@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
-import { totpGate } from "../account/routes.js";
+import { accountTotpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, listDetail } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
@@ -19,7 +19,7 @@ import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/s
 import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, blockedByIp, teamAccess } from "./access.js";
 import { ipAllowed, normalizeEntry } from "./ip-allowlist.js";
-import { DEFAULT_RATE_LIMITS, ipNetwork, rateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
@@ -635,7 +635,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ entries, yourIp: ip ?? null });
   });
 
-  app.delete("/:id", async (c) => {
+  app.delete("/:id", accountRateLimit("team-delete", deps), async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const { authKey, totpCode } = await parseBody(c, S.DeleteTeamRequest);
@@ -648,7 +648,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!(await verifySecret(u.authHash, authKey))) {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
-      const gate = await totpGate(deps, c, u, totpCode);
+      const gate = await accountTotpGate(deps, c, u, u.email, totpCode, "account");
       if (gate) return gate;
       // Audited in the same transaction, so a failed delete leaves no row (audit_log.team_id has no FK).
       // The admin role is checked again under the team row lock: a demotion or removal that

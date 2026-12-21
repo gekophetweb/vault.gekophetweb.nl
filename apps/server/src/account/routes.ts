@@ -86,7 +86,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const email = normEmail(b.email);
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
-      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      // The check runs first, also without an account: skipping it would tell by the response time who has one.
+      const ok = await verified(u, b.recoveryAuth);
+      if (!u || !ok) return { res: denied(c), failed: true };
       // This hands out the recovery copy of the account key: whoever holds the recovery key can read the vault from
       // here on, with any copy of its data. Logged, and the owner hears of it (the 2FA code comes at the next step:
       // a code works once, so it isn't asked for twice).
@@ -106,7 +108,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const email = normEmail(b.email);
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
-      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      // The check runs first, also without an account: skipping it would tell by the response time who has one.
+      const ok = await verified(u, b.recoveryAuth);
+      if (!u || !ok) return { res: denied(c), failed: true };
       const gate = await recoveryTotpGate(deps, c, u, email, b.totpCode);
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
@@ -387,7 +391,7 @@ type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: 
  * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
  * (counted). Returns null when the action may proceed.
  */
-export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
   const enc = u.totpLoginSecretEnc;
   if (!enc) return null;
   if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };
@@ -415,7 +419,7 @@ function recoveryTotpGate(
 
 /**
  * The 2FA code after a correct password (`login`), recovery key (`recovery`), or password in a signed-in session
- * (`account`: password and recovery-key change, deletion, account-key change, turning 2FA off), with a lock of its
+ * (`account`: password and recovery-key change, deletion, account-key change, turning 2FA off, deleting a team), with a lock of its
  * own on the whole account: the per-network locks let a 6-digit code be guessed from enough networks. Only a correct code clears it
  * (a sign-in without one, by the owner, doesn't), and the owner is mailed when it locks: the first secret is in
  * someone else's hands. Only someone who holds that secret gets this far, so nobody else can lock the owner out.

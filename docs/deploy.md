@@ -256,7 +256,9 @@ at rest when you store them offsite.
 A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
 Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
 restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
-sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost:
+sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost, and
+signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
+and are sent after the next sign-in):
 
 ```sh
 docker compose stop app cloudflared
@@ -268,7 +270,8 @@ docker compose exec db sh -c '
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
     -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
-    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;"'
+    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"'
 docker compose start app cloudflared
 ```
 
@@ -277,11 +280,19 @@ A dump from the host goes in by first copying it into the backup container
 Pending migrations run again on the next app start (a dump from before the `sync_epoch` column existed gets it
 then, with a fresh value per user and team). Because of the new epoch every client is told to replace its local cache on its
 next sync, even one whose revision the restored data has already caught up with, and it re-sends the rows the
-backup is missing. Do not skip either `UPDATE`: without it a client that was behind on revision could miss its lost
+backup is missing. Do not skip any `UPDATE`: without the first two a client that was behind on revision could miss its lost
 rows silently, and members of a team could be left with different versions of the same password.
 
 A restore also brings back team members, roles, invites and allowed networks as they were at the dump. Someone removed
 from a team after it has access to that team again: tell the team admins to check their members after a restore.
+
+Accounts go back to the dump too. Tell every user, and check the operators yourself:
+
+- **Master passwords and recovery keys** are the ones from the dump again. Users sign in with the password they had
+  then. Whoever changed one because it leaked must change it again right away: the leaked one works until they do.
+- **Two-step verification** is as it was: off again for whoever turned it on after the dump.
+- **Re-encrypted vaults** (a new account key) are back on the old key: re-encrypt again if the old key leaked.
+- **Deleted accounts** exist again, and operator rights granted or taken away since are undone.
 
 Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
 every run).
