@@ -195,6 +195,7 @@ describe("account-key rotation: a new signing key (signing key rotation)", () =>
     const fresh = await createUserKeys(generateKey());
     return {
       sign,
+      fresh,
       fields: {
         signPublicKey: sign.upload.signPublicKey,
         signPrivateKeyEnc: enc("newsign"),
@@ -216,9 +217,9 @@ describe("account-key rotation: a new signing key (signing key rotation)", () =>
     const w = await world();
     const { sign: old, team } = await withSignKeyAndTeam(w);
     const before = await signRow(w.userId);
-    const { sign, fields } = await replacing(w, team, null);
+    const { sign, fresh, fields } = await replacing(w, team, null);
     // Made by the old key: refused exactly like a key the account's signing key didn't vouch for.
-    const forged = { ...fields, keySig: signEncryptionKey(old.keys, w.userId, (await createUserKeys(generateKey())).keys.publicKey) };
+    const forged = { ...fields, keySig: signEncryptionKey(old.keys, w.userId, fresh.keys.publicKey) };
     let id = await start(w);
     expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, (await commitBody(w, forged)).body)).status).toBe(400);
     expect(await signRow(w.userId)).toEqual(before);
