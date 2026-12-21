@@ -1017,6 +1017,20 @@ export class FakeServer {
         m.wrappedTeamKey = b.wrappedTeamKey;
         return {};
       },
+      reconfirmMember: async (teamId, target, b) => {
+        log("reconfirmMember " + teamId);
+        // As apps/server/src/teams/members.ts: an admin, about a confirmed member who isn't suspended (not themselves),
+        // appends the next list at the team's key version; the member's sealed key and role stay.
+        const t = this.access(userId, teamId, true);
+        if (target === userId) throw this.verdict("validation", "Invalid request: you cannot re-confirm yourself", 400);
+        const m = t.members.get(target);
+        if (!m || m.status !== "confirmed" || m.suspended) this.notFound();
+        if (b.keyVersion !== t.space.keyVersion || b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
+        t.rosterSeq = b.rosterSeq;
+        t.rosterEnc = b.rosterEnc;
+        return {};
+      },
       setMemberRole: async (teamId, target, b) => {
         log("setMemberRole " + teamId);
         const t = this.access(userId, teamId, true);
