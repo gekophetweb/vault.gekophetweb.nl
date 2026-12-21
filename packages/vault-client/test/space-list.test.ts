@@ -14,6 +14,7 @@ import {
   openUserKeys,
   sealTeamKey,
   teamKeyAnchor,
+  toB64url,
   utf8,
   type SpaceList,
   type TeamKeyAnchor,
@@ -2093,5 +2094,69 @@ describe("SpaceListSync anchors", () => {
     const old = new SpaceListSync(spaceListCrypto(key, A), async () => {}, clock());
     old.load({ userId: A, teams: [], sealedKeys: [], spaceListRevision: 3 });
     expect(old.received()).toBe(true);
+  });
+});
+
+describe("SpaceListSync former signing keys", () => {
+  const local = { known: [], dropped: [], personal: new Set<string>() };
+  const at = () => new Date("2026-12-21T10:00:00.000Z");
+  const key = generateKey();
+  const crypto = () => spaceListCrypto(key, A);
+  const dto = async (list: SpaceList, revision = 1) => ({ enc: await crypto().encrypt(list), revision });
+  const list = (version: number, opaque?: Record<string, unknown>): SpaceList => ({
+    version,
+    entries: { t1: { state: "known", kind: "team", at: "2026-12-01T00:00:00.000Z" } },
+    ...(opaque ? { opaque } : {}),
+  });
+  const pub = (n: number) => toB64url(new Uint8Array(32).fill(n));
+  const fresh = () => {
+    const s = new SpaceListSync(crypto(), async () => {}, at);
+    s.load({ userId: A, teams: [], sealedKeys: [], spaceListReceived: true, spaceListVersion: 1, spaceListRevision: 1, spaceList: list(1) });
+    return s;
+  };
+
+  it("a former signing key is kept, survives a reload, a merge with another device's list and an older client's upload", async () => {
+    const s = fresh();
+    s.addFormerSignKey(pub(1), "2026-12-21T09:00:00.000Z");
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+    expect(s.canUpload()).toBe(true);
+    expect(s.cacheFields().spaceList!.opaque).toEqual({ [`former-sign-key:${pub(1)}`]: { at: "2026-12-21T09:00:00.000Z" } });
+
+    const reloaded = new SpaceListSync(crypto(), async () => {}, at);
+    reloaded.load({ userId: A, teams: [], sealedKeys: [], ...s.cacheFields() });
+    expect(reloaded.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // Another device's list that doesn't know the key.
+    await s.receive(await dto(list(5), 2), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // A list whose opaque came back unchanged through a client that can't read it.
+    const kept = s.cacheFields().spaceList!;
+    await s.receive(await dto({ ...kept, version: 9 }, 3), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // A key another device recorded joins ours.
+    await s.receive(await dto(list(11, { [`former-sign-key:${pub(2)}`]: { at: "2026-12-20T09:00:00.000Z" } }), 4), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1), pub(2)]));
+  });
+
+  it("an opaque entry that isn't a b64url 32-byte key is ignored", () => {
+    const s = fresh();
+    const short31 = toB64url(new Uint8Array(31).fill(7));
+    expect(short31).toHaveLength(42);
+    s.load({
+      userId: A,
+      teams: [],
+      sealedKeys: [],
+      ...s.cacheFields(),
+      spaceList: list(2, {
+        "former-sign-key:xyz": { at: "x" },
+        [`former-sign-key:${short31}`]: { at: "x" },
+        [`former-sign-key:${pub(3)}`]: { at: "x" },
+        "former-sign-key:": { at: "x" },
+        [`other:${pub(4)}`]: { at: "x" },
+      }),
+    });
+    expect(s.formerSignKeys()).toEqual(new Set([pub(3)]));
   });
 });
