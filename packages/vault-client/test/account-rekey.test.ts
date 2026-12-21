@@ -5,6 +5,7 @@ import {
   MemoryStorage,
   ROTATION_REFUSED,
   ROTATION_UNCERTAIN,
+  SIGN_KEYS_UNAVAILABLE,
   VaultAccount,
   KEY_WENT_BACK,
   OLD_PASSWORD_NEEDED,
@@ -228,6 +229,15 @@ describe("rotateAccountKey", () => {
     await b.sync();
     expect(names(b.personal.items())).toEqual(["Bank", "Mail", "Old"]);
     a.close();
+  });
+
+  it("refuses an account without a signing key, before anything is started (the keypair would only be re-wrapped)", async () => {
+    const { server, oldKey, a } = await seeded();
+    a.close();
+    const keys = server.user(A).keys!;
+    const keysOnly = { publicKey: keys.publicKey, privateKeyEnc: keys.privateKeyEnc };
+    await expect(rotateAccountKey({ ...input(server, oldKey), userKeys: keysOnly })).rejects.toMatchObject({ code: SIGN_KEYS_UNAVAILABLE });
+    expect(server.keyRotationCommits).toHaveLength(0);
   });
 
   it("refuses a vault the given key doesn't open, before anything is committed", async () => {

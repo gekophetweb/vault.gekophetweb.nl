@@ -159,6 +159,17 @@ export const USER_KEYS_CHANGED = "user_keys_changed";
 export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
 /** `VaultError` code: `signKeys()` while the signing key couldn't be uploaded at unlock (offline); the next unlock retries. */
 export const SIGN_KEYS_UNAVAILABLE = "sign_keys_unavailable";
+
+/**
+ * Throws SIGN_KEY_MISMATCH when `previous` (what this device last had from the server) held a signing key and
+ * `fresh` holds none. The server never removes one: a login answer without it would have this device make a new
+ * one, or open without one, and an account-key change then keep the old keypair (security review 2026-12-21).
+ */
+export function assertSignKeyKept(previous: UserKeysDto | null | undefined, fresh: UserKeysDto | null | undefined): void {
+  if (previous?.signPublicKey && fresh && !fresh.signPublicKey) {
+    throw new VaultError(SIGN_KEY_MISMATCH, "The server's answer left out your signing key. Don't trust this account's team lists.");
+  }
+}
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
 /**
@@ -1556,6 +1567,13 @@ export class VaultAccount {
     const invalid = () => new VaultError(ROSTER_INVALID, "This team's newest member list can't be checked here");
     if (!found) throw invalid();
     const { list } = found;
+    // Never a list older than the one this account verified (trust.s): the server could withhold the newer ones
+    // and have an honest check root the account on a list from before a removal, lowering its mark on every
+    // device. A list signed by this user would compare this device's half with itself.
+    if (this.belowVerified(teamId, list.body.seq) || list.body.signer === this.userId) {
+      found.key.fill(0);
+      throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
+    }
     const signer = list.body.members.find((m) => m.userId === list.body.signer);
     let adminKey: Uint8Array;
     try {
@@ -1590,6 +1608,10 @@ export class VaultAccount {
           const space = this.spaces.get(teamId);
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
           if (!space) throw new VaultError("not_found", "No such team");
+          // Again here: another device may have verified a newer list while the check ran.
+          if (this.belowVerified(teamId, list.body.seq)) {
+            throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
+          }
           const before = this.lists.entry(teamId)?.trust;
           const trust: TeamTrust = { a: admin, k, s: list.body.seq, h, at: before ? this.nowAfter(before.at) : this.clock().toISOString() };
           if (!this.lists.setTrust(teamId, trust)) throw new VaultError("unknown_team", "Accept the invite to this team first");
@@ -1604,6 +1626,12 @@ export class VaultAccount {
       this.checkLevels.forTeam(teamId),
     );
     return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin) });
+  }
+
+  /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
+  private belowVerified(teamId: string, seq: number): boolean {
+    const s = this.lists.entry(teamId)?.trust?.s;
+    return s !== undefined && seq < s;
   }
 
   /** What to say before this user trusts `admin` for the team (`AdminCheckWarning`), or null. */
@@ -2498,6 +2526,7 @@ export class VaultAccount {
     if (this.closed) throw new VaultLockedError();
     const gen = this.lockGen;
     const stored = userKeys ?? this.keysDto;
+    assertSignKeyKept(this.keysDto, stored);
     const keys = await openUserKeys(accountKey, stored);
     let opened: { dto: UserKeysDto; sign: SignKeys | null };
     try {

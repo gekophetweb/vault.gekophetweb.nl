@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decryptSpaceList, generateKey, newItemPayload, type ItemPayload, type SpaceList } from "@vault/core";
 import type { SpaceListDto } from "@vault/api-client";
-import { DEVICE_UNVOUCHED, MemoryStorage, VaultAccount } from "../src/index.js";
+import { DEVICE_UNVOUCHED, MemoryStorage, ROSTER_INVALID, VaultAccount } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer, autoVouchNewDevices } from "./fake-api.js";
@@ -155,6 +155,36 @@ describe("hostile server: a brand-new device is rolled back to before a removal"
     await c2.sync();
     expect(c2.team(teamId)!.keyVersion).toBe(2);
     expect(c2.team(teamId)!.trustState).toBe("trusted");
+  });
+
+  it("a re-check on that device never roots on a list older than the one the account verified", async () => {
+    const { w, a, c, teamId } = await team3();
+    const before = snapshot(w, teamId, C);
+    await a.remove(teamId, B);
+    await c.sync();
+    const trustNow = (await decryptSpaceList(w.keys[C]!, C, w.server.user(C).spaceList!.enc)).entries[teamId]!.trust!;
+
+    // The server replays the team from before the removal (the account's own list stays the newest one).
+    replay(w, teamId, C, { ...before, spaceList: clone(w.server.user(C).spaceList) });
+    const writes = w.server.team(teamId).space.writeSpaces.length;
+    const c2 = await openSigned(w, C);
+    await c2.sync();
+    await c.sync();
+    await c2.sync();
+    expect(c2.deviceUnvouched()).toBe(false);
+    expect(c2.team(teamId)).toBeUndefined();
+    expect(c2.teamsAwaitingCheck().map((t) => t.id)).toEqual([teamId]);
+
+    // An honest check with the admin, on the only (older) lists the server shows: refused, nothing changes.
+    await expect(c2.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    expect(internals(c2).lists.entry(teamId)?.trust).toMatchObject({ s: trustNow.s, h: trustNow.h });
+    await tryWrite(c2, teamId);
+    expect(writesUnder(w, teamId, writes, 1)).toEqual([]);
+    await c.sync();
+    expect((await decryptSpaceList(w.keys[C]!, C, w.server.user(C).spaceList!.enc)).entries[teamId]!.trust).toMatchObject({
+      s: trustNow.s,
+      h: trustNow.h,
+    });
   });
 
   it("an admin's new device, with the space list withheld, writes nothing under the key the removed member holds", async () => {

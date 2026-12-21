@@ -1,7 +1,7 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
 import { clearClipboardIfPending } from "./clipboard";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -266,6 +266,8 @@ export class ExtensionSession {
       await this.tokenWrite(() => local.setRefreshToken(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);

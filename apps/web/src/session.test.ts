@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount, rewrapForNewPassword } from "@vault/core";
-import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, type KeyChangeAnswer } from "@vault/vault-client";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, SIGN_KEY_MISMATCH, type KeyChangeAnswer } from "@vault/vault-client";
 import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -785,6 +785,18 @@ describe("Session.rotateAccountKey", () => {
     await s.unlock(server.password);
     expect(s.vault!.items().map((i) => i.payload.name)).toEqual(["Bank"]);
     s.dispose();
+  });
+
+  it("a sign-in whose answer drops the signing key this device had is refused, and nothing is cached", async () => {
+    const { server, storage, s } = await signedIn();
+    const had = (await storage.getAccount(USER_ID))!.keys!;
+    expect(had.signPublicKey).toBeTruthy();
+    s.dispose();
+    server.state.keys = { publicKey: had.publicKey, privateKeyEnc: had.privateKeyEnc };
+    const again = newSession(server, storage);
+    await expect(again.completeLogin(await again.prepareLogin("a@example.com", server.password))).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(had);
+    again.dispose();
   });
 
   it("refuses while changes on this device haven't reached the server, and starts nothing", async () => {

@@ -18,6 +18,7 @@ import {
   LOGIN_EXPIRED,
   LOGIN_EXPIRED_MESSAGE,
   assertLoginMatchesPrelogin,
+  assertSignKeyKept,
   PASSWORD_CHANGED_ELSEWHERE,
   PASSWORD_CHANGED_MESSAGE,
   ROTATION_UNCERTAIN,
@@ -509,6 +510,8 @@ export class Session {
     try {
       assertKdfParams(res.kdf, this.kdfMin);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -760,6 +763,8 @@ export class Session {
     const account = this.openAccountOrNull();
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
     if (!userId || !account || !rec) throw new VaultError("not_signed_in", "Unlock the vault first");
+    // Without a signing key the keypair can't be replaced (SIGN_KEYS_UNAVAILABLE): said before the password is asked for.
+    account.signKeys();
     const { authKey, accountKey } = await this.confirmPassword(password);
     let rotated: RotatedAccount | null = null;
     try {

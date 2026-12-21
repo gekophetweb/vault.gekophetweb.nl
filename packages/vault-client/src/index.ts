@@ -36,6 +36,7 @@ export {
 } from "./storage.js";
 export {
   SIGN_KEY_MISMATCH,
+  assertSignKeyKept,
   SIGN_KEYS_UNAVAILABLE,
   TEAM_ANCHOR_CONFLICT,
   TEAM_UNVERIFIED,

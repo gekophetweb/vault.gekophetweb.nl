@@ -9,13 +9,13 @@ import {
   generateKey,
   rekeyFolderName,
   rekeyItem,
-  rekeyPrivateKey,
   rekeySignPrivateKey,
   rekeySpaceList,
   replaceUserKeys,
   rewrapForNewPassword,
   type HeldTeamKey,
 } from "@vault/core";
+import { SIGN_KEYS_UNAVAILABLE } from "./account.js";
 import { materialApplied, replyLost } from "./key-change.js";
 import { personalCrypto } from "./space.js";
 
@@ -96,10 +96,10 @@ const ROW_OVERHEAD = 120;
 /**
  * Account-key rotation (password-vault design, "Account-key rotation"): moves everything the account key
  * encrypts under a new one. Every personal item (the trash too) gets a fresh item key, folder names and the
- * space list are sealed again. An account with a signing key also gets a new encryption keypair (account-key new
- * keypair design §3.1), vouched for by that unchanged signing key, with each team key it holds sealed again to the
- * new public key: whoever had the old account key had the old private key too. Without a signing key the keypair
- * stays, re-wrapped. The signing key itself always stays, so safety numbers and signed lists keep working. The rows go up in batches; the commit swaps it all in at once, with
+ * space list are sealed again. The account also gets a new encryption keypair (account-key new keypair design
+ * §3.1), vouched for by its signing key, with each team key it holds sealed again to the new public key: whoever
+ * had the old account key had the old private key too. Without a signing key it is refused (SIGN_KEYS_UNAVAILABLE).
+ * The rows go up in batches; the commit swaps it all in at once, with
  * new password material (same password, new salt) and a new recovery key, and signs out the other devices.
  *
  * Works from a fresh full sync, not from this device's cache. Pending local writes must be pushed first: the
@@ -116,13 +116,14 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
   try {
     const material = await rewrapForNewPassword(newKey, i.password, i.kdf);
     const recovery = await createRecoveryMaterial(newKey);
-    const sign = i.userKeys.signPublicKey && i.userKeys.signPrivateKeyEnc
-      ? { signPublicKey: i.userKeys.signPublicKey, signPrivateKeyEnc: i.userKeys.signPrivateKeyEnc }
-      : null;
-    const keptPrivateKeyEnc = sign ? null : await rekeyPrivateKey(i.accountKey, newKey, i.userKeys.privateKeyEnc);
-    const signPrivateKeyEnc = i.userKeys.signPrivateKeyEnc
-      ? await rekeySignPrivateKey(i.accountKey, newKey, i.userKeys.signPrivateKeyEnc)
-      : null;
+    // Never without a signing key: the keypair would only be re-wrapped, and whoever had the old account key would
+    // keep opening every team key sealed to this account (security review 2026-12-21). The server can make that
+    // happen by failing the signing key's upload at unlock, so this is refused, not done the old way.
+    if (!i.userKeys.signPublicKey || !i.userKeys.signPrivateKeyEnc) {
+      throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be set up yet. Lock and unlock the vault while online, then try again.");
+    }
+    const sign = { signPublicKey: i.userKeys.signPublicKey, signPrivateKeyEnc: i.userKeys.signPrivateKeyEnc };
+    const signPrivateKeyEnc = await rekeySignPrivateKey(i.accountKey, newKey, sign.signPrivateKeyEnc);
     const attempts = i.attempts ?? 3;
     for (let attempt = 1; ; attempt++) {
       const { rotationId } = await i.api.startKeyRotation();
@@ -135,8 +136,8 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
         ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
-      const keypair = sign ? await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? []) : null;
-      const privateKeyEnc = keypair?.privateKeyEnc ?? keptPrivateKeyEnc!;
+      const keypair = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? []);
+      const privateKeyEnc = keypair.privateKeyEnc;
       await i.beforeCommit?.();
       try {
         await i.api.commitKeyRotation(rotationId, {
@@ -152,7 +153,9 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
           privateKeyEnc,
           signPrivateKeyEnc,
           spaceList,
-          ...(keypair ? { publicKey: keypair.publicKey, keySig: keypair.keySig, teamKeys: keypair.teamKeys } : {}),
+          publicKey: keypair.publicKey,
+          keySig: keypair.keySig,
+          teamKeys: keypair.teamKeys,
         });
       } catch (e) {
         if (e instanceof ApiError && e.code === "conflict" && attempt < attempts) continue;
@@ -178,10 +181,11 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
         userKeys: {
           ...i.userKeys,
           privateKeyEnc,
-          ...(signPrivateKeyEnc ? { signPrivateKeyEnc } : {}),
-          ...(keypair ? { publicKey: keypair.publicKey, keySig: keypair.keySig } : {}),
+          signPrivateKeyEnc,
+          publicKey: keypair.publicKey,
+          keySig: keypair.keySig,
         },
-        newKeypair: keypair !== null,
+        newKeypair: true,
       };
     }
   } catch (e) {

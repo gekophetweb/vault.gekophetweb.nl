@@ -30,10 +30,16 @@ Goals
 
 Non-goals (accepted limits)
 - What the old key holder already read or copied stays read.
+- **Known gap (security review 2026-12-21):** the old key holder also holds the unchanged signing key, so together
+  with the server they can vouch for an X25519 key of their own as this user and receive new team keys. Fixed by
+  `2026-12-21-signing-key-rotation-design.md` (draft).
 - A **real team's current key** stays known to them until an admin of that team changes it: they opened it before.
   The change asks for that key change; it can't make it happen in teams where the user isn't an admin.
-- Accounts without a signing key yet (before signed lists) keep today's behaviour: their next unlock makes one, and
-  the change after that gets the new keypair.
+- Accounts without a signing key yet (before signed lists) can't change the account key: their next unlock makes
+  one, and the change after that gets the new keypair. Until then the change is refused (SIGN_KEYS_UNAVAILABLE),
+  never done by only re-wrapping the old keypair: a server could make that happen by failing the signing key's
+  upload at unlock (security review 2026-12-21). A sign-in whose answer leaves out a signing key this device
+  already had is refused too (SIGN_KEY_MISMATCH): the server never removes one.
 - Teams without a signed member list yet (v1) have nothing to vouch for the new key with. Access keeps working (the
   commit sealed the team key to the new key), but an admin's key change there stops with MEMBER_KEY_MISMATCH (on the
   user's own device: SELF_NOT_IN_ROTATION) instead of taking the server's word, and the team's error shows until an

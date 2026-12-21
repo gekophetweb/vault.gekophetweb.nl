@@ -53,6 +53,7 @@ import {
   teamCrypto,
   SIGN_KEY_MISMATCH,
   SIGN_KEYS_UNAVAILABLE,
+  assertSignKeyKept,
   SIGNED_ROSTERS_OFF,
   TEAM_KEY_ANCHOR_MISMATCH,
   TEAM_KEY_UNTRUSTED,
@@ -216,15 +217,40 @@ describe("VaultAccount", () => {
       expect(putSignKeyCalls(w, A)).toBe(1);
     });
 
+    /** An account from before signing keys (its keypair only), opened while the signing key's upload fails. */
+    async function withoutSignKey(w: World) {
+      const first = await open(w, A);
+      const dto = first.userKeysDto();
+      first.lock();
+      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
+      w.server.user(A).keys = keysOnly;
+      w.server.failSignKeyPuts = 1;
+      const a = await VaultAccount.open({ api: w.server.client(A), storage: new MemoryStorage(), userId: A, accountKey: w.keys[A]!, userKeys: keysOnly });
+      expect(() => a.signKeys()).toThrow(expect.objectContaining({ code: SIGN_KEYS_UNAVAILABLE }));
+      return { a, keysOnly };
+    }
+
     it("an account that has a keypair but no signing key gets one on unlock", async () => {
       const w = world();
-      const a = await open(w, A);
-      const keysOnly = { publicKey: a.userKeysDto().publicKey, privateKeyEnc: a.userKeysDto().privateKeyEnc };
-      w.server.user(A).keys = keysOnly;
+      const { a, keysOnly } = await withoutSignKey(w);
       a.lock();
       await a.unlock(w.keys[A]!, keysOnly);
-      expect(putSignKeyCalls(w, A)).toBe(2);
+      expect(putSignKeyCalls(w, A)).toBe(3);
       expect(w.server.user(A).keys!.signPublicKey).toBe(toB64url(a.signKeys().publicKey));
+    });
+
+    it("a server answer that drops the signing key this device had is sign_key_mismatch on unlock (nothing uploaded)", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const dto = a.userKeysDto();
+      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
+      a.lock();
+      await expect(a.unlock(w.keys[A]!, keysOnly)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+      expect(putSignKeyCalls(w, A)).toBe(1);
+      expect(() => assertSignKeyKept(dto, keysOnly)).toThrow(expect.objectContaining({ code: SIGN_KEY_MISMATCH }));
+      expect(() => assertSignKeyKept(keysOnly, keysOnly)).not.toThrow();
+      expect(() => assertSignKeyKept(null, keysOnly)).not.toThrow();
+      expect(() => assertSignKeyKept(dto, dto)).not.toThrow();
     });
 
     it("the uploaded keySig verifies for the key this device opened, not one the server serves", async () => {
@@ -266,10 +292,7 @@ describe("VaultAccount", () => {
 
     it("a signing key upload that fails (not 409) does not fail unlock: signKeys is unavailable until a later unlock uploads", async () => {
       const w = world();
-      const a = await open(w, A);
-      const dto = a.userKeysDto();
-      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
-      w.server.user(A).keys = keysOnly;
+      const { a, keysOnly } = await withoutSignKey(w);
       a.lock();
       w.server.failSignKeyPuts = 1;
       await a.unlock(w.keys[A]!, keysOnly);
