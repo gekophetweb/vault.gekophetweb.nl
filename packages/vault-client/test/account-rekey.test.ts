@@ -787,7 +787,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
   });
 
   it("two admins who both change keys before re-confirming each other: the second hands over, and re-confirms the first", async () => {
-    const { w, a, b, teamId } = await teams();
+    const { w, a, b, teamId, theirs: bTeam } = await teams();
     await a.setRole(teamId, B, "admin");
     await a.sync();
     await b.sync();
@@ -830,7 +830,58 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);
     await a2.sync();
     expect(a2.team(teamId)?.trustState).toBe("trusted");
-    expect(a2.teamsAwaitingReconfirm()).toEqual([]);
+    // Only "Theirs", where B alone is admin and hasn't re-confirmed A, still waits for that.
+    expect(a2.teamsAwaitingReconfirm()).toEqual([bTeam]);
+    a2.close();
+    b2.close();
+  });
+
+  it("two admins: the first, whose device walked to the second's hand-over, is listed as waiting for a re-confirm, shows its code, and opens the team after it", async () => {
+    const { w, a, b, teamId } = await teams();
+    await a.setRole(teamId, B, "admin");
+    await a.sync();
+    await b.sync();
+    // A changes first (no hand-over: B can still sign); B changes before re-confirming A and hands over.
+    await change(w, a);
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    await b.sync();
+    await change(w, b, [], B);
+    b.close();
+    const b2 = await openR(w, B);
+    await b2.sync();
+
+    // A's device takes B's hand-over only after a check with B, and the newest list still names A's former key:
+    // the team waits for B's re-confirm, closed, and B is the admin to show the code to. ("Theirs", which B alone
+    // administers, waits for the same re-confirm; only "Ops" is followed here.)
+    await a2.sync();
+    expect(a2.teamsAwaitingCheck().find((t) => t.id === teamId)).toMatchObject({ trustState: "waiting_check", admin: B });
+    expect(a2.teamsAwaitingReconfirm()).toContain(teamId);
+    expect(await a2.reconfirmAdmins(teamId)).toEqual([{ userId: B, email: EMAIL[B] }]);
+    const memberSide = await a2.showCodeForReconfirm(teamId, B);
+    const adminSide = await b2.reconfirm(teamId, A);
+    expect(await memberSide.submit(readOut(memberSide, adminSide))).toBe(true);
+    // Showing the code stores nothing here: the team stays closed until a list is trusted the normal way.
+    await a2.sync();
+    expect(a2.teamsAwaitingCheck().find((t) => t.id === teamId)).toMatchObject({ trustState: "waiting_check", admin: B });
+    expect(await adminSide.submit(readOut(adminSide, memberSide))).toBe(true);
+    await adminSide.commit();
+    await b2.sync();
+
+    // The newest list holds A's new key now: no longer waiting for a re-confirm, but for A's check with B on it.
+    await a2.sync();
+    expect(a2.teamsAwaitingReconfirm()).not.toContain(teamId);
+    expect(a2.teamsAwaitingCheck().find((t) => t.id === teamId)).toMatchObject({ trustState: "waiting_check", admin: B });
+    const check = await a2.checkWithAdmin(teamId);
+    const mine = { userId: A, key: a2.signKeys().publicKey };
+    const admin = { userId: B, key: b2.signKeys().publicKey };
+    const h = halfIndex(admin, mine);
+    const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
+    expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);
+    await a2.sync();
+    expect(a2.team(teamId)?.trustState).toBe("trusted");
+    expect(a2.teamsAwaitingReconfirm()).not.toContain(teamId);
     a2.close();
     b2.close();
   });

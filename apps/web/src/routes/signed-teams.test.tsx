@@ -410,6 +410,23 @@ describe("Teams page with rotateSignKey: a new key waiting for an admin", () => 
     w.session.dispose();
   });
 
+  it("a team closed at another admin's hand-over that still waits for their re-confirm offers the check with them too", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    // Two admins who both changed keys: this device waits for its check with B, and B still has to re-confirm it.
+    vi.spyOn(account, "teamsAwaitingCheck").mockReturnValue([{ id: teamId, trustState: "waiting_check", admin: B_ID, adminEmail: B_EMAIL }]);
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue([teamId]);
+    vi.spyOn(account, "reconfirmAdmins").mockResolvedValue([{ userId: B_ID, email: B_EMAIL }]);
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams waiting for an admin" }));
+    expect(block.getByText("Waiting for an admin to check your new key")).toBeTruthy();
+    expect(await block.findByRole("button", { name: `Check with ${B_EMAIL}` })).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Teams waiting for your check" })).getByText(`Waiting for your check with ${B_EMAIL}`)).toBeTruthy();
+    w.session.dispose();
+  });
+
   it("nothing about it when no team waits", async () => {
     const w = await teamWorld();
     signed(w.session.account!);

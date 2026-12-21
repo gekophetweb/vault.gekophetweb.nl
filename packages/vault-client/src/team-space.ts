@@ -221,6 +221,12 @@ export class TeamSpace {
    * held here stays, but nothing is synced or written until a check roots a list past it.
    */
   private handover = false;
+  /**
+   * While closed at an admin's hand-over: this user's signing key (canonical) in the newest list this device opened on
+   * that walk, null when there is none or it doesn't list this user. Shown only (VaultAccount.teamsAwaitingReconfirm):
+   * nothing is trusted from it.
+   */
+  handoverOwnSignKey: string | null = null;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
   private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
@@ -479,6 +485,7 @@ export class TeamSpace {
     this.roster ??= new RosterTrust(this.id, sc.me, sc.ownFormer ?? null);
     this.selfConflict = false;
     this.handover = false;
+    this.handoverOwnSignKey = null;
     let trust = sc.trust(this.id);
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const derived = new Map<number, Uint8Array>();
@@ -678,8 +685,9 @@ export class TeamSpace {
     const need = !cur || d !== null || (this.dto.rosterSeq ?? 0) > cur.body.seq || (trust.s ?? 0) > cur.body.seq;
     if (need) {
       let result;
+      let lists: RosterListDto[] = [];
       try {
-        const lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
+        lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
         result = await rt.adopt(lists, keyFor, trust, this.held);
         if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
@@ -719,6 +727,13 @@ export class TeamSpace {
         // The re-check path (`checkWithAdmin`): the user checks the admin's new key, which roots the newest list.
         this.handover = true;
         this.setWaiting(result.admin, ctx.userId);
+        // When this user's own key changed too, the newest list may still name the key it replaced: then the admin
+        // has to re-confirm this user before the check can pass (VaultAccount.teamsAwaitingReconfirm).
+        const newest = await this.openListOf(ctx, lists, "newest");
+        newest?.key.fill(0);
+        if (!ctx.stillUnlocked()) throw new VaultLockedError();
+        const own = newest?.list.body.members.find((m) => m.userId.toLowerCase() === ctx.userId.toLowerCase());
+        this.handoverOwnSignKey = canonicalKey(own?.signPublicKey);
         return;
       }
       if (result.state === "broken") {

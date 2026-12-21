@@ -197,6 +197,24 @@ describe("VaultData re-confirm (signing-key rotation): the member shows their co
     expect(showCodeForReconfirm).toHaveBeenCalledTimes(1);
   });
 
+  it("starts it for a team closed here (another admin's hand-over) that the account lists as waiting for a re-confirm", async () => {
+    // Closed teams aren't in `teams()`: the account's list alone says the team waits.
+    const checkSession = session();
+    const showCodeForReconfirm = vi.fn(async (_teamId: string, userId: string) => Object.assign(checkSession, { admin: { userId, email: "b@example.com" } }));
+    const account = {
+      signedRosters: true,
+      teams: () => [],
+      teamsAwaitingReconfirm: () => ["t9"],
+      showCodeForReconfirm,
+    } as unknown as AccountLike;
+    const d = new VaultData(() => account);
+    expect(d.teamsAwaitingReconfirm()).toEqual([{ id: "t9", name: "A team" }]);
+    const check = await d.startReconfirmCheck("t9", "u2");
+    expect(showCodeForReconfirm).toHaveBeenCalledWith("t9", "u2");
+    expect(check.reconfirm).toBe(true);
+    expect(check.adminLabel).toBe("b@example.com");
+  });
+
   it("nothing while locked or with signed lists off", async () => {
     await expect(new VaultData(() => null).startReconfirmCheck("t1", "u1")).rejects.toMatchObject({ code: "locked" });
     expect(await new VaultData(() => null).reconfirmAdmins("t1")).toEqual([]);

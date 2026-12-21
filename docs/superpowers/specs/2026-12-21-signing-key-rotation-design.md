@@ -126,7 +126,10 @@ the old one. So:
   from the listed one (their own key changed and nobody re-confirmed them yet: their lists no longer verify). Without
   the second case two admins who both change keys before re-confirming each other would leave nobody who can sign.
   The admin who changes second hands over, then re-confirms the first; the first one's device waits on that
-  hand-over and checks with them on the newest list once it holds its new keys (a second check, accepted for now). The user's device signs one **handover list** with the old
+  hand-over and checks with them on the newest list once it holds its new keys (a second check, accepted for now).
+  Until then (the newest list still names a key the first one replaced) its device also lists the team as "Waiting for
+  an admin to check your new key", so it can show its code for that re-confirm; that stores nothing, and the team
+  stays closed. The user's device signs one **handover list** with the old
   signing key, held in memory only during the change (before the commit, never stored), that replaces the user's
   own entry with the new keys, and nothing else (same members, roles, key version). The old key is wiped after.
   **As built, a hand-over is two lists in the same commit:** the first, signed by the old key, swaps the user's own

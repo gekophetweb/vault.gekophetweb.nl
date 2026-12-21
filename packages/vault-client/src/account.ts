@@ -1870,14 +1870,24 @@ export class VaultAccount {
   /**
    * Teams whose trusted list names this user under another signing key than the account's now (signing-key rotation
    * design §4.5): after a key change, until an admin re-confirms them ("Waiting for an admin to check your new key").
-   * They keep the team key they hold and take nothing new meanwhile. Empty while signing-key rotation is off.
+   * They keep the team key they hold and take nothing new meanwhile. Also a team closed at another admin's hand-over
+   * whose newest list still names this user under a key this account replaced (two admins who both changed keys, the
+   * first one's device): the check with that admin can't pass until they re-confirm this user, and showing the code
+   * stores nothing, so the team stays closed until then. Empty while signing-key rotation is off.
    */
   teamsAwaitingReconfirm(): string[] {
     if (!this.rotateSignKey || !this.sign) return [];
     const mine = toB64url(this.sign.publicKey);
+    const former = new Set([...this.lists.formerSignKeys()].map(canonicalKey));
     const out: string[] = [];
     for (const s of this.spaces.values()) {
-      if (!this.signedTeam(s) || s.trustState !== "trusted") continue;
+      if (!this.signedTeam(s)) continue;
+      if (s.trustState === "waiting_check") {
+        const own = s.handoverOwnSignKey;
+        if (own !== null && own !== mine && former.has(own)) out.push(s.id);
+        continue;
+      }
+      if (s.trustState !== "trusted") continue;
       const own = s.roster?.current()?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
       if (own && canonicalKey(own.signPublicKey) !== mine) out.push(s.id);
     }
