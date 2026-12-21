@@ -390,7 +390,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
     const now = deps.clock();
     const sessionId = uuidv7();
-    const refresh = makeRefreshToken(sessionId);
+    const refresh = makeRefreshToken(config.jwtSecret, sessionId);
     // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
     // re-encryption that landed meanwhile signed out every session, and must not miss this one.
     await db.orm.transaction(async (tx) => {
@@ -444,7 +444,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const denied = () => fail(c, 401, "unauthorized", "Session expired");
     // Another request (another tab) rotated this token a moment ago: not a logout, re-read the tokens.
     const superseded = () => fail(c, 409, "refresh_superseded", "This refresh token was just rotated by another request");
-    const parsed = parseRefreshToken(refreshToken);
+    const parsed = parseRefreshToken(config.jwtSecret, refreshToken);
     if (!parsed) return denied();
     const { sessionId, hash: h } = parsed;
 
@@ -452,7 +452,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!cur || cur.revokedAt || cur.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return denied();
 
     if (h === cur.refreshTokenHash) {
-      const next = makeRefreshToken(sessionId);
+      const next = makeRefreshToken(config.jwtSecret, sessionId);
       const rotated = await db.orm
         .update(sessions)
         .set({ refreshTokenHash: next.hash, prevRefreshTokenHash: h, rotatedAt: now, lastSeenAt: now })
@@ -466,15 +466,17 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       });
     }
 
-    // Not the token just replaced: a wrong secret, or one rotated out earlier (only the last hash is kept). Refused,
-    // nothing revoked: the session id is in every access token, expired ones too, so a guessed secret must not be
-    // enough to sign the device out.
-    if (cur.prevRefreshTokenHash !== h) return denied();
+    const previous = cur.prevRefreshTokenHash === h;
+    // Neither the current token nor the one just replaced, and not one this server made for the session: a guess.
+    // Refused, nothing revoked: the session id is in every access token, expired ones too, so a guessed secret must
+    // not be enough to sign the device out.
+    if (!previous && !parsed.issued) return denied();
 
     // The token just replaced, presented again within the grace window: a benign concurrent refresh.
-    if (cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) return superseded();
+    if (previous && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) return superseded();
 
-    // The token just replaced, after the window: a real secret used twice, so assume theft.
+    // A real secret used twice: the one just replaced after the window, or an older one (someone rotated it twice
+    // to hide the reuse). Assume theft.
     await db.orm
       .update(sessions)
       .set({ revokedAt: now })
