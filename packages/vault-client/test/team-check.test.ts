@@ -1062,7 +1062,10 @@ describe("re-confirming a member's new signing key (signing-key rotation, design
     expect(stoppedOnB(a, teamId)).toBe(true);
 
     const check = await a.reconfirm(teamId, B);
-    const member = await memberSide(w, teamId, sign.publicKey);
+    // B's new device shows B's code for the re-confirm, and checks A's.
+    const member = await b2.showCodeForReconfirm(teamId, A);
+    expect(toB64url(b2.signKeys().publicKey)).toBe(toB64url(sign.publicKey));
+    expect(await member.submit(readOut(member, check))).toBe(true);
     expect(await check.submit(readOut(check, member))).toBe(true);
     await check.commit();
 

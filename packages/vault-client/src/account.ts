@@ -1851,6 +1851,85 @@ export class VaultAccount {
   }
 
   /**
+   * The admins a member can show their code to for a re-confirm (`showCodeForReconfirm`): the admins of the newest
+   * member list of the team this device can open, other than this user, with their emails when the server gives them
+   * ("" otherwise). Sorted by user id. Empty while signing-key rotation or signed lists are off, or with no list here.
+   */
+  async reconfirmAdmins(teamId: string): Promise<{ userId: string; email: string }[]> {
+    if (!this.signedRosters || !this.rotateSignKey) return [];
+    const list = await this.newestListOf(teamId).catch((err: unknown) => {
+      if (err instanceof VaultLockedError || (err instanceof ApiError && err.code === "unauthorized")) throw err;
+      return null;
+    });
+    if (!list) return [];
+    const ids = list.body.members.filter((m) => m.role === "admin" && m.userId.toLowerCase() !== this.userId.toLowerCase()).map((m) => m.userId);
+    if (ids.length === 0) return [];
+    const emails = await this.teamAdminEmails(teamId);
+    return ids.sort().map((userId) => ({ userId, email: emails?.get(userId) ?? "" }));
+  }
+
+  /**
+   * The member's side of a re-confirm (signing-key rotation design §4.3), on a device of the user whose account keys
+   * changed: the safety-number check of this device's (new) signing key and the key of `adminUserId` in the newest
+   * member list of the team this device can open, while that admin runs `reconfirm` on theirs. Each reads out their own
+   * code (`groups`) and types the other's. A pass stores nothing here: only the admin's device acts on the check (it
+   * signs the list that takes in this user's new keys), so the list's word is enough to name the admin's key: a key
+   * the server made up only makes this side miss. That newest list may be past the one this device trusts (an admin's
+   * hand-over it waits for a check on), so a team closed here can still be re-confirmed.
+   *
+   * ROSTER_INVALID unless `adminUserId` is an admin in that list and isn't this user; `unknown_team` for a team the
+   * space list doesn't hold as a known team; SIGNED_ROSTERS_OFF while signed lists or signing-key rotation are off.
+   */
+  async showCodeForReconfirm(teamId: string, adminUserId: string): Promise<CheckSession & { admin: { userId: string; email: string } }> {
+    if (!this.signedRosters || !this.rotateSignKey) throw new VaultError(SIGNED_ROSTERS_OFF, "Re-confirming isn't on yet");
+    const mine = new Uint8Array(this.signKeys().publicKey);
+    const gen = this.lockGen;
+    const id = adminUserId.toLowerCase();
+    const invalid = () => new VaultError(ROSTER_INVALID, "This person isn't an admin in the team's member list");
+    if (id === this.userId.toLowerCase()) throw invalid();
+    const list = await this.newestListOf(teamId);
+    const admin = list?.body.members.find((m) => m.userId.toLowerCase() === id && m.role === "admin");
+    const theirs = admin ? safeB64url(admin.signPublicKey) : null;
+    // A key equal to this device's own would compare this device's half with itself.
+    if (!admin || !theirs || toB64url(theirs) === toB64url(mine)) throw invalid();
+    const email = (await this.teamAdminEmails(teamId))?.get(admin.userId) ?? "";
+    const check = await startCheck(
+      { userId: this.userId, key: mine },
+      { userId: admin.userId, key: theirs },
+      async () => {
+        if (this.lockGen !== gen) throw new VaultLockedError();
+      },
+      this.checkLevels.forTeam(teamId),
+    );
+    return Object.assign(check, { admin: { userId: admin.userId, email } });
+  }
+
+  /**
+   * The newest member list of a known team this device can open (`openListOf` "newest"), unverified; null when none
+   * opens. `unknown_team` for a team the space list doesn't hold as a known team.
+   */
+  private async newestListOf(teamId: string): Promise<SignedRoster | null> {
+    const e = this.lists.entry(teamId);
+    const s = this.spaces.get(teamId);
+    if (e?.state !== "known" || e.kind !== "team" || !s) throw new VaultError("unknown_team", "Accept the invite to this team first");
+    const ctx = this.activateContext();
+    if (!ctx) throw new VaultLockedError();
+    const { rosters } = await this.api.teamRosters(teamId, 0);
+    const found = await s.openListOf(ctx, rosters, "newest");
+    found?.key.fill(0);
+    return found?.list ?? null;
+  }
+
+  /** The team's admins by email (R38), kept for `emailOf`; null when they can't be fetched now. */
+  private async teamAdminEmails(teamId: string): Promise<ReadonlyMap<string, string> | null> {
+    const admins = await this.api.teamAdmins(teamId).catch(() => null);
+    if (!admins) return null;
+    const emails = new Map(admins.admins.map((x) => [x.userId, x.email] as const));
+    this.adminEmails.set(teamId, emails);
+    return emails;
+  }
+
+  /**
    * Records `signPublicKey` (b64url) in the space list as a signing key this account replaced, and uploads the list
    * (signing-key rotation design §4.4). An account-key change calls it before it re-keys the list, so the account's
    * other devices take its hand-over lists; `rotateAccountKey` checks that the server's list holds it.

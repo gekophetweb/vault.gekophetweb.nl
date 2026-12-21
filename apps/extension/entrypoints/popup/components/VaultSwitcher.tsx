@@ -113,6 +113,10 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
               <li key={t.id} className="team-row">
                 <span>{t.name ?? "A team"}</span>
                 <span className="hint">Waiting for an admin to check your new key</span>
+                {/* The admin checks again on their device while you show your code: in the web app (and on the phone). */}
+                <a href={`${state.server}/teams`} target="_blank" rel="noreferrer">
+                  Open the web app to check with an admin
+                </a>
               </li>
             ))}
           </ul>

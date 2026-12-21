@@ -695,6 +695,24 @@ export class MobileSession {
     return this.data.teamsAwaitingReconfirm();
   }
 
+  /** The admins who can check the user's new key in a team `teamsAwaitingReconfirm` lists. */
+  async reconfirmAdmins(teamId: string): Promise<{ userId: string; label: string }[]> {
+    try {
+      return await this.data.reconfirmAdmins(teamId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
+  /** Starts the user's side of an admin's re-confirm of their new key (they show their code, and check the admin's). */
+  async startReconfirmCheck(teamId: string, adminUserId: string): Promise<TeamCheck> {
+    try {
+      return await this.data.startReconfirmCheck(teamId, adminUserId);
+    } catch (e) {
+      throw networkAware(e);
+    }
+  }
+
   /** Starts the member's safety-number check with an admin of a team `teamsToCheck` lists. */
   async startTeamCheck(teamId: string): Promise<TeamCheck> {
     try {

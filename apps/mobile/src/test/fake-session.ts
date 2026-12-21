@@ -90,6 +90,9 @@ export class FakeSession {
   readonly teamsToCheck = jest.fn(() => this.awaiting);
   readonly teamsAwaitingReconfirm = jest.fn(() => this.reconfirmWait);
   readonly startTeamCheck = jest.fn<Promise<TeamCheck>, [teamId: string]>(async () => this.teamCheck);
+  reconfirmAdminList: { userId: string; label: string }[] = [{ userId: "u1", label: "ann@example.com" }];
+  readonly reconfirmAdmins = jest.fn<Promise<{ userId: string; label: string }[]>, [teamId: string]>(async () => this.reconfirmAdminList);
+  readonly startReconfirmCheck = jest.fn<Promise<TeamCheck>, [teamId: string, adminUserId: string]>(async () => this.teamCheck);
   readonly mismatchedTeams = jest.fn(() => this.mismatched);
   readonly deviceUnvouched = jest.fn(() => this.unvouched);
   readonly vouchDevice = jest.fn<Promise<void>, []>(async () => {

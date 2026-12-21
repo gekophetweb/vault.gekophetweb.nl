@@ -112,6 +112,32 @@ export function MemberCheck({
   );
 }
 
+/**
+ * The member's side of a re-confirm after their account key changed (`showCodeForReconfirm`): they read out their code
+ * to the admin, who runs "Check again" on their device; nothing is kept here, the admin's device adds the new key.
+ */
+export function MemberReconfirmCheck({
+  account,
+  teamId,
+  admin,
+  onClose,
+}: {
+  account: VaultAccount;
+  teamId: string;
+  admin: { userId: string; email: string };
+  onClose: () => void;
+}) {
+  return (
+    <CheckPanel
+      onClose={onClose}
+      start={async () => {
+        const s = await account.showCodeForReconfirm(teamId, admin.userId);
+        return { session: s, name: s.admin.email || admin.email || "an admin" };
+      }}
+    />
+  );
+}
+
 /** An admin's check with a member already confirmed (`checkMember`). */
 export function AdminMemberCheck({
   account,

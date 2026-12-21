@@ -27,8 +27,10 @@ import {
   HANDOVER_REFUSED,
   HandoverRefusedError,
   MemoryStorage,
+  ROSTER_INVALID,
   ROTATION_REFUSED,
   ROTATION_UNCERTAIN,
+  SIGNED_ROSTERS_OFF,
   SIGN_KEYS_UNAVAILABLE,
   VaultAccount,
   KEY_WENT_BACK,
@@ -714,6 +716,68 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       expect(await verifyRosterStep(prev, l, keys.get(l.body.keyVersion)!)).toEqual({ ok: true });
     }
     a2.close();
+    b.close();
+  });
+
+  /** `asker` typing what `reader` reads out: the groups of `reader`'s own code that `asker` asks for. */
+  const readOut = (asker: { ask: readonly number[] }, reader: { groups: readonly string[] }) => asker.ask.map((i) => reader.groups[i]!);
+
+  it("a member's new key is re-confirmed end to end: the member shows their code, the admin checks again, the team opens", async () => {
+    const { w, a, b, theirs } = await teams();
+    await change(w, a);
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    // In "Theirs" A is a member: the list still names A's old signing key until B re-confirms A.
+    expect(a2.teamsAwaitingReconfirm()).toEqual([theirs]);
+    expect(await a2.reconfirmAdmins(theirs)).toEqual([{ userId: B, email: EMAIL[B] }]);
+    await b.sync();
+    expect(await b.membersToReconfirm(theirs)).toEqual([A]);
+
+    const adminSide = await b.reconfirm(theirs, A);
+    const memberSide = await a2.showCodeForReconfirm(theirs, B);
+    expect(memberSide.admin).toEqual({ userId: B, email: EMAIL[B] });
+    // Each reads out their own code; the other types what they ask for.
+    expect(await memberSide.submit(readOut(memberSide, adminSide))).toBe(true);
+    expect(await adminSide.submit(readOut(adminSide, memberSide))).toBe(true);
+    await adminSide.commit();
+
+    // B's key change that stopped on A goes through, sealed to A's new key; A's devices take the list and the key.
+    await b.sync();
+    expect(b.team(theirs)!.lastError).toBeNull();
+    expect(w.server.team(theirs).space.keyVersion).toBe(2);
+    await a2.sync();
+    expect(a2.teamsAwaitingReconfirm()).toEqual([]);
+    expect(a2.team(theirs)?.trustState).toBe("trusted");
+    expect(a2.team(theirs)?.keyVersion).toBe(2);
+    a2.close();
+    b.close();
+  });
+
+  it("the member's code is refused for someone who isn't an admin, for themselves, and with the flag off", async () => {
+    const { w, a, b, teamId, theirs } = await teams();
+    await change(w, a);
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    // In "Ops" B is a member, not an admin; nobody re-confirms anyone with themselves.
+    await expect(a2.showCodeForReconfirm(teamId, B)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    await expect(a2.showCodeForReconfirm(theirs, A)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    expect(await a2.reconfirmAdmins(teamId)).toEqual([]);
+    a2.close();
+    const off = await VaultAccount.open({
+      signedRosters: true,
+      api: w.server.client(A),
+      storage: new MemoryStorage(),
+      userId: A,
+      accountKey: w.keys[A]!,
+      accountKeyVersion: w.server.user(A).accountKeyVersion,
+      userKeys: w.server.user(A).keys,
+    });
+    await off.sync();
+    await expect(off.showCodeForReconfirm(theirs, B)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
+    expect(await off.reconfirmAdmins(theirs)).toEqual([]);
+    off.close();
     b.close();
   });
 

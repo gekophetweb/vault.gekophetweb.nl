@@ -9,7 +9,7 @@ import { SessionProvider } from "../src/ui/session-context";
 
 const mockPush = jest.fn();
 const mockBack = jest.fn();
-let mockParams: { team?: string } = { team: "t1" };
+let mockParams: { team?: string; reconfirm?: string } = { team: "t1" };
 jest.mock("expo-router", () => ({
   useRouter: () => ({ push: mockPush, back: mockBack }),
   useLocalSearchParams: () => mockParams,
@@ -141,6 +141,53 @@ describe("team-check screen", () => {
   });
 });
 
+describe("team-check screen: the member's side of a re-confirm (new account key)", () => {
+  async function open(admins: { userId: string; label: string }[]) {
+    mockParams = { team: "t1", reconfirm: "1" };
+    const fake = new FakeSession({ phase: "unlocked" });
+    fake.reconfirmAdminList = admins;
+    const c = check(fake, { adminLabel: admins[0]?.label ?? "", reconfirm: true });
+    await render(
+      <SessionProvider session={fake.asSession()}>
+        <TeamCheckScreen />
+      </SessionProvider>,
+    );
+    return { fake, c };
+  }
+
+  it("with one admin, starts at once: shows the code, nothing about trusting the admin, and passes on their digits", async () => {
+    const { fake, c } = await open([{ userId: "u1", label: "ann@example.com" }]);
+    await screen.findByText("Check with ann@example.com");
+    expect(fake.reconfirmAdmins).toHaveBeenCalledWith("t1");
+    expect(fake.startReconfirmCheck).toHaveBeenCalledWith("t1", "u1");
+    expect(fake.startTeamCheck).not.toHaveBeenCalled();
+    expect(screen.queryByText(/becomes the admin you trust/)).toBeNull();
+    expect(screen.getByText(/checks again on their device/)).toBeTruthy();
+    expect(screen.getByText("10000")).toBeTruthy();
+    await next();
+    await fireEvent.changeText(screen.getByLabelText("Group 3"), "30002");
+    await fireEvent.changeText(screen.getByLabelText("Group 8"), "30007");
+    await fireEvent.press(screen.getByRole("button", { name: "Check" }));
+    await waitFor(() => expect(c.submit).toHaveBeenCalledWith(["30002", "30007"]));
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+  });
+
+  it("with more admins, asks which one first", async () => {
+    const { fake } = await open([
+      { userId: "u1", label: "ann@example.com" },
+      { userId: "u2", label: "bo@example.com" },
+    ]);
+    await fireEvent.press(await screen.findByRole("button", { name: "Check with bo@example.com" }));
+    expect(fake.startReconfirmCheck).toHaveBeenCalledWith("t1", "u2");
+    expect(await screen.findByText("10000")).toBeTruthy();
+  });
+
+  it("says so when no admin can check", async () => {
+    await open([]);
+    expect(await screen.findByText(/No admin of this team can check your new key/)).toBeTruthy();
+  });
+});
+
 describe("vault list: teams waiting for a check", () => {
   async function list(awaiting: FakeSession["awaiting"], reconfirmWait: FakeSession["reconfirmWait"] = []) {
     const fake = new FakeSession({ phase: "unlocked" });
@@ -169,11 +216,13 @@ describe("vault list: teams waiting for a check", () => {
     expect(mockPush).toHaveBeenCalledWith({ pathname: "/team-check", params: { team: "t2" } });
   });
 
-  it("lists a team waiting for an admin to check the new key, with no button", async () => {
+  it("lists a team waiting for an admin to check the new key, with Check with an admin opening its re-confirm", async () => {
     await list([], [{ id: "t5", name: "Crew" }]);
     expect(screen.getByText("Crew")).toBeTruthy();
     expect(screen.getByText("Waiting for an admin to check your new key")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "Check with an admin" }));
+    expect(mockPush).toHaveBeenCalledWith({ pathname: "/team-check", params: { team: "t5", reconfirm: "1" } });
   });
 
   it("lists a team that can't be verified here with its line and no Check now (R37)", async () => {

@@ -389,6 +389,27 @@ describe("Teams page with rotateSignKey: a new key waiting for an admin", () => 
     w.session.dispose();
   });
 
+  it('"Check with" an admin shows this user\'s code for the re-confirm and checks theirs; Done after it passed', async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue([teamId]);
+    vi.spyOn(account, "reconfirmAdmins").mockResolvedValue([{ userId: B_ID, email: B_EMAIL }]);
+    const show = vi.spyOn(account, "showCodeForReconfirm").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
+    const user = userEvent.setup();
+    renderAt(w.session, "/teams");
+    const block = within(await screen.findByRole("region", { name: "Teams waiting for an admin" }));
+    await user.click(await block.findByRole("button", { name: `Check with ${B_EMAIL}` }));
+    expect(show).toHaveBeenCalledWith(teamId, B_ID);
+    expect(await screen.findByText(`Check with ${B_EMAIL}`, { selector: "h3" })).toBeTruthy();
+    await typeRight(user);
+    expect(await screen.findByText("Checked: the number matches.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Safety-number check" })).toBeNull());
+    w.session.dispose();
+  });
+
   it("nothing about it when no team waits", async () => {
     const w = await teamWorld();
     signed(w.session.account!);
