@@ -54,7 +54,7 @@ import { RosterTrust, nextRoster } from "./roster-trust.js";
 import type { HeldVault } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { MemberCheckNeededError, REMOVED_MEMBER_BACK, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
@@ -1132,6 +1132,7 @@ export class VaultAccount {
                   now: this.clock,
                   ...(labels ? { labels } : {}),
                   signKeyChecked: (entry: RosterMember) => this.signKeyChecked(teamId, list, teamKey!.key, entry),
+                  rotateSignKey: this.rotateSignKey,
                 },
               }
             : {}),
@@ -1140,7 +1141,7 @@ export class VaultAccount {
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "unauthorized") throw err;
-        if (err instanceof MemberCheckNeededError) {
+        if (err instanceof MemberCheckNeededError || err instanceof ReconfirmNeededError) {
           const set = this.keyCheckNeeded.get(teamId) ?? new Set<string>();
           set.add(err.userId);
           this.keyCheckNeeded.set(teamId, set);

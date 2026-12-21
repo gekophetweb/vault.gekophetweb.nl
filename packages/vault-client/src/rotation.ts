@@ -63,6 +63,30 @@ export class MemberCheckNeededError extends VaultError {
   }
 }
 
+/**
+ * VaultError code (`rotateSignKey` on): a member's account key changed together with their signing key. Their new
+ * keys are taken only after an admin checked the safety number with them again (`reconfirm`).
+ */
+export const RECONFIRM_NEEDED = "reconfirm_needed";
+/**
+ * VaultError code (`rotateSignKey` on): a member's encryption key changed under the signing key the trusted list
+ * holds, so nothing proves the member made it (a change by an older app, or a forgery by the old account key).
+ */
+export const MEMBER_REKEY_NEEDED = "member_rekey_needed";
+
+/** RECONFIRM_NEEDED, naming the member (`userId` as the trusted list has it). */
+export class ReconfirmNeededError extends VaultError {
+  constructor(
+    readonly userId: string,
+    email: string,
+  ) {
+    super(
+      RECONFIRM_NEEDED,
+      `${email} has a new account key. Check the safety number with them again under Members; the team key is changed after that.`,
+    );
+  }
+}
+
 /** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
 const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {
   try {
@@ -116,6 +140,11 @@ export type RotateInput = {
      * encryption key changed. Absent: nobody's, so no key change is taken.
      */
     signKeyChecked?: (entry: RosterMember) => Promise<boolean>;
+    /**
+     * AccountOptions.rotateSignKey: a member's changed encryption key is never taken from the members view. It comes
+     * only through a re-confirm (a new signing key) or after the member re-encrypts (the same one).
+     */
+    rotateSignKey?: boolean;
   };
   /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
   ready?: () => void;
@@ -232,6 +261,15 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       // A member who changed their encryption key (account-key new keypair design §3.4): taken only when their own
       // signing key, the one in the list this device trusts, vouches for it. Never on the server's word.
       const entry = i.signed?.roster.body.members.find((x) => x.userId.toLowerCase() === m.userId!.toLowerCase());
+      if (i.signed?.rotateSignKey && entry && entry.userId.toLowerCase() !== i.userId.toLowerCase()) {
+        // The old account key could vouch for any encryption key under the listed signing key, so it is never enough.
+        // A new signing key needs the safety number checked again; the same one means a change by an older app.
+        if (m.signPublicKey && !sameKey(m.signPublicKey, entry.signPublicKey)) throw new ReconfirmNeededError(entry.userId, m.email);
+        throw new VaultError(
+          MEMBER_REKEY_NEEDED,
+          `${m.email} changed their account key with an older app. Ask them to re-encrypt their vault again; the team key is changed after that.`,
+        );
+      }
       if (!entry || !m.keySig || !vouched(entry.signPublicKey, entry.userId, m.publicKey, m.keySig)) {
         throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
       }

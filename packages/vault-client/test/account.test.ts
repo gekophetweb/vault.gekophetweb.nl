@@ -43,6 +43,8 @@ import {
   CONFLICT_FIELD,
   FIRST_LIST_BLOCKED,
   MEMBER_CHECK_NEEDED,
+  MEMBER_REKEY_NEEDED,
+  RECONFIRM_NEEDED,
   MemoryStorage,
   REMOVAL_UNFINISHED,
   ROSTER_INVALID,
@@ -1889,6 +1891,67 @@ describe("VaultAccount", () => {
         await a.sync();
         expect(a.team(teamId)!.lastError?.code).toBe("member_key_mismatch");
         expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      });
+
+      describe("rotateSignKey on: a changed key of a member is taken only through a re-confirm", () => {
+        /** A's second device with the flag on (A administers the team). */
+        const flagged = (w: World) => VaultAccount.open({
+          signedRosters: true,
+          rotateSignKey: true,
+          api: w.server.client(A),
+          storage: new MemoryStorage(),
+          userId: A,
+          accountKey: w.keys[A]!,
+          userKeys: w.server.user(A).keys,
+        });
+
+        it("a forged encryption key under the member's old (listed) signing key is never sealed to", async () => {
+          const { w, b, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          const forgedPair = generateKeyPair();
+          const keys = w.server.user(B).keys!;
+          w.server.user(B).keys = { ...keys, publicKey: toB64url(forgedPair.publicKey), keySig: signEncryptionKey(b.signKeys(), B, forgedPair.publicKey) };
+          w.server.team(teamId).rotationPending = true;
+          const from = w.server.calls.length;
+          await a.sync();
+          expect(a.team(teamId)!.lastError?.code).toBe(MEMBER_REKEY_NEEDED);
+          expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam"))).toEqual([]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+        });
+
+        it("a new encryption key under the unchanged signing key asks the member to re-encrypt", async () => {
+          const { w, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          await reencrypt(w, B);
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toMatchObject({ code: MEMBER_REKEY_NEEDED, message: expect.stringContaining(EMAIL[B]!) });
+          expect(a.team(teamId)!.lastError!.message).toContain("re-encrypt");
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+        });
+
+        it("a new signing key in the members view asks for a re-confirm", async () => {
+          const { w, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          const fresh = await createSignKeys(generateKey());
+          const pair = generateKeyPair();
+          const keys = w.server.user(B).keys!;
+          w.server.user(B).keys = {
+            ...keys,
+            publicKey: toB64url(pair.publicKey),
+            signPublicKey: fresh.upload.signPublicKey,
+            keySig: signEncryptionKey(fresh.keys, B, pair.publicKey),
+          };
+          w.server.team(teamId).rotationPending = true;
+          const from = w.server.calls.length;
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toMatchObject({ code: RECONFIRM_NEEDED, message: expect.stringContaining(EMAIL[B]!) });
+          expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam"))).toEqual([]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+          expect(await a.membersAwaitingMyCheck(teamId)).toContain(B);
+        });
       });
 
       it("a device of the account that was open before the change keeps its teams after signing in again", async () => {
