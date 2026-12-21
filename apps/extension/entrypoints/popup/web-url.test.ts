@@ -14,4 +14,9 @@ describe("webUrl", () => {
     expect(webUrl("https://bank.example@evil.example/")).toBeNull();
     expect(webUrl("bank.example:pw@evil.example")).toBeNull();
   });
+
+  it("refuses a backslash, which a browser reads as a slash (security review 2026-12-21, finding 5)", () => {
+    expect(webUrl("https://evil.example\\@bank.example/login")).toBeNull();
+    expect(webUrl("https:\\\\evil.example")).toBeNull();
+  });
 });
