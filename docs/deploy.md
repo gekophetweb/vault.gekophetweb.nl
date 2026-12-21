@@ -267,17 +267,21 @@ docker compose exec db sh -c '
     -c "create database \"$POSTGRES_DB\"" &&
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"'
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;"'
 docker compose start app cloudflared
 ```
 
 A dump from the host goes in by first copying it into the backup container
 (`docker compose cp ./file.dump backup:/backups/manual/`). Afterwards check `docker compose logs app` and log in.
 Pending migrations run again on the next app start (a dump from before the `sync_epoch` column existed gets it
-then, with a fresh value per user). Because of the new epoch every client is told to replace its local cache on its
+then, with a fresh value per user and team). Because of the new epoch every client is told to replace its local cache on its
 next sync, even one whose revision the restored data has already caught up with, and it re-sends the rows the
-backup is missing. Do not skip the `UPDATE`: without it a client that was behind on revision could miss its lost
-rows silently.
+backup is missing. Do not skip either `UPDATE`: without it a client that was behind on revision could miss its lost
+rows silently, and members of a team could be left with different versions of the same password.
+
+A restore also brings back team members, roles, invites and allowed networks as they were at the dump. Someone removed
+from a team after it has access to that team again: tell the team admins to check their members after a restore.
 
 Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
 every run).
