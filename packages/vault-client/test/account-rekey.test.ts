@@ -28,6 +28,7 @@ import {
   HANDOVER_REFUSED,
   HandoverRefusedError,
   MemoryStorage,
+  RECONFIRM_NEEDED,
   ROSTER_INVALID,
   ROTATION_REFUSED,
   ROTATION_UNCERTAIN,
@@ -872,6 +873,24 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     a2.close();
     b.close();
     c.close();
+  });
+
+  it("an admin whose key changed in a team with another admin: the owed key change waits for that admin's re-confirm, and says so", async () => {
+    const { w, a, b, teamId } = await teams();
+    await a.setRole(teamId, B, "admin");
+    await a.sync();
+    await b.sync();
+    await change(w, a);
+    a.close();
+    const a2 = await openR(w, A);
+    await a2.sync();
+    expect(w.server.team(teamId).rotationPending).toBe(true);
+    const err = a2.team(teamId)!.lastError;
+    expect(err?.code).toBe(RECONFIRM_NEEDED);
+    expect(err?.message).toMatch(/another admin/i);
+    expect(w.server.team(teamId).space.keyVersion).toBe(1);
+    a2.close();
+    b.close();
   });
 
   it("flag off or without a hand-over: nobody to check again", async () => {

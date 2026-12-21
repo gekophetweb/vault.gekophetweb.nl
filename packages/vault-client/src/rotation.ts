@@ -261,7 +261,16 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       // A member who changed their encryption key (account-key new keypair design §3.4): taken only when their own
       // signing key, the one in the list this device trusts, vouches for it. Never on the server's word.
       const entry = i.signed?.roster.body.members.find((x) => x.userId.toLowerCase() === m.userId!.toLowerCase());
-      if (i.signed?.rotateSignKey && entry && entry.userId.toLowerCase() !== i.userId.toLowerCase()) {
+      const ownEntry = !!entry && entry.userId.toLowerCase() === i.userId.toLowerCase();
+      if (i.signed?.rotateSignKey && ownEntry && m.signPublicKey && !sameKey(m.signPublicKey, entry!.signPublicKey)) {
+        // This admin's own key change, in a team with another admin (no hand-over): the list still holds the former
+        // signing key, so nothing this device signs verifies until another admin re-confirms the new one.
+        throw new VaultError(
+          RECONFIRM_NEEDED,
+          "Your account key changed. Another admin of this team has to check your new key with you first; the team key is changed after that.",
+        );
+      }
+      if (i.signed?.rotateSignKey && entry && !ownEntry) {
         // The old account key could vouch for any encryption key under the listed signing key, so it is never enough.
         // A new signing key needs the safety number checked again; the same one means a change by an older app.
         if (m.signPublicKey && !sameKey(m.signPublicKey, entry.signPublicKey)) throw new ReconfirmNeededError(entry.userId, m.email);
