@@ -106,6 +106,9 @@ const sameKey = (a: string, b: string): boolean => {
   }
 };
 
+/** VaultError code: the server lists someone else as a member of a personal vault. */
+export const PERSONAL_VAULT_SHARED = "personal_vault_shared";
+
 export type RotateInput = {
   api: Pick<AccountApi, "listMembers" | "rotateTeam">;
   userId: string;
@@ -146,6 +149,13 @@ export type RotateInput = {
      */
     rotateSignKey?: boolean;
   };
+  /**
+   * A personal vault (by the account's own space list): it is only this user's, so the new key is sealed to
+   * `selfPublicKey` alone. The unsigned member list proves nothing (whoever knows the key can write one, and it still
+   * names the user's former key after an account-key change), and any other confirmed member stops the rotation
+   * (PERSONAL_VAULT_SHARED). `record` puts the new key in the space list before it goes to the server.
+   */
+  personal?: { record(teamKey: Uint8Array, ref: TeamRef): Promise<void> };
   /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
   ready?: () => void;
   /** Called with the server's answer and the new key once the rotation is accepted. */
@@ -221,6 +231,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   let verified: Map<string, string>;
   if (i.signed) {
     verified = new Map(i.signed.roster.body.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
+  } else if (i.personal) {
+    verified = new Map([[i.userId.toLowerCase(), i.selfPublicKey]]);
   } else {
     if (!dto.rosterEnc) {
       throw new VaultError(
@@ -241,6 +253,9 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const changedKeys = new Map<string, { publicKey: string; keySig: string }>();
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
+    if (i.personal && m.userId?.toLowerCase() !== i.userId.toLowerCase()) {
+      throw new VaultError(PERSONAL_VAULT_SHARED, "Someone else is listed as a member of this vault, so its key was not changed. Move your items to a new vault.");
+    }
     if (m.userId && removing.has(m.userId.toLowerCase())) {
       // Removed by this very request: left out, and listed for the passwords to change.
       removingEmails.push(m.email);
@@ -395,6 +410,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   try {
     // Locked meanwhile (throws): the signing keys are wiped, and there is nothing to apply the new key to.
     vault.serverRows();
+    i.ready?.();
+    await i.personal?.record(teamKey, { teamId, keyVersion: body.keyVersion });
     i.ready?.();
     res = await api.rotateTeam(teamId, { ...body, ...signedFields, baseRevision: rows.revision });
   } catch (e) {

@@ -1280,19 +1280,19 @@ describe("VaultAccount", () => {
       await expect(c.moveToTeam(item, teamId, null)).rejects.toMatchObject({ code: "team_unverified" });
     });
 
-    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not (without the synced space list)", async () => {
+    it("teams created here or joined through an invite accepted here are verified; another device of the creator's doesn't open it (without the synced space list)", async () => {
       const w = world();
-      // An older server: no space list to carry the trust to the other device (see space-list.test.ts).
-      w.server.spaceLists = false;
       const a = await open(w, A);
       const c = await open(w, C);
       const teamId = await a.createTeam("Ops");
       expect(a.team(teamId)!.unverified).toBe(false);
       await join(a, c, C, teamId);
       expect(c.team(teamId)!.unverified).toBe(false);
+      // Without the space list nothing carries the trust to the other device (see space-list.test.ts): it takes no key.
+      w.server.spaceLists = false;
       const a2 = await open(w, A);
       await a2.sync();
-      expect(a2.team(teamId)!.unverified).toBe(true);
+      expect(a2.team(teamId)).toBeUndefined();
     });
   });
 

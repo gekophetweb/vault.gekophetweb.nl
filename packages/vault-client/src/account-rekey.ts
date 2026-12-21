@@ -178,7 +178,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
       await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
       const spaceList = s.spaceList
-        ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc), baseRevision: s.spaceList.revision }
+        ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc, keyVersions(s.teams ?? [], held?.teamKeys ?? [])), baseRevision: s.spaceList.revision }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
       const keypair: ReplacedUserKeys | ReplacedAccountKeys = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? [], rotateSign);
@@ -250,6 +250,16 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
     newKey.fill(0);
     throw e;
   }
+}
+
+/** The newest key version of each team (by lowercased id), as the server lists it or as this device holds it, whichever is higher. */
+function keyVersions(teams: readonly { id: string; keyVersion: number | null }[], held: readonly HeldTeamKey[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const t of [...teams.map((t) => ({ teamId: t.id, keyVersion: t.keyVersion ?? 0 })), ...held]) {
+    const id = t.teamId.toLowerCase();
+    if (t.keyVersion > (out.get(id) ?? 0)) out.set(id, t.keyVersion);
+  }
+  return out;
 }
 
 /**

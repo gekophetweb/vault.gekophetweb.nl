@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decryptSpaceList, generateKey, generateKeyPair, newItemPayload, openSignKeys, signEncryptionKey, toB64url, type ItemPayload, type SpaceList } from "@vault/core";
 import type { SpaceListDto } from "@vault/api-client";
-import { DEVICE_UNVOUCHED, MEMBER_REKEY_NEEDED, MemoryStorage, ROSTER_INVALID, VaultAccount, rotateAccountKey } from "../src/index.js";
+import { DEVICE_UNVOUCHED, MEMBER_REKEY_NEEDED, MemoryStorage, ROSTER_INVALID, SPACE_LIST_MISSING, VaultAccount, rotateAccountKey } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer, autoVouchNewDevices } from "./fake-api.js";
@@ -422,5 +422,67 @@ describe("hostile server: the old account key after a change that replaced the s
     // Nor is there anything to re-confirm: the signing key served is the one the list already holds.
     await expect(a.reconfirm(teamId, B)).rejects.toMatchObject({ code: ROSTER_INVALID });
     expect(w.server.team(teamId).space.keyVersion).toBe(1);
+  });
+});
+
+describe("hostile server: the space list left out of the answer (security review 2026-12-21, finding 2)", () => {
+  it("an admin's new device takes no old team key, and says the list is missing", async () => {
+    const { w, a, teamId } = await team3();
+    const before = snapshot(w, teamId, A);
+    await a.remove(teamId, B);
+    await a.sync();
+    replay(w, teamId, A, before);
+    w.server.spaceLists = false;
+    const from = w.server.team(teamId).space.writeSpaces.length;
+    const a2 = await openSigned(w, A);
+    await a2.sync();
+    expect(a2.team(teamId)).toBeUndefined();
+    expect(a2.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
+    await tryWrite(a2, teamId);
+    expect(writesUnder(w, teamId, from, 1)).toEqual([]);
+  });
+
+  it("a member's new device stays unvouched when an older list follows", async () => {
+    const { w, a, c, teamId } = await team3();
+    const before = snapshot(w, teamId, C);
+    await a.remove(teamId, B);
+    await c.sync();
+    replay(w, teamId, C, before);
+    w.server.spaceLists = false;
+    const from = w.server.team(teamId).space.writeSpaces.length;
+    const c2 = await openSigned(w, C);
+    await c2.sync();
+    w.server.spaceLists = true;
+    await c2.sync();
+    await c2.sync();
+    expect(c2.deviceUnvouched()).toBe(true);
+    expect(c2.team(teamId)).toBeUndefined();
+    await tryWrite(c2, teamId);
+    expect(writesUnder(w, teamId, from, 1)).toEqual([]);
+  });
+
+  it("a new device takes no team key from the team list alone, before any space list", async () => {
+    const { w, a, teamId } = await team3();
+    const before = snapshot(w, teamId, A);
+    await a.remove(teamId, B);
+    await a.sync();
+    replay(w, teamId, A, before);
+    const a2 = await openSigned(w, A);
+    await a2.invites();
+    expect(internals(a2).spaces.get(teamId)!.keys.size).toBe(0);
+    await a2.sync();
+    expect(a2.deviceUnvouched()).toBe(true);
+    expect(a2.team(teamId)).toBeUndefined();
+  });
+
+  it("a device that already holds the team keeps working while the list is missing", async () => {
+    const { w, a, teamId } = await team3();
+    w.server.spaceLists = false;
+    await a.sync();
+    expect(a.team(teamId)!.vault.items()).toHaveLength(1);
+    expect(a.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
+    w.server.spaceLists = true;
+    await a.sync();
+    expect(a.spaceListError()).toBeNull();
   });
 });
