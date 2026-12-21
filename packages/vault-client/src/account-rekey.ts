@@ -92,13 +92,13 @@ export type RotateAccountKeyInput = {
    */
   rotateSignKey?: boolean;
   /**
-   * With `rotateSignKey`: records the signing key being replaced (b64url) in the account's space list and uploads it
+   * With `rotateSignKey` (required then): records the signing key being replaced (b64url) in the account's space list and uploads it
    * (VaultAccount.addFormerSignKey), once, before anything starts. The space list the commit re-keys must hold it:
    * the account's other devices take its hand-over lists only through it.
    */
   recordFormerSignKey?: (signPublicKey: string) => Promise<void>;
   /**
-   * With `rotateSignKey`: the hand-over lists for every team this account alone administers
+   * With `rotateSignKey` (required then): the hand-over lists for every team this account alone administers
    * (VaultAccount.handoverLists), made again for each try. `oldSign` is wiped as soon as they are made: never keep it.
    */
   handovers?: (next: NextAccountKeys, oldSign: SignKeys) => Promise<HandoverDto[]>;
@@ -158,10 +158,16 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
     }
     const sign = { signPublicKey: i.userKeys.signPublicKey, signPrivateKeyEnc: i.userKeys.signPrivateKeyEnc };
     const rotateSign = i.rotateSignKey === true;
+    // Both or nothing, before anything is recorded or uploaded: without the hand-overs, teams this account alone
+    // administers would be left with nobody who can sign their lists; without the former key, its other devices
+    // would refuse those lists. A caller that forgets one is a bug, not a change to go ahead with.
+    if (rotateSign && (!i.handovers || !i.recordFormerSignKey)) {
+      throw new VaultError("invalid_input", "rotateSignKey needs both handovers and recordFormerSignKey");
+    }
     // Kept, the signing key is only re-wrapped; replaced, each try makes a new one with the new keypair.
     const keptSignEnc = rotateSign ? null : await rekeySignPrivateKey(i.accountKey, newKey, sign.signPrivateKeyEnc);
     // On the server before the space list is synced and re-keyed below, so the re-keyed list holds it.
-    if (rotateSign) await i.recordFormerSignKey?.(sign.signPublicKey);
+    if (rotateSign) await i.recordFormerSignKey!(sign.signPublicKey);
     const attempts = i.attempts ?? 3;
     for (let attempt = 1; ; attempt++) {
       const { rotationId } = await i.api.startKeyRotation();
@@ -281,12 +287,12 @@ async function newKeypair(
   }
 }
 
-/** The hand-over lists of this try (none without `handovers`), signed with the new signing key opened just for them. */
+/** The hand-over lists of this try (`handovers`, checked to be there), signed with the new signing key opened just for them. */
 async function handoverLists(i: RotateAccountKeyInput, newKey: Uint8Array, r: ReplacedAccountKeys): Promise<HandoverDto[]> {
-  if (!i.handovers) return [];
+  const handovers = i.handovers!;
   const signKeys = await openSignKeys(newKey, { signPublicKey: r.signPublicKey, signPrivateKeyEnc: r.signPrivateKeyEnc });
   try {
-    return await i.handovers({ signKeys, signPublicKey: r.signPublicKey, publicKey: r.publicKey, keySig: r.keySig }, r.oldSign);
+    return await handovers({ signKeys, signPublicKey: r.signPublicKey, publicKey: r.publicKey, keySig: r.keySig }, r.oldSign);
   } finally {
     signKeys.privateKey.fill(0);
   }

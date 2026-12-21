@@ -44,7 +44,9 @@ import {
   wrapKeysForRecords,
   moveCacheToNewKey,
   rotateAccountKey,
+  type NextAccountKeys,
 } from "../src/index.js";
+import type { SpaceListSync } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
 
@@ -714,6 +716,31 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     a2.close();
     b.close();
   });
+
+  /** A change with the flag on but one callback left out: refused before anything is recorded, uploaded or started. */
+  async function missing(leaveOut: "handovers" | "recordFormerSignKey") {
+    const { w, a } = await teams();
+    const from = w.server.calls.length;
+    const listBefore = w.server.user(A).spaceList;
+    const inputs = {
+      ...input(w.server, w.keys[A]!),
+      held: () => a.heldForRotation(),
+      rotateSignKey: true,
+      recordFormerSignKey: (k: string) => a.addFormerSignKey(k),
+      handovers: (next: NextAccountKeys, old: SignKeys) => a.handoverLists(next, old),
+    };
+    delete inputs[leaveOut];
+    await expect(rotateAccountKey(inputs)).rejects.toMatchObject({ code: "invalid_input" });
+    expect(w.server.calls.slice(from)).toEqual([]);
+    expect(w.server.keyRotationCommits).toEqual([]);
+    expect(w.server.user(A).spaceList).toEqual(listBefore);
+    expect((a as unknown as { lists: SpaceListSync }).lists.formerSignKeys().size).toBe(0);
+    a.close();
+  }
+
+  it("flag on without handovers: refused before anything is recorded or committed", () => missing("handovers"));
+
+  it("flag on without recordFormerSignKey: refused before anything is uploaded or committed", () => missing("recordFormerSignKey"));
 
   it("flag off: today's change, with the signing key kept and no hand-overs", async () => {
     const { w, a } = await teams();
