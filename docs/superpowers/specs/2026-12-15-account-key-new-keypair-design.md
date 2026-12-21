@@ -32,7 +32,8 @@ Non-goals (accepted limits)
 - What the old key holder already read or copied stays read.
 - **Known gap (security review 2026-12-21):** the old key holder also holds the unchanged signing key, so together
   with the server they can vouch for an X25519 key of their own as this user and receive new team keys. Fixed by
-  `2026-12-21-signing-key-rotation-design.md` (draft).
+  `2026-12-21-signing-key-rotation-design.md`: the gap is closed when `rotateSignKey` is on (off by default until
+  web, extension and mobile ship it together, `docs/deploy.md`).
 - A **real team's current key** stays known to them until an admin of that team changes it: they opened it before.
   The change asks for that key change; it can't make it happen in teams where the user isn't an admin.
 - Accounts without a signing key yet (before signed lists) can't change the account key: their next unlock makes

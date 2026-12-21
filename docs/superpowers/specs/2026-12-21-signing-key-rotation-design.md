@@ -1,6 +1,6 @@
 # Vault — A New Signing Key on Every Account-Key Change — Design
 
-Date: 2026-12-21. Status: draft, for review.
+Date: 2026-12-21. Status: implemented behind `rotateSignKey` (default off; switch-on in `docs/deploy.md`).
 
 Builds on: `2026-12-15-account-key-new-keypair-design.md`, `2026-12-11-signed-team-rosters-design.md`,
 `2026-12-10-team-key-anchors-design.md`, `2026-12-20-fresh-device-rollback-design.md`.
@@ -67,6 +67,11 @@ doing a safety-number check, are honest.
   the user is confirmed, the server sets `rotationPending = true` (already so) and marks the membership
   `recheckNeeded` (new column), cleared when a signed list that holds the new signing key is stored.
 
+  **As built:** there is no `recheck_needed` column (a deviation from this draft). "Needs re-confirm" is derived on the
+  admin's device: the members view's `signPublicKey` differs from the trusted list's entry. A new route,
+  `POST /api/teams/:id/members/:userId/reconfirm`, stores the admin's signed list that holds the new key (audit
+  `team_reconfirmed`); like every admin route, a caller who is not an admin of the team gets 404, not 403.
+
 ### 4.3 A member's new signing key in a team (teammates' devices)
 
 The trusted list still holds the user's **old** signing key. Nothing changes that except a list signed by an admin
@@ -76,9 +81,11 @@ signing key as a confirm, and rotation already stops with MEMBER_CHECK_NEEDED (`
 nobody checked. What is new:
 
 - The admin's Members screen lists the user as **"New account key — check the safety number again"**
-  (`recheckNeeded`, or the members view's signing key ≠ the trusted list's). The check is the confirm check
+  (derived on the device: the members view's signing key ≠ the trusted list's; no `recheckNeeded` column). The check is the confirm check
   (`checkMember`), against the key the server now serves; on a pass the admin's device signs the next list with the
   user's new `signPublicKey`, `publicKey` and `keySig`.
+- During the re-check the team is closed on the members' devices, as in every re-check today (a changed key waiting
+  for a check closes the team until it passes).
 - Until then: no list or rotation takes any new X25519 key for the user. The real one is signed by the new signing
   key, which isn't on the list, so it is refused already. A forged one signed by the old (listed) signing key is
   **not** refused today: rotation takes a changed X25519 key when the listed signing key came in through a confirm
@@ -87,9 +94,12 @@ nobody checked. What is new:
   means only through a list that re-confirms the member (this section). The 2026-12-15 flow, where the unchanged
   signing key vouches for the new X25519 key, goes away with this design: every account-key change now brings a new
   signing key, so there is never a legitimate new X25519 key under an old signing key. The admin's rotation stops
-  with MEMBER_CHECK_NEEDED for that member until the re-confirm.
+  with MEMBER_CHECK_NEEDED for that member until the re-confirm. A user who changed keys before this flag (same
+  signing key, new X25519 key) gets `MEMBER_REKEY_NEEDED` with the flag on: the message tells them to re-encrypt
+  again so a new signing key comes with it. The key is neither taken nor silently dropped.
 - The user's own devices show, per team, **"Waiting for an admin to check your new key"**. They keep the team key
-  they hold; they take nothing new until a list holds their new signing key.
+  they hold; they take nothing new until a list holds their new signing key. Only the web app changes account keys;
+  the extension and the phone app only show this state.
 
 Why the old key holder can't pass: the safety number is derived from both parties' signing keys. The admin compares
 it with the person, whose device shows the number for the **real** new key. A key the old key holder made gives
@@ -106,6 +116,14 @@ the old one. So:
 - **The user is the only admin:** nobody else can sign. The user's device signs one **handover list** with the old
   signing key, held in memory only during the change (before the commit, never stored), that replaces the user's
   own entry with the new keys, and nothing else (same members, roles, key version). The old key is wiped after.
+  **As built, a hand-over is two lists in the same commit:** the first, signed by the old key, swaps the user's own
+  entry; the second, signed by the new key, continues from it. A member that re-checks on the first list alone
+  (the server withholds the second) is refused: the old key does not root trust.
+  - With `rotateSignKey`, `rotateAccountKey` requires `handovers` and `recordFormerSignKey` (`invalid_input`
+    otherwise) and refuses with `HANDOVER_REFUSED`, naming the team, when a team the user administers can't be
+    handed over (closed, waiting for a check, outside the IP allowlist, or with no trusted list on this device).
+  - The user's other devices accept their own hand-over through the former signing key, which the same commit
+    records in the encrypted space list as `former-sign-key:<b64url public key>` (value `{ at }`, in `opaque`).
   - The old key holder can sign a handover list too. The server can then serve either. That is why members never
     take a handover on the list's word: a list whose signer's signing key changed between `prev` and `next`, for
     that signer's own entry, is valid as a step (`verifyRosterStep` unchanged) but makes every member device go to
@@ -131,7 +149,11 @@ the old one. So:
 - Older teammate devices: they already refuse an X25519 key that the listed signing key doesn't vouch for, so the
   user's new key is never taken by them; they see the user as "keys changed" until they update. No old device takes
   a forged key that a new one wouldn't.
-- Server migration: `team_members.recheck_needed boolean not null default false`.
+- No server migration: nothing is stored for the re-check (§4.2). New audit events: `sign_key_replaced`,
+  `team_reconfirmed`.
+- Build switches: web `VITE_ROTATE_SIGN_KEY`, extension `WXT_ROTATE_SIGN_KEY`, mobile `EXPO_PUBLIC_ROTATE_SIGN_KEY`
+  (`1` or `true` is on). Turn on all three in the same release (`docs/deploy.md`): a teammate's device with it off
+  keeps taking a new key on the old signing key's word.
 
 ## 6. Testing
 
@@ -143,9 +165,20 @@ the old one. So:
 - Server: the commit replaces the signing key only with a valid `keySig`; `PUT /account/sign-key` still can't.
 - Web, extension and mobile: the screens of §4.5.
 
+## 6a. Residual limits
+
+- Before a device has seen an admin's hand-over, a list signed with the old signing key that keeps the admin's entry
+  unchanged is still taken. This is within the existing "server can fork views" limit: such a list changes nothing
+  about the admin's keys.
+- Members' devices never take an admin's key change without a re-check. The admin's own devices take only a
+  hand-over that changes nothing but the own entry.
+- An admin whose device holds no trusted list for a team can't change keys while administering it
+  (`HANDOVER_REFUSED`).
+
 ## 7. Open questions
 
 1. Should the change be refused while the user is the only admin of a team with members who can't check soon?
-   Proposed: no, the handover keeps the team usable for the admin; members wait for their check.
-2. Should `recheckNeeded` also block the user's own writes to the team? Proposed: no; their writes use the team key
-   they hold, which the commit re-sealed to their new keypair, and the old key holder already knows that key.
+   Decided: no, the handover keeps the team usable for the admin; members wait for their check. (It is refused only
+   when no hand-over can be signed: `HANDOVER_REFUSED`.)
+2. Should the pending re-check also block the user's own writes to the team? Decided: no; their writes use the team
+   key they hold, which the commit re-sealed to their new keypair, and the old key holder already knows that key.
