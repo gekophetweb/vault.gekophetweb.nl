@@ -36,6 +36,7 @@ export type AuditEvent =
   | "team_notes_changed"
   | "team_accepted"
   | "team_confirmed"
+  | "team_reconfirmed"
   | "team_role_changed"
   | "team_removed"
   | "team_left"

@@ -729,6 +729,19 @@ export const ConfirmMemberRequest = z.object({
 });
 export const ConfirmMemberResponse = Empty;
 
+/**
+ * `POST /api/teams/:id/members/:userId/reconfirm` (admin): the admin has checked a confirmed member's new signing
+ * key (after an account-key change) and signs a new list with it. Always a signed list; the member's key and role stay.
+ */
+export const ReconfirmMemberRequest = z.object({
+  rosterSeq: RosterSeq,
+  /** The key version the list is under: refused (409) unless it is still the team's. */
+  keyVersion: z.number().int().positive(),
+  rosterEnc: EncStringIn,
+});
+export type ReconfirmMemberRequest = z.infer<typeof ReconfirmMemberRequest>;
+export const ReconfirmMemberResponse = Empty;
+
 /** `GET /api/teams/:id/key-links?since=<v>` (confirmed members): the key links above version `since`, oldest first. */
 export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive(), linkEnc: EncString });
 export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;

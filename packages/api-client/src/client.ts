@@ -373,6 +373,12 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ConfirmMemberRequest>,
     ): Promise<Out<typeof S.ConfirmMemberResponse>> =>
       call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true),
+    reconfirmMember: (
+      id: string,
+      userId: string,
+      b: In<typeof S.ReconfirmMemberRequest>,
+    ): Promise<Out<typeof S.ReconfirmMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/reconfirm`, b, S.ReconfirmMemberResponse, true),
     setMemberRole: (
       id: string,
       userId: string,
