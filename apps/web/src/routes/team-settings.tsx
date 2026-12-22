@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
@@ -81,22 +81,45 @@ function TeamSettings({ team }: { team: TeamView }) {
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   /** Members of the signed list the server says left: the key change waits until this admin confirms. */
   const [departures, setDepartures] = useState<readonly { userId: string; email: string }[]>([]);
+  /** Members of the signed list the server doesn't show (user ids): they may still have the team key. */
+  const [hidden, setHidden] = useState<readonly string[]>([]);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  /** The newest `load`: one that a later one overtook shows nothing more, so rows and warnings are of one answer. */
+  const loads = useRef(0);
+
   const load = useCallback(async () => {
+    const mine = ++loads.current;
+    const current = () => loads.current === mine;
+    let view: Members | null = null;
     try {
-      setMembers(await account.members(team.id));
+      view = await account.members(team.id);
+      if (current()) setMembers(view);
     } catch (e) {
-      setError(describeError(e));
+      if (current()) setError(describeError(e));
     }
-    // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
-    if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
+    if (!account.signedRosters || !current()) return;
+    // A failure is said, not skipped: a server could fail just one of these requests to keep its warning away.
+    const check = async <T,>(find: Promise<T>, show: (found: T) => void) => {
+      try {
+        const found = await find;
+        if (current()) show(found);
+      } catch (e) {
+        if (current()) setError(describeError(e));
+      }
+    };
+    // The members whose check is with this admin (R38). Shown only; nothing else depends on it.
+    await check(account.membersAwaitingMyCheck(team.id), setMine);
     // Empty while signing-key rotation is off.
-    setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
-    setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
-    setDepartures(account.signedRosters ? await account.departuresToConfirm(team.id).catch(() => []) : []);
+    await check(account.membersToRecheckAfterHandover(team.id), setToRecheck);
+    // About the very answer the rows come from: asked for again, a server could leave a member out of the rows and have
+    // them in the answer the warning is made from. Without one, the rows and warnings shown stay as they are.
+    if (!view) return;
+    await check(account.membersToReconfirm(team.id, view), setToReconfirm);
+    await check(account.departuresToConfirm(team.id, view), setDepartures);
+    await check(account.hiddenMembers(team.id, view), setHidden);
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -158,6 +181,29 @@ function TeamSettings({ team }: { team: TeamView }) {
           </p>
           <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void act(() => account.dismissRemovedBack(team.id))}>
             An admin invited them again
+          </button>
+        </div>
+      )}
+      {hidden.length > 0 && (
+        <div className="notice notice-danger" role="alert">
+          <p>
+            The server doesn&apos;t show {hidden.length} {hidden.length === 1 ? "person" : "people"} in this team&apos;s signed member
+            list. They may still be able to read the team&apos;s items, even if you removed them. Ask your team who is missing
+            below. If they shouldn&apos;t have access, remove them here.
+          </p>
+          <button
+            type="button"
+            className="btn danger"
+            disabled={busy}
+            onClick={() => {
+              if (!window.confirm(`Remove everyone the server doesn't show from ${team.name}? The team key is changed without them.`)) return;
+              void act(async () => {
+                await account.confirmDepartures(team.id, hidden.map((userId) => ({ userId, email: "" })));
+                await load();
+              });
+            }}
+          >
+            Remove them and change the team key
           </button>
         </div>
       )}
@@ -307,6 +353,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                             await account.remove(team.id, m.userId!, {
                               alongWith: along.map((x) => x.userId!),
                               emails: new Map([m, ...along].map((x) => [x.userId!, x.email])),
+                              view: members,
                             });
                           } finally {
                             // Also when it failed: their access may have been stopped.
@@ -576,10 +623,18 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     <Block title="Allowed networks">
       <form onSubmit={submit} noValidate>
         <div className="field">
-          <label htmlFor={`${id}-ips`}>IP addresses and ranges, one per line</label>
+          <label htmlFor={`${id}-ips`}>IP addresses, ranges and host names, one per line</label>
           <textarea id={`${id}-ips`} rows={4} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
           <p className="hint">
             Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
+          </p>
+          <p className="hint">
+            Add a comment after #, for example 203.0.113.10 # Office. Comments aren&apos;t encrypted: whoever runs the server
+            can read them.
+          </p>
+          <p className="hint">
+            A host name allows the addresses it points to, checked about once a minute. Only use one your organization
+            controls: whoever manages its DNS decides who gets in.
           </p>
           <p className="hint">
             Admins are held to this list too, and nobody in the team can change it from outside it. Add both your IPv4 and

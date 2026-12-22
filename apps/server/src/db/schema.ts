@@ -123,7 +123,8 @@ export const teams = pgTable("teams", {
   /** The `seq` of the current signed roster (see team_rosters); null while the team has no signed list. */
   rosterSeq: integer("roster_seq"),
   /**
-   * Networks the team may be used from (normalized CIDRs, see teams/ip-allowlist.ts); empty means any. Confirmed
+   * Networks the team may be used from (normalized CIDRs or host names, each with an optional
+   * `# comment`; see teams/ip-allowlist.ts); empty means any. Confirmed
    * members, admins included, outside it get 403 ip_restricted on every team action.
    */
   ipAllowlist: text("ip_allowlist").array().notNull().default(sql`'{}'::text[]`),

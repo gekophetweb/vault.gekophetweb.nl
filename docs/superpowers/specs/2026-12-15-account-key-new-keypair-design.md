@@ -113,7 +113,8 @@ space list says which keys count, in two opaque entries (older clients keep them
 
 - `vault-rekey:<id>` = `{ v, at }`: keys up to version `v` may be known to someone else. The account-key change writes it
   into the re-encrypted list, so it lands in the same commit. While the vault is on such a key it owes a key change,
-  whatever the server says.
+  whatever the server says. `v` is never below the newest version with a `vault-key:` entry, so a server that shows
+  the device making the change an older key gains nothing (security review 2026-12-22, fourth round).
 - `vault-key:<id>:<version>:<anchor>` = `{ at }`: a key one of the account's devices made. It is on the server before
   the key itself is, so an accepted key is always recorded; a refused one leaves an unused entry.
 
@@ -124,6 +125,25 @@ key change failed.
 Accepted limits: a server can refuse the key change, and the vault then stays on the old key with the error shown. For an
 account key changed before this release there is no `vault-rekey` entry, so the first key change there still depends on the
 server's `rotation_pending`.
+
+**A vault the server hides (security review 2026-12-22).** The commit can only mark a vault whose key version it knows.
+A personal vault the space list knows but the server doesn't list as confirmed, with a key version, stops the
+account-key change (PERSONAL_VAULT_MISSING, nothing changed): it would otherwise stay on the old key with no record of
+it. When the vault was really deleted, the user takes it off the list first (`forgetMissingVaults`, with exactly the
+vaults the screen showed: one hidden since stays on the list); listed again later, it opens only after an
+acknowledgement. The change marks a personal vault taken off the list as well, at the highest version the account knows
+of (at least 1): if the server only hid it and shows it again, it still gets a new key.
+
+**A vault put back on its old key (security review 2026-12-22, second round).** A server could show the user's other
+devices the vault as it was before the change and refuse the new key change, and those devices then saved under the key
+the old key holder has. Now a device that knows the vault owes a key (`vault-rekey`) sends no items, folders, name or notes
+to it, and moves nothing into it, until its key is changed (`vault_key_change_needed`); edits wait on the device and
+pulling goes on. A device from before the change keeps its old space list but treats it as outdated: it uploads nothing
+from it and opens no personal vault it holds no key for until it has read the list from after the change. So the first
+accepted limit above costs availability only: a server that refuses the key change keeps the vault from being used.
+
+**Invites.** `acceptInvite` refuses an invite that names one of the user's own personal vaults (INVITE_REFUSED),
+before anything is sent: accepted, the vault would count as a team and the two entries above would no longer apply.
 
 ## 4. Tests
 

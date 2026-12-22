@@ -1,6 +1,7 @@
 import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-client";
 import {
   VAULT_KEY_PREFIX,
+  TEAM_REKEY_PREFIX,
   VAULT_REKEY_PREFIX,
   VaultError,
   decryptSpaceList,
@@ -169,6 +170,11 @@ export class SpaceListSync {
   private trustConflictIds = new Map<string, string>();
   /** A server that has the list answered with one this device accepted, or with none yet (cached). */
   private got = false;
+  /**
+   * This device's list is from before an account-key change made elsewhere (cached; see `outdate`). Only a list under the
+   * new account key ends that.
+   */
+  private outdated = false;
   /** Device vouching (see `VouchState`; cached). */
   private vouch: VouchState = "unknown";
   /** The nonce this unvouched device asked the others to answer (cached). */
@@ -189,6 +195,7 @@ export class SpaceListSync {
     this.revision = cached.spaceListRevision;
     this.pending = cached.pendingSpaceList ?? false;
     this.got = cached.spaceListReceived ?? cached.spaceListRevision !== undefined;
+    this.outdated = cached.spaceListOutdated ?? false;
     this.conflicts = new Map((cached.anchorConflicts ?? []).map((c) => [c.teamId, c.at]));
     this.trustConflictIds = new Map((cached.trustConflicts ?? []).map((c) => [c.teamId, c.at]));
     const v = cached;
@@ -205,6 +212,7 @@ export class SpaceListSync {
     | "spaceListRevision"
     | "pendingSpaceList"
     | "spaceListReceived"
+    | "spaceListOutdated"
     | "anchorConflicts"
     | "trustConflicts"
   > &
@@ -218,6 +226,7 @@ export class SpaceListSync {
       ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
       pendingSpaceList: this.pending,
       spaceListReceived: this.got,
+      ...(this.outdated ? { spaceListOutdated: true as const } : {}),
       anchorConflicts: this.anchorConflicts().map((teamId) => ({ teamId, at: this.conflicts.get(teamId)! })),
       trustConflicts: this.trustConflicts().map((teamId) => ({ teamId, at: this.trustConflictIds.get(teamId)! })),
     };
@@ -228,7 +237,19 @@ export class SpaceListSync {
    * has none yet. Until then no first team key is taken (the anchor is unknown).
    */
   received(): boolean {
-    return this.got;
+    return this.got && !this.outdated;
+  }
+
+  /**
+   * The account key was changed since this device's list was written: it doesn't say which vault keys someone else may
+   * know since (`vaultRekey`), nor which key each team was on (`teamRekey`), and the account's own list on the server
+   * does, since the change wrote it. Until that one comes, `received` is false and this one never goes up (security
+   * review 2026-12-22, second round: a server that withheld the new list could put a vault back on its old key here;
+   * fourth round: or hide that a team's new key went to the replaced account key). Without a personal vault or a team
+   * in it nothing depends on that.
+   */
+  outdate(): void {
+    if (Object.values(this.list.entries).some((e) => e.kind === "personal" || e.state === "known")) this.outdated = true;
   }
 
   /**
@@ -255,6 +276,11 @@ export class SpaceListSync {
 
   entry(id: string): SpaceListEntry | undefined {
     return this.list.entries[id];
+  }
+
+  /** The ids of the personal vaults this account knows. */
+  personalVaults(): string[] {
+    return Object.entries(this.list.entries).flatMap(([id, e]) => (e.kind === "personal" && e.state === "known" ? [id] : []));
   }
 
   /**
@@ -312,7 +338,7 @@ export class SpaceListSync {
 
   /** True while the list waits for an upload that can be made (a server that has the list, unlocked). */
   canUpload(): boolean {
-    return this.pending && this.revision !== undefined && this.crypto !== null;
+    return this.pending && !this.outdated && this.revision !== undefined && this.crypto !== null;
   }
 
   lock(): void {
@@ -416,6 +442,8 @@ export class SpaceListSync {
         return;
       }
     }
+    if (remote) this.outdated = false;
+    else if (this.outdated) return this.missing(); // "none yet" can't be: the account-key change wrote one
     const prev = this.list;
     let next = prev;
     let conflicts: string[] = [];
@@ -515,6 +543,11 @@ export class SpaceListSync {
     if (v === 0 || this.list.entries[id]?.kind !== "personal") return undefined;
     const prefix = `${VAULT_KEY_PREFIX}${id}:`;
     return { v, keys: new Set(Object.keys(opaque).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))) };
+  }
+
+  /** The key version the team `id` was on at the account's last account-key change (`TEAM_REKEY_PREFIX`); 0: none known. */
+  teamRekey(id: string): number {
+    return vaultRekeyVersion(this.list.opaque?.[TEAM_REKEY_PREFIX + id]);
   }
 
   /** Records the key (`h`, its teamKeyAnchor) that is about to replace version `v - 1` of the personal vault `id`. */

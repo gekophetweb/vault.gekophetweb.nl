@@ -609,16 +609,21 @@ export const RenameTeamResponse = TeamDto;
 
 /** Most entries a team's IP allowlist may hold (the server checks this too). */
 export const MAX_IP_ALLOWLIST_ENTRIES = 100;
+/** Longest allowlist line: a host name (253) and its comment. */
+export const MAX_IP_ALLOWLIST_ENTRY = 400;
 /**
  * `GET`/`PUT /api/teams/:id/ip-allowlist` (admin): the networks the team may be used from, as normalized CIDRs (empty:
  * any), and the address the server sees this request come from (null when it can't tell).
  */
 export const TeamIpAllowlistResponse = z.object({ entries: z.array(z.string()), yourIp: z.string().nullable() });
-/** Addresses (`203.0.113.7`) or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`); must include the caller's own address. */
+/**
+ * Addresses (`203.0.113.7`), CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`) or host names (`remote.example.com`), each with
+ * an optional `# comment` (the server can read it); must include the caller's own address.
+ */
 export const SetTeamIpAllowlistRequest = z.object({
-  entries: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES),
+  entries: z.array(z.string().max(MAX_IP_ALLOWLIST_ENTRY)).max(MAX_IP_ALLOWLIST_ENTRIES),
   /** The list as the caller last read it: when the stored one differs (another admin saved meanwhile), 409 conflict. */
-  previous: z.array(z.string().max(64)).max(MAX_IP_ALLOWLIST_ENTRIES).optional(),
+  previous: z.array(z.string().max(MAX_IP_ALLOWLIST_ENTRY)).max(MAX_IP_ALLOWLIST_ENTRIES).optional(),
 });
 
 /**

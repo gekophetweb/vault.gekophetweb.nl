@@ -18,7 +18,7 @@ import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, blockedByIp, teamAccess } from "./access.js";
-import { ipAllowed, normalizeEntry } from "./ip-allowlist.js";
+import { hostLookup, ipAllowed, MAX_COMMENT, MAX_HOST_ENTRIES, parseEntry, type Entry } from "./ip-allowlist.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -146,10 +146,10 @@ const dtoColumns = {
  * key, no admin notes and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key
  * version would look like a rollback to the client).
  */
-function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
+async function toDto(r: DtoRow, ip: string | undefined): Promise<S.TeamDto> {
   const confirmed = r.status === "confirmed";
   const admin = confirmed && r.role === "admin";
-  const blocked = confirmed && !ipAllowed(r.ipAllowlist, ip);
+  const blocked = confirmed && !(await ipAllowed(r.ipAllowlist, ip));
   return {
     id: r.id,
     nameEnc: confirmed ? r.nameEnc : null,
@@ -180,7 +180,7 @@ export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string 
     // Not one they are being removed from: their devices drop it now, not only once the key changed.
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
-  return rows.map((r) => toDto(r, ip));
+  return Promise.all(rows.map((r) => toDto(r, ip)));
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
@@ -595,18 +595,39 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.SetTeamIpAllowlistRequest);
-    const entries: string[] = [];
-    for (const raw of b.entries) {
-      const n = normalizeEntry(raw);
-      if (!n) return fail(c, 400, "validation", `Not an IP address or range: ${raw.trim().slice(0, 64)}`);
-      if (!entries.includes(n)) entries.push(n);
-    }
     const ip = clientIp(c);
+    const userId = c.get("userId");
+    // Before any host name is looked up: only this team's admins may have the server ask DNS.
+    const current = await db.orm.transaction(async (t) => {
+      if ((await teamAccess(t, userId, teamId, ip))?.role !== "admin") return null;
+      const [r] = await t.select({ list: teams.ipAllowlist }).from(teams).where(eq(teams.id, teamId)).limit(1);
+      return r?.list ?? null;
+    });
+    if (!current) return notFound(c);
+    const parsed: Entry[] = [];
+    for (const raw of b.entries) {
+      const e = parseEntry(raw);
+      if (!e) return fail(c, 400, "validation", `Not an IP address, range or host name: ${raw.trim().slice(0, 64)}`);
+      if (e.comment.length > MAX_COMMENT) return fail(c, 400, "validation", `The comment behind ${e.value} is longer than ${MAX_COMMENT} characters`);
+      if (!parsed.some((p) => p.value === e.value)) parsed.push(e);
+    }
+    const hosts = parsed.filter((e) => e.host).map((e) => e.value);
+    if (hosts.length > MAX_HOST_ENTRIES) return fail(c, 400, "validation", `The list can hold at most ${MAX_HOST_ENTRIES} host names`);
+    const valueOf = (stored: string) => parseEntry(stored)?.value ?? stored;
+    const before = current.map(valueOf);
+    // A typo shows now. A name saved earlier may stay while DNS has no address for it: it lets nobody in.
+    const found = await Promise.all(
+      hosts
+        .filter((h) => !before.includes(h))
+        .map(async (h) => ({ h, ok: (await Promise.all([hostLookup.addresses(h, 4, true), hostLookup.addresses(h, 6, true)])).some((a) => a.size > 0) })),
+    );
+    const missing = found.find((f) => !f.ok);
+    if (missing) return fail(c, 400, "validation", `No IP address found for ${missing.h}. Check the name, or try again in a moment.`);
+    const entries = parsed.map((e) => e.text);
     // An admin can't shut themselves (and so, often, every admin) out by mistake.
-    if (!ipAllowed(entries, ip)) {
+    if (!(await ipAllowed(entries, ip))) {
       return fail(c, 400, "would_lock_out", `The list must include the network you are on now (${ip ?? "unknown"})`);
     }
-    const userId = c.get("userId");
     const out = await inTx(async (t) => {
       // Under the team row lock, so a concurrent demotion or removal that commits first wins.
       const [locked] = await t
@@ -616,18 +637,22 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         .for("update");
       if (!locked || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
       // Saved over a list the caller never saw (another admin was first): they reload and decide again.
-      if (b.previous && b.previous.join(",") !== locked.list.join(",")) {
+      if (b.previous && JSON.stringify(b.previous) !== JSON.stringify(locked.list)) {
         throw new Stop(fail(c, 409, "conflict", "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again."));
       }
       await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));
       // What changed, not the whole list: a long list would be cut, and a network added at its end and removed
       // again later would never show (security review 2026-12-21, finding 9).
-      const added = entries.filter((e) => !locked.list.includes(e));
-      const removed = locked.list.filter((e) => !entries.includes(e));
+      // Without the comments: free text there could pass for another change.
+      const was = locked.list.map(valueOf);
+      const now = parsed.map((e) => e.value);
+      const added = now.filter((e) => !was.includes(e));
+      const removed = was.filter((e) => !now.includes(e));
+      const same = JSON.stringify(entries) === JSON.stringify(locked.list) ? "No change" : "Comments changed";
       const head = entries.length === 0 ? [{ label: "Any network", items: [] }] : added.length > 0 ? [{ label: "Added", items: added }] : [];
       const parts = [...head, ...(removed.length > 0 ? [{ label: head.length > 0 ? "removed" : "Removed", items: removed }] : [])];
       await auditIn(t, userId, "team_ip_allowlist_changed", auditReq(c, deps.config.preloginSecret), teamId, {
-        detail: parts.length > 0 ? listDetail(parts) : "No change",
+        detail: parts.length > 0 ? listDetail(parts) : same,
       });
       return true;
     });

@@ -183,7 +183,7 @@ describe("team settings as an admin", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await region("Members").findByRole("button", { name: `Finish removing ${B_EMAIL}` }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This also finishes removing c@example.com."));
-    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID], emails: new Map([[B_ID, "b@example.com"], [C_ID, "c@example.com"]]) }));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, expect.objectContaining({ alongWith: [C_ID], emails: new Map([[B_ID, "b@example.com"], [C_ID, "c@example.com"]]) })));
     w.session.dispose();
   });
 
@@ -339,13 +339,30 @@ describe("team settings: allowed networks", () => {
     // Locked out admins can't undo it: the block says how that happens.
     expect(block.getByText(/Add both your IPv4 and IPv6 address/)).toBeTruthy();
     expect(block.getByText(/an address that changes \(most home connections\)/)).toBeTruthy();
-    const box = block.getByLabelText("IP addresses and ranges, one per line") as HTMLTextAreaElement;
+    const box = block.getByLabelText("IP addresses, ranges and host names, one per line") as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toBe("10.0.0.0/8"));
     await user.clear(box);
     await user.type(box, " 203.0.113.9 {enter}{enter}10.0.0.0/8");
     await user.click(block.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(w.server.state.requests.some((r) => r.path.endsWith("/ip-allowlist") && JSON.stringify(r.body) === JSON.stringify({ entries: ["203.0.113.9", "10.0.0.0/8"], previous: ["10.0.0.0/8"] }))).toBe(true));
     await waitFor(() => expect(box.value).toBe("203.0.113.9/32\n10.0.0.0/8"));
+    w.session.dispose();
+  });
+
+  it("saves host names and comments as typed, one entry per line", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    await block.findByText(/Your current IP: 203\.0\.113\.9/);
+    expect(block.getByText(/Comments aren't encrypted/)).toBeTruthy();
+    expect(block.getByText(/whoever manages its DNS decides who gets in/)).toBeTruthy();
+    const box = block.getByLabelText("IP addresses, ranges and host names, one per line") as HTMLTextAreaElement;
+    await user.type(box, "203.0.113.9 # Home, upstairs{enter}remote.example.com # RDP");
+    await user.click(block.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(box.value).toBe("203.0.113.9/32 # Home, upstairs\nremote.example.com # RDP"));
+    expect(w.server.state.ipAllowlist).toEqual(["203.0.113.9/32 # Home, upstairs", "remote.example.com # RDP"]);
     w.session.dispose();
   });
 
@@ -356,7 +373,7 @@ describe("team settings: allowed networks", () => {
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
-    await user.type(block.getByLabelText("IP addresses and ranges, one per line"), "10.0.0.0/8");
+    await user.type(block.getByLabelText("IP addresses, ranges and host names, one per line"), "10.0.0.0/8");
     await user.click(block.getByRole("button", { name: "Save" }));
     expect((await block.findByRole("alert")).textContent).toMatch(/must include the network you are on now/);
     w.session.dispose();
@@ -368,7 +385,7 @@ describe("team settings: allowed networks", () => {
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
-    const box = block.getByLabelText("IP addresses and ranges, one per line") as HTMLTextAreaElement;
+    const box = block.getByLabelText("IP addresses, ranges and host names, one per line") as HTMLTextAreaElement;
     await block.findByText(/Your current IP: 203\.0\.113\.9/);
     w.server.state.ipAllowlist = ["198.51.100.0/24", "203.0.113.9/32"];
     await user.type(box, "10.0.0.0/8");

@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DecryptError,
+  createSignKeys,
   createUserKeys,
+  encryptSignedRoster,
+  generateKeyPair,
+  sealTeamKey,
+  signEncryptionKey,
   decryptAnyRoster,
   fromB64url,
   openTeamKey,
@@ -34,6 +39,7 @@ import {
   ROTATION_UNCERTAIN,
   SIGNED_ROSTERS_OFF,
   SIGN_KEYS_UNAVAILABLE,
+  SPACE_LIST_MISSING,
   VaultAccount,
   KEY_WENT_BACK,
   OLD_PASSWORD_NEEDED,
@@ -51,7 +57,8 @@ import {
   type NextAccountKeys,
 } from "../src/index.js";
 import type { SpaceListSync } from "../src/space-list-sync.js";
-import type { TeamSpace } from "../src/team-space.js";
+import { nextRoster } from "../src/roster-trust.js";
+import { LISTED_WITH_OTHER_KEYS, SENT_TO_OLD_KEY, TEAM_KEY_UNTRUSTED, type TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
@@ -252,13 +259,20 @@ describe("rotateAccountKey", () => {
     const go = () => rotateAccountKey({ ...input(server, oldKey), held: () => a.heldForRotation() });
     // Swapped just now, at the same revision: not the copy this device holds, so nothing is re-encrypted.
     await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
+    // Served as a change: this device keeps its own copy and sends it again.
     p.itemRows.set(junk, { ...bad, revision: ++p.revision });
     await a.sync();
+    await a.sync();
+    expect(p.itemRows.get(junk)!.payloadEnc).not.toBe(bad.payloadEnc);
+    // One no device ever could read.
+    const never = "0190a0a0-0000-7000-8000-00000000dead";
+    p.itemRows.set(never, { ...bad, id: never, revision: ++p.revision });
+    await a.sync();
     const r = await go();
-    expect(p.itemRows.get(junk)!.payloadEnc).toBe(bad.payloadEnc);
+    expect(p.itemRows.get(never)!.payloadEnc).toBe(bad.payloadEnc);
     const b = await open(server, r.accountKey);
     await b.sync();
-    expect(names(b.personal.items())).toEqual(["Bank", "Mail", "Old"]);
+    expect(names(b.personal.items())).toEqual(["Bank", "Junk", "Mail", "Old"]);
     a.close();
   });
 
@@ -693,6 +707,147 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(b.team(teamId)!.vault.items().map((i) => i.payload.name)).toEqual(["Shared"]);
     a2.close();
     b.close();
+  });
+
+  describe("the user's own entry in a team's signed list (security review 2026-12-22, second round)", () => {
+    const newest = async (w: World, teamId: string, key: Uint8Array) => {
+      const l = w.server.team(teamId).rosters.at(-1)!;
+      return (await decryptAnyRoster(key, { teamId, keyVersion: l.keyVersion }, l.rosterEnc)) as SignedRoster;
+    };
+
+    /** The hostile server gets the team's new key from whoever it was sealed to, and seals it to the user's real key. */
+    async function passOn(w: World, teamId: string, userId: string, holder: Parameters<typeof openTeamKey>[0], version: number) {
+      const m = w.server.team(teamId).members.get(userId)!;
+      const key = await openTeamKey(holder, m.wrappedTeamKey!, { teamId, keyVersion: version }, userId);
+      m.wrappedTeamKey = await sealTeamKey(key, fromB64url(w.server.user(userId).keys!.publicKey), { teamId, keyVersion: version }, userId);
+    }
+
+    it("swapped for someone else's keys by an admin: the user is told, isn't 'waiting for a check', and takes no new key", async () => {
+      const { w, a, b, theirs } = await teams();
+      expect(a.team(theirs)!.lastError).toBeNull();
+      const key = await keyOf(w, theirs, A, 1);
+      const evil = generateKeyPair();
+      const evilSign = (await createSignKeys(generateKey())).keys;
+      const swap = { publicKey: toB64url(evil.publicKey), signPublicKey: toB64url(evilSign.publicKey), keySig: signEncryptionKey(evilSign, A, evil.publicKey) };
+      const cur = await newest(w, theirs, key);
+      const next = await nextRoster(
+        cur,
+        cur.body.members.map((m) => (m.userId === A ? { ...m, ...swap } : m)),
+        { userId: B, keys: b.signKeys() },
+        key,
+        { teamId: theirs, keyVersion: 1 },
+      );
+      const rosterEnc = await encryptSignedRoster(key, { teamId: theirs, keyVersion: 1 }, next);
+      const t = w.server.team(theirs);
+      t.rosters.push({ seq: next.body.seq, keyVersion: 1, rosterEnc, by: B });
+      t.rosterSeq = next.body.seq;
+      t.rosterEnc = rosterEnc;
+      w.server.memberKeyOverride.set(A, swap.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: swap.signPublicKey, keySig: swap.keySig });
+
+      await a.sync();
+      expect(a.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS });
+      expect(a.teamsAwaitingReconfirm()).toEqual([]);
+
+      // The next team key goes to the swapped one, and the server passes it on so that nothing seems wrong.
+      t.rotationPending = true;
+      await b.sync();
+      expect(t.space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, evil, 2);
+      await a.sync();
+      await a.sync();
+      expect(a.team(theirs)!.keyVersion).toBe(1);
+      expect(a.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS });
+      a.close();
+      b.close();
+    });
+
+    it("still on the replaced account key when the team key changes: every device of the user says so", async () => {
+      const { w, a, b, theirs } = await teams();
+      const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      const { before } = await change(w, a);
+      a.close();
+      const storage = new MemoryStorage();
+      const a2 = await openR(w, A, storage);
+      await a2.sync();
+      // Waiting for the admin's check is normal after a change, not a warning.
+      expect(a2.teamsAwaitingReconfirm()).toEqual([theirs]);
+      expect(a2.team(theirs)!.lastError).toBeNull();
+
+      // The server keeps showing the admin the replaced keys, so the new team key is sealed to those.
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      await b.sync();
+      expect(w.server.team(theirs).space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+      await a2.sync();
+      expect(a2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      await a2.sync();
+      expect(a2.team(theirs)!.lastError?.message).toBe(SENT_TO_OLD_KEY);
+      a2.close();
+
+      // Also after a restart: the version the team was on at the change is in the account's space list.
+      const a3 = await openR(w, A, storage);
+      await a3.sync();
+      expect(a3.team(theirs)!.lastError?.message).toBe(SENT_TO_OLD_KEY);
+      a3.close();
+      b.close();
+    });
+
+    it.each(["none", "withheld"] as const)("a device from before the change, with teams only, waits for the list that says so (list %s)", async (list) => {
+      const { w, a, b, theirs } = await teams();
+      const storage = new MemoryStorage();
+      const d = await openR(w, A, storage);
+      await d.sync();
+      expect(d.team(theirs)!.keyVersion).toBe(1);
+      d.close();
+      const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      const { before } = await change(w, a);
+      a.close();
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      await b.sync();
+      expect(w.server.team(theirs).space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+
+      const stored = w.server.user(A).spaceList!.enc;
+      let hide = true;
+      const client = w.server.client(A);
+      const api = new Proxy(client, {
+        get(target, p, self) {
+          if (p !== "sync") return Reflect.get(target, p, self) as unknown;
+          return async (...args: Parameters<typeof client.sync>) => {
+            const { spaceList, ...rest } = await target.sync(...args);
+            if (!hide) return { ...rest, spaceList };
+            return list === "none" ? { ...rest, spaceList: null } : rest;
+          };
+        },
+      });
+      const d2 = await VaultAccount.open({
+        signedRosters: true,
+        rotateSignKey: true,
+        api,
+        storage,
+        userId: A,
+        accountKey: w.keys[A]!,
+        accountKeyVersion: w.server.user(A).accountKeyVersion,
+        userKeys: w.server.user(A).keys,
+      });
+      await d2.sync();
+      await d2.sync();
+      expect(d2.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
+      expect(d2.team(theirs)?.vault ?? null).toBeNull();
+      // Its own list, from before the change, doesn't replace the account's.
+      expect(w.server.user(A).spaceList!.enc).toBe(stored);
+
+      hide = false;
+      await d2.sync();
+      await d2.sync();
+      expect(d2.spaceListError()).toBeNull();
+      expect(d2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      d2.close();
+      b.close();
+    });
   });
 
   it("no list after the commit is signed with the old key", async () => {

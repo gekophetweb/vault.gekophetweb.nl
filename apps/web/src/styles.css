@@ -1143,7 +1143,21 @@ button.pill {
   display: none;
 }
 
+.narrow-only {
+  display: none;
+}
+.list-pane > .notice {
+  margin: 0 1rem 1rem;
+}
+.main-wide > .notice,
+.narrow-only > .notice {
+  margin: 1rem;
+}
+
 @media (max-width: 860px) {
+  .narrow-only {
+    display: block;
+  }
   .app,
   .app.wide {
     height: auto;

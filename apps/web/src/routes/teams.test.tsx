@@ -303,6 +303,35 @@ describe("teams whose key doesn't match the anchor", () => {
     w.session.dispose();
   });
 
+  it.each(["the vault", "a new item", "import"])("a team with an untrusted key shows its warning on %s, and only for that team", async (page) => {
+    const w = await teamWorld();
+    const id = await sharedTeam(w, "Ops");
+    const account = w.session.account!;
+    const teams = account.teams.bind(account);
+    const message = "Don't save anything here until an admin has checked your new key with you.";
+    let seen: ReturnType<typeof teams> | null = null;
+    let warned: ReturnType<typeof teams> = [];
+    vi.spyOn(account, "teams").mockImplementation(() => {
+      const now = teams();
+      if (now !== seen) {
+        seen = now;
+        warned = now.map((t) => (t.id === id ? { ...t, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } } : t));
+      }
+      return warned;
+    });
+    const path = { "the vault": "/vault", "a new item": "/vault/new", import: "/vault/import" }[page]!;
+    const view = renderAt(w.session, `${path}?space=${id}`);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((x) => x.textContent === `Ops: ${message}`)).toBe(true);
+    expect(screen.getByText("Problem with your teams")).toBeTruthy();
+    expect(screen.queryByText("Synced")).toBeNull();
+    view.unmount();
+    renderAt(w.session, path);
+    await screen.findByText("Synced");
+    expect(screen.queryByText(`Ops: ${message}`)).toBeNull();
+    w.session.dispose();
+  });
+
   it("offers no Check again when canCheckAgain is false", async () => {
     const w = await teamWorld();
     vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]);

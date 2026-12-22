@@ -507,6 +507,21 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-22, third round
+
+- **A refused save doesn't make the device forget its copy.** When a save in My vault was answered with a conflict that
+  named no server copy, or with "not found", the edit was kept as a conflict copy but the held original was dropped, so
+  an older copy served next came in without a notice. The held copy now stays until the next pull, which
+  compares it as usual: an older one is refused (`rolled_back`) and the held one is sent again.
+
+## Security review changes, 2026-12-22, second round
+
+- **The rollback check can't be skipped.** A served copy this device couldn't read, or a lock during the pull, let an
+  older copy in unseen. In My vault an unreadable copy now counts as older: the held one stays and is sent again
+  (`rolled_back`). In a team or extra vault the held copy stays, with the notice `unreadable_copy`, until the vault opens
+  under another key version. A copy that couldn't be checked because the vault was locked is not taken; the next unlock
+  downloads everything again and checks it. A copy is also compared when only its wrapped item key differs.
+
 ## Security review changes, eighth round (2026-12-15)
 
 - **A save answered at a lower revision isn't taken.** The server could echo this device's own content at a revision

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createSignKeys,
   createTeamKey,
@@ -551,9 +551,12 @@ describe("VaultAccount", () => {
       expect(space.keyVersion).toBe(2);
       expect(names(c.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
       // The server puts back the row from before the rotation (opens only under key 1, which C still keeps).
+      const current = c.team(teamId)!.vault.items().find((i) => i.id === one)!.version;
       space.itemRows.set(one, { ...before, revision: ++space.revision });
       await c.sync();
-      expect(names(c.team(teamId)!.vault.items())).toEqual(["Two"]);
+      // C keeps the copy it has under the current key.
+      expect(names(c.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
+      expect(c.team(teamId)!.vault.items().find((i) => i.id === one)!.version).toBe(current);
     });
 
     it("a later rotation never re-encrypts a pre-rotation row the server put back", async () => {
@@ -564,12 +567,16 @@ describe("VaultAccount", () => {
       await a.sync();
       await c.sync();
       space.itemRows.set(one, { ...before, revision: ++space.revision });
-      // C goes too: the stale row goes along as it is, the others move to the new key.
+      // C goes too: the admin's own current copy moves to the new key, never the stale row.
+      const reread = vi.spyOn(a.team(teamId)!.vault, "serverRows");
       w.server.removeMember(teamId, C);
       await a.sync();
       expect(space.keyVersion).toBe(3);
-      expect(space.itemRows.get(one)!.payloadEnc).toBe(before.payloadEnc);
-      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+      expect(reread.mock.results.length).toBeGreaterThan(0);
+      for (const r of reread.mock.results) {
+        expect((r.value as ReturnType<typeof a.personal.serverRows>).items.map((i) => i.payloadEnc)).not.toContain(before.payloadEnc);
+      }
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
       expect(a.team(teamId)!.lastError).toBeNull();
     });
 
@@ -581,6 +588,7 @@ describe("VaultAccount", () => {
         w.server.removeMember(teamId, B);
         await a.sync();
         await c.sync();
+        const current = space.itemRows.get(one)!.payloadEnc;
         space.itemRows.set(one, { ...before, revision: ++space.revision });
         await c.sync();
         await c.team(teamId)!.vault.idle();
@@ -593,8 +601,10 @@ describe("VaultAccount", () => {
         space.epoch = "epoch-other";
         await device.sync();
         await device.sync();
-        expect(space.itemRows.get(one)?.payloadEnc ?? before.payloadEnc).toBe(before.payloadEnc);
-        expect(names(device.team(teamId)!.vault.items())).toEqual(["Two"]);
+        // What goes back is the copy this device holds under the current key.
+        expect(space.itemRows.get(one)!.payloadEnc).toBe(current);
+        expect(current).not.toBe(before.payloadEnc);
+        expect(names(device.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
         device.close();
       }
     });
@@ -670,11 +680,12 @@ describe("VaultAccount", () => {
       const { w, a, teamId, one } = await team3();
       const space = w.server.team(teamId).space;
       const row = space.itemRows.get(one)!;
-      space.itemRows.set(one, { ...row, payloadEnc: row.wrappedItemKey, revision: ++space.revision });
+      const never = "0190a0a0-0000-7000-8000-00000000dead";
+      space.itemRows.set(never, { ...row, id: never, payloadEnc: row.wrappedItemKey, revision: ++space.revision });
       w.server.removeMember(teamId, B);
       await a.sync();
       expect(space.keyVersion).toBe(2);
-      expect(names(a.team(teamId)!.vault.items())).toEqual(["Two"]);
+      expect(names(a.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
     });
 
     it("an item purged from the trash on the server doesn't keep the team from rotating", async () => {
@@ -3679,6 +3690,74 @@ describe("VaultAccount", () => {
         expect(t.rosterSeq).toBe(seq);
         // It is only offered to the admin, who decides.
         expect(await a.departuresToConfirm(teamId)).toEqual([{ userId: C, email: EMAIL[C] }]);
+      });
+
+      describe("a hostile server that shows a member under another user id", () => {
+        /** The members view with B's row under D's id and `status`; B themselves left out. */
+        const relabel = (acct: VaultAccount, w: World, status: () => "accepted" | "confirmed") => {
+          const api = (acct as unknown as { api: AccountApi }).api;
+          const real = api.listMembers.bind(api);
+          w.server.hideFromMembers.add(B);
+          api.listMembers = async (id) => {
+            const r = await real(id);
+            return { ...r, members: [...r.members, { userId: D, email: EMAIL[B]!, role: "member" as const, status: status() }] } as typeof r;
+          };
+          api.removeMember = async () => ({});
+        };
+
+        it("can't turn their removal into one that changes nothing", async () => {
+          const { w, a, teamId } = await team3();
+          relabel(a, w, () => "accepted");
+          await expect(a.remove(teamId, D)).rejects.toMatchObject({ code: TRUSTED_MEMBER_MISSING });
+        });
+
+        it("is shown to the admin as hiding them, and they can still be removed with a key change", async () => {
+          const { w, a, b, teamId } = await team3();
+          expect(await a.hiddenMembers(teamId)).toEqual([]);
+          relabel(a, w, () => "confirmed");
+          expect(await a.hiddenMembers(teamId)).toEqual([B]);
+          (a as unknown as { api: AccountApi }).api.listMembers = w.server.client(A).listMembers;
+          await a.confirmDepartures(teamId, [{ userId: B, email: "" }]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(2);
+          expect(trusted(a, teamId)!.body.members.map((m) => m.userId)).toEqual([A, C].sort());
+          expect(await a.hiddenMembers(teamId)).toEqual([]);
+          await b.sync();
+          expect(b.team(teamId)).toBeUndefined();
+        });
+      });
+
+      describe("a hostile server that answers each members request differently (security review 2026-12-22, second round)", () => {
+        it("can't turn the removal of a relabelled member into one that changes nothing: the view the admin saw counts", async () => {
+          const { a, teamId } = await team3();
+          const honest = await a.members(teamId);
+          const seen = { ...honest, members: honest.members.map((m) => (m.userId === B ? { ...m, userId: D, status: "accepted" as const } : m)) };
+          const plain = vi.spyOn((a as unknown as { api: AccountApi }).api, "removeMember");
+          await expect(a.remove(teamId, D, { view: seen })).rejects.toMatchObject({ code: TRUSTED_MEMBER_MISSING });
+          expect(plain).not.toHaveBeenCalled();
+        });
+
+        it("can't show a list without a member and answer the checks with one that has them", async () => {
+          const { w, a, teamId } = await team3();
+          const honest = await a.members(teamId);
+          const seen = { ...honest, members: honest.members.filter((m) => m.userId !== B) };
+          expect(await a.hiddenMembers(teamId)).toEqual([]);
+          expect(await a.hiddenMembers(teamId, seen)).toEqual([B]);
+          // A made-up departure in the view shown is named from it too.
+          const left = { ...seen, pendingRemovals: [{ email: EMAIL[B]!, userId: B, at: new Date(Date.UTC(2026, 11, 22)).toISOString() }] };
+          expect(await a.hiddenMembers(teamId, left)).toEqual([]);
+          expect(await a.departuresToConfirm(teamId, left)).toEqual([{ userId: B, email: EMAIL[B] }]);
+          await a.confirmDepartures(teamId, [{ userId: B, email: "" }]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(2);
+          // Removed since that view was taken: no longer in the list, so no longer hidden.
+          expect(await a.hiddenMembers(teamId, seen)).toEqual([]);
+        });
+      });
+
+      it("a departure the server recorded, and a member shown as they are, are not called hidden", async () => {
+        const { w, a, teamId } = await team3();
+        w.server.hideFromMembers.add(C);
+        w.server.team(teamId).pendingRemovals.push({ email: EMAIL[C]!, userId: C, at: new Date(Date.UTC(2026, 11, 22)).toISOString() });
+        expect(await a.hiddenMembers(teamId)).toEqual([]);
       });
 
       it("a server hiding a trusted member who never left can't get them dropped from the next signed list", async () => {

@@ -58,7 +58,7 @@ describe("account-key rotation helpers", () => {
     await expect(rekeyItem(oldKey, newKey, ITEM, before.wrappedItemKey, before.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
   });
 
-  it("rekeySpaceList marks each known personal vault as owing a new key, and nothing else", async () => {
+  it("rekeySpaceList marks each personal vault as owing a new key, also one taken off the list, and nothing else", async () => {
     const at = "2026-01-01T00:00:00.000Z";
     const now = "2026-01-02T00:00:00.000Z";
     const enc = await encryptSpaceList(
@@ -69,7 +69,9 @@ describe("account-key rotation helpers", () => {
         entries: {
           mine: { state: "known", kind: "personal", at },
           again: { state: "known", kind: "personal", at },
-          gone: { state: "dropped", kind: "personal", at },
+          gone: { state: "dropped", kind: "personal", highestVersion: 4, at },
+          unseen: { state: "dropped", kind: "personal", at },
+          left: { state: "dropped", kind: "team", highestVersion: 2, at },
           team: { state: "known", kind: "team", at },
         },
         // Marked before, by a device whose clock was ahead: the new mark still has to win a merge with it.
@@ -77,15 +79,62 @@ describe("account-key rotation helpers", () => {
       },
       { padTrust: true },
     );
-    const versions = new Map([["mine", 1], ["again", 3], ["gone", 1], ["team", 5]]);
+    const versions = new Map([["mine", 1], ["again", 3], ["gone", 1], ["team", 5], ["left", 2]]);
     const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, versions, now));
     expect(list.version).toBe(5);
-    expect(Object.keys(list.entries)).toEqual(["mine", "again", "gone", "team"]);
+    expect(Object.keys(list.entries)).toEqual(["mine", "again", "gone", "unseen", "left", "team"]);
     expect(list.opaque).toEqual({
       newer: { x: 1, at },
       "vault-rekey:mine": { v: 1, at: now },
       "vault-rekey:again": { v: 3, at: "2026-01-03T00:00:00.001Z" },
+      // The highest version the account ever saw, not the lower one the server names.
+      "vault-rekey:gone": { v: 4, at: now },
+      // No version known: marked all the same, so no key it comes back with is taken unseen.
+      "vault-rekey:unseen": { v: 1, at: now },
     });
+  });
+
+  it("rekeySpaceList records the key version of each known team it is told of, apart from the vaults' marks", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const now = "2026-01-02T00:00:00.000Z";
+    const enc = await encryptSpaceList(oldKey, USER, {
+      version: 1,
+      entries: {
+        team: { state: "known", kind: "team", at },
+        untold: { state: "known", kind: "team", at },
+        left: { state: "dropped", kind: "team", highestVersion: 2, at },
+        mine: { state: "known", kind: "personal", at },
+      },
+      opaque: { "team-rekey:team": { v: 2, at } },
+    });
+    const teams = new Map([["team", 3], ["left", 2], ["mine", 9]]);
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map([["mine", 1]]), now, teams));
+    expect(list.opaque).toEqual({ "team-rekey:team": { v: 3, at: now }, "vault-rekey:mine": { v: 1, at: now } });
+  });
+
+  it("rekeySpaceList marks a vault taken off the list when the server lists no vault at all", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const enc = await encryptSpaceList(oldKey, USER, { version: 1, entries: { gone: { state: "dropped", kind: "personal", highestVersion: 2, at } } });
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map(), at));
+    expect(list.opaque).toEqual({ "vault-rekey:gone": { v: 2, at } });
+  });
+
+  it("rekeySpaceList marks a vault at the newest key the account recorded, not the older one it is told of", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const opaque = {
+      "vault-key:mine:2:hash": { at },
+      "vault-key:mine:10:hash": { at },
+      "vault-key:mine:x:hash": { at },
+      "vault-key:other:12:hash": { at },
+      "vault-key:unlisted:3:hash": { at },
+    };
+    const enc = await encryptSpaceList(oldKey, USER, {
+      version: 1,
+      entries: { mine: { state: "known", kind: "personal", at }, unlisted: { state: "known", kind: "personal", at } },
+      opaque,
+    });
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map([["mine", 1]]), at));
+    expect(list.opaque).toEqual({ ...opaque, "vault-rekey:mine": { v: 10, at }, "vault-rekey:unlisted": { v: 3, at } });
   });
 
   it("rekeyFolderName and rekeySpaceList keep the plaintext, bound to the same id", async () => {

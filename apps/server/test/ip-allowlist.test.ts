@@ -33,34 +33,34 @@ describe("normalizeEntry", () => {
 });
 
 describe("ipAllowed", () => {
-  it("allows anything with an empty list", () => {
-    expect(ipAllowed([], undefined)).toBe(true);
-    expect(ipAllowed([], "203.0.113.9")).toBe(true);
+  it("allows anything with an empty list", async () => {
+    expect(await ipAllowed([], undefined)).toBe(true);
+    expect(await ipAllowed([], "203.0.113.9")).toBe(true);
   });
-  it("matches IPv4 ranges", () => {
-    expect(ipAllowed(["10.0.0.0/8"], "10.9.9.9")).toBe(true);
-    expect(ipAllowed(["10.0.0.0/8"], "11.0.0.1")).toBe(false);
+  it("matches IPv4 ranges", async () => {
+    expect(await ipAllowed(["10.0.0.0/8"], "10.9.9.9")).toBe(true);
+    expect(await ipAllowed(["10.0.0.0/8"], "11.0.0.1")).toBe(false);
   });
-  it("matches an IPv4-mapped IPv6 client against an IPv4 rule", () => {
-    expect(ipAllowed(["203.0.113.0/24"], "::ffff:203.0.113.7")).toBe(true);
+  it("matches an IPv4-mapped IPv6 client against an IPv4 rule", async () => {
+    expect(await ipAllowed(["203.0.113.0/24"], "::ffff:203.0.113.7")).toBe(true);
   });
-  it("matches IPv6 ranges", () => {
-    expect(ipAllowed(["2001:db8::/32"], "2001:db8:1::5")).toBe(true);
-    expect(ipAllowed(["2001:db8::/32"], "2001:db9::5")).toBe(false);
+  it("matches IPv6 ranges", async () => {
+    expect(await ipAllowed(["2001:db8::/32"], "2001:db8:1::5")).toBe(true);
+    expect(await ipAllowed(["2001:db8::/32"], "2001:db9::5")).toBe(false);
   });
-  it("matches a link-local client with a zone id", () => {
-    expect(ipAllowed(["fe80::/10"], "fe80::1%eth0")).toBe(true);
+  it("matches a link-local client with a zone id", async () => {
+    expect(await ipAllowed(["fe80::/10"], "fe80::1%eth0")).toBe(true);
   });
-  it("gives the same answer when the same list is checked again", () => {
+  it("gives the same answer when the same list is checked again", async () => {
     const list = ["10.0.0.0/8", "2001:db8::/32"];
     for (let i = 0; i < 3; i++) {
-      expect(ipAllowed(list, "10.1.1.1")).toBe(true);
-      expect(ipAllowed(list, "11.1.1.1")).toBe(false);
+      expect(await ipAllowed(list, "10.1.1.1")).toBe(true);
+      expect(await ipAllowed(list, "11.1.1.1")).toBe(false);
     }
-    expect(ipAllowed(["11.0.0.0/8"], "11.1.1.1")).toBe(true);
+    expect(await ipAllowed(["11.0.0.0/8"], "11.1.1.1")).toBe(true);
   });
-  it("blocks an unknown or malformed client address when a list is set", () => {
-    expect(ipAllowed(["10.0.0.0/8"], undefined)).toBe(false);
-    expect(ipAllowed(["10.0.0.0/8"], "garbage")).toBe(false);
+  it("blocks an unknown or malformed client address when a list is set", async () => {
+    expect(await ipAllowed(["10.0.0.0/8"], undefined)).toBe(false);
+    expect(await ipAllowed(["10.0.0.0/8"], "garbage")).toBe(false);
   });
 });

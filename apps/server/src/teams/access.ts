@@ -39,6 +39,6 @@ export async function teamAccess(tx: Tx, userId: string, teamId: string, ip: str
     .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId), activeMember))
     .limit(1);
   if (!r) return null;
-  if (!ipAllowed(r.ipAllowlist, ip)) throw new IpRestricted();
+  if (!(await ipAllowed(r.ipAllowlist, ip))) throw new IpRestricted();
   return { role: r.role === "admin" ? "admin" : "member", keyVersion: r.keyVersion };
 }

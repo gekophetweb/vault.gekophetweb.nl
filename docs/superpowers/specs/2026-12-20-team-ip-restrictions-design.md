@@ -46,3 +46,14 @@ Requests from anywhere else are refused for every member, admins included. Goal:
 ## Left to the builder
 
 Exact wording, layout of the settings block, error mapping in vault-client.
+
+## Addition 2026-12-22: host names and comments
+
+- An entry may be a full host name, and any entry may end in `# comment` (max 60 characters). Stored in the same column
+  as `value # comment`: no migration. An older server skips such an entry, so it lets fewer people in, never more.
+- Comments are plaintext on the server, like the addresses; the settings say so. The activity log leaves them out.
+- Host names (max 10 per team) are looked up over DNS only when no range matches, and kept for a minute. "No such name"
+  counts at once; without an answer the last addresses stay good for an hour. A lookup takes at most 2 seconds and at
+  most 4 requests wait for one, as each holds a database connection.
+- A name without a dot is refused: it would find other containers on the Docker network.
+- Accepted risk: whoever controls the name's DNS decides which network gets in. They still need an account in the team.

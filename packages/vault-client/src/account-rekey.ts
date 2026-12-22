@@ -33,6 +33,12 @@ export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRota
  * unreadable, or an older space list). Re-encrypting it would make that loss final, so nothing was changed.
  */
 export const ROTATION_REFUSED = "rotation_refused";
+/**
+ * `VaultError` code: the server doesn't list a personal vault the account's space list knows. It would keep the key
+ * someone else may have, with nothing recording that it owes a new one (security review 2026-12-22), so nothing was
+ * changed. A vault that is really gone is taken off the list first (`VaultAccount.forgetMissingVaults`).
+ */
+export const PERSONAL_VAULT_MISSING = "personal_vault_missing";
 /** `VaultError` code: the last request got no answer, and the server couldn't be asked whether it went through. */
 export const ROTATION_UNCERTAIN = "rotation_uncertain";
 
@@ -174,11 +180,25 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       const s = await i.api.sync();
       const held = i.held?.();
       if (held) await checkHeld(i, held, s);
+      if (s.spaceList) await checkPersonalVaults(i, s.spaceList.enc, s.teams ?? []);
       if (rotateSign) await checkFormerSignKey(i, sign.signPublicKey, s);
       const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
       await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
       const spaceList = s.spaceList
-        ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc, keyVersions(s.teams ?? [], held?.teamKeys ?? [])), baseRevision: s.spaceList.revision }
+        ? {
+            enc: await rekeySpaceList(
+              i.accountKey,
+              newKey,
+              i.userId,
+              s.spaceList.enc,
+              keyVersions(s.teams ?? [], held?.teamKeys ?? []),
+              undefined,
+              // Only as held here: a server naming a higher version would keep the account's devices from noticing a
+              // later team key that went to the keys replaced now.
+              keyVersions([], held?.teamKeys ?? []),
+            ),
+            baseRevision: s.spaceList.revision,
+          }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
       const keypair: ReplacedUserKeys | ReplacedAccountKeys = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? [], rotateSign);
@@ -370,6 +390,20 @@ async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<R
     const list = s.spaceList ? await decryptSpaceList(i.accountKey, i.userId, s.spaceList.enc).catch(() => null) : null;
     if (!list || list.version < held.spaceListVersion) throw refuse("has an older list of your teams than this device");
   }
+}
+
+/** Every personal vault in the served space list must be listed with its key version: see PERSONAL_VAULT_MISSING. */
+async function checkPersonalVaults(
+  i: RotateAccountKeyInput,
+  spaceListEnc: string,
+  teams: readonly { id: string; status: string; keyVersion: number | null }[],
+): Promise<void> {
+  const { entries } = await decryptSpaceList(i.accountKey, i.userId, spaceListEnc);
+  const listed = new Set(teams.flatMap((t) => (t.status === "confirmed" && t.keyVersion ? [t.id.toLowerCase()] : [])));
+  const missing = Object.entries(entries).filter(([id, e]) => e.kind === "personal" && e.state === "known" && !listed.has(id.toLowerCase()));
+  if (missing.length === 0) return;
+  const what = missing.length === 1 ? "one of your personal vaults" : `${missing.length} of your personal vaults`;
+  throw new VaultError(PERSONAL_VAULT_MISSING, `The server doesn't list ${what}, so it can't get a new key. Nothing was changed. Sync this device and try again.`);
 }
 
 type Rows = Parameters<KeyRotationApi["putKeyRotationRows"]>[1];
