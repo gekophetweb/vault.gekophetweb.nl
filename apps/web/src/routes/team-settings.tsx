@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { CHECK_REQUIRED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { CHECK_REQUIRED, DEPARTURE_UNCONFIRMED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
 import { AdminMemberCheck, AdminReconfirmCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
@@ -79,6 +79,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   /** After this admin's own key change (a hand-over): members whose devices wait for a check with them again. */
   const [toRecheck, setToRecheck] = useState<readonly string[]>([]);
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
+  /** Members of the signed list the server says left: the key change waits until this admin confirms. */
+  const [departures, setDepartures] = useState<readonly { userId: string; email: string }[]>([]);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -94,6 +96,7 @@ function TeamSettings({ team }: { team: TeamView }) {
     // Empty while signing-key rotation is off.
     setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
     setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
+    setDepartures(account.signedRosters ? await account.departuresToConfirm(team.id).catch(() => []) : []);
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -158,8 +161,32 @@ function TeamSettings({ team }: { team: TeamView }) {
           </button>
         </div>
       )}
+      {departures.length > 0 && (
+        <div className="notice notice-warn" role="alert">
+          <p>
+            <strong>{departures.map((d) => d.email || d.userId).join(", ")}</strong>{" "}
+            {departures.length === 1 ? "has" : "have"} left the team, the server says. Only you can take someone out of the
+            team's signed member list, so the team key is changed once you confirm. If they didn't leave, don't confirm: ask
+            them first.
+          </p>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                await account.confirmDepartures(team.id, departures);
+                await load();
+              })
+            }
+          >
+            Confirm removal
+          </button>
+        </div>
+      )}
       {team.lastError &&
         team.lastError.code !== REMOVED_MEMBER_BACK &&
+        !(team.lastError.code === DEPARTURE_UNCONFIRMED && departures.length > 0) &&
         (team.lastError.code === TEAM_KEY_UNTRUSTED ? (
           // About the key this device holds (not a rotation): a key it refused, or a warning about another device.
           <p className="notice notice-warn">{team.lastError.message}</p>

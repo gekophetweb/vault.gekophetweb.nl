@@ -62,6 +62,7 @@ import {
   TEAM_KEY_UNTRUSTED,
   TEAM_TRUST_CONFLICT,
   TRUSTED_MEMBER_MISSING,
+  DEPARTURE_UNCONFIRMED,
   USER_KEYS_CHANGED,
   rotateAccountKey,
   VaultAccount,
@@ -3616,17 +3617,43 @@ describe("VaultAccount", () => {
         expect(rotateCalls(w, A)).toBe(0);
       });
 
-      it("a member who left is left out of the next rotation's signed list", async () => {
+      it("a member who left is left out of the next rotation's signed list once an admin confirms it", async () => {
         const { w, a, c, teamId } = await team3();
         const seq = w.server.team(teamId).rosterSeq!;
         await c.leave(teamId);
         await a.sync();
+        // The departure is the server's word: the key change waits for the admin.
         const t = w.server.team(teamId);
+        expect(t.space.keyVersion).toBe(1);
+        expect(t.rosterSeq).toBe(seq);
+        expect(a.team(teamId)!.lastError).toMatchObject({ code: DEPARTURE_UNCONFIRMED, message: expect.stringContaining(EMAIL[C]!) });
+        const left = await a.departuresToConfirm(teamId);
+        expect(left).toEqual([{ userId: C, email: EMAIL[C] }]);
+        await a.confirmDepartures(teamId, left);
         expect(t.space.keyVersion).toBe(2);
         expect(t.rosterSeq).toBe(seq + 1);
         const next = await serverList(w, teamId, seq + 1, await serverKey(w, teamId, B, 2));
         expect(next.body.members.map((m) => m.userId)).toEqual([A, B].sort());
         expect(trusted(a, teamId)!.body.seq).toBe(seq + 1);
+      });
+
+      it("a server that hides a trusted member and makes up their departure can't get an admin's device to sign them out", async () => {
+        const { w, a, teamId } = await team3();
+        const seq = w.server.team(teamId).rosterSeq!;
+        w.server.hideFromMembers.add(C);
+        w.server.team(teamId).pendingRemovals.push({ email: EMAIL[C]!, userId: C, at: new Date(Date.UTC(2026, 11, 22)).toISOString() });
+        w.server.team(teamId).rotationPending = true;
+        await a.sync();
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBe(seq);
+        expect(t.space.keyVersion).toBe(1);
+        expect(rotateCalls(w, A)).toBe(0);
+        expect(a.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
+        // Removing someone else doesn't take them along either.
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: DEPARTURE_UNCONFIRMED });
+        expect(t.rosterSeq).toBe(seq);
+        // It is only offered to the admin, who decides.
+        expect(await a.departuresToConfirm(teamId)).toEqual([{ userId: C, email: EMAIL[C] }]);
       });
 
       it("a server hiding a trusted member who never left can't get them dropped from the next signed list", async () => {

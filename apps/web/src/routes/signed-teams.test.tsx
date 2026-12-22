@@ -537,3 +537,28 @@ describe("Members (admin) with rotateSignKey: a member's new account key", () =>
     w.session.dispose();
   });
 });
+
+describe("Members (admin): a departure the server recorded", () => {
+  it("names who left and changes the key only when the admin confirms", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue({ members: [], invites: [], pendingRemovals: [] } as never);
+    let confirmed = false;
+    vi.spyOn(account, "departuresToConfirm").mockImplementation(async () => (confirmed ? [] : [{ userId: B_ID, email: B_EMAIL }]));
+    const confirm = vi.spyOn(account, "confirmDepartures").mockImplementation(async () => {
+      confirmed = true;
+    });
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText(B_EMAIL, { selector: "strong" })).toBeTruthy();
+    expect(screen.getByText(/left the team, the server says/)).toBeTruthy();
+    expect(confirm).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Confirm removal" }));
+    expect(confirm).toHaveBeenCalledWith(teamId, [{ userId: B_ID, email: B_EMAIL }]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Confirm removal" })).toBeNull());
+    w.session.dispose();
+  });
+});

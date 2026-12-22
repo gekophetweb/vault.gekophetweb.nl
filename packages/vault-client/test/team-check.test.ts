@@ -35,6 +35,7 @@ import {
   type AccountApi,
   type CheckSession,
   REMOVED_MEMBER_BACK,
+  DEPARTURE_UNCONFIRMED,
   ROSTER_INVALID,
   RosterTrust,
 } from "../src/index.js";
@@ -337,13 +338,14 @@ describe("removing someone only invited (seventh review)", () => {
     // Later the held-back list reaches it: A is told.
     hide = false;
     await a.sync();
-    expect(a.team(teamId)!.lastError?.code).toBe(REMOVED_MEMBER_BACK);
+    // B is gone on the server with a recorded departure: the key change waits for the admin (who removed them here).
+    expect(a.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
     expect(a.team(teamId)!.removedBack).toEqual([B]);
     // Kept on the device (eighth review): a lock and a new unlock still show it.
     const again = await open(w, A, storageA, true, apiA);
     await again.sync();
     expect(again.team(teamId)!.removedBack).toEqual([B]);
-    expect(again.team(teamId)!.lastError?.code).toBe(REMOVED_MEMBER_BACK);
+    expect(again.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
     // Another removal of this device, not (yet) back: the dismissal keeps watching it (ninth review).
     const OTHER = "0190a0a0-0000-7000-8000-0000000000e5";
     (again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.set(teamId, new Set([OTHER]));
@@ -351,9 +353,11 @@ describe("removing someone only invited (seventh review)", () => {
     await again.dismissRemovedBack(teamId);
     expect([...((again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.get(teamId) ?? [])]).toEqual([OTHER]);
     expect(again.team(teamId)!.removedBack).toEqual([]);
-    expect(again.team(teamId)!.lastError).toBeNull();
     await again.sync();
     expect(again.team(teamId)!.removedBack).toEqual([]);
+    // Confirming the departure finishes it.
+    await again.confirmDepartures(teamId, await again.departuresToConfirm(teamId));
+    expect(again.team(teamId)!.lastError).toBeNull();
   });
 });
 

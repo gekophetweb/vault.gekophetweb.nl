@@ -37,6 +37,13 @@ export const REMOVED_MEMBER_LISTED = "removed_member_listed";
  * removing them.
  */
 export const TRUSTED_MEMBER_MISSING = "trusted_member_missing";
+/**
+ * VaultError code (signed lists on): members of the trusted list left, as far as the server says (each missing from
+ * the members view with a recorded departure). Both come from the server, which could make them up to have an admin's
+ * device sign someone out: an admin confirms each departure (`VaultAccount.confirmDepartures`), and the key change
+ * runs with them removed then.
+ */
+export const DEPARTURE_UNCONFIRMED = "departure_unconfirmed";
 /** VaultError code: an admin stopped a member's access and the removal isn't finished (or called off) yet. */
 export const REMOVAL_UNFINISHED = "removal_unfinished";
 /** Team lastError code: someone removed here while only invited is in a list this device trusts now. */
@@ -324,18 +331,24 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
   }
   if (i.signed) {
-    // Members of the trusted list the server no longer lists as confirmed leave the next list. That is right for
-    // someone who left or deleted their account (each recorded as a pending removal), never for someone the server
-    // just hides: more missing than recorded departures stops the rotation.
+    // Members of the trusted list the server no longer lists as confirmed only leave the next list when this admin
+    // removes them (`removing`): never on the server's word alone. A recorded departure (they left, or deleted their
+    // account) is the server's word too, so it stops the rotation until an admin confirms it (DEPARTURE_UNCONFIRMED,
+    // `confirmDepartures`); a member missing without one is hidden (TRUSTED_MEMBER_MISSING).
     const listedNow = new Set(recipients.map((r) => r.userId.toLowerCase()));
     const missing = i.signed.roster.body.members.filter((m) => !listedNow.has(m.userId.toLowerCase()) && !removing.has(m.userId.toLowerCase()));
-    // Each one must match a recorded departure by user id: a count alone would let the server hide one member and
-    // record a made-up departure in their place.
-    const departed = new Set((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [r.userId.toLowerCase()] : [])));
+    const departed = new Map((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [[r.userId.toLowerCase(), r.email] as const] : [])));
     if (missing.some((m) => !departed.has(m.userId.toLowerCase()))) {
       throw new VaultError(
         TRUSTED_MEMBER_MISSING,
         "A member in the team's signed list is missing from the server's member list without having left — rotation stopped",
+      );
+    }
+    if (missing.length > 0) {
+      const who = missing.map((m) => departed.get(m.userId.toLowerCase()) || `a member (${m.userId.slice(0, 8)})`).join(", ");
+      throw new VaultError(
+        DEPARTURE_UNCONFIRMED,
+        `${who} left the team. Confirm the removal under Members; the team key is changed after that.`,
       );
     }
   }

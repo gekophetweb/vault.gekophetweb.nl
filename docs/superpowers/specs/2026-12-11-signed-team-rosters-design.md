@@ -421,7 +421,10 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   key fingerprint to click through; the admin types 4 groups picked at random, read out by the member.
 - **A rotation can't silently drop a trusted member.** In signed mode, a rotation refuses
   (`trusted_member_missing`) when members of the trusted list are missing from the server's confirmed list
-  beyond the pending removals.
+  beyond the pending removals. *(Since the 2026-12-22 security audit a pending removal isn't enough either: it is
+  the server's word too, so a server could hide a member and make up their departure. The rotation stops
+  (`departure_unconfirmed`) and team settings name who left; the admin's "Confirm removal" runs the signed removal
+  (`confirmDepartures`), which this device decides on.)*
 - **A rotation never re-encrypts what the current key doesn't open.** It re-encrypts item keys and folder
   names only from the current team key to the new one. A row only an older key opens (one the server put back) or
   that no key opens goes along unchanged and stays unreadable; it doesn't stop the rotation. Rows sent again
