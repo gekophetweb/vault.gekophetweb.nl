@@ -5,7 +5,8 @@ const GROUPS = 12;
 const HALF = GROUPS / 2;
 /** PBKDF2 rounds per half: each key a server tries costs this much, on top of matching the digits. */
 export const SAFETY_ROUNDS = 100_000;
-const QR_PREFIX = "vault-safety:3:";
+/** v4: one half only (the shower's own); v3 held the whole number, so a device's own QR passed its own check. */
+const QR_PREFIX = "vault-safety:4:";
 
 const compareBytes = (a: Uint8Array, b: Uint8Array): number => {
   const n = Math.min(a.length, b.length);
@@ -115,7 +116,15 @@ export function checkGroups(number: readonly string[], picked: readonly number[]
   return ok;
 }
 
-export const safetyQrPayload = (number: string[]): string => QR_PREFIX + number.join("");
+/**
+ * The QR a device shows: only the half `half` of the number (0 or 1, see `halfIndex`), which is the device's own,
+ * the half its user reads out. Never the whole number: scanned with any reader it would show the other person's half,
+ * the groups this device asks its user to type, next to its own; and a device's own QR (or one from its user's other
+ * device) would pass its own check.
+ */
+export const safetyQrPayload = (number: readonly string[], half: 0 | 1): string =>
+  QR_PREFIX + number.slice(half * HALF, half * HALF + HALF).join("");
 
-export const checkQrPayload = (number: string[], payload: string): boolean =>
-  constantTimeEqual(utf8(safetyQrPayload(number)), utf8(payload));
+/** Whether `payload` is the QR of half `half` of the number: the other person's half, as their device shows it. */
+export const checkQrPayload = (number: readonly string[], half: 0 | 1, payload: string): boolean =>
+  constantTimeEqual(utf8(safetyQrPayload(number, half)), utf8(payload));

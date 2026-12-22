@@ -209,6 +209,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     /** What GET /api/teams/:id/audit answers (newest first), in pages of `teamAuditPage`. */
     teamAudit: [] as Json[],
     teamAuditPage: 100,
+    /** GET/PUT /api/teams/:id/ip-allowlist: the saved entries, the address the server sees, and whether a PUT locks out. */
+    ipAllowlist: [] as string[],
+    yourIp: "203.0.113.9" as string | null,
+    ipLockOut: false,
     /** The feedback endpoints: threads (full FeedbackThread shape, newest first), the unread count, and the next reply's fate. */
     feedback: {
       threads: [] as Json[],
@@ -266,6 +270,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.keysConflict) return json(409, { code: "conflict", message: "Keys exist" });
         state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
         return json(200, {});
+      case "/api/account/sign-key":
+        if (state.keys?.signPublicKey) return json(409, { code: "conflict", message: "Signing key exists" });
+        state.keys = { ...state.keys!, signPublicKey: body.signPublicKey, signPrivateKeyEnc: body.signPrivateKeyEnc, keySig: body.keySig };
+        return json(204, null);
       case "/api/auth/logout":
         return json(204, null);
       case "/api/auth/refresh":
@@ -333,6 +341,17 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           return state.isOperator ? adminFeedbackRoute(state.feedback, url, init, body) : json(404, { code: "not_found", message: "Not found" });
         }
         if (url.pathname.startsWith("/api/feedback")) return feedbackRoute(state.feedback, url, init, body);
+        if (/^\/api\/teams\/[^/]+\/ip-allowlist$/.test(url.pathname)) {
+          if (init?.method === "PUT") {
+            if (state.ipLockOut) return json(400, { code: "would_lock_out", message: `The list must include the network you are on now (${state.yourIp})` });
+            const previous = body.previous as string[] | undefined;
+            if (previous && previous.join(",") !== state.ipAllowlist.join(",")) {
+              return json(409, { code: "conflict", message: "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again." });
+            }
+            state.ipAllowlist = (body.entries as string[]).map((e) => (e.includes("/") ? e : `${e}/32`));
+          }
+          return json(200, { entries: state.ipAllowlist, yourIp: state.yourIp });
+        }
         if (/^\/api\/teams\/[^/]+\/audit$/.test(url.pathname)) {
           const before = url.searchParams.get("before");
           const rest = before ? state.teamAudit.slice(state.teamAudit.findIndex((e) => e.id === before) + 1) : state.teamAudit;
@@ -364,7 +383,13 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
           const rev = ++state.revision;
           for (const [id, row] of state.items) state.items.set(id, { ...row, ...rows.items.get(id)!, revision: rev });
           for (const [id, row] of state.folders) state.folders.set(id, { ...row, nameEnc: rows.folders.get(id)!.nameEnc, revision: rev });
-          state.keys = { ...state.keys!, privateKeyEnc: body.privateKeyEnc };
+          state.keys = {
+            ...state.keys!,
+            privateKeyEnc: body.privateKeyEnc,
+            ...(body.signPrivateKeyEnc ? { signPrivateKeyEnc: body.signPrivateKeyEnc } : {}),
+            ...(body.publicKey ? { publicKey: body.publicKey, keySig: body.keySig } : {}),
+            ...(body.signPublicKey ? { signPublicKey: body.signPublicKey } : {}),
+          };
           state.newSalt = String(body.salt);
           state.rotated = body;
           state.accountKeyVersion++;

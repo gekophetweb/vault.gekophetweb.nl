@@ -62,9 +62,15 @@ export type CheckSessionLike = {
   submit(typed: readonly string[]): Promise<boolean>;
   submitQr(payload: string): Promise<boolean>;
 };
-/** A member's check with an admin, with who that admin is. `ask` follows the session (a miss asks for more groups). */
-export type TeamCheck = CheckSessionLike & { readonly adminLabel: string; readonly warning: string | null };
+/**
+ * A member's check with an admin, with who that admin is. `ask` follows the session (a miss asks for more groups).
+ * `reconfirm`: the member's side of a re-confirm after their key change (the admin adds the new key; nothing is
+ * trusted here on a pass).
+ */
+export type TeamCheck = CheckSessionLike & { readonly adminLabel: string; readonly warning: string | null; readonly reconfirm?: boolean };
 const CHECK_WARNINGS = {
+  admin_unconfirmed:
+    "is the admin you checked with before, but this phone can't confirm they are still an admin: they may have been removed. Only go on if another admin told you they still are one.",
   not_admin_before: "wasn't an admin of this team the last time this phone checked its member list. Only go on if another admin told you they are one now.",
   other_admin: "isn't the admin you checked with before. Only go on if you know they are an admin of this team.",
 } as const;
@@ -77,6 +83,9 @@ export type AccountLike = {
   realTeams(): readonly SpaceView[];
   signedRosters: boolean;
   teamsAwaitingCheck(): readonly { id: string; trustState: "waiting_check" | "conflict" | "unverifiable"; adminEmail?: string }[];
+  teamsAwaitingReconfirm(): string[];
+  reconfirmAdmins(teamId: string): Promise<{ userId: string; email: string }[]>;
+  showCodeForReconfirm(teamId: string, adminUserId: string): Promise<CheckSessionLike & { admin: { userId: string; email: string } }>;
   checkWithAdmin(teamId: string): Promise<
     CheckSessionLike & { admin: { userId: string; email: string }; warning: keyof typeof CHECK_WARNINGS | null }
   >;
@@ -97,6 +106,8 @@ export type AccountLike = {
   }[];
   checkTeamAgain(teamId: string): Promise<void>;
   resetTeamAnchor(teamId: string): Promise<void>;
+  deviceUnvouched(): boolean;
+  vouchThisDevice(): Promise<void>;
   subscribe(fn: () => void): () => void;
 };
 
@@ -249,7 +260,67 @@ export class VaultData {
         ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable", adminEmail: t.checkAdminEmail }]
         : [],
     );
-    return awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+    const rows = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+    // A phone waiting to be confirmed by another device: its closed teams wait for that (`deviceUnvouched`), not a check.
+    return account.deviceUnvouched() ? rows.filter((t) => t.trustState !== "unverifiable") : rows;
+  }
+
+  /**
+   * Teams that still name the user's former signing key after an account-key change, until an admin checks the new
+   * one (signed member lists on; empty otherwise). The admin checks again on their device while the user shows their
+   * code here (`startReconfirmCheck`).
+   */
+  teamsAwaitingReconfirm(): { id: string; name: string }[] {
+    const account = this.account();
+    if (!account?.signedRosters) return [];
+    const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
+    return account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? "A team" }));
+  }
+
+  /** The admins of a team `teamsAwaitingReconfirm` lists who can check the user's new key, labelled as `checkAdminLabel`. */
+  async reconfirmAdmins(teamId: string): Promise<{ userId: string; label: string }[]> {
+    const account = this.account();
+    if (!account?.signedRosters) return [];
+    const name = account.teams().find((t) => t.id === teamId)?.name ?? null;
+    return (await account.reconfirmAdmins(teamId)).map((a) => ({ userId: a.userId, label: checkAdminLabel(a.email, name) }));
+  }
+
+  /** Starts the member's side of a re-confirm with `adminUserId`, for a team `teamsAwaitingReconfirm` lists. */
+  async startReconfirmCheck(teamId: string, adminUserId: string): Promise<TeamCheck> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!this.teamsAwaitingReconfirm().some((t) => t.id === teamId)) {
+      throw new VaultError("unknown_team", "That team is not waiting for an admin to check your new key");
+    }
+    const s = await account.showCodeForReconfirm(teamId, adminUserId);
+    return {
+      adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),
+      warning: null,
+      reconfirm: true,
+      groups: s.groups,
+      get ask() {
+        return s.ask;
+      },
+      qr: s.qr,
+      submit: (typed) => s.submit(typed),
+      submitQr: (payload) => s.submitQr(payload),
+    };
+  }
+
+  /**
+   * True while this phone waits for another of the user's devices to confirm what it sees of the account
+   * (fresh-device rollback design): its teams stay closed until then.
+   */
+  deviceUnvouched(): boolean {
+    return this.account()?.deviceUnvouched() ?? false;
+  }
+
+  /** The user has no other device to confirm this phone: its teams open (the screen warned first). */
+  async vouchDevice(): Promise<void> {
+    const account = this.account();
+    if (!account) throw new VaultError("locked", "The vault is locked");
+    if (!account.deviceUnvouched()) throw new VaultError("not_waiting", "This phone isn't waiting to be confirmed");
+    await account.vouchThisDevice();
   }
 
   /** Starts the member's safety-number check with an admin of a team that `teamsToCheck` lists. */

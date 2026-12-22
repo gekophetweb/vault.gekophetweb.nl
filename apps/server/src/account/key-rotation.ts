@@ -1,16 +1,18 @@
-import { and, eq, inArray, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditIn, auditReq, clientIp } from "../audit.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { hashSecret, verifySecret } from "../auth/password.js";
 import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
 import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
-import { BadBody, fail, parseBody } from "../http.js";
-import { guardedByEmail } from "../security/guard.js";
+import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
+import { IpRestricted, teamAccess } from "../teams/access.js";
+import { appendRoster } from "../teams/rosters.js";
+import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
@@ -182,6 +184,15 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (keypair && (b.publicKey === undefined || b.keySig === undefined || b.teamKeys === undefined || teamKeys.size !== b.teamKeys.length)) {
       return fail(c, 400, "validation", "Invalid request: publicKey, keySig and teamKeys go together");
     }
+    // A new signing key (signing key rotation) comes with the new keypair, vouched for by itself; hand-overs only with it, each team once.
+    const handovers = new Map((b.handovers ?? []).map((h) => [h.teamId.toLowerCase(), h]));
+    if (
+      (b.signPublicKey !== undefined && (!keypair || b.signPrivateKeyEnc === null)) ||
+      (b.handovers !== undefined && b.signPublicKey === undefined) ||
+      handovers.size !== (b.handovers ?? []).length
+    ) {
+      return fail(c, 400, "validation", "Invalid request: signPublicKey needs the new keypair, and hand-overs need signPublicKey");
+    }
     const [u] = await db.orm
       .select()
       .from(users)
@@ -197,6 +208,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
       const recovery = await recoverySet(b.newRecovery);
+      const req = auditReq(c, config.preloginSecret);
       try {
         await db.orm.transaction(async (tx) => {
           // The row lock serializes this against every other write of the account: vault writes bump the revision,
@@ -217,10 +229,18 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (!keys || (keys.signPrivateKeyEnc === null) !== (b.signPrivateKeyEnc === null)) throw new Stale();
           if (keypair) {
             // Only the account's own signing key vouches for a new encryption key: others' devices accept it on that alone.
-            if (!keys.signPublicKey || !verifyEncryptionKey(fromB64url(keys.signPublicKey), userId, fromB64url(b.publicKey!), b.keySig!)) {
+            // With a new signing key that is the new one: the old key is what the change takes away from whoever had it.
+            const vouching = b.signPublicKey ?? keys.signPublicKey;
+            if (!vouching || !verifyEncryptionKey(fromB64url(vouching), userId, fromB64url(b.publicKey!), b.keySig!)) {
               throw new BadKeys();
             }
-            await swapTeamKeys(tx, userId, teamKeys);
+            // The member's own copy of each team key is resealed from any network: only the user's own row changes, and
+            // a leaked account key must be replaceable from wherever they are. The hand-over lists are team changes.
+            const owing = await swapTeamKeys(tx, userId, teamKeys);
+            await appendHandovers(tx, userId, clientIp(c), handovers);
+            // Other admins see why the team owes a key change, and who added lists to its chain.
+            for (const teamId of owing) await auditIn(tx, userId, "team_member_keys_changed", req, teamId);
+            for (const h of handovers.values()) await auditIn(tx, userId, "team_handover", req, h.teamId);
           }
           const left = await tx.execute<{ n: number }>(sql`
             SELECT
@@ -251,6 +271,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
               authHash,
               wrappedAccountKey: b.wrappedAccountKey,
               accountKeyVersion: u.accountKeyVersion + 1,
+              // As with a password change: a 2FA setup started before this and not confirmed is over.
+              totpLoginPendingEnc: null,
               ...recovery,
               ...(b.spaceList
                 ? { spaceListEnc: b.spaceList.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` }
@@ -262,6 +284,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             .set({
               privateKeyEnc: b.privateKeyEnc,
               ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
+              ...(b.signPublicKey ? { signPublicKey: b.signPublicKey } : {}),
               ...(keypair ? { publicKey: b.publicKey!, keySig: b.keySig! } : {}),
             })
             .where(eq(userKeys.userId, userId));
@@ -277,14 +300,15 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           return { res: fail(c, 409, "conflict", "The vault changed meanwhile; start again"), failed: false };
         }
         if (e instanceof BadKeys) return { res: fail(c, 400, "validation", "Invalid request: keySig"), failed: false };
+        if (e instanceof IpRestricted) return { res: ipRestrictedResponse(c), failed: false };
         throw e;
       }
-      const req = auditReq(c, config.preloginSecret);
       await audit(db, userId, "account_key_rotated", req);
       await audit(db, userId, "recovery_key_changed", req);
-      await notifyAccountKeyRotated(deps, u.email);
+      if (b.signPublicKey) await audit(db, userId, "sign_key_replaced", req);
+      await notifyAccountKeyRotated(deps, u.email, b.signPublicKey !== undefined);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   return app;
@@ -295,21 +319,37 @@ class BadKeys extends Error {}
 /**
  * The account's team keys, sealed again to its new encryption key (design §3.1). `given` must name exactly the teams
  * it is a confirmed member of (not ones it is being removed from) at their current key versions, else Stale: a key
- * change or a confirm landed since the client read them. Each team's revision is bumped first, under its row lock, so
+ * change or a confirm landed since the client read them. Each of those teams' revision is then bumped, under its row lock, so
  * an admin's key change built on the old public key is refused (409) and made again with the new one. Each team is
- * marked as owing a key change: whoever had the old private key still has its current key.
+ * marked as owing a key change: whoever had the old private key still has its current key. So is every team the
+ * account is suspended in: its key there stays sealed to the old keypair, and if access is given back the admin's
+ * key change is what seals the team key to the new one (security review 2026-12-21, finding 6).
  */
-async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<void> {
+async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<string[]> {
+  const memberships = () =>
+    tx
+      .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
+      .from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+      .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNull(teamMembers.suspendedAt)));
+  const sameTeams = (rows: { teamId: string }[]) => rows.length === given.size && rows.every((r) => given.has(r.teamId.toLowerCase()));
+  // Checked before any lock: a team the account is not in is never locked or bumped (it would hold up that team's
+  // writes, or wait on them, for someone who has no say in it).
+  const suspendedIn = () =>
+    tx
+      .select({ teamId: teamMembers.teamId })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNotNull(teamMembers.suspendedAt)));
+  const before = await memberships();
+  if (!sameTeams(before)) throw new Stale();
+  const suspended = (await suspendedIn()).map((r) => r.teamId);
   // In id order: two of these, or one with a team's own writes, lock in the same order.
-  for (const teamId of [...given.keys()].sort()) {
+  for (const teamId of [...before.map((r) => r.teamId), ...suspended].sort()) {
     if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
   }
-  const held = await tx
-    .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
-    .from(teamMembers)
-    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
-    .where(and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), isNull(teamMembers.suspendedAt)));
-  if (held.length !== given.size) throw new Stale();
+  // Again under the locks: a removal, suspension or key change may have landed in between.
+  const held = await memberships();
+  if (!sameTeams(held)) throw new Stale();
   for (const h of held) {
     const t = given.get(h.teamId.toLowerCase());
     if (!t || t.keyVersion !== h.keyVersion) throw new Stale();
@@ -318,8 +358,46 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
       .set({ wrappedTeamKey: t.wrappedTeamKey, keyVersion: t.keyVersion })
       .where(and(eq(teamMembers.teamId, h.teamId), eq(teamMembers.userId, userId)));
   }
-  if (held.length > 0) {
-    await tx.update(teams).set({ rotationPending: true }).where(inArray(teams.id, held.map((h) => h.teamId)));
+  // A suspension given back or a removal finished meanwhile: only the teams it is still suspended in.
+  const owing = [...held.map((h) => h.teamId), ...(await suspendedIn()).map((r) => r.teamId).filter((id) => suspended.includes(id))];
+  if (owing.length > 0) {
+    await tx.update(teams).set({ rotationPending: true }).where(inArray(teams.id, owing));
+  }
+  return owing;
+}
+
+/**
+ * The two hand-over lists of each team the account alone administers (signing key rotation), appended in the
+ * commit under the team locks `swapTeamKeys` holds. The account must be a confirmed admin of the team and the key
+ * version the team's current one; any refusal, a stale seq included, is Stale: the whole commit rolls back and the
+ * client starts again from the teams' new state. A team that only takes requests from other networks than `ip` is
+ * IpRestricted, as for every other list the admin appends (security review 2026-12-21, finding 7).
+ */
+async function appendHandovers(
+  tx: Tx,
+  userId: string,
+  ip: string | undefined,
+  handovers: ReadonlyMap<string, { teamId: string; keyVersion: number; lists: { seq: number; rosterEnc: string }[] }>,
+): Promise<void> {
+  if (handovers.size === 0) return;
+  const admin = await tx
+    .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(
+      and(eq(teamMembers.userId, userId), eq(teamMembers.status, "confirmed"), eq(teamMembers.role, "admin"), isNull(teamMembers.suspendedAt)),
+    );
+  const current = new Map(admin.map((a) => [a.teamId.toLowerCase(), a.keyVersion]));
+  for (const h of [...handovers.values()].sort((a, b) => a.teamId.localeCompare(b.teamId))) {
+    if (current.get(h.teamId.toLowerCase()) !== h.keyVersion) throw new Stale();
+    await teamAccess(tx, userId, h.teamId, ip);
+    for (const l of h.lists) {
+      try {
+        await appendRoster(tx, h.teamId, l.seq, h.keyVersion, l.rosterEnc, userId);
+      } catch {
+        throw new Stale();
+      }
+    }
   }
 }
 
@@ -348,12 +426,13 @@ export async function purgeKeyRotations(db: Db, now: Date): Promise<void> {
 }
 
 /** Tells the owner their account key and recovery key were replaced. Mail errors never change the response. */
-async function notifyAccountKeyRotated(deps: AppDeps, email: string): Promise<void> {
+async function notifyAccountKeyRotated(deps: AppDeps, email: string, signKeyReplaced: boolean): Promise<void> {
+  const more = signKeyReplaced ? "\n\nYour teammates will ask to check the safety number with you again." : "";
   try {
     await deps.mailer.send(
       email,
       "Your vault was re-encrypted",
-      "Your vault was just re-encrypted under a new account key, and a new recovery key was made; the old one no longer works. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support.",
+      "Your vault was just re-encrypted under a new account key, and a new recovery key was made; the old one no longer works. All other devices were signed out.\n\nIf this was not you, recover your account with your recovery key and contact support." + more,
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

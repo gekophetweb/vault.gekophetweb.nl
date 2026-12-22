@@ -4,6 +4,7 @@ import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
+import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
 import { currentDrag, endDrag } from "../components/dnd";
 import { ItemList, type ItemActions } from "../components/ItemList";
@@ -121,6 +122,7 @@ function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonl
 export function VaultLayout() {
   const session = useSession();
   const account = useAccount();
+  const deviceUnvouched = useDeviceUnvouched(account);
   const spaces = useSpaces();
   const navigate = useNavigate();
   const location = useLocation();
@@ -386,6 +388,14 @@ export function VaultLayout() {
       {navOpen && <div className="nav-backdrop" aria-hidden="true" onClick={() => setNavOpen(false)} />}
       <aside id="sidebar" className={`sidebar ${navOpen ? "open" : ""}`}>
         <SpaceSwitcher spaces={spaces} current={all ? ALL_SPACES : space.id} onSelect={selectSpace} onCreate={createVault} />
+        {deviceUnvouched && (
+          <div className="notice notice-warn" role="status">
+            This device waits to be confirmed by another of your devices{" "}
+            <button type="button" className="btn btn-small" onClick={() => navigate("/teams")}>
+              Review
+            </button>
+          </div>
+        )}
         {needOk > 0 && (
           <div className="notice notice-warn" role="status">
             {needOk === 1 ? "1 team needs" : `${needOk} teams need`} your OK on this device{" "}

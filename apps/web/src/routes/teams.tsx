@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
 import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
-import { MemberCheck } from "../components/TeamCheck";
+import { MemberCheck, MemberReconfirmCheck } from "../components/TeamCheck";
+import { DeviceVouchBanner } from "../components/DeviceVouch";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
 import { spaceSearch, useAccount, useSession, useTeams } from "../session-context";
@@ -121,6 +122,54 @@ function MismatchedTeam({ account, team, onDone }: { account: VaultAccount; team
   );
 }
 
+/**
+ * A team whose list still names this account's old signing key (after its key change): one "Check with" per admin,
+ * who re-confirms the new key on their device while this one shows its code (`showCodeForReconfirm`).
+ */
+function ReconfirmWait({
+  account,
+  teamId,
+  name,
+  disabled,
+  onCheck,
+}: {
+  account: VaultAccount;
+  teamId: string;
+  name: string | undefined;
+  disabled: boolean;
+  onCheck: (admin: { userId: string; email: string }) => void;
+}) {
+  const [admins, setAdmins] = useState<{ userId: string; email: string }[]>([]);
+  useEffect(() => {
+    let live = true;
+    account.reconfirmAdmins(teamId).then(
+      (a) => live && setAdmins(a),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [account, teamId]);
+  return (
+    <li>
+      <div>
+        <strong>{name ?? "A team"}</strong>
+        <span className="hint">Waiting for an admin to check your new key</span>
+        {admins.length > 0 && <span className="hint">Ask an admin to check again with you, then start the check here.</span>}
+      </div>
+      {admins.length > 0 && (
+        <div className="actions actions-tight">
+          {admins.map((a) => (
+            <button key={a.userId} type="button" className="btn btn-small btn-primary" disabled={disabled} onClick={() => onCheck(a)}>
+              Check with {a.email || `an admin of ${name ?? "this team"}`}
+            </button>
+          ))}
+        </div>
+      )}
+    </li>
+  );
+}
+
 /** My teams, invites addressed to me, teams waiting for an admin to confirm me, and creating a team. */
 export function TeamsPage() {
   const account = useAccount();
@@ -134,6 +183,7 @@ export function TeamsPage() {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState<string | null>(null);
+  const [reconfirming, setReconfirming] = useState<{ teamId: string; admin: { userId: string; email: string } } | null>(null);
 
   const load = useCallback(async () => {
     if (!account) return;
@@ -181,12 +231,16 @@ export function TeamsPage() {
       ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
-  const unverifiable = signed
-    ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
-        (id, i, all) => all.indexOf(id) === i,
-      )
-    : [];
+  // On a device waiting to be confirmed (DeviceVouchBanner) its closed teams wait for that, not for a check.
+  const unverifiable =
+    signed && !account.deviceUnvouched()
+      ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
+          (id, i, all) => all.indexOf(id) === i,
+        )
+      : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
+  // After this account's key change: teams whose list still names the old signing key until an admin checks the new one.
+  const reconfirmWait = signed ? account.teamsAwaitingReconfirm() : [];
 
   const act = async (fn: () => Promise<void>) => {
     if (busy) return;
@@ -230,6 +284,8 @@ export function TeamsPage() {
           {error}
         </p>
       )}
+
+      <DeviceVouchBanner account={account} />
 
       {checking && (
         <Block title="Safety-number check">
@@ -275,6 +331,37 @@ export function TeamsPage() {
                 </li>
               );
             })}
+          </ul>
+        </Block>
+      )}
+
+      {reconfirming && (
+        <Block title="Safety-number check">
+          <MemberReconfirmCheck
+            account={account}
+            teamId={reconfirming.teamId}
+            admin={reconfirming.admin}
+            onClose={() => {
+              setReconfirming(null);
+              void load();
+            }}
+          />
+        </Block>
+      )}
+
+      {reconfirmWait.length > 0 && (
+        <Block title="Teams waiting for an admin">
+          <ul className="device-list">
+            {reconfirmWait.map((id) => (
+              <ReconfirmWait
+                key={id}
+                account={account}
+                teamId={id}
+                name={nameOf(id)}
+                disabled={reconfirming !== null}
+                onCheck={(admin) => setReconfirming({ teamId: id, admin })}
+              />
+            ))}
           </ul>
         </Block>
       )}
@@ -425,6 +512,11 @@ export function TeamsPage() {
                   {t.lastError?.code === TEAM_KEY_UNTRUSTED && (
                     <p className="notice notice-warn" role="status">
                       {t.lastError.message}
+                    </p>
+                  )}
+                  {t.ipRestricted && (
+                    <p className="notice notice-warn" role="status">
+                      Only usable from approved networks. You're not on one right now.
                     </p>
                   )}
                 </div>

@@ -45,8 +45,10 @@ export {
   rekeyPrivateKey,
   rekeySignPrivateKey,
   rekeySpaceList,
+  replaceAccountKeys,
   replaceUserKeys,
   type HeldTeamKey,
+  type ReplacedAccountKeys,
   type ReplacedUserKeys,
 } from "./account-rekey.js";
 export { TotpConfigSchema, type TotpConfig } from "./totp/schema.js";
@@ -105,7 +107,7 @@ export {
   exportPlainJson,
   type ExportData,
 } from "./export/vault-export.js";
-export { exportCsv } from "./export/csv-export.js";
+export { exportCsv, defuseFormula, type CsvExportOptions } from "./export/csv-export.js";
 export { generateKeyPair, seal, openSealed, fingerprint, type SealedString, type KeyPair } from "./crypto/seal.js";
 export { createUserKeys, openUserKeys, type UserKeys, type UserKeysUpload } from "./user-keys.js";
 export {
@@ -148,6 +150,10 @@ export {
   type SpaceList,
   type SpaceListEntry,
   type SpaceListEncodeOptions,
+  VAULT_KEY_PREFIX,
+  VAULT_REKEY_PREFIX,
+  nextVaultRekey,
+  vaultRekeyVersion,
 } from "./space-list.js";
 export {
   createSignKeys,

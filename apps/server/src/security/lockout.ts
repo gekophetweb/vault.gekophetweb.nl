@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { and, eq, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { loginAttempts, loginKnownNetworks } from "../db/schema.js";
-import { ipBucket } from "./rate-limit.js";
+import { ipBucket, ipNetwork } from "./rate-limit.js";
 
 /**
  * Attempts for one email from one network (IPv4 address or IPv6 /64) before the first lock; the
@@ -10,17 +10,26 @@ import { ipBucket } from "./rate-limit.js";
  */
 export const LOCK_AFTER = 5;
 /**
+ * Attempts for one email from one IPv6 site (/48) before that site is locked for it. A site holds up to 65 536 /64s,
+ * each with its own LOCK_AFTER: without this, one of them alone would reach LOCK_AFTER_EMAIL.
+ */
+export const LOCK_AFTER_SITE = 15;
+/**
  * Attempts for one email from all networks together before that email is locked everywhere. Much
- * higher than LOCK_AFTER, so someone who only knows the address can't keep the owner locked out
- * from one network: they are stopped by their own lock long before they reach this one.
+ * higher than LOCK_AFTER and LOCK_AFTER_SITE, so someone who only knows the address can't keep the owner locked out
+ * from one network: only its attempts up to its own lock count here (see reserveAttempts), however long it goes on.
  */
 export const LOCK_AFTER_EMAIL = 50;
 export const BASE_LOCK_S = 60;
 export const MAX_LOCK_S = 3600;
 /** The counter restarts when the last counted attempt is older than this. */
 export const DECAY_HOURS = 24;
-/** A network where the email signed in stays exempt from the email-wide lock this long after the last sign-in. */
-export const KNOWN_NETWORK_DAYS = 30;
+/**
+ * A network where the email signed in stays exempt from the email-wide lock this long after the last sign-in. Well over
+ * a session's 30 days (SESSION_TTL_MS), which start at the same moment: with as many days for both, the exemption is
+ * always gone when the owner has to sign in again, and someone who knows the address could keep them locked out.
+ */
+export const KNOWN_NETWORK_DAYS = 90;
 
 /**
  * Failures are tracked per email, not per user, so unknown emails behave exactly like known ones
@@ -104,18 +113,23 @@ export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
   return rows.length;
 }
 
-/** The two counters one attempt goes against: this email from this network, and this email from anywhere. */
-export type LockKeys = { pair: string; email: string };
+/**
+ * The counters one attempt goes against: this email from this network, from this IPv6 site (null for IPv4 and for an
+ * unknown address, where it would be the network again), and from anywhere.
+ */
+export type LockKeys = { pair: string; site: string | null; email: string };
 
 export function lockKeys(secret: string, normalizedEmail: string, ip: string | undefined): LockKeys {
+  const site = ip ? ipNetwork(ip) : "";
   return {
     email: emailHash(secret, normalizedEmail),
+    site: site.endsWith("::/48") ? emailHash(secret, `${normalizedEmail}\n${site}`) : null,
     // A newline can't be part of an email address, so no email/network pair collides with another.
     pair: emailHash(secret, `${normalizedEmail}\n${ip ? ipBucket(ip) : "unknown"}`),
   };
 }
 
-export type HeldAttempt = { keys: LockKeys; pair: Reservation; email: Reservation | null };
+export type HeldAttempt = { keys: LockKeys; pair: Reservation; site: Reservation | null; email: Reservation | null };
 
 /** True when this email signed in from this network (`pair`) within KNOWN_NETWORK_DAYS. */
 export async function isKnownNetwork(db: Db, pair: string, now: Date): Promise<boolean> {
@@ -137,10 +151,14 @@ export async function rememberNetwork(db: Db, pair: string, now: Date): Promise<
 }
 
 /**
- * Counts one attempt against both counters, before any password work. `locked` (seconds) when
- * either refuses; then nothing stays counted.
+ * Counts one attempt against every counter, before any password work. `locked` (seconds) when
+ * one refuses; then nothing stays counted.
  *
- * The email-wide counter is skipped for a network where the email signed in lately (`isKnownNetwork`), and with
+ * Email-wide, a network counts only up to its own lock (LOCK_AFTER, LOCK_AFTER_SITE for an IPv6 site). Its later tries,
+ * one per lock, are still refused while the email is locked but add nothing: else one patient network would reach that
+ * lock in a day or two, and could then hold it.
+ *
+ * The site and email-wide counters are skipped for a network where the email signed in lately (`isKnownNetwork`), and with
  * `emailWide: false` (recovery: a 256-bit secret nobody guesses): spread over many networks, someone who only knows
  * the address could otherwise keep its owner locked out everywhere. The per-network counter always applies.
  */
@@ -152,23 +170,36 @@ export async function reserveAttempts(
 ): Promise<{ held: HeldAttempt } | { locked: number }> {
   const pair = await reserveAttempt(db, keys.pair, now, LOCK_AFTER);
   if (!pair) return { locked: (await lockedFor(db, keys.pair, now)) ?? 1 };
-  if (opts.emailWide === false || (await isKnownNetwork(db, keys.pair, now))) return { held: { keys, pair, email: null } };
-  const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
-  if (!email) {
+  if (opts.emailWide === false || (await isKnownNetwork(db, keys.pair, now))) return { held: { keys, pair, site: null, email: null } };
+  const site = keys.site ? await reserveAttempt(db, keys.site, now, LOCK_AFTER_SITE) : null;
+  if (keys.site && !site) {
     await releaseAttempt(db, keys.pair, pair.tookLock);
-    return { locked: (await lockedFor(db, keys.email, now)) ?? 1 };
+    return { locked: (await lockedFor(db, keys.site, now)) ?? 1 };
   }
-  return { held: { keys, pair, email } };
+  const refused = async (locked: number) => {
+    await releaseAttempt(db, keys.pair, pair.tookLock);
+    if (keys.site && site) await releaseAttempt(db, keys.site, site.tookLock);
+    return { locked };
+  };
+  if (pair.failed > LOCK_AFTER || (site && site.failed > LOCK_AFTER_SITE)) {
+    const locked = await lockedFor(db, keys.email, now);
+    return locked === null ? { held: { keys, pair, site, email: null } } : refused(locked);
+  }
+  const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
+  if (!email) return refused((await lockedFor(db, keys.email, now)) ?? 1);
+  return { held: { keys, pair, site, email } };
 }
 
-/** Gives back an attempt that was not a failure, on both counters. */
+/** Gives back an attempt that was not a failure, on every counter it was counted on. */
 export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
   await releaseAttempt(db, h.keys.pair, h.pair.tookLock);
+  if (h.keys.site && h.site) await releaseAttempt(db, h.keys.site, h.site.tookLock);
   if (h.email) await releaseAttempt(db, h.keys.email, h.email.tookLock);
 }
 
-/** A success: both counters start over. */
+/** A success: the counters start over. */
 export async function clearAttempts(db: Db, keys: LockKeys): Promise<void> {
   await clearFailures(db, keys.pair);
+  if (keys.site) await clearFailures(db, keys.site);
   await clearFailures(db, keys.email);
 }

@@ -37,12 +37,62 @@ export const REMOVED_MEMBER_LISTED = "removed_member_listed";
  * removing them.
  */
 export const TRUSTED_MEMBER_MISSING = "trusted_member_missing";
+/**
+ * VaultError code (signed lists on): members of the trusted list left, as far as the server says (each missing from
+ * the members view with a recorded departure). Both come from the server, which could make them up to have an admin's
+ * device sign someone out: an admin confirms each departure (`VaultAccount.confirmDepartures`), and the key change
+ * runs with them removed then.
+ */
+export const DEPARTURE_UNCONFIRMED = "departure_unconfirmed";
 /** VaultError code: an admin stopped a member's access and the removal isn't finished (or called off) yet. */
 export const REMOVAL_UNFINISHED = "removal_unfinished";
 /** Team lastError code: someone removed here while only invited is in a list this device trusts now. */
 export const REMOVED_MEMBER_BACK = "removed_member_back";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
+/**
+ * VaultError code (signed lists on): a member's encryption key changed, vouched for by the signing key the trusted list
+ * holds for them, but nobody checked that signing key (a member a team's first signed list took from the server,
+ * design §5.6.2): the server could have made it. The key change stops until an admin checks with them (`checkMember`).
+ */
+export const MEMBER_CHECK_NEEDED = "member_check_needed";
+
+/** MEMBER_CHECK_NEEDED, naming the member (`userId` as the trusted list has it). */
+export class MemberCheckNeededError extends VaultError {
+  constructor(
+    readonly userId: string,
+    email: string,
+  ) {
+    super(
+      MEMBER_CHECK_NEEDED,
+      `${email} has a new account key, and nobody has checked the safety number with them yet. Check with ${email} under Members; the team key is changed after that.`,
+    );
+  }
+}
+
+/**
+ * VaultError code (`rotateSignKey` on): a member's account key changed together with their signing key. Their new
+ * keys are taken only after an admin checked the safety number with them again (`reconfirm`).
+ */
+export const RECONFIRM_NEEDED = "reconfirm_needed";
+/**
+ * VaultError code (`rotateSignKey` on): a member's encryption key changed under the signing key the trusted list
+ * holds, so nothing proves the member made it (a change by an older app, or a forgery by the old account key).
+ */
+export const MEMBER_REKEY_NEEDED = "member_rekey_needed";
+
+/** RECONFIRM_NEEDED, naming the member (`userId` as the trusted list has it). */
+export class ReconfirmNeededError extends VaultError {
+  constructor(
+    readonly userId: string,
+    email: string,
+  ) {
+    super(
+      RECONFIRM_NEEDED,
+      `${email} has a new account key. Check the safety number with them again under Members; the team key is changed after that.`,
+    );
+  }
+}
 
 /** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
 const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {
@@ -62,6 +112,9 @@ const sameKey = (a: string, b: string): boolean => {
     return false;
   }
 };
+
+/** VaultError code: the server lists someone else as a member of a personal vault. */
+export const PERSONAL_VAULT_SHARED = "personal_vault_shared";
 
 export type RotateInput = {
   api: Pick<AccountApi, "listMembers" | "rotateTeam">;
@@ -92,7 +145,24 @@ export type RotateInput = {
     now: () => Date;
     /** Addresses of members being removed, by lowercased user id, for one the server no longer lists. */
     labels?: ReadonlyMap<string, string>;
+    /**
+     * True when an admin checked the signing key `entry` (of the trusted list) holds: asked only for a member whose
+     * encryption key changed. Absent: nobody's, so no key change is taken.
+     */
+    signKeyChecked?: (entry: RosterMember) => Promise<boolean>;
+    /**
+     * AccountOptions.rotateSignKey: a member's changed encryption key is never taken from the members view. It comes
+     * only through a re-confirm (a new signing key) or after the member re-encrypts (the same one).
+     */
+    rotateSignKey?: boolean;
   };
+  /**
+   * A personal vault (by the account's own space list): it is only this user's, so the new key is sealed to
+   * `selfPublicKey` alone. The unsigned member list proves nothing (whoever knows the key can write one, and it still
+   * names the user's former key after an account-key change), and any other confirmed member stops the rotation
+   * (PERSONAL_VAULT_SHARED). `record` puts the new key in the space list before it goes to the server.
+   */
+  personal?: { record(teamKey: Uint8Array, ref: TeamRef): Promise<void> };
   /** Throws once the keys this rotation was started with are gone (a lock): called right before anything is sent. */
   ready?: () => void;
   /** Called with the server's answer and the new key once the rotation is accepted. */
@@ -168,6 +238,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   let verified: Map<string, string>;
   if (i.signed) {
     verified = new Map(i.signed.roster.body.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
+  } else if (i.personal) {
+    verified = new Map([[i.userId.toLowerCase(), i.selfPublicKey]]);
   } else {
     if (!dto.rosterEnc) {
       throw new VaultError(
@@ -188,6 +260,9 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const changedKeys = new Map<string, { publicKey: string; keySig: string }>();
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
+    if (i.personal && m.userId?.toLowerCase() !== i.userId.toLowerCase()) {
+      throw new VaultError(PERSONAL_VAULT_SHARED, "Someone else is listed as a member of this vault, so its key was not changed. Move your items to a new vault.");
+    }
     if (m.userId && removing.has(m.userId.toLowerCase())) {
       // Removed by this very request: left out, and listed for the passwords to change.
       removingEmails.push(m.email);
@@ -208,9 +283,32 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       // A member who changed their encryption key (account-key new keypair design §3.4): taken only when their own
       // signing key, the one in the list this device trusts, vouches for it. Never on the server's word.
       const entry = i.signed?.roster.body.members.find((x) => x.userId.toLowerCase() === m.userId!.toLowerCase());
+      const ownEntry = !!entry && entry.userId.toLowerCase() === i.userId.toLowerCase();
+      if (i.signed?.rotateSignKey && ownEntry && m.signPublicKey && !sameKey(m.signPublicKey, entry!.signPublicKey)) {
+        // This admin's own key change, in a team with another admin (no hand-over): the list still holds the former
+        // signing key, so nothing this device signs verifies until another admin re-confirms the new one.
+        throw new VaultError(
+          RECONFIRM_NEEDED,
+          "Your account key changed. Another admin of this team has to check your new key with you first; the team key is changed after that.",
+        );
+      }
+      if (i.signed?.rotateSignKey && entry && !ownEntry) {
+        // The old account key could vouch for any encryption key under the listed signing key, so it is never enough.
+        // A new signing key needs the safety number checked again; the same one means a change by an older app.
+        if (m.signPublicKey && !sameKey(m.signPublicKey, entry.signPublicKey)) throw new ReconfirmNeededError(entry.userId, m.email);
+        throw new VaultError(
+          MEMBER_REKEY_NEEDED,
+          `${m.email} changed their account key with an older app. Ask them to re-encrypt their vault again; the team key is changed after that.`,
+        );
+      }
       if (!entry || !m.keySig || !vouched(entry.signPublicKey, entry.userId, m.publicKey, m.keySig)) {
         throw new VaultError(MEMBER_KEY_MISMATCH, "A member's key doesn't match the one confirmed — rotation stopped");
       }
+      // ...and only when that signing key is one an admin checked: a team's first signed list takes every member's
+      // signing key from the server, which could have made one of its own to vouch for a key of its own now. This
+      // admin's own entry is checked against this device's keys (SELF_NOT_IN_ROTATION, below).
+      const own = entry.userId.toLowerCase() === i.userId.toLowerCase();
+      if (!own && !(await i.signed!.signKeyChecked?.(entry))) throw new MemberCheckNeededError(entry.userId, m.email);
       changedKeys.set(entry.userId.toLowerCase(), { publicKey: m.publicKey, keySig: m.keySig });
       recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
       continue;
@@ -233,18 +331,24 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     throw new VaultError(SELF_NOT_IN_ROTATION, "You are not listed as a confirmed member with your own key — rotation stopped");
   }
   if (i.signed) {
-    // Members of the trusted list the server no longer lists as confirmed leave the next list. That is right for
-    // someone who left or deleted their account (each recorded as a pending removal), never for someone the server
-    // just hides: more missing than recorded departures stops the rotation.
+    // Members of the trusted list the server no longer lists as confirmed only leave the next list when this admin
+    // removes them (`removing`): never on the server's word alone. A recorded departure (they left, or deleted their
+    // account) is the server's word too, so it stops the rotation until an admin confirms it (DEPARTURE_UNCONFIRMED,
+    // `confirmDepartures`); a member missing without one is hidden (TRUSTED_MEMBER_MISSING).
     const listedNow = new Set(recipients.map((r) => r.userId.toLowerCase()));
     const missing = i.signed.roster.body.members.filter((m) => !listedNow.has(m.userId.toLowerCase()) && !removing.has(m.userId.toLowerCase()));
-    // Each one must match a recorded departure by user id: a count alone would let the server hide one member and
-    // record a made-up departure in their place.
-    const departed = new Set((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [r.userId.toLowerCase()] : [])));
+    const departed = new Map((members.pendingRemovals ?? []).flatMap((r) => (r.userId ? [[r.userId.toLowerCase(), r.email] as const] : [])));
     if (missing.some((m) => !departed.has(m.userId.toLowerCase()))) {
       throw new VaultError(
         TRUSTED_MEMBER_MISSING,
         "A member in the team's signed list is missing from the server's member list without having left — rotation stopped",
+      );
+    }
+    if (missing.length > 0) {
+      const who = missing.map((m) => departed.get(m.userId.toLowerCase()) || `a member (${m.userId.slice(0, 8)})`).join(", ");
+      throw new VaultError(
+        DEPARTURE_UNCONFIRMED,
+        `${who} left the team. Confirm the removal under Members; the team key is changed after that.`,
       );
     }
   }
@@ -319,6 +423,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   try {
     // Locked meanwhile (throws): the signing keys are wiped, and there is nothing to apply the new key to.
     vault.serverRows();
+    i.ready?.();
+    await i.personal?.record(teamKey, { teamId, keyVersion: body.keyVersion });
     i.ready?.();
     res = await api.rotateTeam(teamId, { ...body, ...signedFields, baseRevision: rows.revision });
   } catch (e) {

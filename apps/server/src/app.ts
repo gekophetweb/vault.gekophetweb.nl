@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { authRoutes } from "./auth/routes.js";
@@ -14,6 +15,7 @@ import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import { syncGate, type SyncGate } from "./security/sync-gate.js";
+import { ProxyTrust } from "./security/proxy-trust.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
 
@@ -34,6 +36,14 @@ export type AppDeps = {
 export const AUTH_BODY_BYTES = 64 * 1024;
 /** Largest request body on /api/account (the encrypted space list may be 256 KiB). */
 export const ACCOUNT_BODY_BYTES = 512 * 1024;
+/**
+ * Largest key-rotation commit: the account body plus two hand-over lists for each team the account may alone administer,
+ * each as large as a list may be (CommitKeyRotationRequest). With the account limit, the only admin of many large
+ * teams couldn't replace a leaked account key (security review 2026-12-21, finding 12). The route needs the session,
+ * and the password before anything is written.
+ */
+export const KEY_ROTATION_COMMIT_BYTES = ACCOUNT_BODY_BYTES + MAX_TEAMS_PER_USER * 2 * 91 * 1024;
+const KEY_ROTATION_COMMIT = /^\/api\/account\/key-rotation\/[^/]+\/commit$/;
 const bodyLimitError = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
 
 export function createApp(given: AppDeps): Hono {
@@ -41,11 +51,19 @@ export function createApp(given: AppDeps): Hono {
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));
+  // Read by clientIp: which peers may name the client in cf-connecting-ip.
+  const proxyTrust = new ProxyTrust(deps.config.trustedProxies);
+  app.use("*", async (c, next) => {
+    c.set("proxyTrust", proxyTrust);
+    await next();
+  });
 
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
   app.use("/api/auth/*", bodyLimit({ maxSize: AUTH_BODY_BYTES, onError: bodyLimitError }));
-  app.use("/api/account/*", bodyLimit({ maxSize: ACCOUNT_BODY_BYTES, onError: bodyLimitError }));
+  const accountLimit = bodyLimit({ maxSize: ACCOUNT_BODY_BYTES, onError: bodyLimitError });
+  const commitLimit = bodyLimit({ maxSize: KEY_ROTATION_COMMIT_BYTES, onError: bodyLimitError });
+  app.use("/api/account/*", (c, next) => (KEY_ROTATION_COMMIT.test(c.req.path) ? commitLimit(c, next) : accountLimit(c, next)));
 
   app.get("/api/health", async (c) => {
     try {

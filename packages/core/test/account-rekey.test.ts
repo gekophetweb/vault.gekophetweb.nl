@@ -19,6 +19,7 @@ import {
   rekeySignPrivateKey,
   rekeySpaceList,
   replaceUserKeys,
+  replaceAccountKeys,
   createTeamKey,
   sealTeamKey,
   openTeamKey,
@@ -55,6 +56,36 @@ describe("account-key rotation helpers", () => {
   it("rekeyItem refuses a row the old key doesn't open", async () => {
     const before = await encryptItem(generateKey(), ITEM, newItemPayload({ name: "x" }));
     await expect(rekeyItem(oldKey, newKey, ITEM, before.wrappedItemKey, before.payloadEnc)).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("rekeySpaceList marks each known personal vault as owing a new key, and nothing else", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const now = "2026-01-02T00:00:00.000Z";
+    const enc = await encryptSpaceList(
+      oldKey,
+      USER,
+      {
+        version: 4,
+        entries: {
+          mine: { state: "known", kind: "personal", at },
+          again: { state: "known", kind: "personal", at },
+          gone: { state: "dropped", kind: "personal", at },
+          team: { state: "known", kind: "team", at },
+        },
+        // Marked before, by a device whose clock was ahead: the new mark still has to win a merge with it.
+        opaque: { newer: { x: 1, at }, "vault-rekey:again": { v: 2, at: "2026-01-03T00:00:00.000Z" } },
+      },
+      { padTrust: true },
+    );
+    const versions = new Map([["mine", 1], ["again", 3], ["gone", 1], ["team", 5]]);
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, versions, now));
+    expect(list.version).toBe(5);
+    expect(Object.keys(list.entries)).toEqual(["mine", "again", "gone", "team"]);
+    expect(list.opaque).toEqual({
+      newer: { x: 1, at },
+      "vault-rekey:mine": { v: 1, at: now },
+      "vault-rekey:again": { v: 3, at: "2026-01-03T00:00:00.001Z" },
+    });
   });
 
   it("rekeyFolderName and rekeySpaceList keep the plaintext, bound to the same id", async () => {
@@ -98,5 +129,26 @@ describe("account-key rotation helpers", () => {
     // The old private key opens nothing new.
     await expect(openTeamKey(keys, out.teamKeys[0]!.wrappedTeamKey, ref, USER)).rejects.toBeInstanceOf(DecryptError);
     await expect(openUserKeys(oldKey, { publicKey: out.publicKey, privateKeyEnc: out.privateKeyEnc })).rejects.toBeInstanceOf(DecryptError);
+  });
+
+  it("replaceAccountKeys: new signing key, keySig by it, team keys resealed; the old key is handed back open", async () => {
+    const { upload, keys } = await createUserKeys(oldKey);
+    const sign = await createSignKeys(oldKey);
+    const TEAM = "0190a000-0000-7000-8000-000000000004";
+    const ref = { teamId: TEAM, keyVersion: 2 };
+    const teamKey = createTeamKey();
+    const wrapped = await sealTeamKey(teamKey, keys.publicKey, ref, USER);
+    const current = { ...upload, ...sign.upload };
+    const r = await replaceAccountKeys(oldKey, newKey, USER, current, [{ ...ref, wrappedTeamKey: wrapped }]);
+    const fresh = await openSignKeys(newKey, { signPublicKey: r.signPublicKey, signPrivateKeyEnc: r.signPrivateKeyEnc });
+    expect(fresh.publicKey).toEqual(fromB64url(r.signPublicKey));
+    expect(r.signPublicKey).not.toBe(sign.upload.signPublicKey);
+    expect(verifyEncryptionKey(fromB64url(r.signPublicKey), USER, fromB64url(r.publicKey), r.keySig)).toBe(true);
+    expect(verifyEncryptionKey(sign.keys.publicKey, USER, fromB64url(r.publicKey), r.keySig)).toBe(false);
+    expect(r.oldSign.publicKey).toEqual(sign.keys.publicKey);
+    const newUser = await openUserKeys(newKey, { publicKey: r.publicKey, privateKeyEnc: r.privateKeyEnc });
+    expect(r.teamKeys).toHaveLength(1);
+    expect(await openTeamKey(newUser, r.teamKeys[0]!.wrappedTeamKey, ref, USER)).toEqual(teamKey);
+    await expect(replaceAccountKeys(generateKey(), newKey, USER, current, [])).rejects.toBeInstanceOf(DecryptError);
   });
 });

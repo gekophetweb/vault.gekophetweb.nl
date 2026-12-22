@@ -293,7 +293,11 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
   const { busy, error, run } = useAction();
   const id = useId();
   // Teams where only an admin can change the key: whoever had the old key still knows the current one until then.
-  const waiting = useTeams().filter((t) => t.kind === "team" && t.role !== "admin" && t.rotationPending);
+  const teams = useTeams();
+  const waiting = teams.filter((t) => t.kind === "team" && t.role !== "admin" && t.rotationPending);
+  // With the signing key replaced too, each team's admins check the new key with this user again.
+  const rechecks = useAccount()?.rotateSignKey === true;
+  const recheck = teams.filter((t) => t.kind === "team");
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -337,6 +341,21 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
             admin, an admin's app changes the team key the next time it's open; until then, someone who had your vault
             open could still read those teams.
           </p>
+          {rechecks && (
+            <div className="notice" role="status">
+              <p>
+                Your teammates will need to check the safety number with you again, once per team. Until they do, you keep
+                access, but can&apos;t take part in new team keys.
+              </p>
+              {recheck.length > 0 && (
+                <ul>
+                  {recheck.map((t) => (
+                    <li key={t.id}>{t.name}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           <div className="field">
             <label htmlFor={`${id}-pw`}>Master password</label>
             <SecretInput id={`${id}-pw`} value={pw} onChange={setPw} autoComplete="current-password" />

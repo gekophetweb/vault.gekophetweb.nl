@@ -30,10 +30,17 @@ Goals
 
 Non-goals (accepted limits)
 - What the old key holder already read or copied stays read.
+- **Known gap (security review 2026-12-21):** the old key holder also holds the unchanged signing key, so together
+  with the server they can vouch for an X25519 key of their own as this user and receive new team keys. Fixed by
+  `2026-12-21-signing-key-rotation-design.md`: the gap is closed when `rotateSignKey` is on (off by default until
+  web, extension and mobile ship it together, `docs/deploy.md`).
 - A **real team's current key** stays known to them until an admin of that team changes it: they opened it before.
   The change asks for that key change; it can't make it happen in teams where the user isn't an admin.
-- Accounts without a signing key yet (before signed lists) keep today's behaviour: their next unlock makes one, and
-  the change after that gets the new keypair.
+- Accounts without a signing key yet (before signed lists) can't change the account key: their next unlock makes
+  one, and the change after that gets the new keypair. Until then the change is refused (SIGN_KEYS_UNAVAILABLE),
+  never done by only re-wrapping the old keypair: a server could make that happen by failing the signing key's
+  upload at unlock (security review 2026-12-21). A sign-in whose answer leaves out a signing key this device
+  already had is refused too (SIGN_KEY_MISMATCH): the server never removes one.
 - Teams without a signed member list yet (v1) have nothing to vouch for the new key with. Access keeps working (the
   commit sealed the team key to the new key), but an admin's key change there stops with MEMBER_KEY_MISMATCH (on the
   user's own device: SELF_NOT_IN_ROTATION) instead of taking the server's word, and the team's error shows until an
@@ -62,8 +69,8 @@ Non-goals (accepted limits)
 
 After the commit the device reopens the account (as today), then, for each team:
 
-- **Extra personal vault** (sole admin): a team key change at once. Its new signed list carries the new public key
-  and `keySig`; every item gets a fresh item key. The old key holder can't open the new team key.
+- **Extra personal vault** (sole admin): a team key change at once; every item gets a fresh item key. The old key
+  holder can't open the new team key. A personal vault has no signed list, so it follows its own rules (§3.6).
 - **Real team where the user is an admin:** the same key change, automatically (decided: open question 1).
 - **Real team where the user is a plain member:** nothing this device can do; the team shows "waiting for an admin to
   change the team key" until a list with the new key arrives.
@@ -95,6 +102,28 @@ Anything else still stops the key change.
 - Settings > Security text: the change now also covers extra personal vaults and the teams where the user is an
   admin; teams where they aren't show what is left to an admin.
 - The result screen lists teams still waiting for an admin's key change.
+
+### 3.6 Extra personal vaults (security review 2026-12-21, finding 1)
+
+A personal vault keeps an unsigned member list. After the change that list still named the user's former key, so the key
+change stopped on every sync (MEMBER_KEY_MISMATCH) and the vault stayed on the key the old key holder had. That holder
+could also write the list themselves, and link a key of their own to the vault's key. So for a vault the account's space
+list calls personal, neither the list, the server's members view nor the key links are trusted. The account's encrypted
+space list says which keys count, in two opaque entries (older clients keep them as they are):
+
+- `vault-rekey:<id>` = `{ v, at }`: keys up to version `v` may be known to someone else. The account-key change writes it
+  into the re-encrypted list, so it lands in the same commit. While the vault is on such a key it owes a key change,
+  whatever the server says.
+- `vault-key:<id>:<version>:<anchor>` = `{ at }`: a key one of the account's devices made. It is on the server before
+  the key itself is, so an accepted key is always recorded; a refused one leaves an unused entry.
+
+The key change seals the new key to this user's own public key only. Another confirmed member in the server's view stops
+it (PERSONAL_VAULT_SHARED). A device takes a key above `v` only when it is recorded. The vault's settings page shows why a
+key change failed.
+
+Accepted limits: a server can refuse the key change, and the vault then stays on the old key with the error shown. For an
+account key changed before this release there is no `vault-rekey` entry, so the first key change there still depends on the
+server's `rotation_pending`.
 
 ## 4. Tests
 

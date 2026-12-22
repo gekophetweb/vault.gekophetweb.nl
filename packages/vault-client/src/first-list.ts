@@ -38,6 +38,10 @@ export const FIRST_LIST_BLOCKED = "first_list_blocked";
  * only when the server didn't make a signing key of its own to vouch for it, which it can: a key the server swapped
  * in earlier can reach seq 1 and then gets every new team key until an admin checks that member. The member's own
  * device says so (TeamSpace: a list that holds them with keys that aren't theirs), and never trusts that list.
+ * A signing key that came in this way is never taken as vouching for a **new** encryption key: a rotation seals to
+ * the encryption key this list holds, and stops (MEMBER_CHECK_NEEDED) when the server reports another one, until an
+ * admin has checked that member (`checkMember`; see `signKeyFromConfirm`). Otherwise the server could make a signing
+ * key for a member's genuine old key here, and later hand over a key of its own "vouched for" by it.
  * This admin goes in with their own keys, as known on this device, and is the
  * list's **only admin**: everyone else goes in as a member, admins on the server included (`adminOnServer`).
  * Their signing key comes from the server and nobody checked it yet; `keySig` only shows that key vouches for

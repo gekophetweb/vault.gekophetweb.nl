@@ -7,6 +7,7 @@ import { createClipboardGuard } from "../src/platform/expo-clipboard";
 import { ExpoFs } from "../src/platform/expo-fs";
 import { ExpoSecrets } from "../src/platform/expo-secrets";
 import { FileSettings } from "../src/platform/settings";
+import { rotateSignKeyFromEnv } from "../src/rotate-sign-key";
 import { MobileSession } from "../src/session";
 import { FileVaultStorage } from "../src/storage";
 import { AppShell } from "../src/ui/app-shell";
@@ -25,6 +26,8 @@ function getSession(): MobileSession {
       settings: new FileSettings(fs, `${fs.documentRoot}/settings.json`),
       deviceName: Device.modelName ?? "Android phone",
       allowDevHttp: Constants.expoConfig?.extra?.devHttp === true,
+      // Written out in full: Expo inlines EXPO_PUBLIC_ variables only for literal `process.env.NAME` reads.
+      rotateSignKey: rotateSignKeyFromEnv(process.env.EXPO_PUBLIC_ROTATE_SIGN_KEY),
     });
   }
   return appSession;

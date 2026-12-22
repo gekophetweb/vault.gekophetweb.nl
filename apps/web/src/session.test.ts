@@ -1,11 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import { KdfParamsError, deriveLoginKeys, deriveRecoveryAuth, newItemPayload, recoverAccount, rewrapForNewPassword } from "@vault/core";
-import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_CHANGED_ELSEWHERE, type KeyChangeAnswer } from "@vault/vault-client";
-import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
+import {
+  KEY_WENT_BACK,
+  OLD_PASSWORD_NEEDED,
+  PASSWORD_CHANGED_ELSEWHERE,
+  SIGN_KEY_MISMATCH,
+  type KeyChangeAnswer,
+} from "@vault/vault-client";
+import { PENDING_CHANGES, ROTATED_KEY_UNSEEN, Session, WrongPasswordError, createIdleLock, AUTO_LOCK_KEY, getAutoLockMinutes, rotateSignKeyFromEnv, signedRostersFromEnv, unsavedRecoveryFlag } from "./session";
 import { IdbStorage } from "./idb-storage";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
 import { teamWorld } from "./test/teams";
+
+// `rotateAccountKey` passes through to the real one unless a test swaps it (to look at what the session hands it).
+const rotation = vi.hoisted(() => ({ swap: null as null | ((i: never) => Promise<unknown>), real: null as null | ((i: never) => Promise<unknown>) }));
+vi.mock("@vault/vault-client", async (orig) => {
+  const m = await orig<typeof import("@vault/vault-client")>();
+  rotation.real = m.rotateAccountKey as never;
+  return { ...m, rotateAccountKey: (i: Parameters<typeof m.rotateAccountKey>[0]) => (rotation.swap ? rotation.swap(i as never) : m.rotateAccountKey(i)) };
+});
 
 let dbCounter = 0;
 const freshStorage = () => new IdbStorage(`vault-test-${++dbCounter}`);
@@ -377,6 +391,68 @@ describe("Session logout", () => {
   });
 });
 
+describe("one tab, two users after each other", () => {
+  const OTHER_ID = "0190a000-0000-7000-8000-0000000000b2";
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /**
+   * A signs in and out, then B signs in on the same tab, all while the answer to A's request on `path` is held.
+   * `release` lets it through; `sent` is every request with the access token it carried.
+   */
+  async function switched(path: string, answer: () => Response) {
+    const [a, b] = [await fakeServer(), await fakeServer()];
+    let current = a;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let hold = true;
+    const sent: { path: string; token: string | null }[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const p = pathOf(input);
+      sent.push({ path: p, token: new Headers(init?.headers).get("authorization") });
+      if (p === path && hold) {
+        hold = false;
+        await held;
+        return answer();
+      }
+      if (p === "/api/account" && current === a) return unauthorized();
+      const res = await current.fetch(input, init);
+      if (current !== b || p !== "/api/auth/login") return res;
+      const body = (await res.json()) as object;
+      return Response.json({ ...body, userId: OTHER_ID, accessToken: "access-b", refreshToken: "refresh-b" });
+    };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s.completeLogin(await s.prepareLogin("a@example.com", a.password));
+    const late = s.api.getAccount().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(hold).toBe(false));
+    expect(await s.logout(() => true)).toBe(true);
+    current = b;
+    await s.completeLogin(await s.prepareLogin("b@example.com", b.password));
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    await s.syncAndWait();
+    sent.length = 0;
+    release();
+    await late;
+    return { s, sent };
+  }
+  const unauthorized = () => Response.json({ code: "unauthorized", message: "Authentication required" }, { status: 401 });
+
+  it("a refresh for the first answered after the second signed in doesn't replace the second's tokens", async () => {
+    const { s } = await switched("/api/auth/refresh", () => Response.json({ accessToken: "late-a", refreshToken: "late-refresh-a" }));
+    expect(localStorage.getItem(`vault.refresh.${OTHER_ID}`)).toBe("refresh-b");
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    s.dispose();
+  });
+
+  it("a request of the first refused after the second signed in isn't sent again as the second", async () => {
+    const { s, sent } = await switched("/api/account", unauthorized);
+    expect(sent.filter((r) => r.token === "Bearer access-b")).toEqual([]);
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    s.dispose();
+  });
+});
+
 describe("Session recover", () => {
   beforeEach(() => {
     installFastArgon2();
@@ -414,7 +490,10 @@ describe("Session recover", () => {
     const s = newSession(server);
     const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
     await expect(s.finishRecovery(rec, "a brand new master password")).rejects.toBeInstanceOf(ApiError);
-    await s.finishRecovery(rec, "a brand new master password", "654321");
+    // The new password is not kept while the code is awaited: only the keys made from it.
+    expect(JSON.stringify(rec.rewrap)).not.toContain("a brand new master password");
+    expect(Object.keys(rec.rewrap!)).toEqual(["material", "recovery"]);
+    await s.finishRecovery(rec, null, "654321");
     const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover");
     expect(recs).toHaveLength(2);
     expect(recs[0]!.body.authKey).toBe(recs[1]!.body.authKey);
@@ -453,6 +532,31 @@ describe("fix round 1: session hardening", () => {
     await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
     const [a, b] = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
     expect(a!.authKey).not.toBe(b!.authKey);
+    // The same password given again (checked against the kept keys, not a kept copy of it) re-uses them.
+    await expect(s.finishRecovery(rec, "pw number two is long")).rejects.toMatchObject({ code: "totp_required" });
+    const c = server.state.requests.filter((r) => r.path === "/api/auth/recover").at(-1)!.body;
+    expect(c.authKey).toBe(b!.authKey);
+    expect(c.newRecovery).toEqual(b!.newRecovery);
+  });
+
+  it("recovery: re-sending without a password needs kept keys", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    await expect(s.finishRecovery(rec, null, "123456")).rejects.toMatchObject({ code: "recovery_password_needed" });
+    expect(server.state.requests.filter((r) => r.path === "/api/auth/recover")).toHaveLength(0);
+  });
+
+  it("recovery: after a lost reply the same password re-sends the same keys", async () => {
+    const server = await fakeServer();
+    const s = newSession(server);
+    const rec = await s.startRecovery("a@example.com", server.state.acct.secrets.recoveryKey);
+    server.state.failOnce.add("/api/auth/recover");
+    await expect(s.finishRecovery(rec, "the same new password")).rejects.toMatchObject({ code: "network" });
+    await s.finishRecovery(rec, "the same new password");
+    const recs = server.state.requests.filter((r) => r.path === "/api/auth/recover").map((r) => r.body);
+    expect(recs.at(-1)!.authKey).toBe(recs[0]!.authKey);
+    expect(rec.rewrap).toBeNull();
   });
 
   it("a failure after the server accepted the login revokes that session and resets to anon", async () => {
@@ -759,6 +863,18 @@ describe("Session.rotateAccountKey", () => {
     s.dispose();
   });
 
+  it("a sign-in whose answer drops the signing key this device had is refused, and nothing is cached", async () => {
+    const { server, storage, s } = await signedIn();
+    const had = (await storage.getAccount(USER_ID))!.keys!;
+    expect(had.signPublicKey).toBeTruthy();
+    s.dispose();
+    server.state.keys = { publicKey: had.publicKey, privateKeyEnc: had.privateKeyEnc };
+    const again = newSession(server, storage);
+    await expect(again.completeLogin(await again.prepareLogin("a@example.com", server.password))).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+    expect((await storage.getAccount(USER_ID))!.keys).toEqual(had);
+    again.dispose();
+  });
+
   it("refuses while changes on this device haven't reached the server, and starts nothing", async () => {
     const { server, s } = await signedIn();
     server.state.offline = true;
@@ -781,6 +897,88 @@ describe("Session.rotateAccountKey", () => {
     expect(server.state.rotated).toBeNull();
     expect(s.state().phase).toBe("unlocked");
     expect(s.vault).not.toBeNull();
+    s.dispose();
+  });
+});
+
+describe("rotateSignKeyFromEnv", () => {
+  it("is on unless switched off with 0 or false", () => {
+    expect(rotateSignKeyFromEnv({})).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "" })).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "1" })).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "true" })).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "false" })).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "0" })).toBe(false);
+    // The build in tests sets none: on.
+    expect(rotateSignKeyFromEnv(import.meta.env)).toBe(true);
+  });
+});
+
+describe("Session.rotateAccountKey with rotateSignKey", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+  afterEach(() => {
+    rotation.swap = null;
+  });
+
+  /** The team world's session (the account's teams and space list on the in-memory server), with the account's flag set. */
+  async function world(rotateSignKey: boolean) {
+    const w = await teamWorld();
+    Object.defineProperty(w.session.account!, "rotateSignKey", { value: rotateSignKey });
+    return { ...w, s: w.session };
+  }
+
+  it("opens the account with the build's flag", async () => {
+    const server = await fakeServer();
+    for (const flag of [true, false]) {
+      const s = new Session({ storage: freshStorage(), local: localStorage, fetch: server.fetch, baseUrl: "", rotateSignKey: flag });
+      await s.completeLogin(await s.prepareLogin("a@example.com", server.password));
+      expect(s.account!.rotateSignKey).toBe(flag);
+      s.dispose();
+    }
+  });
+
+  it("hands the key change the hand-overs and the former-key record, and the open account is closed and replaced after it", async () => {
+    const { server, s } = await world(true);
+    const old = s.account!;
+    const closed = vi.spyOn(old, "close");
+    const handovers = vi.spyOn(old, "handoverLists");
+    const former = vi.spyOn(old, "addFormerSignKey");
+    let seen: { rotateSignKey?: boolean; handovers?: unknown; recordFormerSignKey?: unknown } | null = null;
+    // The fake auth server has no space list to check the former key against: the real key change runs without the flag.
+    rotation.swap = async (i: never) => {
+      seen = i;
+      const { rotateSignKey: _a, handovers: _b, recordFormerSignKey: _c, ...rest } = i as Record<string, unknown>;
+      return rotation.real!(rest as never);
+    };
+    await s.rotateAccountKey(server.password);
+    expect(seen).toMatchObject({ rotateSignKey: true });
+    const input = seen as unknown as { handovers: (n: never, o: never) => Promise<unknown>; recordFormerSignKey: (k: string) => Promise<void> };
+    await input.recordFormerSignKey("former-key");
+    expect(former).toHaveBeenCalledWith("former-key");
+    await input.handovers({} as never, {} as never).catch(() => undefined);
+    expect(handovers).toHaveBeenCalled();
+    // The old account (and the old signing key in it) is gone: closed, and a new one holds the new keys.
+    expect(closed).toHaveBeenCalled();
+    expect(s.account).not.toBe(old);
+    expect(s.account).not.toBeNull();
+    expect(s.state().phase).toBe("unlocked");
+    s.dispose();
+  });
+
+  it("with the flag off the key change gets neither", async () => {
+    const { server, s } = await world(false);
+    let seen: Record<string, unknown> | null = null;
+    rotation.swap = async (i: never) => {
+      seen = i as Record<string, unknown>;
+      return rotation.real!(i);
+    };
+    await s.rotateAccountKey(server.password);
+    expect(seen).not.toBeNull();
+    expect(seen!.rotateSignKey).toBeUndefined();
+    expect(seen!.handovers).toBeUndefined();
+    expect(seen!.recordFormerSignKey).toBeUndefined();
     s.dispose();
   });
 });

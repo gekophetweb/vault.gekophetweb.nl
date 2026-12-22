@@ -2,9 +2,9 @@ import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { CHECK_REQUIRED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { CHECK_REQUIRED, DEPARTURE_UNCONFIRMED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
-import { AdminMemberCheck } from "../components/TeamCheck";
+import { AdminMemberCheck, AdminReconfirmCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError } from "../errors";
@@ -18,6 +18,7 @@ type AuditEvent = { id?: string; event: string; actorEmail: string | null; targe
 const EVENT_LABELS: Record<string, string> = {
   team_created: "Team created",
   team_renamed: "Team renamed",
+  team_ip_allowlist_changed: "Allowed networks changed",
   team_invited: "Member invited",
   team_invite_revoked: "Invite withdrawn",
   team_invite_declined: "Invite declined",
@@ -31,6 +32,9 @@ const EVENT_LABELS: Record<string, string> = {
   team_trash_emptied: "Trash emptied",
   team_left: "Member left",
   team_rotated: "Team key changed",
+  team_reconfirmed: "Member's new keys confirmed",
+  team_member_keys_changed: "Member changed their keys",
+  team_handover: "Admin handed over to their new signing key",
   team_export_encrypted: "Encrypted export",
   team_export_plain: "Unencrypted export",
   team_deleted: "Team deleted",
@@ -69,7 +73,14 @@ function TeamSettings({ team }: { team: TeamView }) {
   const admin = team.role === "admin";
   const [members, setMembers] = useState<Members | null>(null);
   const [mine, setMine] = useState<readonly string[]>([]);
+  /** Members whose account key changed: this admin checks them again (`reconfirm`). */
+  const [toReconfirm, setToReconfirm] = useState<readonly string[]>([]);
+  const [reconfirming, setReconfirming] = useState<{ userId: string; email: string } | null>(null);
+  /** After this admin's own key change (a hand-over): members whose devices wait for a check with them again. */
+  const [toRecheck, setToRecheck] = useState<readonly string[]>([]);
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
+  /** Members of the signed list the server says left: the key change waits until this admin confirms. */
+  const [departures, setDepartures] = useState<readonly { userId: string; email: string }[]>([]);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -82,10 +93,15 @@ function TeamSettings({ team }: { team: TeamView }) {
     }
     // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
     if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
+    // Empty while signing-key rotation is off.
+    setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
+    setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
+    setDepartures(account.signedRosters ? await account.departuresToConfirm(team.id).catch(() => []) : []);
   }, [account, team.id]);
+  // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
     void load();
-  }, [load, team.keyVersion, team.memberCount]);
+  }, [load, team.keyVersion, team.memberCount, team.lastError?.code, team.lastError?.at]);
 
   const act = async (fn: () => Promise<void>): Promise<boolean> => {
     if (busy) return false;
@@ -125,6 +141,7 @@ function TeamSettings({ team }: { team: TeamView }) {
         You are {admin ? "an admin" : "a member"} of this team. {team.memberCount}{" "}
         {team.memberCount === 1 ? "member" : "members"}.
       </p>
+      {team.ipRestricted && <IpRestrictedNotice />}
       {team.rotationPending && (
         <p className="notice notice-warn" role="status">
           {admin
@@ -144,8 +161,32 @@ function TeamSettings({ team }: { team: TeamView }) {
           </button>
         </div>
       )}
+      {departures.length > 0 && (
+        <div className="notice notice-warn" role="alert">
+          <p>
+            <strong>{departures.map((d) => d.email || d.userId).join(", ")}</strong>{" "}
+            {departures.length === 1 ? "has" : "have"} left the team, the server says. Only you can take someone out of the
+            team's signed member list, so the team key is changed once you confirm. If they didn't leave, don't confirm: ask
+            them first.
+          </p>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                await account.confirmDepartures(team.id, departures);
+                await load();
+              })
+            }
+          >
+            Confirm removal
+          </button>
+        </div>
+      )}
       {team.lastError &&
         team.lastError.code !== REMOVED_MEMBER_BACK &&
+        !(team.lastError.code === DEPARTURE_UNCONFIRMED && departures.length > 0) &&
         (team.lastError.code === TEAM_KEY_UNTRUSTED ? (
           // About the key this device holds (not a rotation): a key it refused, or a warning about another device.
           <p className="notice notice-warn">{team.lastError.message}</p>
@@ -155,6 +196,17 @@ function TeamSettings({ team }: { team: TeamView }) {
       <Alert error={error} />
 
       <Block title="Members">
+        {canCheck && toRecheck.length > 0 && (
+          <div className="notice notice-warn" role="status">
+            <p>
+              <strong>Members need to check with you again</strong>
+            </p>
+            <p>
+              You changed your account key. Until each of them checks the safety number with you once more, their devices
+              keep the team key they hold and take nothing new. Use &ldquo;Check with&rdquo; next to each one.
+            </p>
+          </div>
+        )}
         {!members ? (
           <p className="hint">Loading…</p>
         ) : (
@@ -166,6 +218,8 @@ function TeamSettings({ team }: { team: TeamView }) {
                   {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
                   {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
+                  {m.userId && toReconfirm.includes(m.userId) && <span className="hint">New account key — check the safety number again</span>}
+                  {canCheck && m.userId && toRecheck.includes(m.userId) && <span className="hint">Needs to check with you again</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
                   <div className="actions actions-tight">
@@ -215,6 +269,17 @@ function TeamSettings({ team }: { team: TeamView }) {
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
                       </select>
+                    )}
+                    {canCheck && m.status === "confirmed" && !m.suspended && toReconfirm.includes(m.userId) && (
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        aria-label={`Check again with ${m.email}`}
+                        disabled={busy || reconfirming !== null}
+                        onClick={() => setReconfirming({ userId: m.userId!, email: m.email })}
+                      >
+                        Check again
+                      </button>
                     )}
                     {canCheck && m.status === "confirmed" && !m.suspended && mine.includes(m.userId) && (
                       <button
@@ -275,6 +340,21 @@ function TeamSettings({ team }: { team: TeamView }) {
         </Block>
       )}
 
+      {reconfirming && (
+        <Block title="Safety-number check">
+          <AdminReconfirmCheck
+            key={reconfirming.userId}
+            account={account}
+            teamId={team.id}
+            member={reconfirming}
+            onClose={() => {
+              setReconfirming(null);
+              void load();
+            }}
+          />
+        </Block>
+      )}
+
       {admin && account.signedRosters && team.trustState === "legacy" && (
         <SignFirstListBlock account={account} team={team} members={members} onSigned={load} />
       )}
@@ -284,6 +364,7 @@ function TeamSettings({ team }: { team: TeamView }) {
           <InvitesBlock account={account} team={team} members={members} onChanged={load} />
           <PasswordsToChange account={account} team={team} pending={members.pendingRemovals ?? []} />
           <RenameBlock account={account} team={team} />
+          <IpAllowlistBlock teamId={team.id} />
           <TrashBlock account={account} team={team} />
           <ActivityBlock teamId={team.id} />
           <DeleteTeamBlock account={account} team={team} />
@@ -432,6 +513,83 @@ export function RenameBlock({ account, team, vault = false }: { account: VaultAc
         <Alert error={error} />
         <button type="submit" className="btn" disabled={busy || !name.trim() || name.trim() === team.name}>
           Rename
+        </button>
+      </form>
+    </Block>
+  );
+}
+
+/** Shown wherever a team is used from outside its IP allowlist (the server refuses it there). */
+function IpRestrictedNotice() {
+  return (
+    <p className="notice notice-warn" role="status">
+      This team can only be used from approved networks. You're not on one right now.
+    </p>
+  );
+}
+
+/** The networks the team may be used from (admins, who are held to it too). Empty: any network. */
+function IpAllowlistBlock({ teamId }: { teamId: string }) {
+  const session = useSession();
+  const id = useId();
+  const [text, setText] = useState("");
+  const [yourIp, setYourIp] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // The list as last read from the server: a save over another admin's newer one is refused (409).
+  const [loaded, setLoaded] = useState<string[] | null>(null);
+  const show = (r: { entries: string[]; yourIp: string | null }) => {
+    setText(r.entries.join("\n"));
+    setYourIp(r.yourIp);
+    setLoaded(r.entries);
+  };
+  useEffect(() => {
+    let live = true;
+    session.api.teamIpAllowlist(teamId).then(
+      (r) => live && show(r),
+      (e: unknown) => live && setError(describeError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session, teamId]);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
+      show(await session.api.setTeamIpAllowlist(teamId, loaded ? { entries, previous: loaded } : { entries }));
+    } catch (err) {
+      setError(describeError(err));
+      // Another admin saved first: show their list, so the next save is a decision about it.
+      if (err instanceof ApiError && err.code === "conflict") {
+        const now = await session.api.teamIpAllowlist(teamId).catch(() => null);
+        if (now) show(now);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Block title="Allowed networks">
+      <form onSubmit={submit} noValidate>
+        <div className="field">
+          <label htmlFor={`${id}-ips`}>IP addresses and ranges, one per line</label>
+          <textarea id={`${id}-ips`} rows={4} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+          <p className="hint">
+            Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
+          </p>
+          <p className="hint">
+            Admins are held to this list too, and nobody in the team can change it from outside it. Add both your IPv4 and
+            IPv6 address or range if your network has both, and avoid relying on an address that changes (most home
+            connections). If every admin is locked out, the server's operator has to clear the list.
+          </p>
+        </div>
+        <Alert error={error} />
+        <button type="submit" className="btn" disabled={busy}>
+          Save
         </button>
       </form>
     </Block>

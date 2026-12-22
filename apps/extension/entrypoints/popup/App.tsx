@@ -4,6 +4,7 @@ import { Main } from "./screens/Main";
 import { Settings } from "./screens/Settings";
 import { SignIn } from "./screens/SignIn";
 import { Unlock } from "./screens/Unlock";
+import { VaultSettings } from "./screens/VaultSettings";
 import { usePopupState } from "./usePopupState";
 
 /** At most this often: each one rewrites the lock deadline. */
@@ -11,7 +12,7 @@ const ACTIVITY_EVERY_MS = 10_000;
 
 export function App() {
   const { state, failed, refresh } = usePopupState();
-  const [view, setView] = useState<"main" | "settings">("main");
+  const [view, setView] = useState<"main" | "settings" | { vault: string }>("main");
   const phase = state?.phase;
   // The user's own input is what keeps the vault open (reads the popup makes by itself don't, see PASSIVE_REQUESTS).
   useEffect(() => {
@@ -39,5 +40,6 @@ export function App() {
   if (state.phase === "anon") return <SignIn state={state} />;
   if (state.phase === "locked") return <Unlock state={state} />;
   if (view === "settings") return <Settings state={state} onBack={() => setView("main")} />;
-  return <Main state={state} onSettings={() => setView("settings")} onStateChanged={refresh} />;
+  if (typeof view === "object") return <VaultSettings state={state} id={view.vault} onBack={() => setView("main")} />;
+  return <Main state={state} onSettings={() => setView("settings")} onVaultSettings={(vault) => setView({ vault })} onStateChanged={refresh} />;
 }

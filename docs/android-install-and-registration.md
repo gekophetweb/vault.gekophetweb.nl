@@ -119,8 +119,8 @@ or health features.
   normally gets the lowest rating.
 - **Target audience:** adults (18+) is the simple choice. Including children brings extra rules.
 
-The app asks only for `INTERNET`, `CAMERA` and `USE_BIOMETRIC`, plus `USE_FINGERPRINT` on old Android
-versions. It needs no photo, storage or location declaration. Check this on every release build:
+The app asks only for `INTERNET`, `ACCESS_NETWORK_STATE`, `CAMERA` and `USE_BIOMETRIC`, plus
+`USE_FINGERPRINT` on old Android versions. It needs no photo, storage or location declaration. Check this on every release build:
 [permissions check](android-app.md#check-the-permissions-of-every-release-build).
 
 ### 6. Store listing

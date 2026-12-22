@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError } from "@vault/api-client";
 import { newItemPayload } from "@vault/core";
@@ -12,7 +12,7 @@ beforeEach(() => {
 });
 
 const MOVE_WARNING =
-  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team. Its password history isn't shared with the team: it is deleted.";
 const MOVE_WARNING_VAULT =
   "This item will belong to the vault. You can copy it back to My vault later, but you can't move it back.";
 
@@ -414,6 +414,25 @@ describe("item actions", () => {
     renderAt(w.session, `/vault/item/${id}`);
     await screen.findByDisplayValue("Solo");
     expect(screen.queryByRole("button", { name: "Move to team…" })).toBeNull();
+    w.session.dispose();
+  });
+});
+
+describe("teams list: a team outside its allowed networks", () => {
+  it("says it can only be used from approved networks", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    w.world.team(teamId).ipRestricted = true;
+    await w.session.syncAndWait();
+    const invites = vi.spyOn(w.session.account!, "invites");
+    renderAt(w.session, "/teams");
+    const row = within((await screen.findByText("Ops", { selector: "strong" })).closest("li")!);
+    expect(row.getByText("Only usable from approved networks. You're not on one right now.")).toBeTruthy();
+    // Let the page's own load finish before the session goes, so it doesn't set state after the test.
+    await waitFor(() => expect(invites).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.allSettled(invites.mock.results.map((r) => r.value as Promise<unknown>));
+    });
     w.session.dispose();
   });
 });

@@ -34,6 +34,7 @@ import {
   type SignedRoster,
   type TeamNotes,
   safetyQrPayload,
+  halfIndex,
 } from "@vault/core";
 import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
@@ -42,6 +43,9 @@ import {
   CONFIRM_NOT_STARTED,
   CONFLICT_FIELD,
   FIRST_LIST_BLOCKED,
+  MEMBER_CHECK_NEEDED,
+  MEMBER_REKEY_NEEDED,
+  RECONFIRM_NEEDED,
   MemoryStorage,
   REMOVAL_UNFINISHED,
   ROSTER_INVALID,
@@ -52,11 +56,13 @@ import {
   teamCrypto,
   SIGN_KEY_MISMATCH,
   SIGN_KEYS_UNAVAILABLE,
+  assertSignKeyKept,
   SIGNED_ROSTERS_OFF,
   TEAM_KEY_ANCHOR_MISMATCH,
   TEAM_KEY_UNTRUSTED,
   TEAM_TRUST_CONFLICT,
   TRUSTED_MEMBER_MISSING,
+  DEPARTURE_UNCONFIRMED,
   USER_KEYS_CHANGED,
   rotateAccountKey,
   VaultAccount,
@@ -81,6 +87,12 @@ const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]
   newItemPayload({ name, ...extra });
 
 type World = { server: FakeServer; keys: Record<string, Uint8Array> };
+
+/** The QR `them`'s device shows in their check with `me`: their own half of the pair's number (keys as served). */
+async function qrOf(w: World, them: string, me: string): Promise<string> {
+  const party = (id: string) => ({ userId: id, key: fromB64url(w.server.user(id).keys!.signPublicKey!) });
+  return safetyQrPayload(await safetyNumber(party(me), party(them)), halfIndex(party(them), party(me)));
+}
 
 function world(): World {
   const server = new FakeServer();
@@ -215,15 +227,40 @@ describe("VaultAccount", () => {
       expect(putSignKeyCalls(w, A)).toBe(1);
     });
 
+    /** An account from before signing keys (its keypair only), opened while the signing key's upload fails. */
+    async function withoutSignKey(w: World) {
+      const first = await open(w, A);
+      const dto = first.userKeysDto();
+      first.lock();
+      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
+      w.server.user(A).keys = keysOnly;
+      w.server.failSignKeyPuts = 1;
+      const a = await VaultAccount.open({ api: w.server.client(A), storage: new MemoryStorage(), userId: A, accountKey: w.keys[A]!, userKeys: keysOnly });
+      expect(() => a.signKeys()).toThrow(expect.objectContaining({ code: SIGN_KEYS_UNAVAILABLE }));
+      return { a, keysOnly };
+    }
+
     it("an account that has a keypair but no signing key gets one on unlock", async () => {
       const w = world();
-      const a = await open(w, A);
-      const keysOnly = { publicKey: a.userKeysDto().publicKey, privateKeyEnc: a.userKeysDto().privateKeyEnc };
-      w.server.user(A).keys = keysOnly;
+      const { a, keysOnly } = await withoutSignKey(w);
       a.lock();
       await a.unlock(w.keys[A]!, keysOnly);
-      expect(putSignKeyCalls(w, A)).toBe(2);
+      expect(putSignKeyCalls(w, A)).toBe(3);
       expect(w.server.user(A).keys!.signPublicKey).toBe(toB64url(a.signKeys().publicKey));
+    });
+
+    it("a server answer that drops the signing key this device had is sign_key_mismatch on unlock (nothing uploaded)", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const dto = a.userKeysDto();
+      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
+      a.lock();
+      await expect(a.unlock(w.keys[A]!, keysOnly)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+      expect(putSignKeyCalls(w, A)).toBe(1);
+      expect(() => assertSignKeyKept(dto, keysOnly)).toThrow(expect.objectContaining({ code: SIGN_KEY_MISMATCH }));
+      expect(() => assertSignKeyKept(keysOnly, keysOnly)).not.toThrow();
+      expect(() => assertSignKeyKept(null, keysOnly)).not.toThrow();
+      expect(() => assertSignKeyKept(dto, dto)).not.toThrow();
     });
 
     it("the uploaded keySig verifies for the key this device opened, not one the server serves", async () => {
@@ -265,10 +302,7 @@ describe("VaultAccount", () => {
 
     it("a signing key upload that fails (not 409) does not fail unlock: signKeys is unavailable until a later unlock uploads", async () => {
       const w = world();
-      const a = await open(w, A);
-      const dto = a.userKeysDto();
-      const keysOnly = { publicKey: dto.publicKey, privateKeyEnc: dto.privateKeyEnc };
-      w.server.user(A).keys = keysOnly;
+      const { a, keysOnly } = await withoutSignKey(w);
       a.lock();
       w.server.failSignKeyPuts = 1;
       await a.unlock(w.keys[A]!, keysOnly);
@@ -847,6 +881,17 @@ describe("VaultAccount", () => {
       expect(roster.members.map((m) => m.userId).sort()).toEqual([A, B, C, D, e].sort());
     });
 
+    it("a member who changes keys during the check is not confirmed with the old key (security review 2026-12-21, finding 6)", async () => {
+      const { w, a, teamId } = await team3();
+      const d = await open(w, D);
+      await a.invite(teamId, EMAIL[D]!);
+      await d.acceptInvite((await d.invites())[0]!.id);
+      const byA = await a.confirm(teamId, D);
+      w.server.user(D).keys = { ...w.server.user(D).keys!, publicKey: toB64url(generateKeyPair().publicKey) };
+      await expect(byA.commit()).rejects.toMatchObject({ code: "member_key_changed" });
+      expect(w.server.team(teamId).members.get(D)!.status).toBe("accepted");
+    });
+
     it("a public key the server substituted stops the rotation: no rotate call, a SyncError, still pending", async () => {
       const { w, a, teamId } = await team3();
       w.server.memberKeyOverride.set(C, toB64url(generateKeyPair().publicKey));
@@ -1254,19 +1299,19 @@ describe("VaultAccount", () => {
       await expect(c.moveToTeam(item, teamId, null)).rejects.toMatchObject({ code: "team_unverified" });
     });
 
-    it("teams created here or joined through an invite accepted here are verified; another device of the creator's is not (without the synced space list)", async () => {
+    it("teams created here or joined through an invite accepted here are verified; another device of the creator's doesn't open it (without the synced space list)", async () => {
       const w = world();
-      // An older server: no space list to carry the trust to the other device (see space-list.test.ts).
-      w.server.spaceLists = false;
       const a = await open(w, A);
       const c = await open(w, C);
       const teamId = await a.createTeam("Ops");
       expect(a.team(teamId)!.unverified).toBe(false);
       await join(a, c, C, teamId);
       expect(c.team(teamId)!.unverified).toBe(false);
+      // Without the space list nothing carries the trust to the other device (see space-list.test.ts): it takes no key.
+      w.server.spaceLists = false;
       const a2 = await open(w, A);
       await a2.sync();
-      expect(a2.team(teamId)!.unverified).toBe(true);
+      expect(a2.team(teamId)).toBeUndefined();
     });
   });
 
@@ -1545,6 +1590,31 @@ describe("VaultAccount", () => {
       expect(w.server.team(teamId).space.itemRows.get(id)!.wrappedItemKey).not.toBe(personalKey);
     });
 
+    it("a move to a team leaves the password history behind; a move to a personal vault keeps it", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      const vaultId = await a.createVault("Mine too");
+      const changed = async (name: string) => {
+        const id = await a.personal.saveItem(null, login(name, { password: "old-private" }), null);
+        await a.personal.saveItem(id, login(name, { password: "current" }), null);
+        return id;
+      };
+      const toTeam = await changed("Shared");
+      const toVault = await changed("Kept");
+      await a.sync();
+
+      await a.moveToTeam(toTeam, teamId, null);
+      const shared = a.team(teamId)!.vault.items().find((i) => i.id === toTeam)!.payload;
+      expect(shared.password).toBe("current");
+      expect(shared.passwordHistory).toEqual([]);
+      expect(JSON.stringify(shared)).not.toContain("old-private");
+
+      await a.moveToTeam(toVault, vaultId, null);
+      const kept = a.team(vaultId)!.vault.items().find((i) => i.id === toVault)!.payload;
+      expect(kept.passwordHistory.map((h) => h.password)).toEqual(["old-private"]);
+    });
+
     it("a move that a lock, a dropped team or a new key overtakes never sends the item under a wiped or old key", async () => {
       const w = world();
       const a = await open(w, A);
@@ -1777,30 +1847,31 @@ describe("VaultAccount", () => {
       return { w, a, b, c, storageA, storageC, teamId };
     }
 
+    const FAST = { alg: "argon2id" as const, memoryKiB: 1024, iterations: 1, parallelism: 1 };
+    /** `userId` re-encrypts their vault (with a new keypair); returns their old keys. */
+    async function reencrypt(w: World, userId: string) {
+      const before = w.server.user(userId).keys!;
+      const old = await openUserKeys(w.keys[userId]!, before);
+      const r = await rotateAccountKey({
+        api: w.server.client(userId),
+        userId,
+        email: EMAIL[userId]!,
+        accountKey: w.keys[userId]!,
+        accountKeyVersion: w.server.user(userId).accountKeyVersion,
+        askAgainMs: 0,
+        password: "correct horse battery staple",
+        kdf: FAST,
+        currentAuthKey: "x".repeat(43),
+        userKeys: before,
+      });
+      expect(r.newKeypair).toBe(true);
+      expect(r.userKeys.publicKey).not.toBe(before.publicKey);
+      expect(r.userKeys.signPublicKey).toBe(before.signPublicKey);
+      w.keys[userId] = r.accountKey;
+      return { old, r };
+    }
+
     describe("account-key change: a new keypair (account-key new keypair design)", () => {
-      const FAST = { alg: "argon2id" as const, memoryKiB: 1024, iterations: 1, parallelism: 1 };
-      /** `userId` re-encrypts their vault (with a new keypair); returns their old keys. */
-      async function reencrypt(w: World, userId: string) {
-        const before = w.server.user(userId).keys!;
-        const old = await openUserKeys(w.keys[userId]!, before);
-        const r = await rotateAccountKey({
-          api: w.server.client(userId),
-          userId,
-          email: EMAIL[userId]!,
-          accountKey: w.keys[userId]!,
-          accountKeyVersion: w.server.user(userId).accountKeyVersion,
-          askAgainMs: 0,
-          password: "correct horse battery staple",
-          kdf: FAST,
-          currentAuthKey: "x".repeat(43),
-          userKeys: before,
-        });
-        expect(r.newKeypair).toBe(true);
-        expect(r.userKeys.publicKey).not.toBe(before.publicKey);
-        expect(r.userKeys.signPublicKey).toBe(before.signPublicKey);
-        w.keys[userId] = r.accountKey;
-        return { old, r };
-      }
       const listed = (list: SignedRoster | null, userId: string) => list?.body.members.find((m) => m.userId === userId);
 
       it("a member's change: their team keeps working on their devices, and the admin's next key change takes the new key", async () => {
@@ -1826,6 +1897,34 @@ describe("VaultAccount", () => {
         expect(listed(trusted(b2, teamId), B)?.publicKey).toBe(r.userKeys.publicKey);
       });
 
+      it("a member added by a confirm (with its check) needs no new check: another admin device, after an earlier key change, takes the new key", async () => {
+        const { w, a, teamId } = await team3();
+        // A key change first, so the list that added B is under an older key version than the current one.
+        await a.remove(teamId, C);
+        expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        const { r } = await reencrypt(w, B);
+        // A device of A that did no check in this app run: the lists show B came in through a confirm.
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(a2.team(teamId)!.lastError).toBeNull();
+        expect(w.server.team(teamId).space.keyVersion).toBe(3);
+        expect(listed(trusted(a2, teamId), B)?.publicKey).toBe(r.userKeys.publicKey);
+      });
+
+      it("a member added by a confirm whose earlier lists the server holds back is treated as unchecked", async () => {
+        const { w, a, teamId } = await team3();
+        await reencrypt(w, B);
+        const t = w.server.team(teamId);
+        // The server drops the lists before the newest one: the chain back to the confirm can't be followed.
+        t.rosters = t.rosters.filter((x) => x.seq === t.rosterSeq);
+        const a2 = await openSigned(w, A);
+        await a2.sync();
+        expect(a2.team(teamId)!.trustState).toBe("trusted");
+        expect(a2.team(teamId)!.lastError?.code).toBe(MEMBER_CHECK_NEEDED);
+        expect(t.space.keyVersion).toBe(1);
+        void a;
+      });
+
       it("a new key the member's own signing key didn't vouch for still stops the key change", async () => {
         const { w, a, teamId } = await team3();
         const forgedPair = generateKeyPair();
@@ -1836,6 +1935,67 @@ describe("VaultAccount", () => {
         await a.sync();
         expect(a.team(teamId)!.lastError?.code).toBe("member_key_mismatch");
         expect(w.server.team(teamId).space.keyVersion).toBe(1);
+      });
+
+      describe("rotateSignKey on: a changed key of a member is taken only through a re-confirm", () => {
+        /** A's second device with the flag on (A administers the team). */
+        const flagged = (w: World) => VaultAccount.open({
+          signedRosters: true,
+          rotateSignKey: true,
+          api: w.server.client(A),
+          storage: new MemoryStorage(),
+          userId: A,
+          accountKey: w.keys[A]!,
+          userKeys: w.server.user(A).keys,
+        });
+
+        it("a forged encryption key under the member's old (listed) signing key is never sealed to", async () => {
+          const { w, b, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          const forgedPair = generateKeyPair();
+          const keys = w.server.user(B).keys!;
+          w.server.user(B).keys = { ...keys, publicKey: toB64url(forgedPair.publicKey), keySig: signEncryptionKey(b.signKeys(), B, forgedPair.publicKey) };
+          w.server.team(teamId).rotationPending = true;
+          const from = w.server.calls.length;
+          await a.sync();
+          expect(a.team(teamId)!.lastError?.code).toBe(MEMBER_REKEY_NEEDED);
+          expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam"))).toEqual([]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+        });
+
+        it("a new encryption key under the unchanged signing key asks the member to re-encrypt", async () => {
+          const { w, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          await reencrypt(w, B);
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toMatchObject({ code: MEMBER_REKEY_NEEDED, message: expect.stringContaining(EMAIL[B]!) });
+          expect(a.team(teamId)!.lastError!.message).toContain("re-encrypt");
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+        });
+
+        it("a new signing key in the members view asks for a re-confirm", async () => {
+          const { w, teamId } = await team3();
+          const a = await flagged(w);
+          await a.sync();
+          const fresh = await createSignKeys(generateKey());
+          const pair = generateKeyPair();
+          const keys = w.server.user(B).keys!;
+          w.server.user(B).keys = {
+            ...keys,
+            publicKey: toB64url(pair.publicKey),
+            signPublicKey: fresh.upload.signPublicKey,
+            keySig: signEncryptionKey(fresh.keys, B, pair.publicKey),
+          };
+          w.server.team(teamId).rotationPending = true;
+          const from = w.server.calls.length;
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toMatchObject({ code: RECONFIRM_NEEDED, message: expect.stringContaining(EMAIL[B]!) });
+          expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam"))).toEqual([]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+          expect(await a.membersAwaitingMyCheck(teamId)).toContain(B);
+        });
       });
 
       it("a device of the account that was open before the change keeps its teams after signing in again", async () => {
@@ -1937,7 +2097,7 @@ describe("VaultAccount", () => {
       await b.acceptInvite((await b.invites())[0]!.id);
       // The admin checks and confirms; the member's device never did its side.
       const check = await a.confirm(teamId, B);
-      expect(await check.submitQr(check.qr)).toBe(true);
+      expect(await check.submitQr(await qrOf(w, B, A))).toBe(true);
       await check.commit();
       await b.sync();
       expect(b.team(teamId)).toBeUndefined();
@@ -1984,12 +2144,12 @@ describe("VaultAccount", () => {
 
       const signPub = (w: World, userId: string) => fromB64url(w.server.user(userId).keys!.signPublicKey!);
       /** A check that passes on this side only (as if the other person read the right digits out). */
-      const pass = async (s: CheckSession) => expect(await s.submitQr(s.qr)).toBe(true);
+      const pass = async (w: World, s: CheckSession, me: string, them: string) => expect(await s.submitQr(await qrOf(w, them, me))).toBe(true);
       /** `member` and `admin` both do their side of the check, each typing what the other one shows. */
       async function checkBoth(admin: VaultAccount, member: VaultAccount, teamId: string, memberId: string) {
         const mine = await member.checkWithAdmin(teamId);
         const theirs = await admin.checkMember(teamId, memberId);
-        expect(theirs.qr).toBe(mine.qr);
+        expect(theirs.qr).not.toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
       }
@@ -2244,6 +2404,26 @@ describe("VaultAccount", () => {
         expect(warn(teamId, B)).toBe("other_admin");
         expect(warn(teamId, C)).toBe("not_admin_before");
         expect(warn(teamId, D)).toBe("not_admin_before");
+      });
+
+      it("a check on a list past the verified one, with nothing rooted here, warns: the admin may have been removed since (security review 2026-12-21, finding 10)", async () => {
+        const { a, b, teamId } = await legacyTeam();
+        await a.signFirstList(teamId, await a.firstListDraft(teamId));
+        await b.sync();
+        await checkBoth(a, b, teamId, B);
+        const { s: verified, h } = (b as unknown as { teamTrust(t: string): { s: number; h: string } }).teamTrust(teamId);
+        const warn = (b as unknown as { adminCheckWarning(t: string, u: string, list?: { seq: number; h: string }): string | null }).adminCheckWarning.bind(b);
+        const other = "X".repeat(43);
+        // Rooted here: the walk from the verified list already showed A is still an admin.
+        expect(warn(teamId, A, { seq: verified + 1, h: other })).toBeNull();
+        // Nothing rooted on this device (the server withheld the verified list): nothing shows the chain from it.
+        (b as unknown as { spaces: Map<string, { roster?: { clear(): void } }> }).spaces.get(teamId)!.roster!.clear();
+        expect(warn(teamId, A, { seq: verified + 1, h: other })).toBe("admin_unconfirmed");
+        expect(warn(teamId, A, { seq: verified, h })).toBeNull();
+        // Another list with the verified one's number is another history (review 4).
+        expect(warn(teamId, A, { seq: verified, h: other })).toBe("admin_unconfirmed");
+        // The server names the admin, with no list at all (review 4).
+        expect(warn(teamId, A)).toBe("admin_unconfirmed");
       });
 
       it("a list fetch that fails once still marks the team signed when the retry opens under a held key (R43)", async () => {
@@ -2529,7 +2709,7 @@ describe("VaultAccount", () => {
         const a2 = await openSigned(w, A);
         await a2.sync();
         await expect(a2.setRole(teamId, C, "admin")).rejects.toMatchObject({ code: CHECK_REQUIRED });
-        await pass(await a2.checkMember(teamId, C));
+        await pass(w, await a2.checkMember(teamId, C), A, C);
         await a2.setRole(teamId, C, "admin");
         expect(w.server.team(teamId).members.get(C)!.role).toBe("admin");
       });
@@ -2563,7 +2743,8 @@ describe("VaultAccount", () => {
         await b.sync();
         // B's own device refuses a starting list that holds a signing key that isn't B's.
         await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
-        expect(theirs.qr).not.toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
+        // B's real device's QR never passes A's check of the planted key.
+        expect(await theirs.submitQr(await qrOf(w, B, A))).toBe(false);
 
         // The server (with a removed member's K1) signs seq 2 "as B" with the planted key, for a team key of its own.
         const forgedKey = createTeamKey();
@@ -2588,7 +2769,7 @@ describe("VaultAccount", () => {
       });
 
       it("an unchecked member reads and writes with the held key after seq 1, and takes no new list", async () => {
-        const { a, b, teamId } = await legacyTeam();
+        const { w, a, b, teamId } = await legacyTeam();
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         const view = b.team(teamId)!;
@@ -2602,7 +2783,7 @@ describe("VaultAccount", () => {
         await a.sync();
         expect(names(a.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
         // A later list (same key) isn't taken before the check.
-        await pass(await a.checkMember(teamId, C));
+        await pass(w, await a.checkMember(teamId, C), A, C);
         await a.setRole(teamId, C, "admin");
         await b.sync();
         expect(trusted(b, teamId)).toBeNull();
@@ -2626,7 +2807,7 @@ describe("VaultAccount", () => {
         const mine = await b.checkWithAdmin(teamId);
         expect(mine.admin).toEqual({ userId: A, email: EMAIL[A] });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.qr).toBe(mine.qr);
+        expect(theirs.qr).not.toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         const from = w.server.calls.length;
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
@@ -2657,13 +2838,14 @@ describe("VaultAccount", () => {
         const forged = await createSignKeys(generateKey());
         w.server.signKeyOverride.set(B, { signPublicKey: forged.upload.signPublicKey });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.qr).toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
         const mine = await b.checkWithAdmin(teamId);
-        expect(mine.qr).toBe(theirs.qr);
         // A miss asks more groups in the admin's next session for that member.
         expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
-        expect((await a.checkMember(teamId, B)).ask).toHaveLength(6);
+        const next = await a.checkMember(teamId, B);
+        expect(next.ask).toHaveLength(6);
+        // The admin's number uses B's real key, not the swapped one: B's own device's QR passes it.
+        expect(await next.submitQr(mine.qr)).toBe(true);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         await b.sync();
         expect(b.team(teamId)!.trustState).toBe("trusted");
@@ -2705,6 +2887,69 @@ describe("VaultAccount", () => {
         // B (unchecked, holding version 2 from before seq 1) keeps reading.
         await b.sync();
         expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
+      });
+
+      describe("an unchecked member's key change needs an admin's check first", () => {
+        /** Before seq 1 the server made a signing key of its own for B and vouched for B's real old key with it. */
+        async function forgedSignKeyInFirstList() {
+          const t = await legacyTeam();
+          const { w, a, teamId } = t;
+          const real = w.server.user(B).keys!;
+          const forged = await createSignKeys(generateKey());
+          w.server.user(B).keys = { ...real, signPublicKey: forged.upload.signPublicKey, keySig: signEncryptionKey(forged.keys, B, fromB64url(real.publicKey)) };
+          const draft = await a.firstListDraft(teamId);
+          expect(draft.blocked).toEqual([]);
+          await a.signFirstList(teamId, draft);
+          return { ...t, forged };
+        }
+
+        it("a new key vouched for by a signing key nobody checked is not sealed to: the key change stops, naming the member", async () => {
+          const { w, a, teamId, forged } = await forgedSignKeyInFirstList();
+          const serverPair = generateKeyPair();
+          w.server.user(B).keys = { ...w.server.user(B).keys!, publicKey: toB64url(serverPair.publicKey), keySig: signEncryptionKey(forged.keys, B, serverPair.publicKey) };
+          w.server.team(teamId).rotationPending = true;
+          const from = w.server.calls.length;
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toMatchObject({ code: MEMBER_CHECK_NEEDED, message: expect.stringContaining(EMAIL[B]!) });
+          expect(callsSince(w, A, from).filter((x) => x.includes("rotateTeam"))).toEqual([]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+          expect(await a.membersAwaitingMyCheck(teamId)).toContain(B);
+        });
+
+        it("the key it was listed with keeps being used while it is what the server reports: the key change goes on without a check", async () => {
+          const { w, a, teamId } = await forgedSignKeyInFirstList();
+          w.server.team(teamId).rotationPending = true;
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toBeNull();
+          expect(w.server.team(teamId).space.keyVersion).toBe(2);
+        });
+
+        it("a switched-over member's own account-key change is taken once an admin checked them", async () => {
+          const { w, a, teamId } = await legacyTeam();
+          await a.signFirstList(teamId, await a.firstListDraft(teamId));
+          const { r } = await reencrypt(w, B);
+          await a.sync();
+          expect(a.team(teamId)!.lastError?.code).toBe(MEMBER_CHECK_NEEDED);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+          const b2 = await openSigned(w, B);
+          await b2.sync();
+          await checkBoth(a, b2, teamId, B);
+          await a.sync();
+          expect(a.team(teamId)!.lastError).toBeNull();
+          expect(w.server.team(teamId).space.keyVersion).toBe(2);
+          expect(trusted(a, teamId)!.body.members.find((m) => m.userId === B)!.publicKey).toBe(r.userKeys.publicKey);
+        });
+
+        it("another admin device that didn't do the check stops too (the check isn't taken from the list)", async () => {
+          const { w, a, teamId } = await legacyTeam();
+          await a.signFirstList(teamId, await a.firstListDraft(teamId));
+          await reencrypt(w, B);
+          const a2 = await openSigned(w, A);
+          await a2.sync();
+          expect(a2.team(teamId)!.lastError?.code).toBe(MEMBER_CHECK_NEEDED);
+          expect(w.server.team(teamId).space.keyVersion).toBe(1);
+          void a;
+        });
       });
 
       it("with signed lists off there is no first list to sign", async () => {
@@ -2897,7 +3142,7 @@ describe("VaultAccount", () => {
         await a2.sync();
         expect(a2.team(teamId)!.trustState).toBe("trusted");
         const check = await a2.checkMember(teamId, C);
-        expect(await check.submitQr(check.qr)).toBe(true);
+        expect(await check.submitQr(await qrOf(w, C, A))).toBe(true);
         await a2.setRole(teamId, C, "admin");
         await a.sync();
         expect(trusted(a, teamId)!.body.seq).toBe(w.server.team(teamId).rosterSeq);
@@ -2923,6 +3168,22 @@ describe("VaultAccount", () => {
         expect(trusted(b2, teamId)!.body.seq).toBe(2);
       });
 
+      it("a member the server lists as accepted again is warned when it names the admin checked with before (review 4)", async () => {
+        const { w, a, c, teamId } = await team3();
+        expect((await serverTrust(w, C, teamId))!.s).toBeDefined();
+        await a.remove(teamId, C);
+        await c.sync();
+        expect(c.team(teamId)).toBeUndefined();
+        await a.invite(teamId, EMAIL[C]!);
+        await c.acceptInvite((await c.invites()).find((i) => i.teamId === teamId)!.id);
+        const check = await a.confirm(teamId, C);
+        // Nothing here shows A is still an admin in the lists after the one this account verified.
+        const mine = await c.checkWithAdmin(teamId);
+        expect(mine).toMatchObject({ admin: { userId: A }, warning: "admin_unconfirmed" });
+        // Only a warning: a real re-invite still goes through.
+        expect(await mine.submit(mine.ask.map((i) => check.groups[i]!))).toBe(true);
+      });
+
       it("another device's s that the chain reaches with a different hash is a conflict; a new check clears it", async () => {
         const { w, a, c, teamId } = await team3();
         const seq = trusted(c, teamId)!.body.seq;
@@ -2946,7 +3207,9 @@ describe("VaultAccount", () => {
         // A new check with the admin who signed the newest list clears it.
         const recheck = await c.checkWithAdmin(teamId);
         expect(recheck.admin.userId).toBe(A);
-        expect(await recheck.submitQr(recheck.qr)).toBe(true);
+        // Two histories: the one offered may be from an admin removed in the other (review 4).
+        expect(recheck.warning).toBe("admin_unconfirmed");
+        expect(await recheck.submitQr(await qrOf(w, A, C))).toBe(true);
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.teamsAwaitingCheck()).toEqual([]);
         await c.sync();
@@ -3379,17 +3642,43 @@ describe("VaultAccount", () => {
         expect(rotateCalls(w, A)).toBe(0);
       });
 
-      it("a member who left is left out of the next rotation's signed list", async () => {
+      it("a member who left is left out of the next rotation's signed list once an admin confirms it", async () => {
         const { w, a, c, teamId } = await team3();
         const seq = w.server.team(teamId).rosterSeq!;
         await c.leave(teamId);
         await a.sync();
+        // The departure is the server's word: the key change waits for the admin.
         const t = w.server.team(teamId);
+        expect(t.space.keyVersion).toBe(1);
+        expect(t.rosterSeq).toBe(seq);
+        expect(a.team(teamId)!.lastError).toMatchObject({ code: DEPARTURE_UNCONFIRMED, message: expect.stringContaining(EMAIL[C]!) });
+        const left = await a.departuresToConfirm(teamId);
+        expect(left).toEqual([{ userId: C, email: EMAIL[C] }]);
+        await a.confirmDepartures(teamId, left);
         expect(t.space.keyVersion).toBe(2);
         expect(t.rosterSeq).toBe(seq + 1);
         const next = await serverList(w, teamId, seq + 1, await serverKey(w, teamId, B, 2));
         expect(next.body.members.map((m) => m.userId)).toEqual([A, B].sort());
         expect(trusted(a, teamId)!.body.seq).toBe(seq + 1);
+      });
+
+      it("a server that hides a trusted member and makes up their departure can't get an admin's device to sign them out", async () => {
+        const { w, a, teamId } = await team3();
+        const seq = w.server.team(teamId).rosterSeq!;
+        w.server.hideFromMembers.add(C);
+        w.server.team(teamId).pendingRemovals.push({ email: EMAIL[C]!, userId: C, at: new Date(Date.UTC(2026, 11, 22)).toISOString() });
+        w.server.team(teamId).rotationPending = true;
+        await a.sync();
+        const t = w.server.team(teamId);
+        expect(t.rosterSeq).toBe(seq);
+        expect(t.space.keyVersion).toBe(1);
+        expect(rotateCalls(w, A)).toBe(0);
+        expect(a.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
+        // Removing someone else doesn't take them along either.
+        await expect(a.remove(teamId, B)).rejects.toMatchObject({ code: DEPARTURE_UNCONFIRMED });
+        expect(t.rosterSeq).toBe(seq);
+        // It is only offered to the admin, who decides.
+        expect(await a.departuresToConfirm(teamId)).toEqual([{ userId: C, email: EMAIL[C] }]);
       });
 
       it("a server hiding a trusted member who never left can't get them dropped from the next signed list", async () => {
@@ -3529,7 +3818,7 @@ describe("VaultAccount", () => {
         await b0.acceptInvite((await b0.invites())[0]!.id);
         // The admin's side of the check passes; B's release-A device can't do its side (signed lists off).
         const check = await a.confirm(teamId, B);
-        expect(await check.submitQr(check.qr)).toBe(true);
+        expect(await check.submitQr(await qrOf(w, B, A))).toBe(true);
         await expect(b0.checkWithAdmin(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
         await check.commit();
         await a.team(teamId)!.vault.saveItem(null, login("One"), null);
@@ -3553,5 +3842,49 @@ describe("VaultAccount", () => {
         expect(await serverTrust(w, B, teamId)).toMatchObject({ a: A });
       });
     });
+  });
+});
+
+describe("VaultAccount: a team outside its IP allowlist", () => {
+  it("stays listed with its name and the key this device holds, marked ipRestricted, with no key warning", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const b = await open(w, B);
+    const teamId = await a.createTeam("Ops");
+    await join(a, b, B, teamId);
+    expect(b.team(teamId)!.ipRestricted).toBe(false);
+
+    w.server.team(teamId).ipRestricted = true;
+    await b.sync();
+    const t = b.team(teamId)!;
+    expect(t.ipRestricted).toBe(true);
+    expect(t.name).toBe("Ops");
+    expect(t.lastError).toBeNull();
+
+    w.server.team(teamId).ipRestricted = false;
+    await b.sync();
+    expect(b.team(teamId)!.ipRestricted).toBe(false);
+  });
+
+  it("is marked ipRestricted when the key changed while this device was outside the list", async () => {
+    const w = world();
+    const a = await open(w, A);
+    const b = await open(w, B);
+    const teamId = await a.createTeam("Ops");
+    await join(a, b, B, teamId);
+    w.server.team(teamId).rotationPending = true;
+    await a.sync();
+    await a.rotate(teamId);
+    expect(w.server.team(teamId).space.keyVersion).toBe(2);
+    w.server.team(teamId).ipRestricted = true;
+    await b.sync();
+    expect(b.team(teamId)!.ipRestricted).toBe(true);
+
+    w.server.team(teamId).ipRestricted = false;
+    await b.sync();
+    const t = b.team(teamId)!;
+    expect(t.ipRestricted).toBe(false);
+    expect(t.keyVersion).toBe(2);
+    expect(t.lastError).toBeNull();
   });
 });

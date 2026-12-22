@@ -13,10 +13,17 @@ export type GuardOutcome = {
 };
 
 /**
+ * For re-auth checks behind a session (password change, 2FA, deletes, key rotation): the caller already holds a
+ * session, so the email-wide counter (meant for guessing from many networks) only lets someone who knows the address
+ * lock the signed-in owner out of these. The per-network counter, the 2FA lock and the route's rate limit still apply.
+ */
+export const SIGNED_IN = { emailWide: false } as const;
+
+/**
  * Re-auth and recovery checks are guessing oracles, so they share the login lockout (same counters:
  * per email and network, and per email): locked -> 423 before any Argon2 work; the attempt is
  * counted up front, a bad answer stays counted and is audited as login_failed, anything else is
- * given back. `emailWide: false` (recovery) skips the email-wide counter: see reserveAttempts.
+ * given back. `emailWide: false` (recovery, SIGNED_IN) skips the email-wide counter: see reserveAttempts.
  */
 export async function guardedByEmail(
   deps: AppDeps,

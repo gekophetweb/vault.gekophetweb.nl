@@ -46,7 +46,17 @@ class FakeAccount implements AccountLike {
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
   signedRosters = false;
-  teamsAwaitingCheck = () => [];
+  teamsAwaitingCheck: AccountLike["teamsAwaitingCheck"] = () => [];
+  teamsAwaitingReconfirm: AccountLike["teamsAwaitingReconfirm"] = () => [];
+  reconfirmAdmins: AccountLike["reconfirmAdmins"] = async () => [];
+  showCodeForReconfirm: AccountLike["showCodeForReconfirm"] = async () => {
+    throw new Error("not used");
+  };
+  unvouched = false;
+  deviceUnvouched = () => this.unvouched;
+  vouchThisDevice = vi.fn(async () => {
+    this.unvouched = false;
+  });
   checkWithAdmin = vi.fn(async () => {
     throw new Error("not used");
   });
@@ -380,6 +390,23 @@ describe("VaultData", () => {
     expect(p.listeners.size).toBe(0);
     expect(t.listeners.size).toBe(0);
     expect(acc.listeners.size).toBe(0);
+  });
+  it("a phone waiting to be confirmed: says so, hides its closed teams from the checks, and vouches only then", async () => {
+    const acc = new FakeAccount(new FakeVault([]));
+    const data = setup(acc);
+    expect(data.deviceUnvouched()).toBe(false);
+    await expect(data.vouchDevice()).rejects.toMatchObject({ code: "not_waiting" });
+    expect(acc.vouchThisDevice).not.toHaveBeenCalled();
+    acc.signedRosters = true;
+    acc.teamsAwaitingCheck = () => [{ id: "t3", trustState: "unverifiable" as const }];
+    acc.unvouched = true;
+    expect(data.deviceUnvouched()).toBe(true);
+    expect(data.teamsToCheck()).toEqual([]);
+    await data.vouchDevice();
+    expect(acc.vouchThisDevice).toHaveBeenCalledTimes(1);
+    expect(data.deviceUnvouched()).toBe(false);
+    expect(data.teamsToCheck().map((t) => t.id)).toEqual(["t3"]);
+    await expect(setup(null).vouchDevice()).rejects.toMatchObject({ code: "locked" });
   });
 });
 

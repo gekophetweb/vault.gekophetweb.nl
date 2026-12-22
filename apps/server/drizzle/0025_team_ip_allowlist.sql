@@ -1,0 +1,1 @@
+ALTER TABLE "teams" ADD COLUMN "ip_allowlist" text[] DEFAULT '{}'::text[] NOT NULL;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { send, type PopupState } from "../../../src/messages";
+import { DeviceVouchNotice } from "./DeviceVouch";
 
 const NAMELESS_TEAM = "A team (name hidden until its key is trusted)";
 const CHECK_AGAIN_EXPLANATION =
@@ -73,6 +74,7 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
           </button>
         </p>
       )}
+      {state.deviceUnvouched && <DeviceVouchNotice onStateChanged={onStateChanged} />}
       {state.teamsAwaitingCheck.length > 0 && (
         <section className="teams-confirm" aria-labelledby="teams-awaiting-h">
           <h2 id="teams-awaiting-h" className="section-title">
@@ -96,6 +98,25 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
                     Open the web app to check with {t.admin}
                   </a>
                 )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {state.teamsAwaitingReconfirm.length > 0 && (
+        <section className="teams-confirm" aria-labelledby="teams-reconfirm-h">
+          <h2 id="teams-reconfirm-h" className="section-title">
+            Teams waiting for an admin
+          </h2>
+          <ul className="plain-list">
+            {state.teamsAwaitingReconfirm.map((t) => (
+              <li key={t.id} className="team-row">
+                <span>{t.name ?? "A team"}</span>
+                <span className="hint">Waiting for an admin to check your new key</span>
+                {/* The admin checks again on their device while you show your code: in the web app (and on the phone). */}
+                <a href={`${state.server}/teams`} target="_blank" rel="noreferrer">
+                  Open the web app to check with an admin
+                </a>
               </li>
             ))}
           </ul>

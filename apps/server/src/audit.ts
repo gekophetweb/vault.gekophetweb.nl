@@ -4,6 +4,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
 import { auditLog, teams, users } from "./db/schema.js";
 import type { Db } from "./db/client.js";
+import type { ProxyTrust } from "./security/proxy-trust.js";
 
 export type AuditEvent =
   | "login"
@@ -18,6 +19,7 @@ export type AuditEvent =
   | "2fa_setup_started"
   | "account_key_rotation_started"
   | "account_key_rotated"
+  | "sign_key_replaced"
   | "2fa_enabled"
   | "2fa_disabled"
   | "export_plain"
@@ -25,6 +27,7 @@ export type AuditEvent =
   | "session_revoked"
   | "team_created"
   | "team_renamed"
+  | "team_ip_allowlist_changed"
   | "team_deleted"
   | "team_invited"
   | "team_invite_revoked"
@@ -33,6 +36,11 @@ export type AuditEvent =
   | "team_notes_changed"
   | "team_accepted"
   | "team_confirmed"
+  | "team_reconfirmed"
+  /** A member's account-key change resealed their copy of the team key; the team owes a key change. */
+  | "team_member_keys_changed"
+  /** An admin's signing-key change appended its two hand-over lists to the team's chain. */
+  | "team_handover"
   | "team_role_changed"
   | "team_removed"
   | "team_left"
@@ -45,22 +53,80 @@ export type AuditEvent =
   | "operator_granted"
   | "operator_revoked";
 
-export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
+/** The longest `detail` an event keeps. */
+export const AUDIT_DETAIL_MAX = 320;
 
 /**
- * Client IP. Invariant: the only ingress is the Cloudflare tunnel (no host ports in production), so
- * cf-connecting-ip is set by Cloudflare and can be trusted. Behind the Cloudflare tunnel only cf-connecting-ip is trusted; x-forwarded-for is
- * client-controlled and never used. Outside production we may fall back to the socket address.
+ * A detail made of lists (`Added a, b; removed c`) that fits AUDIT_DETAIL_MAX: as many items as fit, in order, then
+ * "(+N more)", so a cut list never reads as complete.
  */
-export function clientIp(c: Context): string | undefined {
-  const cf = c.req.header("cf-connecting-ip")?.trim();
-  if (cf) return cf;
-  if (process.env.NODE_ENV === "production") return undefined;
+export function listDetail(parts: readonly { label: string; items: readonly string[] }[]): string {
+  const total = parts.reduce((n, p) => n + p.items.length, 0);
+  const render = (budget: number): { text: string; shown: number } => {
+    let shown = 0;
+    const out: string[] = [];
+    for (const p of parts) {
+      if (p.items.length === 0) {
+        if (p.label) out.push(p.label);
+        continue;
+      }
+      const kept: string[] = [];
+      for (const item of p.items) {
+        if (shown >= budget) break;
+        kept.push(item);
+        shown++;
+      }
+      if (kept.length > 0) out.push(`${p.label} ${kept.join(", ")}`);
+    }
+    return { text: out.join("; "), shown };
+  };
+  for (let budget = total; budget >= 0; budget--) {
+    const { text, shown } = render(budget);
+    const full = shown === total ? text : `${text} (+${total - shown} more)`;
+    if (full.length <= AUDIT_DETAIL_MAX) return full;
+  }
+  return `(${total} changes)`;
+}
+
+export type AuditReq = { ip: string | undefined; userAgent: string | undefined; secret: string };
+
+declare module "hono" {
+  interface ContextVariableMap {
+    /** Set for every request by createApp (TRUSTED_PROXIES). */
+    proxyTrust?: ProxyTrust;
+  }
+}
+
+const socketPeer = (c: Context): string | undefined => {
   try {
     return getConnInfo(c).remote.address;
   } catch {
     return undefined;
   }
+};
+
+/**
+ * Client IP: it keys the rate limits, the lockouts and the team IP allowlists. Only cf-connecting-ip (set by
+ * Cloudflare) is used; x-forwarded-for is client-controlled and never used. With TRUSTED_PROXIES set (production:
+ * the cloudflared container) the header counts only from those peers: anything else that reaches the app's port
+ * directly is taken at its own socket address, so it can't pick an address. Unset, the header is believed from
+ * anyone, which holds only while the tunnel is the sole way in. Outside production we fall back to the socket address.
+ *
+ * An untrusted peer that does send cf-connecting-ip is the client of nobody we know: it is most likely the proxy itself
+ * while its host name isn't resolved (yet, or again after a restart gave it a new address). Its own address would then
+ * stand for every client behind it, and satisfy a team allowlist that covers the proxy's private range. So the address
+ * is unknown: team allowlists refuse it, and the rate limits put it in the "unknown" bucket.
+ */
+export function clientIp(c: Context): string | undefined {
+  const trust = c.get("proxyTrust");
+  const cf = c.req.header("cf-connecting-ip")?.trim();
+  if (trust?.configured) {
+    const peer = socketPeer(c);
+    if (!trust.trusts(peer)) return cf ? undefined : peer;
+  }
+  if (cf) return cf;
+  if (process.env.NODE_ENV === "production") return undefined;
+  return socketPeer(c);
 }
 
 export const auditReq = (c: Context, secret: string): AuditReq => ({
@@ -153,7 +219,7 @@ export async function auditIn(
     teamId: teamId ?? null,
     event,
     targetUserId: about?.targetUserId ?? null,
-    detail: about?.detail?.slice(0, 320) ?? null,
+    detail: about?.detail?.slice(0, AUDIT_DETAIL_MAX) ?? null,
     // A team row keeps who it was about by email too: the ids go null when an account is deleted.
     actorEmail: teamId && userId ? sql`(select ${users.email} from ${users} where ${users.id} = ${userId})` : null,
     targetEmail: teamId && about?.targetUserId ? sql`(select ${users.email} from ${users} where ${users.id} = ${about.targetUserId})` : null,

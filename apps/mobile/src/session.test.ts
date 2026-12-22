@@ -8,6 +8,7 @@ import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, 
 import { formFromRow, newItemDefaults } from "./item-form";
 import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
 import { MobileSession, NetworkError, SESSION_ENDED_NOTICE, WrongPasswordError } from "./session";
+import { rotateSignKeyFromEnv } from "./rotate-sign-key";
 import { FileVaultStorage } from "./storage";
 import { FakeSecrets } from "./test/fake-secrets";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -1542,5 +1543,45 @@ describe("MobileSession: team check", () => {
     await s.lock();
     expect(s.teamsToCheck()).toEqual([]);
     await expect(s.startTeamCheck("t9")).rejects.toMatchObject({ code: "locked" });
+  });
+});
+
+describe("rotateSignKey", () => {
+  it("is on unless switched off with 0 or false", () => {
+    expect(rotateSignKeyFromEnv(undefined)).toBe(true);
+    expect(rotateSignKeyFromEnv("")).toBe(true);
+    expect(rotateSignKeyFromEnv("1")).toBe(true);
+    expect(rotateSignKeyFromEnv("true")).toBe(true);
+    expect(rotateSignKeyFromEnv("false")).toBe(false);
+    expect(rotateSignKeyFromEnv("0")).toBe(false);
+  });
+
+  it("reaches the account the session opens, and is off when left out", async () => {
+    const server = await fakeServer();
+    for (const flag of [true, false, undefined]) {
+      const s = new MobileSession({
+        ...freshEnv(),
+        deviceName: "Pixel 8",
+        allowDevHttp: false,
+        fetch: server.fetch,
+        ...(flag === undefined ? {} : { rotateSignKey: flag }),
+      });
+      await s.ready;
+      await s.signIn(EMAIL, server.password);
+      expect(s.account()!.rotateSignKey).toBe(flag ?? false);
+      await s.account()!.personal.idle();
+    }
+  });
+
+  it("lists the teams waiting for an admin to check the new key, with names, only with signed lists on", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const account = s.account()!;
+    vi.spyOn(account, "teamsAwaitingReconfirm").mockReturnValue(["t9"]);
+    Object.defineProperty(account, "signedRosters", { value: false });
+    expect(s.teamsAwaitingReconfirm()).toEqual([]);
+    Object.defineProperty(account, "signedRosters", { value: true });
+    expect(s.teamsAwaitingReconfirm()).toEqual([{ id: "t9", name: "A team" }]);
+    await account.personal.idle();
   });
 });

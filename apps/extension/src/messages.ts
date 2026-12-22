@@ -22,6 +22,9 @@ export type Request =
   | { type: "setVaultChoice"; choice: VaultChoice }
   | { type: "acknowledgeTeam"; teamId: string }
   | { type: "checkTeamAgain"; teamId: string }
+  | { type: "vouchDevice" }
+  | { type: "renameVault"; id: string; name: string }
+  | { type: "deleteVault"; id: string; password: string; totpCode?: string }
   | { type: "items"; query: string; tabUrl: string | null }
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
@@ -39,7 +42,7 @@ export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", 
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "dismissNotice", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
 ]);
 
 export function isRequest(m: unknown): m is Request {
@@ -73,6 +76,16 @@ export type PopupState = SessionState & {
    * on; empty otherwise). The check itself is in the web app and on the phone.
    */
   teamsAwaitingCheck: AwaitingCheckRow[];
+  /**
+   * Teams that still name the user's former signing key after an account-key change, until an admin checks the new
+   * one (signed member lists on; empty otherwise). Nothing to do here: the admins do the check.
+   */
+  teamsAwaitingReconfirm: { id: string; name: string | null }[];
+  /**
+   * This browser waits for another of the user's devices to confirm what it sees of the account (fresh-device rollback
+   * design): its teams stay closed until then, or until the user says they have no other device (`vouchDevice`).
+   */
+  deviceUnvouched: boolean;
   status: { pending: number; lastError: string | null };
 };
 

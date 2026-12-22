@@ -166,24 +166,40 @@ team has a signed list. So every app must be able to read the new data before an
 2. **Wait** until the release-A builds of the extension (Chrome Web Store and Firefox Add-ons) and the Android app
    (Google Play, or the APK you hand out) have reached users (done).
 3. **Release B** (0.1.23, now): `signedRosters` defaults to on in `VaultAccount`, and the web app turns it on
-   unless built with `VITE_SIGNED_ROSTERS=false`. Ship it to the web app, the extension and the Android app. Then
-   turn on the server's check, so an app that missed the update can't change a signed team's members without a
-   signed list:
+   unless built with `VITE_SIGNED_ROSTERS=false`. Ship it to the web app, the extension and the Android app. The
+   server's check is on by default, so an app that missed the update can't change a signed team's members without a
+   signed list. An `.env` made from an older `.env.example` can still switch it off: remove a
+   `REQUIRE_SIGNED_ROSTERS=false` line, then run `docker compose up -d`.
 
-   ```sh
-   echo 'REQUIRE_SIGNED_ROSTERS=true' >> .env
-   docker compose up -d          # recreates app with the new setting
-   ```
-
-   From then on the server answers `426 upgrade_required` to a confirm, role change or key rotation without a
+   The server answers `426 upgrade_required` to a confirm, role change or key rotation without a
    signed list for a team that has one (teams without a signed list are unaffected until an admin signs one, and
    making a new team is never refused: an older app makes it without a list, and its admin signs one later).
-   Taking it out again (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
+   Switching it off (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
    and checks made so far stay.
 
 The e2e stack (`docker/e2e.sh`) already runs release B: it builds the web app with `VITE_SIGNED_ROSTERS=true` and
 starts the server with `REQUIRE_SIGNED_ROSTERS=true` (`docker/compose.e2e.yml`). Production builds leave the web
 switch unset, which is on from release B.
+
+## A new signing key on every account-key change
+
+An account-key change also replaces the Ed25519 signing key, so whoever had the old account key can no longer vouch
+for keys as the user; teammates take the new keys only after a safety-number check (design:
+`docs/superpowers/specs/2026-12-21-signing-key-rotation-design.md`). It is on by default in all three apps; a build
+switch turns it off:
+
+| App | Switch | Off when |
+| --- | --- | --- |
+| Web | `VITE_ROTATE_SIGN_KEY` (set in `.env`, passed as a build arg by `docker/compose.yml`) | `0` or `false` |
+| Extension | `WXT_ROTATE_SIGN_KEY` (at build time) | `0` or `false` |
+| Android app | `EXPO_PUBLIC_ROTATE_SIGN_KEY` (at build time) | `0` or `false` |
+
+Ship all three **in the same release**, and never switch one of them off alone: teammates' devices with it off keep
+taking a new key on the old signing key's word, so the gap stays open for them. Devices still on an older app
+version (before it was on by default) behave the same until they update. Only the web app changes account
+keys; the extension and the Android app only apply the new rules to teammates and show "Waiting for an admin to
+check your new key". The server needs no setting: the commit replaces the signing key when the client sends one.
+After changing the switch, a web rebuild is needed (`docker compose build app`, or `docker/update.sh`).
 
 ## Granting an operator
 
@@ -238,7 +254,9 @@ at rest when you store them offsite.
 A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
 Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
 restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
-sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost:
+sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost, and
+signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
+and are sent after the next sign-in):
 
 ```sh
 docker compose stop app cloudflared
@@ -249,17 +267,30 @@ docker compose exec db sh -c '
     -c "create database \"$POSTGRES_DB\"" &&
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"'
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"'
 docker compose start app cloudflared
 ```
 
 A dump from the host goes in by first copying it into the backup container
 (`docker compose cp ./file.dump backup:/backups/manual/`). Afterwards check `docker compose logs app` and log in.
 Pending migrations run again on the next app start (a dump from before the `sync_epoch` column existed gets it
-then, with a fresh value per user). Because of the new epoch every client is told to replace its local cache on its
+then, with a fresh value per user and team). Because of the new epoch every client is told to replace its local cache on its
 next sync, even one whose revision the restored data has already caught up with, and it re-sends the rows the
-backup is missing. Do not skip the `UPDATE`: without it a client that was behind on revision could miss its lost
-rows silently.
+backup is missing. Do not skip any `UPDATE`: without the first two a client that was behind on revision could miss its lost
+rows silently, and members of a team could be left with different versions of the same password.
+
+A restore also brings back team members, roles, invites and allowed networks as they were at the dump. Someone removed
+from a team after it has access to that team again: tell the team admins to check their members after a restore.
+
+Accounts go back to the dump too. Tell every user, and check the operators yourself:
+
+- **Master passwords and recovery keys** are the ones from the dump again. Users sign in with the password they had
+  then. Whoever changed one because it leaked must change it again right away: the leaked one works until they do.
+- **Two-step verification** is as it was: off again for whoever turned it on after the dump.
+- **Re-encrypted vaults** (a new account key) are back on the old key: re-encrypt again if the old key leaked.
+- **Deleted accounts** exist again, and operator rights granted or taken away since are undone.
 
 Test a restore on a scratch machine before you need it (the smoke test restores a dump into a scratch database on
 every run).
@@ -300,8 +331,22 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 - [ ] Docker and the host OS get security updates (`unattended-upgrades` or similar), and you rebuild (`up -d --build`) regularly to pick up new base images.
 - [ ] `cloudflared` runs `cloudflare/cloudflared:latest` and is pulled again on every `up` (`pull_policy: always`), so each deploy picks up the newest tunnel release.
 - [ ] The Cloudflare account has two-factor authentication on; the tunnel token is treated like a password (rotate it in the dashboard if it leaks, then replace `secrets/tunnel_token`).
-- [ ] The tunnel is the only way in. The server trusts the `CF-Connecting-IP` header for the client address
-  (rate limits, sign-in lockout, known networks, audit). That is only safe because Cloudflare sets it and nothing
-  else can reach the app: with a published port, anyone could send their own header and dodge the limits.
+- [ ] The tunnel is the only way in. The server takes the client address from the `CF-Connecting-IP` header
+  (rate limits, sign-in lockout, known networks, team IP allowlists, audit), and only from the peers in
+  `TRUSTED_PROXIES` (see "Client addresses" below). `docker compose logs app` shows no `TRUSTED_PROXIES is not set` warning.
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.
+
+### Client addresses
+
+`TRUSTED_PROXIES` lists the peers whose `CF-Connecting-IP` header the app believes: IP addresses, CIDRs
+(`172.18.0.0/16`) or host names, comma-separated. `docker/compose.yml` sets it to `cloudflared` unless `.env` says
+otherwise: the app looks the container up on the `edge` network (again when cloudflared restarts with a new address),
+so nothing has to be pinned. A request from any other peer (something else on the Docker network, a port published
+by mistake) is counted at its own socket address, so it can't send its own header to dodge the limits or get past
+a team's IP allowlist. Cloudflare's tunnel can't add a secret header to the requests it forwards, which is why the
+check is on the peer address.
+
+Left empty (an empty `TRUSTED_PROXIES=` in `.env`), the header is believed from anyone, as before; the app then
+warns at start in production. That is only safe while the tunnel is the sole way in. If you run cloudflared under
+another service name or outside this stack, set `TRUSTED_PROXIES` to its name or address.

@@ -2217,9 +2217,11 @@ function errMessage(e: unknown): string {
 
 /** The lower-cased host of a URL-ish string, parsed by hand (no WHATWG URL in this package). */
 export function urlHost(url: string): string {
-  let s = url.trim().toLowerCase();
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
-  s = s.split(/[/?#]/)[0] ?? "";
+  // Read like a browser does: tabs and line breaks are dropped, and a backslash counts as a slash (otherwise
+  // "https://evil.example\@bank.example" would show bank.example and open evil.example).
+  let s = url.replace(/[\t\n\r]/g, "").trim().toLowerCase();
+  s = s.replace(/^[a-z][a-z0-9+.-]*:[/\\]{2}/, "");
+  s = s.split(/[/\\?#]/)[0] ?? "";
   const at = s.lastIndexOf("@");
   if (at >= 0) s = s.slice(at + 1);
   if (s.startsWith("[")) {

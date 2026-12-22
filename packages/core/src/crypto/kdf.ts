@@ -37,13 +37,27 @@ export function setArgon2id(fn: Argon2idFn): void {
   currentArgon2id = fn;
 }
 
-/** Argon2id over the NFC-normalized, UTF-8 encoded password. Returns 32 bytes. */
+/**
+ * Floor deriveMasterKey itself enforces: only what Argon2id needs to run at all. Login and unlock paths check the
+ * much higher KDF_MIN with assertKdfParams before calling, exports have their own bounds, and tests use cheap params.
+ */
+const KDF_FLOOR: Readonly<{ memoryKiB: number; iterations: number }> = Object.freeze({ memoryKiB: 8, iterations: 1 });
+
+/**
+ * Argon2id over the NFC-normalized, UTF-8 encoded password. Returns 32 bytes; the caller owns (and should wipe) them.
+ * Refuses params above KDF_MAX (or non-integer ones) even when a caller forgot to check: defence in depth against a
+ * hostile server hanging or crashing the device.
+ */
 export async function deriveMasterKey(password: string, salt: Uint8Array, p: KdfParams): Promise<Uint8Array> {
-  if (p.alg !== "argon2id") throw new KdfParamsError("Unsupported KDF algorithm");
+  assertKdfParams(p, KDF_FLOOR);
+  if (!Number.isInteger(p.memoryKiB) || !Number.isInteger(p.iterations) || p.memoryKiB < 8 * p.parallelism) {
+    throw new KdfParamsError("KDF parameters are invalid");
+  }
   if (salt.length < MIN_SALT_BYTES) throw new KdfParamsError("KDF salt must be at least 16 bytes");
+  const pw = utf8(password.normalize("NFC"));
   try {
     return await currentArgon2id({
-      password: utf8(password.normalize("NFC")),
+      password: pw,
       salt,
       memoryKiB: p.memoryKiB,
       iterations: p.iterations,
@@ -52,9 +66,12 @@ export async function deriveMasterKey(password: string, salt: Uint8Array, p: Kdf
     });
   } catch {
     throw new KdfParamsError("Argon2id failed");
+  } finally {
+    pw.fill(0);
   }
 }
 
+/** HKDF sub-keys of the master key. Does not wipe masterKey: the caller does. */
 export async function deriveSubKeys(masterKey: Uint8Array): Promise<{ authKey: Uint8Array; wrapKey: Uint8Array }> {
   const [authKey, wrapKey] = await Promise.all([hkdf(masterKey, HKDF_INFO.auth), hkdf(masterKey, HKDF_INFO.wrap)]);
   return { authKey, wrapKey };

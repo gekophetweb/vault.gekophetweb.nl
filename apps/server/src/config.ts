@@ -1,6 +1,11 @@
+import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import { z } from "zod";
+import { validProxyEntry } from "./security/proxy-trust.js";
 
 export type KdfMin = { memoryKiB: number; iterations: number };
+
+/** Add the old DEFAULT_KDF here when a release changes it: accounts keep the settings they were made with. */
+export const SHIPPED_KDFS: readonly Readonly<KdfParams>[] = [DEFAULT_KDF];
 
 /** One deployment of the vault: its own server, database and accounts (data residency). */
 export type Region = { id: string; name: string; origin: string };
@@ -17,6 +22,11 @@ export type Config = {
   appOrigin: string;
   tunnelToken?: string;
   kdfMin: KdfMin;
+  /**
+   * Every KDF setting the apps have made accounts with (SHIPPED_KDFS). Prelogin answers an unknown email with one of
+   * these only: any client may register with settings of its own.
+   */
+  shippedKdfs: readonly Readonly<KdfParams>[];
   webDistDir?: string;
   /** Drizzle migrations folder; unset means the source-relative default. */
   migrationsDir?: string;
@@ -26,8 +36,13 @@ export type Config = {
   region: string;
   /** NODE_ENV=production: enables HSTS. */
   production: boolean;
-  /** REQUIRE_SIGNED_ROSTERS: refuse unsigned member-list changes to a team that has a signed list (426). */
+  /** REQUIRE_SIGNED_ROSTERS: refuse unsigned member-list changes to a team that has a signed list (426). On unless "false" or "0". */
   requireSignedRosters: boolean;
+  /**
+   * TRUSTED_PROXIES: the peers (IPs, CIDRs or host names such as `cloudflared`) whose cf-connecting-ip is believed.
+   * Empty: every request's header is (the old behaviour; a warning at start in production).
+   */
+  trustedProxies: string[];
 };
 
 /**
@@ -126,7 +141,17 @@ const envSchema = z.object({
   REQUIRE_SIGNED_ROSTERS: z
     .string()
     .optional()
-    .transform((v) => v !== undefined && ["true", "1"].includes(v.trim().toLowerCase())),
+    .transform((v) => v === undefined || !["false", "0"].includes(v.trim().toLowerCase())),
+  TRUSTED_PROXIES: z
+    .string()
+    .optional()
+    .transform((v, ctx) => {
+      const entries = (v ?? "").split(",").map((e) => e.trim()).filter((e) => e !== "");
+      const bad = entries.find((e) => !validProxyEntry(e));
+      if (bad === undefined) return entries;
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `"${bad}" is not an IP address, CIDR or host name` });
+      return z.NEVER;
+    }),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
@@ -155,9 +180,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     appOrigin: e.APP_ORIGIN,
     tunnelToken: e.TUNNEL_TOKEN,
     kdfMin: { memoryKiB: 65536, iterations: 3 },
+    shippedKdfs: SHIPPED_KDFS,
     webDistDir: e.WEB_DIST_DIR,
     migrationsDir: e.MIGRATIONS_DIR,
     production: e.NODE_ENV === "production",
     requireSignedRosters: e.REQUIRE_SIGNED_ROSTERS,
+    trustedProxies: e.TRUSTED_PROXIES,
   };
 }

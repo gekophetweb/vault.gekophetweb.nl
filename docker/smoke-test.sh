@@ -100,6 +100,9 @@ esac
 echo "== security headers on /"
 smoke headers || fail "security headers"
 
+# A team as it is before the backup: the restore must renew its sync epoch too.
+psql_db -d vault -c "insert into teams (id, sync_epoch) values (gen_random_uuid(), 'before-restore')" >/dev/null || fail "create team"
+
 echo "== backup once"
 dc exec -T backup /usr/local/bin/backup.sh once || fail "backup.sh once"
 latest=$(dc exec -T backup sh -c 'ls -1 /backups/manual/*.dump | tail -n 1' | tr -d '\r')
@@ -156,9 +159,23 @@ dc exec -T db sh -c '
     -c "create database \"$POSTGRES_DB\"" &&
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" '"$latest"' &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;"' >/dev/null || fail "documented restore failed"
+    -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;" \
+    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"' >/dev/null || fail "documented restore failed"
 after=$(psql_db -d vault -c "select count(*) from items" | tr -d '\r')
 [ "$after" = "$want" ] || fail "items after restore: $after, expected $want"
+
+echo "== after the restore every team has a new sync epoch"
+teams=$(psql_db -d vault -c "select count(*) from teams" | tr -d '\r')
+[ "$teams" = "1" ] || fail "teams after restore: $teams, expected 1"
+stale=$(psql_db -d vault -c "select count(*) from teams where sync_epoch = 'before-restore'" | tr -d '\r')
+[ "$stale" = "0" ] || fail "$stale team(s) kept the sync epoch from before the restore"
+
+echo "== after the restore no session from the dump works"
+sessions=$(psql_db -d vault -c "select count(*) from sessions" | tr -d '\r')
+[ "${sessions:-0}" -ge 1 ] || fail "the dump holds no session, so this checks nothing"
+live=$(psql_db -d vault -c "select count(*) from sessions where revoked_at is null" | tr -d '\r')
+[ "$live" = "0" ] || fail "$live session(s) from the dump still work"
 
 echo "== after the restore a client with the old epoch gets reset:true"
 dc up -d --wait --wait-timeout 120 app || fail "app did not come back after the restore"

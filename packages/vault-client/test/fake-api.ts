@@ -31,6 +31,23 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import type { AccountApi, KeyRotationApi, VaultApi } from "../src/index.js";
+import { SpaceListSync } from "../src/space-list-sync.js";
+
+/*
+ * Device vouching in tests (fresh-device rollback design). Most tests open "new devices" freely and aren't about
+ * vouching: unless a test file turns it off, a device that hasn't decided yet counts as vouched on its first list, as
+ * if another device had answered at once. test/fresh-device-rollback.test.ts turns it off and tests the real thing.
+ */
+let autoVouch = true;
+/** Whether new devices count as vouched at once (default true; per test file, as vitest isolates files). */
+export function autoVouchNewDevices(on: boolean): void {
+  autoVouch = on;
+}
+const realReceive = SpaceListSync.prototype.receive;
+SpaceListSync.prototype.receive = function (this: SpaceListSync, ...args: Parameters<SpaceListSync["receive"]>) {
+  if (autoVouch && this.vouchState() === "unknown" && args[2]?.witnessedAll !== undefined) this.vouchSelf();
+  return realReceive.apply(this, args);
+};
 
 type PutItemBody = Parameters<VaultApi["putItem"]>[1];
 type PutFolderBody = Parameters<VaultApi["putFolder"]>[1];
@@ -396,6 +413,8 @@ export type FakeTeam = {
   id: string;
   nameEnc: string;
   rotationPending: boolean;
+  /** Test switch: requests come from outside the team IP allowlist (no sealed key, `ipRestricted`). */
+  ipRestricted?: boolean;
   notesEnc: string | null;
   /** The roster ciphertext as the clients last wrote it (null: none). */
   rosterEnc: string | null;
@@ -561,12 +580,13 @@ export class FakeServer {
       role: m.role,
       status: m.status,
       keyVersion: confirmed ? t.space.keyVersion : null,
-      wrappedTeamKey: confirmed ? m.wrappedTeamKey : null,
+      wrappedTeamKey: confirmed && !t.ipRestricted ? m.wrappedTeamKey : null,
       rotationPending: confirmed ? t.rotationPending : null,
       memberCount: confirmed ? t.members.size : null,
       notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
       rosterEnc: confirmed ? t.rosterEnc : null,
       ...(confirmed && t.rosterSeq !== null ? { rosterSeq: t.rosterSeq } : {}),
+      ...(confirmed && t.ipRestricted ? { ipRestricted: true } : {}),
     };
   }
 
@@ -682,6 +702,16 @@ export class FakeServer {
             throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
           }
         }
+        // As apps/server/src/account/key-rotation.ts: each hand-over goes on the team's next two seqs, at its current
+        // key version, by a confirmed admin; any one that doesn't fit is a 409 and nothing changes.
+        for (const h of b.handovers ?? []) {
+          const t = this.teams.get(h.teamId);
+          const m = t?.members.get(userId);
+          const next = (t?.rosterSeq ?? 0) + 1;
+          if (!t || m?.status !== "confirmed" || m.role !== "admin" || m.suspended || h.keyVersion !== t.space.keyVersion || h.lists[0]!.seq !== next || h.lists[1]!.seq !== next + 1) {
+            throw this.verdict("conflict", "The vault changed meanwhile; start again", 409);
+          }
+        }
         const rev = ++p.revision;
         for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
         for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
@@ -691,7 +721,14 @@ export class FakeServer {
           privateKeyEnc: b.privateKeyEnc,
           ...(b.signPrivateKeyEnc ? { signPrivateKeyEnc: b.signPrivateKeyEnc } : {}),
           ...(b.publicKey && b.keySig ? { publicKey: b.publicKey, keySig: b.keySig } : {}),
+          ...(b.signPublicKey ? { signPublicKey: b.signPublicKey } : {}),
         };
+        for (const h of b.handovers ?? []) {
+          const t = this.teams.get(h.teamId)!;
+          for (const l of h.lists) t.rosters.push({ seq: l.seq, keyVersion: h.keyVersion, rosterEnc: l.rosterEnc, by: userId });
+          t.rosterSeq = h.lists[1]!.seq;
+          t.rosterEnc = h.lists[1]!.rosterEnc;
+        }
         for (const t of b.teamKeys ? mine : []) {
           t.members.get(userId)!.wrappedTeamKey = b.teamKeys!.find((k) => k.teamId === t.id)!.wrappedTeamKey;
           t.rotationPending = true;
@@ -985,6 +1022,10 @@ export class FakeServer {
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "accepted") this.notFound();
+        // As the server: a key the member no longer has (they changed it after the admin fetched it).
+        if (b.publicKey !== undefined && b.publicKey !== this.user(target).keys?.publicKey) {
+          throw this.verdict("member_key_changed", "Their keys changed after you opened the confirmation", 409);
+        }
         if (b.keyVersion !== t.space.keyVersion) this.conflict();
         if (b.rosterSeq !== undefined) {
           // A signed list: the seq compare-and-swap replaces the baseRosterEnc one (as the server does).
@@ -995,6 +1036,20 @@ export class FakeServer {
         t.rosterEnc = b.rosterEnc;
         m.status = "confirmed";
         m.wrappedTeamKey = b.wrappedTeamKey;
+        return {};
+      },
+      reconfirmMember: async (teamId, target, b) => {
+        log("reconfirmMember " + teamId);
+        // As apps/server/src/teams/members.ts: an admin, about a confirmed member who isn't suspended (not themselves),
+        // appends the next list at the team's key version; the member's sealed key and role stay.
+        const t = this.access(userId, teamId, true);
+        if (target === userId) throw this.verdict("validation", "Invalid request: you cannot re-confirm yourself", 400);
+        const m = t.members.get(target);
+        if (!m || m.status !== "confirmed" || m.suspended) this.notFound();
+        if (b.keyVersion !== t.space.keyVersion || b.rosterSeq !== (t.rosterSeq ?? 0) + 1) this.conflict();
+        t.rosters.push({ seq: b.rosterSeq, keyVersion: b.keyVersion, rosterEnc: b.rosterEnc, by: userId });
+        t.rosterSeq = b.rosterSeq;
+        t.rosterEnc = b.rosterEnc;
         return {};
       },
       setMemberRole: async (teamId, target, b) => {

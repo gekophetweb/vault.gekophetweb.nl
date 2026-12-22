@@ -2,8 +2,8 @@ import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } fro
 import { folderAad } from "./folder.js";
 import { itemAad, itemKeyAad, type EncryptedItem } from "./item.js";
 import { toB64url } from "./crypto/encoding.js";
-import { SIGN_PRIVATE_KEY_AAD, openSignKeys, signEncryptionKey } from "./sign-keys.js";
-import { spaceListAad } from "./space-list.js";
+import { SIGN_PRIVATE_KEY_AAD, createSignKeys, openSignKeys, signEncryptionKey, type SignKeys } from "./sign-keys.js";
+import { markVaultRekeys, spaceListAad } from "./space-list.js";
 import { openTeamKey, sealTeamKey } from "./team.js";
 import { PRIVATE_KEY_AAD, createUserKeys, openUserKeys } from "./user-keys.js";
 
@@ -50,14 +50,25 @@ export async function rekeyFolderName(
   return reseal(oldAccountKey, newAccountKey, nameEnc, folderAad(folderId));
 }
 
-/** The encrypted space list (padding included, so its length still says nothing new). */
-export function rekeySpaceList(
+/**
+ * The encrypted space list (padding included, so its length still says nothing new), with each personal vault marked
+ * as owing a new key: `keyVersions` holds the vaults' key versions by lowercased id (see `VAULT_REKEY_PREFIX`).
+ */
+export async function rekeySpaceList(
   oldAccountKey: Uint8Array,
   newAccountKey: Uint8Array,
   userId: string,
   enc: string,
+  keyVersions: ReadonlyMap<string, number> = new Map(),
+  now: string = new Date().toISOString(),
 ): Promise<EncString> {
-  return reseal(oldAccountKey, newAccountKey, enc, spaceListAad(userId));
+  const aad = spaceListAad(userId);
+  const plaintext = await decrypt(oldAccountKey, enc, aad);
+  try {
+    return await encrypt(newAccountKey, keyVersions.size > 0 ? markVaultRekeys(plaintext, keyVersions, now) : plaintext, aad);
+  } finally {
+    plaintext.fill(0);
+  }
 }
 
 /** A team key of the account, sealed to its encryption key: one per team where it is a confirmed member. */
@@ -113,6 +124,67 @@ export async function replaceUserKeys(
     old.privateKey.fill(0);
     sign.privateKey.fill(0);
     fresh.keys.privateKey.fill(0);
+  }
+}
+
+export type ReplacedAccountKeys = ReplacedUserKeys & {
+  /** The new Ed25519 public key, b64url. */
+  signPublicKey: string;
+  /** The new signing private key under the new account key. */
+  signPrivateKeyEnc: EncString;
+  /** The old signing key, opened: the caller signs hand-overs with it, then wipes it. */
+  oldSign: SignKeys;
+};
+
+/**
+ * Like replaceUserKeys, but the signing key is replaced too: the new public key is vouched for by a new signing
+ * key, so whoever had the old account key can no longer sign for the account. The old signing key comes back open
+ * (`oldSign`) for the hand-over lists; the caller wipes it. Throws DecryptError when the old keys don't open.
+ */
+export async function replaceAccountKeys(
+  oldAccountKey: Uint8Array,
+  newAccountKey: Uint8Array,
+  userId: string,
+  current: { publicKey: string; privateKeyEnc: string; signPublicKey: string; signPrivateKeyEnc: string },
+  teams: readonly HeldTeamKey[],
+): Promise<ReplacedAccountKeys> {
+  const old = await openUserKeys(oldAccountKey, current);
+  const oldSign = await openSignKeys(oldAccountKey, current).catch((e: unknown) => {
+    old.privateKey.fill(0);
+    throw e;
+  });
+  let fresh: Awaited<ReturnType<typeof createUserKeys>> | undefined;
+  let freshSign: Awaited<ReturnType<typeof createSignKeys>> | undefined;
+  let ok = false;
+  try {
+    fresh = await createUserKeys(newAccountKey);
+    freshSign = await createSignKeys(newAccountKey);
+    const teamKeys: HeldTeamKey[] = [];
+    for (const t of teams) {
+      const ref = { teamId: t.teamId, keyVersion: t.keyVersion };
+      const key = await openTeamKey(old, t.wrappedTeamKey, ref, userId);
+      try {
+        teamKeys.push({ ...t, wrappedTeamKey: await sealTeamKey(key, fresh.keys.publicKey, ref, userId) });
+      } finally {
+        key.fill(0);
+      }
+    }
+    const result: ReplacedAccountKeys = {
+      publicKey: toB64url(fresh.keys.publicKey),
+      privateKeyEnc: fresh.upload.privateKeyEnc,
+      keySig: signEncryptionKey(freshSign.keys, userId, fresh.keys.publicKey),
+      teamKeys,
+      signPublicKey: freshSign.upload.signPublicKey,
+      signPrivateKeyEnc: freshSign.upload.signPrivateKeyEnc,
+      oldSign,
+    };
+    ok = true;
+    return result;
+  } finally {
+    old.privateKey.fill(0);
+    fresh?.keys.privateKey.fill(0);
+    freshSign?.keys.privateKey.fill(0);
+    if (!ok) oldSign.privateKey.fill(0);
   }
 }
 

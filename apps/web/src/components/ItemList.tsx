@@ -66,10 +66,14 @@ function subtitle(i: DecryptedItem): string {
 
 /** A stored URL as a link to open, or null when it isn't a web address (no javascript: and the like). */
 export function webHref(url: string): string | null {
+  // A backslash or a user name makes the URL read like another site than the one it opens (security review
+  // 2026-12-21, finding 5): "https://evil.example\@bank.example" opens evil.example.
+  if (url.includes("\\")) return null;
   // "host:8080" is a host and port, not a scheme.
   const withScheme = /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(url) ? url : `https://${url}`;
   try {
     const u = new URL(withScheme);
+    if (u.username !== "" || u.password !== "") return null;
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
   } catch {
     return null;

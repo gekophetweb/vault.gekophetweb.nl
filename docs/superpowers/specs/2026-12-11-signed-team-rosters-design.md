@@ -174,7 +174,9 @@ Every change to members or roles is a new signed list, made on an admin's device
 - **Safety number for a pair:** one half per person, the lower user id (lowercased) first: each half is
   `PBKDF2-SHA256(signPub, salt "vault/safety/v3/half\n" + lowercased userId, 100 000 rounds)`, 30 bytes, shown as 6
   groups of 5 digits (5 bytes per group, so every group is uniform); 12 groups (60 digits) in all. Both people see the
-  same number. The QR payload is `vault-safety:3:` and the 60 digits. *(v1 was one hash of both keys; v2, from the
+  same number. The QR payload is `vault-safety:4:` and the 30 digits of the showing device's own half; the scanning
+  device compares it with the other person's half only. *(v3, until the 2026-12-22 security audit, held all 60 digits:
+  a device's own QR, or its user's other device's, passed its own check, and any QR reader showed the half to type.)* *(v1 was one hash of both keys; v2, from the
   sixth security review, had unsalted halves in key byte order. Changed again in the seventh review, 2026-12-15: see
   the seventh-round section.)*
 - **Typed, not clicked.** Each device shows its user **their own code**: the 6 groups of the half made from their own
@@ -245,7 +247,10 @@ Every change to members or roles is a new signed list, made on an admin's device
   list, or finds a conflict, §5.5), the team goes back to "Waiting for your check" with the admin who
   signed the newest list. After the check, that list is the new starting list if it is signed by them
   and holds this member's own real keys (the "adds this member" rule doesn't apply to a re-check); the
-  new check replaces the stored trust.
+  new check replaces the stored trust. That list is never older than the one the account verified
+  (`trust.s`, §5.5), and never one this user signed: the server could otherwise withhold the newer lists and
+  have an honest check root the account on a list from before a removal, lowering its mark on every device
+  (security review 2026-12-21). The check then waits until the newer lists are served.
 - **Once per account, not per app.** The result goes into the synced space list (§5.5), so the
   user's other apps and devices open the team without asking again.
 
@@ -379,7 +384,9 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   trusts that admin's signature, so the two together can sign more lists for that device alone. It ends when
   the device sees the real list (a conflict, and a new check). The same holds for a check: the right digits prove
   who a person is, not that they are still an admin. The apps warn when the admin to check with wasn't an admin
-  in the last list verified on the device, or isn't the one the account checked with before.
+  in the last list verified on the device, isn't the one the account checked with before, or is that one while nothing
+  on the device connects the check to the list the account verified last (`trust.s`/`h`): also when the server only
+  names the admin, as after a (real or made-up) removal and new invite.
 - **Members who never checked.** A device that never saw a signed list of a team and has no check for it can't tell
   a team that was never switched over from one whose lists the server hides: it stays on the old rules until it sees
   one. Once seen, the device remembers it, also after the team is dropped and comes back. Checking once
@@ -414,7 +421,10 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   key fingerprint to click through; the admin types 4 groups picked at random, read out by the member.
 - **A rotation can't silently drop a trusted member.** In signed mode, a rotation refuses
   (`trusted_member_missing`) when members of the trusted list are missing from the server's confirmed list
-  beyond the pending removals.
+  beyond the pending removals. *(Since the 2026-12-22 security audit a pending removal isn't enough either: it is
+  the server's word too, so a server could hide a member and make up their departure. The rotation stops
+  (`departure_unconfirmed`) and team settings name who left; the admin's "Confirm removal" runs the signed removal
+  (`confirmDepartures`), which this device decides on.)*
 - **A rotation never re-encrypts what the current key doesn't open.** It re-encrypts item keys and folder
   names only from the current team key to the new one. A row only an older key opens (one the server put back) or
   that no key opens goes along unchanged and stays unreadable; it doesn't stop the rotation. Rows sent again

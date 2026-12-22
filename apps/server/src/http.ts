@@ -7,6 +7,10 @@ export type ErrCode = (typeof S.API_ERROR_CODES)[number];
 export const fail = (c: Context, status: 400 | 401 | 403 | 404 | 409 | 426 | 429, code: ErrCode, message: string) =>
   c.json({ code, message }, status);
 
+/** A member outside the team's IP allowlist (teams/access.ts IpRestricted). */
+export const ipRestrictedResponse = (c: Context) =>
+  fail(c, 403, "ip_restricted", "This team can only be used from approved networks");
+
 export class BadBody extends Error {}
 
 /** Validates the JSON body with a shared schema. Never echoes values back (they may be secrets). */

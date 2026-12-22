@@ -10,6 +10,8 @@ services:
       target: runtime
       args:
         APP_VERSION: ${APP_VERSION:-}
+        # Optional: "1" or "true" turns on the signing-key change in the web build (docs/deploy.md).
+        VITE_ROTATE_SIGN_KEY: ${VITE_ROTATE_SIGN_KEY:-}
     restart: unless-stopped
     stop_grace_period: 20s
     environment:
@@ -23,8 +25,11 @@ services:
       # Optional: every region of this vault and which one this is (docs/deploy.md, "More regions").
       REGIONS: ${REGIONS:-}
       REGION: ${REGION:-}
-      # Optional: "true" from release B of signed member lists on (docs/deploy.md, "Signed member lists").
+      # Optional: on unless "false" or "0" (docs/deploy.md, "Signed member lists").
       REQUIRE_SIGNED_ROSTERS: ${REQUIRE_SIGNED_ROSTERS:-}
+      # Only these peers may name the client in CF-Connecting-IP: the cloudflared container, looked up by name on
+      # the edge network (docs/deploy.md, "Client addresses"). Anything else that reaches app:3000 counts as itself.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES-cloudflared}
     depends_on:
       db:
         condition: service_healthy

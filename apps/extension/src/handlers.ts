@@ -60,6 +60,14 @@ function vaultOf(session: ExtensionSession, id: string): Vault {
   return v;
 }
 
+/** The open account, once `id` is one of its extra personal vaults (not My vault, not a team). */
+function personalVaultOf(session: ExtensionSession, id: string): NonNullable<ReturnType<ExtensionSession["account"]>> {
+  const account = session.account();
+  if (!account) throw new VaultError("locked", "The vault is locked");
+  if (!account.personalVaults().some((v) => v.id === id && !v.unverified)) throw new VaultError("unknown_vault", "That vault is not available");
+  return account;
+}
+
 /**
  * A team whose key doesn't match the anchor, with no key held here (a first key refused) or a key held
  * from before a reset anchor: the reset is on the web app and the phone, and signing out wipes this
@@ -85,6 +93,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   const teamsToConfirm: PopupState["teamsToConfirm"] = [];
   const teamsToCheck: PopupState["teamsToCheck"] = [];
   let teamsAwaitingCheck: PopupState["teamsAwaitingCheck"] = [];
+  let teamsAwaitingReconfirm: PopupState["teamsAwaitingReconfirm"] = [];
   let pending = 0;
   let lastError: string | null = null;
   if (account) {
@@ -119,7 +128,11 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
         t.trustState === "waiting_check" || t.trustState === "unverifiable" ? [{ id: t.id, trustState: t.trustState, adminEmail: t.checkAdminEmail }] : [],
       );
     teamsAwaitingCheck = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], names);
+    teamsAwaitingReconfirm = account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? null }));
   }
+  // A browser waiting to be confirmed by another device: its closed teams wait for that, not for a check.
+  const deviceUnvouched = account?.deviceUnvouched() ?? false;
+  if (deviceUnvouched) teamsAwaitingCheck = teamsAwaitingCheck.filter((t) => t.trustState !== "unverifiable");
   return {
     ...session.state(),
     autoLockMinutes: await local.getAutoLockMinutes(),
@@ -128,6 +141,8 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsToConfirm,
     teamsToCheck,
     teamsAwaitingCheck,
+    teamsAwaitingReconfirm,
+    deviceUnvouched,
     status: { pending, lastError },
   };
 }
@@ -203,6 +218,28 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
         throw new VaultError("unknown_team", "That team's key is not in question");
       }
       return account.checkTeamAgain(req.teamId);
+    }
+    case "vouchDevice": {
+      // The user has no other device to confirm this browser (the popup warned first).
+      const account = session.account();
+      if (!account) throw new VaultError("locked", "The vault is locked");
+      if (!account.deviceUnvouched()) throw new VaultError("not_waiting", "This browser isn't waiting to be confirmed");
+      return account.vouchThisDevice();
+    }
+    case "renameVault": {
+      const name = req.name.trim();
+      if (name === "") throw new VaultError("invalid_argument", "Give the vault a name");
+      await personalVaultOf(session, req.id).rename(req.id, name);
+      return;
+    }
+    case "deleteVault": {
+      // The password is checked here first: only the derived auth key goes to the server.
+      const account = personalVaultOf(session, req.id);
+      const authKey = await session.confirmPassword(req.password);
+      await account.deleteTeam(req.id, authKey, req.totpCode || undefined);
+      if ((await local.getVaultChoice()) === req.id) await local.setVaultChoice("all");
+      broadcastChanged();
+      return;
     }
     case "items":
       return items(session, req.query, req.tabUrl);

@@ -4,6 +4,8 @@ import { eq } from "drizzle-orm";
 import {
   createAccount,
   createTeamKey,
+  createUserKeys,
+  generateKey,
   decryptTeamRoster,
   deriveRecoveryAuth,
   encryptTeamName,
@@ -128,6 +130,62 @@ describe("team members", () => {
     expect(again.status).toBe(404);
     // A plain member cannot confirm or fetch keys.
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${admin.userId}/public-key`, bob.auth)).status).toBe(404);
+  });
+
+  it("confirm refuses a key that is no longer the member's: they changed it after the admin fetched it (security review 2026-12-21, finding 6)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await join(s, admin, t.id, bob, "bob@example.com");
+    expect((await call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key`, admin.auth)).status).toBe(200);
+    const body = { ...(await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey)), publicKey: toB64url(bob.keys.publicKey) };
+    // Bob replaces his keypair (an account-key change) while the admin checks the safety number.
+    const fresh = await createUserKeys(generateKey());
+    await db.sql`update user_keys set public_key = ${toB64url(fresh.keys.publicKey)} where user_id = ${bob.userId}`;
+    const res = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, body);
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("member_key_changed");
+    const [m] = await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, bob.userId));
+    expect(m!.status).toBe("accepted");
+    expect(m!.wrappedTeamKey).toBeNull();
+    // The key he has now is taken.
+    const ok = await call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, {
+      ...(await confirmBody(s, admin, t, bob.userId, fresh.keys.publicKey)),
+      publicKey: toB64url(fresh.keys.publicKey),
+    });
+    expect(ok.status).toBe(204);
+  });
+
+  it("confirm refuses the old key also when it waited for the member's key change to finish", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await join(s, admin, t.id, bob, "bob@example.com");
+    const body = { ...(await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey)), publicKey: toB64url(bob.keys.publicKey) };
+    const fresh = await createUserKeys(generateKey());
+    // Bob's account-key change holds his row, and replaces his keys while the confirm waits for it.
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const change = db.sql.begin(async (sql) => {
+      await sql`select 1 from users where id = ${bob.userId} for no key update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+      await sql`update users set account_key_version = account_key_version + 1 where id = ${bob.userId}`;
+      await sql`update user_keys set public_key = ${toB64url(fresh.keys.publicKey)} where user_id = ${bob.userId}`;
+    });
+    await locked;
+    const confirming = call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, body);
+    await new Promise((r) => setTimeout(r, 500));
+    release();
+    await change;
+    const res = await confirming;
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("member_key_changed");
+    const [m] = await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, bob.userId));
+    expect(m!.status).toBe("accepted");
   });
 
   it("confirm stores the roster it carries, in the same request, only when built on the current roster", async () => {
@@ -697,6 +755,31 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
   });
 
+  it("a leave that waits on the team while an admin stops the member's access doesn't go through (security review 2026-12-21, finding 11)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    // The admin's suspend holds the team row; bob's leave reads his membership and then waits for that row.
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const suspend = db.sql.begin(async (sql) => {
+      await sql`select 1 from teams where id = ${t.id} for update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+      await sql`update team_members set suspended_at = now() where team_id = ${t.id} and user_id = ${bob.userId}`;
+    });
+    await locked;
+    const leave = call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}`, bob.auth);
+    await new Promise((r) => setTimeout(r, 500));
+    release();
+    await suspend;
+    expect((await leave).status).toBe(404);
+    expect(await db.sql`select 1 from team_members where team_id = ${t.id} and user_id = ${bob.userId}`).toHaveLength(1);
+    expect(await db.sql`select 1 from audit_log where team_id = ${t.id} and event = 'team_left'`).toHaveLength(0);
+  });
+
   it("a suspended member who deletes their account is logged as removed, not as having left (seventh review)", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");
@@ -806,6 +889,29 @@ describe("fifth review: removals, leaving and invites", () => {
     expect(rows[0]!.detail).toContain("dropped automatically");
   });
 
+  it("invites dropped with their sender's admin role are logged as the admin who acted, with the request (security review)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await fullMember(s, admin, t, "bob@example.com");
+    const carol = await fullMember(s, admin, t, "carol@example.com");
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await invite(s, bob, t.id, "x1@example.com")).status).toBe(204);
+    expect((await invite(s, carol, t.id, "x2@example.com")).status).toBe(204);
+    // Demoted by admin, and removed by admin: either way the admin did it.
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "member" })).status).toBe(204);
+    expect((await call(s, "DELETE", `/api/teams/${t.id}/members/${carol.userId}`, admin.auth)).status).toBe(204);
+    const rows = await db.sql`select user_id, ip_hash, user_agent, target_user_id, detail from audit_log where event = 'team_invite_dropped' and team_id = ${t.id} order by detail`;
+    expect(rows).toHaveLength(2);
+    for (const [r, sender] of [[rows[0]!, bob], [rows[1]!, carol]] as const) {
+      expect(r.user_id).toBe(admin.userId);
+      expect(r.ip_hash).toEqual(expect.any(String));
+      expect(r.user_agent).toBe("vitest-agent");
+      expect(r.target_user_id).toBe(sender.userId);
+    }
+  });
+
   it("renaming a team and confirming members are limited per account (tenth review)", async () => {
     const s = setup(db, { rateLimits: { teamChange: { limit: 2, windowMs: 3_600_000 } } });
     const admin = await newUser(s, "admin@example.com");
@@ -827,6 +933,83 @@ describe("fifth review: removals, leaving and invites", () => {
     const pk = (await (await call(s, "GET", `/api/teams/${t.id}/members/${dan.userId}/public-key`, admin.auth)).json()) as { publicKey: string };
     const res = await call(s, "POST", `/api/teams/${t.id}/members/${dan.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, dan.userId, fromB64url(pk.publicKey)));
     expect(res.status).toBe(429);
+  });
+
+  describe("re-confirm", () => {
+    type T = Awaited<ReturnType<typeof makeTeam>>;
+    const reconfirmPath = (t: T, u: U) => `/api/teams/${t.id}/members/${u.userId}/reconfirm`;
+    const reconfirmBody = async (t: T, seq: number) => ({
+      rosterSeq: seq,
+      keyVersion: t.ref.keyVersion,
+      rosterEnc: await encryptTeamRoster(t.key, t.ref, { members: [{ userId: `seq-${seq}`, publicKey: "x" }] }),
+    });
+    const memberRow = async (t: T, u: U) =>
+      (await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, u.userId)).then((r) => r.filter((m) => m.teamId === t.id)))[0]!;
+
+    it("an admin's re-confirm appends the list and is audited; the member's key and role are unchanged", async () => {
+      const s = setup(db);
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+      const before = await memberRow(t, bob);
+      const head = (await db.sql`select roster_seq as seq from teams where id = ${t.id}`)[0]!.seq as number | null;
+      const seq = (head ?? 0) + 1;
+
+      const body = await reconfirmBody(t, seq);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, body)).status).toBe(204);
+
+      const after = await memberRow(t, bob);
+      expect(after.wrappedTeamKey).toBe(before.wrappedTeamKey);
+      expect(after.role).toBe("admin");
+      expect(after.keyVersion).toBe(before.keyVersion);
+      const rows = await db.sql`select roster_enc, appended_by from team_rosters where team_id = ${t.id} and seq = ${seq}`;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.roster_enc).toBe(body.rosterEnc);
+      expect(rows[0]!.appended_by).toBe(admin.userId);
+      const ev = await db.sql`select event, target_user_id from audit_log where team_id = ${t.id} and event = 'team_reconfirmed'`;
+      expect(ev).toHaveLength(1);
+      expect(ev[0]!.target_user_id).toBe(bob.userId);
+    });
+
+    it("refused for a non-admin (404, like every admin route), an unconfirmed or suspended target (404), oneself (400), a stale seq (409)", async () => {
+      const s = setup(db);
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      const carol = await newUser(s, "carol@example.com");
+      await join(s, admin, t.id, carol, "carol@example.com");
+      const dan = await fullMember(s, admin, t, "dan@example.com");
+      await db.sql`update team_members set suspended_at = now() where team_id = ${t.id} and user_id = ${dan.userId}`;
+      const body = await reconfirmBody(t, 1);
+
+      expect((await call(s, "POST", reconfirmPath(t, admin), bob.auth, body)).status).toBe(404);
+      expect((await call(s, "POST", reconfirmPath(t, carol), admin.auth, body)).status).toBe(404);
+      expect((await call(s, "POST", reconfirmPath(t, dan), admin.auth, body)).status).toBe(404);
+      const self = await call(s, "POST", reconfirmPath(t, admin), admin.auth, body);
+      expect(self.status).toBe(400);
+      expect(await code(self)).toBe("validation");
+      // The chain's head is at most 1 here, so seq 9 is a gap and a stale one alike.
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 9))).status).toBe(409);
+      // Nothing of the refused requests was kept.
+      expect(await db.sql`select 1 from team_rosters where team_id = ${t.id} and seq = 9`).toHaveLength(0);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, { ...body, keyVersion: 2 })).status).toBe(409);
+    });
+
+    it("limited like confirms: the teamChange bucket is shared", async () => {
+      const s = setup(db, { rateLimits: { teamChange: { limit: 2, windowMs: 3_600_000 } } });
+      const admin = await newUser(s, "admin@example.com");
+      const t = await makeTeam(s, admin);
+      const bob = await fullMember(s, admin, t, "bob@example.com");
+      const carol = await newUser(s, "carol@example.com");
+      await join(s, admin, t.id, carol, "carol@example.com");
+      // One confirm (above) and one re-confirm use up the budget of two; the next confirm is refused.
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 1))).status).toBe(204);
+      const pk = (await (await call(s, "GET", `/api/teams/${t.id}/members/${carol.userId}/public-key`, admin.auth)).json()) as { publicKey: string };
+      const res = await call(s, "POST", `/api/teams/${t.id}/members/${carol.userId}/confirm`, admin.auth, await confirmBody(s, admin, t, carol.userId, fromB64url(pk.publicKey)));
+      expect(res.status).toBe(429);
+      expect((await call(s, "POST", reconfirmPath(t, bob), admin.auth, await reconfirmBody(t, 2))).status).toBe(429);
+    });
   });
 
   it("old team rows lose invitees' addresses, network and browser; a gone team's at once (tenth review)", async () => {

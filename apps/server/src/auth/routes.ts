@@ -46,6 +46,8 @@ export const SIGNUP_MAILS_HARD_CAP = 50;
 /** The network a sign-up comes from, for its mail limits: an IPv4 address, or an IPv6 /48 (a routed site). */
 const signupNetwork = ipNetwork;
 export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
+/** How long prelogin's answer for unknown emails (the most common KDF) is reused. */
+const FAKE_KDF_TTL_MS = 3600 * 1000;
 
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
 type PendingSignup = {
@@ -293,6 +295,42 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.body(null, 204);
   });
 
+  /**
+   * The KDF an unknown email is answered with: of those the apps have shipped (`shippedKdfs`), the one most confirmed
+   * accounts have, not DEFAULT_KDF. Only shipped ones count: anyone can register with settings of their own, and with
+   * enough such accounts would otherwise pick the answer and make every ordinary account stand out. Accounts keep
+   * the params they were made with, so after a default bump the built-in default would mark every older account as
+   * real. With the most common params only the minority (accounts on other params) stands out, and that is the
+   * least we can do without inventing params per email (which would change as accounts come and go, itself a tell).
+   * Counted at most once an hour, so prelogin can't be used to make the server count all accounts on every request.
+   */
+  let fakeKdfCache: { at: number; kdf: Promise<KdfParams> } | undefined;
+  const fakeKdf = (): Promise<KdfParams> => {
+    const now = deps.clock().getTime();
+    if (!fakeKdfCache || now - fakeKdfCache.at >= FAKE_KDF_TTL_MS) {
+      const kdf = db.orm
+        .select({ kdf: users.kdfParams })
+        .from(users)
+        .where(
+          and(
+            isNull(users.deletedAt),
+            isNotNull(users.emailVerifiedAt),
+            or(...config.shippedKdfs.map((k) => sql`${users.kdfParams} = ${JSON.stringify(k)}::text::jsonb`)),
+          ),
+        )
+        .groupBy(users.kdfParams)
+        .orderBy(sql`count(*) desc`, sql`${users.kdfParams}::text`)
+        .limit(1)
+        .then(([row]) => (row ? (row.kdf as KdfParams) : { ...DEFAULT_KDF }));
+      fakeKdfCache = { at: now, kdf };
+      // A failed count is not kept: the next request tries again.
+      kdf.catch(() => {
+        if (fakeKdfCache?.kdf === kdf) fakeKdfCache = undefined;
+      });
+    }
+    return fakeKdfCache.kdf;
+  };
+
   app.post("/prelogin", ipRateLimit("prelogin", limits.prelogin, deps.clock), async (c) => {
     const { email: raw } = await parseBody(c, S.PreloginRequest);
     const email = normEmail(raw);
@@ -306,7 +344,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (u) return c.json({ kdf: u.kdf as KdfParams, salt: u.salt });
     // Deterministic fake salt: the same unknown email always gets the same answer.
     const salt = createHmac("sha256", config.preloginSecret).update(email).digest().subarray(0, 16);
-    return c.json({ kdf: { ...DEFAULT_KDF }, salt: salt.toString("base64url") });
+    return c.json({ kdf: await fakeKdf(), salt: salt.toString("base64url") });
   });
 
   app.post("/login", ipRateLimit("login", limits.login, deps.clock), networkRateLimit("login", limits.login, deps.clock), async (c) => {
@@ -360,7 +398,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
     const now = deps.clock();
     const sessionId = uuidv7();
-    const refresh = makeRefreshToken(sessionId);
+    const refresh = makeRefreshToken(config.jwtSecret, sessionId);
     // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
     // re-encryption that landed meanwhile signed out every session, and must not miss this one.
     await db.orm.transaction(async (tx) => {
@@ -414,7 +452,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const denied = () => fail(c, 401, "unauthorized", "Session expired");
     // Another request (another tab) rotated this token a moment ago: not a logout, re-read the tokens.
     const superseded = () => fail(c, 409, "refresh_superseded", "This refresh token was just rotated by another request");
-    const parsed = parseRefreshToken(refreshToken);
+    const parsed = parseRefreshToken(config.jwtSecret, refreshToken);
     if (!parsed) return denied();
     const { sessionId, hash: h } = parsed;
 
@@ -422,7 +460,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!cur || cur.revokedAt || cur.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return denied();
 
     if (h === cur.refreshTokenHash) {
-      const next = makeRefreshToken(sessionId);
+      const next = makeRefreshToken(config.jwtSecret, sessionId);
       const rotated = await db.orm
         .update(sessions)
         .set({ refreshTokenHash: next.hash, prevRefreshTokenHash: h, rotatedAt: now, lastSeenAt: now })
@@ -436,12 +474,17 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       });
     }
 
-    // The token just replaced, presented again within the grace window: a benign concurrent refresh.
-    if (cur.prevRefreshTokenHash === h && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) {
-      return superseded();
-    }
+    const previous = cur.prevRefreshTokenHash === h;
+    // Neither the current token nor the one just replaced, and not one this server made for the session: a guess.
+    // Refused, nothing revoked: the session id is in every access token, expired ones too, so a guessed secret must
+    // not be enough to sign the device out.
+    if (!previous && !parsed.issued) return denied();
 
-    // Anything else (an older token, the previous one after the window, a wrong secret): assume theft.
+    // The token just replaced, presented again within the grace window: a benign concurrent refresh.
+    if (previous && cur.rotatedAt && now.getTime() - cur.rotatedAt.getTime() < REFRESH_GRACE_MS) return superseded();
+
+    // A real secret used twice: the one just replaced after the window, or an older one (someone rotated it twice
+    // to hide the reuse). Assume theft.
     await db.orm
       .update(sessions)
       .set({ revokedAt: now })

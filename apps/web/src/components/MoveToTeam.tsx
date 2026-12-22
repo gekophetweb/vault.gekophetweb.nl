@@ -4,7 +4,7 @@ import { describeError } from "../errors";
 import { folderOptions } from "./FolderTree";
 
 export const MOVE_WARNING =
-  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team. Its password history isn't shared with the team: it is deleted.";
 /** The warning when the target is one of the user's personal vaults (no one else sees it). */
 export const MOVE_WARNING_VAULT =
   "This item will belong to the vault. You can copy it back to My vault later, but you can't move it back.";

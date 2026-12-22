@@ -41,6 +41,8 @@ export class FakeSession {
   teams: { id: string; name: string; rejoined: boolean }[] = [];
   mismatched: { id: string; name: string; hint: string | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [];
   awaiting: TeamToCheck[] = [];
+  reconfirmWait: { id: string; name: string }[] = [];
+  unvouched = false;
   teamCheck: TeamCheck = {
     adminLabel: "an admin of Crew",
     warning: null,
@@ -86,8 +88,16 @@ export class FakeSession {
   readonly teamsToConfirm = jest.fn(() => this.teams);
   readonly acknowledgeTeam = jest.fn<Promise<void>, [teamId: string]>(async () => {});
   readonly teamsToCheck = jest.fn(() => this.awaiting);
+  readonly teamsAwaitingReconfirm = jest.fn(() => this.reconfirmWait);
   readonly startTeamCheck = jest.fn<Promise<TeamCheck>, [teamId: string]>(async () => this.teamCheck);
+  reconfirmAdminList: { userId: string; label: string }[] = [{ userId: "u1", label: "ann@example.com" }];
+  readonly reconfirmAdmins = jest.fn<Promise<{ userId: string; label: string }[]>, [teamId: string]>(async () => this.reconfirmAdminList);
+  readonly startReconfirmCheck = jest.fn<Promise<TeamCheck>, [teamId: string, adminUserId: string]>(async () => this.teamCheck);
   readonly mismatchedTeams = jest.fn(() => this.mismatched);
+  readonly deviceUnvouched = jest.fn(() => this.unvouched);
+  readonly vouchDevice = jest.fn<Promise<void>, []>(async () => {
+    this.unvouched = false;
+  });
   readonly checkTeamAgain = jest.fn<Promise<void>, [teamId: string]>(async () => {});
   readonly resetTeamAnchor = jest.fn<Promise<void>, [teamId: string, password: string]>(async () => {});
   readonly createVault = jest.fn<Promise<string>, [name: string]>(async () => "new-vault");

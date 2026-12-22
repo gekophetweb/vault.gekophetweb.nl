@@ -167,3 +167,32 @@ describe("account user keys", () => {
     expect(await openUserKeys(s.accountKey, a.keys)).toEqual(s.userKeys);
   });
 });
+
+describe("key material hygiene", () => {
+  afterEach(() => setArgon2id(defaultArgon2id));
+
+  /** Records every master key Argon2id hands out, so a test can check they were wiped afterwards. */
+  function trackMasterKeys() {
+    const keys: Uint8Array[] = [];
+    setArgon2id(async (args) => {
+      const mk = await defaultArgon2id(args);
+      keys.push(mk);
+      return mk;
+    });
+    return keys;
+  }
+  const wiped = (b: Uint8Array) => b.every((x) => x === 0);
+
+  it("wipes the master key after deriving the sub-keys (register, login, unlock, password change)", async () => {
+    const keys = trackMasterKeys();
+    const { registration: a, secrets: s } = await createAccount("hunter2", FAST);
+    await deriveLoginKeys("hunter2", a.salt, a.kdf);
+    const u = await unlockAccount("hunter2", a.salt, a.kdf, a.wrappedAccountKey);
+    expect(u.accountKey).toEqual(s.accountKey);
+    const next = await rewrapForNewPassword(s.accountKey, "new-pw", FAST);
+    expect(keys).toHaveLength(4);
+    for (const k of keys) expect(wiped(k)).toBe(true);
+    // ...without breaking the material derived from it.
+    expect((await unlockAccount("new-pw", next.salt, next.kdf, next.wrappedAccountKey)).authKey).toBe(next.authKey);
+  });
+});

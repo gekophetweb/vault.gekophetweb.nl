@@ -29,6 +29,19 @@ describe("vault settings", () => {
     w.session.dispose();
   });
 
+  it("says when the vault's key could not be changed", async () => {
+    const w = await teamWorld();
+    const id = await w.session.account!.createVault("Hobby");
+    renderAt(w.session, `/vaults/${id}/settings`);
+    await screen.findByRole("heading", { level: 1, name: "Hobby" });
+    expect(screen.queryByText(/key could not be changed/)).toBeNull();
+    w.world.team(id).rotationPending = true;
+    w.world.failSpaceListPuts = 100;
+    await w.session.syncAndWait();
+    expect(await screen.findByText(/This vault's key could not be changed/)).toBeTruthy();
+    w.session.dispose();
+  });
+
   it("deletes the vault after the master password", async () => {
     const w = await teamWorld();
     const id = await w.session.account!.createVault("Hobby");

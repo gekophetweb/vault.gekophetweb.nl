@@ -139,6 +139,57 @@ const WireList = z.object({
   entries: z.record(z.string(), z.unknown()),
 });
 
+/*
+ * A personal vault's key after an account-key change (security review 2026-12-21, finding 1). Whoever had the old
+ * account key opened the vault's key, so its key links prove nothing any more: anyone who knows that key can link a
+ * key of their own to it. Two opaque entries, which only the account can write, say which keys count:
+ *
+ * `vault-rekey:<id>` = `{"v":N,"at":…}`: the keys up to version N may be known to someone else. The vault owes a new
+ * key while it is on one of them, and no device takes a newer key unless it is recorded:
+ * `vault-key:<id>:<version>:<teamKeyAnchor>` = `{"at":…}`: a key one of the account's devices made. Written before the
+ * key goes to the server, so a key the server accepted is always recorded; one it refused leaves an unused entry.
+ */
+export const VAULT_REKEY_PREFIX = "vault-rekey:";
+export const VAULT_KEY_PREFIX = "vault-key:";
+
+/** The `v` of a `vault-rekey:` entry; 0 when it isn't one. */
+export function vaultRekeyVersion(raw: unknown): number {
+  const v = typeof raw === "object" && raw !== null ? (raw as { v?: unknown }).v : undefined;
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
+}
+
+/** The `vault-rekey:` entry after `prev`: never a lower version, always a later time (the later one wins a merge). */
+export function nextVaultRekey(prev: unknown, version: number, now: string): { v: number; at: string } {
+  const before = Date.parse(opaqueAt(prev));
+  const at = before >= Date.parse(now) ? new Date(before + 1).toISOString() : now;
+  return { v: Math.max(vaultRekeyVersion(prev), version), at };
+}
+
+/**
+ * Internal (account-key change): the plaintext of a list with a `vault-rekey:` entry for each personal vault it holds
+ * as known, at the key version in `versions` (by lowercased id). Everything else stays as it was written.
+ */
+export function markVaultRekeys(plaintext: Uint8Array, versions: ReadonlyMap<string, number>, now: string): Uint8Array {
+  const list = decodeSpaceList(plaintext);
+  const raw = JSON.parse(fromUtf8(plaintext)) as { version: number; entries: Record<string, unknown> };
+  let changed = false;
+  for (const [id, e] of Object.entries(list.entries)) {
+    const v = versions.get(id.toLowerCase());
+    if (e.kind !== "personal" || e.state !== "known" || v === undefined) continue;
+    raw.entries[VAULT_REKEY_PREFIX + id] = nextVaultRekey(raw.entries[VAULT_REKEY_PREFIX + id], v, now);
+    changed = true;
+  }
+  return pad(utf8(JSON.stringify(changed ? { ...raw, version: raw.version + 1 } : raw)));
+}
+
+/** `json` with spaces up to a multiple of SPACE_LIST_PAD_BYTES. */
+function pad(json: Uint8Array): Uint8Array {
+  const padded = new Uint8Array(Math.max(1, Math.ceil(json.length / SPACE_LIST_PAD_BYTES)) * SPACE_LIST_PAD_BYTES);
+  padded.fill(0x20);
+  padded.set(json);
+  return padded;
+}
+
 export const spaceListAad = (userId: string) => utf8(`space-list:${userId}`);
 
 function toWire(e: SpaceListEntry, padTrust: boolean): Record<string, unknown> {
@@ -166,11 +217,7 @@ export function encodeSpaceList(list: SpaceList, opts: SpaceListEncodeOptions = 
     entries[id] = wire;
   }
   if (!Number.isInteger(list.version) || list.version < 0) throw new TypeError("invalid space list version");
-  const json = utf8(JSON.stringify({ version: list.version, entries }));
-  const padded = new Uint8Array(Math.max(1, Math.ceil(json.length / SPACE_LIST_PAD_BYTES)) * SPACE_LIST_PAD_BYTES);
-  padded.fill(0x20);
-  padded.set(json);
-  return padded;
+  return pad(utf8(JSON.stringify({ version: list.version, entries })));
 }
 
 /** Internal: a list from its (padded) plaintext; throws DecryptError when the envelope is malformed. */

@@ -325,6 +325,12 @@ export function createApiClient(opts: ApiClientOptions) {
       call("GET", "/api/teams", undefined, S.ListTeamsResponse, true),
     renameTeam: (id: string, b: In<typeof S.RenameTeamRequest>): Promise<Out<typeof S.RenameTeamResponse>> =>
       call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true),
+    /** The team's IP allowlist (admin). */
+    teamIpAllowlist: (id: string): Promise<Out<typeof S.TeamIpAllowlistResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/ip-allowlist`, undefined, S.TeamIpAllowlistResponse, true),
+    /** Replaces the team's IP allowlist (admin); `400 would_lock_out` when it leaves out the caller's address. */
+    setTeamIpAllowlist: (id: string, b: In<typeof S.SetTeamIpAllowlistRequest>): Promise<Out<typeof S.TeamIpAllowlistResponse>> =>
+      call("PUT", `/api/teams/${enc(id)}/ip-allowlist`, b, S.TeamIpAllowlistResponse, true),
     deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
     /** Re-keys the team in one request; `409 conflict` when the team changed since `baseRevision`. */
@@ -367,6 +373,12 @@ export function createApiClient(opts: ApiClientOptions) {
       b: In<typeof S.ConfirmMemberRequest>,
     ): Promise<Out<typeof S.ConfirmMemberResponse>> =>
       call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true),
+    reconfirmMember: (
+      id: string,
+      userId: string,
+      b: In<typeof S.ReconfirmMemberRequest>,
+    ): Promise<Out<typeof S.ReconfirmMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/reconfirm`, b, S.ReconfirmMemberResponse, true),
     setMemberRole: (
       id: string,
       userId: string,

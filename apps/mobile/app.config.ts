@@ -8,7 +8,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: "Vault",
   slug: "vault",
-  version: "0.1.26",
+  version: "0.1.27",
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "vault",
@@ -43,7 +43,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     "expo-router",
     // FLAG_SECURE from the first frame (spec §8.9). This plugin is the only screen guard.
     "./plugins/with-flag-secure",
-    // assembleRelease also writes releases/vault-<version>.apk (tracked in git).
+    // Refuses a release build signed with the public debug key; assembleRelease also writes
+    // releases/vault-<version>.apk (tracked in git).
     "./plugins/with-versioned-apk",
     // The camera is for the 2FA QR code only: no microphone. The picture picker is the system photo picker.
     ["expo-camera", { cameraPermission: "To scan the 2FA QR code a site shows you", recordAudioAndroid: false }],

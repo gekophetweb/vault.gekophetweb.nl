@@ -53,17 +53,17 @@ export type NoSpace = "unauthorized" | "not_found";
  * members; anything else is `not_found`, the same as a team that does not exist. The membership is
  * re-read under the team lock, so a removal that commits first is always seen.
  */
-export async function openSpace(tx: Tx, userId: string, teamId: string | undefined): Promise<{ space: Space; rev: number } | NoSpace> {
+export async function openSpace(tx: Tx, userId: string, teamId: string | undefined, ip: string | undefined): Promise<{ space: Space; rev: number } | NoSpace> {
   if (teamId === undefined) {
     const next = await nextPersonal(tx, userId);
     if (!next) return "unauthorized";
     return { space: { kind: "personal", userId, accountKeyVersion: next.accountKeyVersion }, rev: next.revision };
   }
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
-  if (!(await teamAccess(tx, userId, teamId))) return "not_found";
+  if (!(await teamAccess(tx, userId, teamId, ip))) return "not_found";
   const rev = await nextTeamRevision(tx, teamId);
   if (rev === null) return "not_found";
-  const access = await teamAccess(tx, userId, teamId);
+  const access = await teamAccess(tx, userId, teamId, ip);
   if (!access) return "not_found";
   return { space: { kind: "team", teamId, keyVersion: access.keyVersion }, rev };
 }

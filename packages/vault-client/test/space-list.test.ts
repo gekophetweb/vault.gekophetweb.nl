@@ -14,11 +14,12 @@ import {
   openUserKeys,
   sealTeamKey,
   teamKeyAnchor,
+  toB64url,
   utf8,
   type SpaceList,
   type TeamKeyAnchor,
 } from "@vault/core";
-import { MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, VaultAccount } from "../src/index.js";
+import { SPACE_LIST_MISSING, MemoryStorage, SPACE_LIST_ROLLBACK, TEAM_ANCHOR_CONFLICT, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, VaultAccount } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
 
@@ -330,7 +331,7 @@ describe("VaultAccount space list", () => {
     expect(c.rejoinedTeams()).toEqual([teamId]);
   });
 
-  it("older server: no list, no upload", async () => {
+  it("a server that leaves the list out: reported, nothing uploaded, a new device takes no team key", async () => {
     const w = world();
     w.server.spaceLists = false;
     const a = await open(w, A);
@@ -338,10 +339,10 @@ describe("VaultAccount space list", () => {
     const teamId = await a.createTeam("Ops");
     await a.sync();
     expect(puts(w, A)).toBe(0);
-    expect(a.spaceListError()).toBeNull();
+    expect(a.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
     const a2 = await open(w, A);
     await a2.sync();
-    expect(a2.team(teamId)?.unverified).toBe(true);
+    expect(a2.team(teamId)).toBeUndefined();
   });
 
   it("undecryptable list ignored and reported", async () => {
@@ -1239,7 +1240,7 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     expect(storage.teamsSnapshot(A)!.sealedKeys).toEqual([]);
   });
 
-  it("an older server without lists: invites() waits for the first sync, which takes the first key on trust", async () => {
+  it("a server that leaves the list out: neither invites() nor the first sync takes a first key", async () => {
     const w = world();
     w.server.spaceLists = false;
     const a = await open(w, A);
@@ -1248,7 +1249,8 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
     await n.invites();
     expect(n.team(teamId)).toBeUndefined();
     await n.sync();
-    expect(n.team(teamId)?.keyVersion).toBe(1);
+    expect(n.team(teamId)).toBeUndefined();
+    expect(spaceIn(n, teamId).keys.size).toBe(0);
   });
 
   it("a server that says there is no list yet counts as a list received (trust on first use)", async () => {
@@ -2093,5 +2095,69 @@ describe("SpaceListSync anchors", () => {
     const old = new SpaceListSync(spaceListCrypto(key, A), async () => {}, clock());
     old.load({ userId: A, teams: [], sealedKeys: [], spaceListRevision: 3 });
     expect(old.received()).toBe(true);
+  });
+});
+
+describe("SpaceListSync former signing keys", () => {
+  const local = { known: [], dropped: [], personal: new Set<string>() };
+  const at = () => new Date("2026-12-21T10:00:00.000Z");
+  const key = generateKey();
+  const crypto = () => spaceListCrypto(key, A);
+  const dto = async (list: SpaceList, revision = 1) => ({ enc: await crypto().encrypt(list), revision });
+  const list = (version: number, opaque?: Record<string, unknown>): SpaceList => ({
+    version,
+    entries: { t1: { state: "known", kind: "team", at: "2026-12-01T00:00:00.000Z" } },
+    ...(opaque ? { opaque } : {}),
+  });
+  const pub = (n: number) => toB64url(new Uint8Array(32).fill(n));
+  const fresh = () => {
+    const s = new SpaceListSync(crypto(), async () => {}, at);
+    s.load({ userId: A, teams: [], sealedKeys: [], spaceListReceived: true, spaceListVersion: 1, spaceListRevision: 1, spaceList: list(1) });
+    return s;
+  };
+
+  it("a former signing key is kept, survives a reload, a merge with another device's list and an older client's upload", async () => {
+    const s = fresh();
+    s.addFormerSignKey(pub(1), "2026-12-21T09:00:00.000Z");
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+    expect(s.canUpload()).toBe(true);
+    expect(s.cacheFields().spaceList!.opaque).toEqual({ [`former-sign-key:${pub(1)}`]: { at: "2026-12-21T09:00:00.000Z" } });
+
+    const reloaded = new SpaceListSync(crypto(), async () => {}, at);
+    reloaded.load({ userId: A, teams: [], sealedKeys: [], ...s.cacheFields() });
+    expect(reloaded.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // Another device's list that doesn't know the key.
+    await s.receive(await dto(list(5), 2), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // A list whose opaque came back unchanged through a client that can't read it.
+    const kept = s.cacheFields().spaceList!;
+    await s.receive(await dto({ ...kept, version: 9 }, 3), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1)]));
+
+    // A key another device recorded joins ours.
+    await s.receive(await dto(list(11, { [`former-sign-key:${pub(2)}`]: { at: "2026-12-20T09:00:00.000Z" } }), 4), local);
+    expect(s.formerSignKeys()).toEqual(new Set([pub(1), pub(2)]));
+  });
+
+  it("an opaque entry that isn't a b64url 32-byte key is ignored", () => {
+    const s = fresh();
+    const short31 = toB64url(new Uint8Array(31).fill(7));
+    expect(short31).toHaveLength(42);
+    s.load({
+      userId: A,
+      teams: [],
+      sealedKeys: [],
+      ...s.cacheFields(),
+      spaceList: list(2, {
+        "former-sign-key:xyz": { at: "x" },
+        [`former-sign-key:${short31}`]: { at: "x" },
+        [`former-sign-key:${pub(3)}`]: { at: "x" },
+        "former-sign-key:": { at: "x" },
+        [`other:${pub(4)}`]: { at: "x" },
+      }),
+    });
+    expect(s.formerSignKeys()).toEqual(new Set([pub(3)]));
   });
 });

@@ -3,7 +3,7 @@ import { browser } from "wxt/browser";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
 import { KEY_WENT_BACK, VaultAccount } from "@vault/vault-client";
-import { ExtensionSession, deviceName } from "./session";
+import { ExtensionSession, deviceName, rotateSignKeyFromEnv } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
 import { USER_ID, fakeServer, installFastArgon2 } from "./test/fake-server";
@@ -56,8 +56,10 @@ describe("ExtensionSession", () => {
     expect(unlocked!.accountKey).toHaveLength(32);
     expect(await local.getRefreshToken(USER_ID)).toBe("refresh-1");
     expect(await local.getLastUser()).toEqual({ userId: USER_ID, email: EMAIL });
-    // No key material in persistent storage.
+    // No key material in persistent storage, and the refresh token only sealed.
     expect(JSON.stringify(await browser.storage.local.get())).not.toContain("access-1");
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("refresh-1");
+    expect(Object.keys((await browser.storage.local.get("refreshTokensEnc")).refreshTokensEnc as object)).toEqual([USER_ID]);
     expect(argon.n).toBe(1);
   });
 
@@ -605,6 +607,51 @@ describe("ExtensionSession", () => {
     expect(s.state().notice).toBeNull();
   });
 
+  it("after a browser restart the sealed refresh token opens at the unlock, and the vault syncs with it", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    let armed = false;
+    const refreshedWith: unknown[] = [];
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (armed && path === "/api/auth/refresh") refreshedWith.push(JSON.parse(String(init?.body ?? "{}")).refreshToken);
+      if (armed && path === "/api/sync" && new Headers(init?.headers).get("Authorization") !== "Bearer access-2") return unauthorized();
+      return server.fetch(input, init);
+    });
+    await signedIn(server, storage, fetch);
+    // The browser closes: storage.session is gone, storage.local (with the sealed token) stays.
+    await browser.storage.session.clear();
+    const s2 = newSession(fetch, storage);
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", userId: USER_ID });
+    // Locked, there is no token to send: it needs the account key.
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    armed = true;
+    await s2.unlock(server.password);
+    // No access token after the restart: the sync's 401 refreshed with the token the unlock opened.
+    await vi.waitFor(async () => expect(await local.getRefreshToken(USER_ID)).toBe("refresh-2"));
+    expect(refreshedWith).toEqual(["refresh-1"]);
+    expect(s2.state()).toMatchObject({ phase: "unlocked", userId: USER_ID });
+  });
+
+  it("an older version's plaintext refresh token is sealed at the next unlock, and the plaintext goes", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    await s.lock();
+    // What an older version left: the token in the clear on disk, nothing sealed.
+    await browser.storage.local.remove("refreshTokensEnc");
+    await browser.storage.local.set({ refreshTokens: { [USER_ID]: "refresh-1" } });
+    await browser.storage.session.clear();
+    const s2 = newSession(server.fetch, storage);
+    await s2.ready;
+    expect(s2.state()).toMatchObject({ phase: "locked", userId: USER_ID });
+    await s2.unlock(server.password);
+    expect(await browser.storage.local.get("refreshTokens")).toEqual({});
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("refresh-1");
+    expect(await local.getRefreshToken(USER_ID)).toBe("refresh-1");
+  });
+
   it("a refresh that finishes after lock writes no access token", async () => {
     const server = await fakeServer();
     let armed = false;
@@ -627,9 +674,14 @@ describe("ExtensionSession", () => {
     release();
     // The rotated refresh token is still stored (the user is signed in, only locked) ...
     await vi.waitFor(async () => expect(await local.getRefreshToken(USER_ID)).toBe("refresh-2"));
-    // ... but nothing lands in storage.session.
+    // ... in memory only (it can't be sealed while locked): no key and no access token land in storage.session.
     await new Promise((r) => setTimeout(r, 20));
-    expect(await browser.storage.session.get()).toEqual({});
+    expect(await browser.storage.session.get()).toEqual({ refreshTokens: { [USER_ID]: "refresh-2" } });
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("refresh-");
+    // The next unlock seals it to disk.
+    await s.unlock(server.password);
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("refresh-2");
+    expect(await local.getRefreshToken(USER_ID)).toBe("refresh-2");
   });
 
   it("refreshed tokens go to storage while unlocked", async () => {
@@ -772,5 +824,38 @@ describe("ExtensionSession: changing server mid sign-in", () => {
     const before = server.fetch.mock.calls.length;
     await expect(s.submitTotp("123456")).rejects.toMatchObject({ code: "no_login" });
     expect(server.fetch.mock.calls.slice(before).map((c) => String(c[0]))).not.toContain("https://usa.vault.example.test/api/auth/login");
+  });
+});
+
+describe("rotateSignKey", () => {
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  it("is on unless switched off with 0 or false", () => {
+    expect(rotateSignKeyFromEnv(undefined)).toBe(true);
+    expect(rotateSignKeyFromEnv("")).toBe(true);
+    expect(rotateSignKeyFromEnv("1")).toBe(true);
+    expect(rotateSignKeyFromEnv("true")).toBe(true);
+    expect(rotateSignKeyFromEnv("false")).toBe(false);
+    expect(rotateSignKeyFromEnv("0")).toBe(false);
+    // The build in tests sets none: on.
+    expect(rotateSignKeyFromEnv(import.meta.env.WXT_ROTATE_SIGN_KEY)).toBe(true);
+  });
+
+  it("reaches the account the session opens, and is off when left out", async () => {
+    const server = await fakeServer();
+    for (const flag of [true, false, undefined]) {
+      const s = new ExtensionSession({
+        storage: freshStorage(),
+        fetch: server.fetch,
+        deviceName: "Chrome extension",
+        ...(flag === undefined ? {} : { rotateSignKey: flag }),
+      });
+      await s.ready;
+      await s.signIn(EMAIL, server.password);
+      expect(s.account()!.rotateSignKey).toBe(flag ?? false);
+      await s.account()!.personal.idle();
+    }
   });
 });

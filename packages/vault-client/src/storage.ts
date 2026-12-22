@@ -69,6 +69,12 @@ export type CachedVault = {
 };
 
 /**
+ * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the
+ * `at` of the check the account had then, and this user's own signing key in the newest list (TeamSpace.handover).
+ */
+export type HandoverMark = { admin: string; seq: number; at: string; own: string | null };
+
+/**
  * What a VaultAccount remembers of its teams between sessions: the team list as last seen (metadata
  * and ciphertext only) and every sealed team key it has received, per key version. Sealed keys open
  * only with the user's private key, so they are safe to store; the older ones open writes queued
@@ -129,6 +135,20 @@ export type CachedTeams = {
    */
   spaceListReceived?: boolean;
   /**
+   * Device vouching (fresh-device rollback design): "unvouched" while this device waits for another of the account's
+   * devices to answer its question, "vouched" after. Absent: not decided yet, or a cache from before it (a cache that
+   * took a space list then counts as vouched).
+   */
+  spaceListVouch?: "unvouched" | "vouched" | "unknown";
+  /** The nonce this unvouched device asked the account's other devices to answer. */
+  spaceListChallenge?: string;
+  /**
+   * Teams created, or whose invite was accepted, on this device: their state was seen here, not only replayed by the
+   * server. Decides whether a device with no space list on the server is the account's first (fresh-device rollback
+   * design). Absent in caches written before it.
+   */
+  witnessed?: string[];
+  /**
    * Teams whose anchors disagreed in a merge on this device, with the anchor `at` they had then: shown
    * (TEAM_ANCHOR_CONFLICT) until that team's anchor changes (a reset or a new anchor).
    */
@@ -145,6 +165,8 @@ export type CachedTeams = {
    * the signed rules even when the server stops naming a list (design §5.6.4).
    */
   signedTeams?: string[];
+  /** Teams closed at an admin's hand-over (TeamSpace.handover) until a check with them, dropped teams included. */
+  handovers?: ({ teamId: string } & HandoverMark)[];
   /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */
   checkLevels?: { teamId: string; userId?: string; misses: number }[];
   /**

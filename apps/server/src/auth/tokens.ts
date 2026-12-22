@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { sign, verify } from "hono/jwt";
 import type { Config } from "../config.js";
 
@@ -16,18 +16,42 @@ export const hashToken = (token: string): string =>
 export const REFRESH_GRACE_MS = 10_000;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Refresh tokens are `<sessionId>.<secret>`; the session id lets us tell reuse from garbage. */
-export const makeRefreshToken = (sessionId: string): { token: string; hash: string } => {
-  const secret = newToken();
+const NONCE_BYTES = 24;
+const TAG_BYTES = 16;
+/** base64url length of a tagged secret: a nonce and its tag. */
+const TAGGED_CHARS = Math.ceil(((NONCE_BYTES + TAG_BYTES) * 4) / 3);
+
+/** The tag over a refresh token's nonce, bound to its session, under a key derived from JWT_SECRET. */
+const refreshTag = (jwtSecret: string, sessionId: string, nonce: Buffer): Buffer => {
+  const key = createHmac("sha256", jwtSecret).update("vault refresh-token tag v1").digest();
+  return createHmac("sha256", key).update(sessionId.toLowerCase()).update(nonce).digest().subarray(0, TAG_BYTES);
+};
+
+/**
+ * Refresh tokens are `<sessionId>.<secret>`; the session id lets us tell reuse from garbage. The secret is a nonce and
+ * a tag only the server can make, so it can also tell a token it issued for this session, however old, from a guess:
+ * a thief who rotates a stolen token twice is still caught when the real device presents its own (security review
+ * 2026-12-21, finding 8), and a guessed secret still signs nobody out.
+ */
+export const makeRefreshToken = (jwtSecret: string, sessionId: string): { token: string; hash: string } => {
+  const nonce = randomBytes(NONCE_BYTES);
+  const secret = Buffer.concat([nonce, refreshTag(jwtSecret, sessionId, nonce)]).toString("base64url");
   return { token: `${sessionId}.${secret}`, hash: hashToken(secret) };
 };
-export function parseRefreshToken(token: string): { sessionId: string; hash: string } | null {
+/** `issued`: the secret carries this server's tag for this session (any token it made; older ones have none). */
+export function parseRefreshToken(jwtSecret: string, token: string): { sessionId: string; hash: string; issued: boolean } | null {
   const i = token.indexOf(".");
   if (i < 0) return null;
   const sessionId = token.slice(0, i);
   const secret = token.slice(i + 1);
   if (!UUID.test(sessionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(secret)) return null;
-  return { sessionId, hash: hashToken(secret) };
+  let issued = false;
+  if (secret.length === TAGGED_CHARS) {
+    const raw = Buffer.from(secret, "base64url");
+    const tag = raw.subarray(NONCE_BYTES);
+    issued = tag.length === TAG_BYTES && timingSafeEqual(tag, refreshTag(jwtSecret, sessionId, raw.subarray(0, NONCE_BYTES)));
+  }
+  return { sessionId, hash: hashToken(secret), issued };
 }
 
 export type AccessClaims = { userId: string; sessionId: string };

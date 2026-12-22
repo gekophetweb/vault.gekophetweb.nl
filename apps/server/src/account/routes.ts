@@ -10,7 +10,7 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
-import { guardedByEmail, type GuardOutcome } from "../security/guard.js";
+import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
 import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
@@ -48,6 +48,8 @@ const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: 
   kdfSalt: b.salt,
   authHash,
   wrappedAccountKey: b.wrappedAccountKey,
+  // A 2FA setup not confirmed yet was started with the old password: whoever kept its secret must not turn it on now.
+  totpLoginPendingEnc: null,
 });
 
 /** What the server stores for a new recovery key: the hash of its auth secret, and the account key wrapped under it. */
@@ -86,7 +88,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const email = normEmail(b.email);
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
-      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      // The check runs first, also without an account: skipping it would tell by the response time who has one.
+      const ok = await verified(u, b.recoveryAuth);
+      if (!u || !ok) return { res: denied(c), failed: true };
       // This hands out the recovery copy of the account key: whoever holds the recovery key can read the vault from
       // here on, with any copy of its data. Logged, and the owner hears of it (the 2FA code comes at the next step:
       // a code works once, so it isn't asked for twice).
@@ -106,7 +110,9 @@ export function recoveryRoutes(deps: AppDeps): Hono {
     const email = normEmail(b.email);
     const u = await find(email);
     return guardedByEmail(deps, c, email, u?.id, async () => {
-      if (!u || !(await verified(u, b.recoveryAuth))) return { res: denied(c), failed: true };
+      // The check runs first, also without an account: skipping it would tell by the response time who has one.
+      const ok = await verified(u, b.recoveryAuth);
+      if (!u || !ok) return { res: denied(c), failed: true };
       const gate = await recoveryTotpGate(deps, c, u, email, b.totpCode);
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
@@ -186,7 +192,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   /**
@@ -211,7 +217,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyRecoveryKeyChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
-    });
+    }, SIGNED_IN);
   });
 
   /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
@@ -374,7 +380,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
       }
       return { res: c.body(null, 204), failed: false, clear: true };
-    });
+    }, SIGNED_IN);
   });
 
   return app;
@@ -387,7 +393,7 @@ type Totp = { id: string; totpLoginSecretEnc: string | null; totpLoginLastStep: 
  * secret verified. No code: 401 totp_required (not counted). Wrong or replayed code: 401 totp_invalid
  * (counted). Returns null when the action may proceed.
  */
-export async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
+async function totpGate(deps: AppDeps, c: Context, u: Totp, code: string | undefined): Promise<GuardOutcome | null> {
   const enc = u.totpLoginSecretEnc;
   if (!enc) return null;
   if (code === undefined) return { res: fail(c, 401, "totp_required", "Two-factor code required"), failed: false };
@@ -415,7 +421,7 @@ function recoveryTotpGate(
 
 /**
  * The 2FA code after a correct password (`login`), recovery key (`recovery`), or password in a signed-in session
- * (`account`: password and recovery-key change, deletion, account-key change, turning 2FA off), with a lock of its
+ * (`account`: password and recovery-key change, deletion, account-key change, turning 2FA off, deleting a team), with a lock of its
  * own on the whole account: the per-network locks let a 6-digit code be guessed from enough networks. Only a correct code clears it
  * (a sign-in without one, by the owner, doesn't), and the owner is mailed when it locks: the first secret is in
  * someone else's hands. Only someone who holds that secret gets this far, so nobody else can lock the owner out.

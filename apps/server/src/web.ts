@@ -13,9 +13,20 @@ export const CSP = [
   "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'self'",
+  // No plugins (<object>/<embed>): nothing here uses them, and they bypass script-src in old engines.
+  "object-src 'none'",
 ].join("; ");
 
-/** Security headers on every response (API and app alike). HSTS only in production. */
+/**
+ * Production adds upgrade-insecure-requests (with HSTS). Not for a production build opened over plain http on this
+ * machine (e.g. trying the Docker image at http://localhost:3000), where every request would be upgraded to an https
+ * port that isn't there.
+ */
+export const CSP_PRODUCTION = `${CSP}; upgrade-insecure-requests`;
+
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+/** Security headers on every response (API and app alike). HSTS and upgrade-insecure-requests only in production. */
 export function securityHeaders(opts: { production: boolean }): MiddlewareHandler {
   const headers: [string, string][] = [
     ["Content-Security-Policy", CSP],
@@ -26,13 +37,15 @@ export function securityHeaders(opts: { production: boolean }): MiddlewareHandle
     ["Cross-Origin-Opener-Policy", "same-origin"],
     ...(opts.production ? [["Strict-Transport-Security", "max-age=31536000; includeSubDomains"] as [string, string]] : []),
   ];
+  const upgraded: [string, string][] = headers.map(([k, v]) => [k, k === "Content-Security-Policy" ? CSP_PRODUCTION : v]);
   return async (c, next) => {
+    const set = opts.production && !LOCAL_HOST.test(c.req.header("host") ?? "") ? upgraded : headers;
     // Set up front (merged into responses built with c.json/c.body; with @hono/node-server this is
     // what survives the HEAD-from-GET rewrite) and again on the final response, which also covers
     // responses built directly with `new Response`.
-    for (const [k, v] of headers) c.header(k, v);
+    for (const [k, v] of set) c.header(k, v);
     await next();
-    for (const [k, v] of headers) c.res.headers.set(k, v);
+    for (const [k, v] of set) c.res.headers.set(k, v);
   };
 }
 

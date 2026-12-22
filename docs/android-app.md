@@ -194,6 +194,34 @@ pnpm dlx eas-cli build -p android --profile production   # AAB, for Google Play
   testing, Create new release*, add testers, roll it out. `eas.json` has `autoIncrement` for the version
   code.
 
+### A release build on your own machine
+
+`gradlew assembleRelease` also writes `apps/mobile/releases/vault-<version>.apk`. It needs a private key: Expo's
+template signs with a debug key that is public, so anyone could make an "update" that Android installs over the app
+and that then reads its data. The build stops when it would use that key. Once, outside the repository:
+
+```sh
+keytool -genkeypair -v -keystore vault-release.jks -alias vault -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Then in the `.gradle/gradle.properties` of your **home folder** (never the one in the project):
+
+```properties
+vaultReleaseStoreFile=C:/path/outside/the/repo/vault-release.jks
+vaultReleaseStorePassword=...
+vaultReleaseKeyAlias=vault
+vaultReleaseKeyPassword=...
+```
+
+Add `-PreactNativeArchitectures=arm64-v8a` to build for 64-bit phones only (about 50 MB). With all four processor
+types the APK is over 150 MB, more than the 100 MB GitHub accepts for a file.
+
+Back the keystore and its password up: without them no update installs over the app. An APK from EAS has another key,
+so pick one of the two for the phones you hand the app to.
+
+**0.1.25 and 0.1.26 were signed with the debug key.** Do not hand them out. Whoever runs one must sync, uninstall it,
+and install a properly signed build: Android refuses an update with another key.
+
 ### Check the permissions of every release build
 
 Libraries merge their own permissions into the manifest, so `app.config.ts` alone does not show what a
@@ -201,6 +229,8 @@ release asks for (spec §9). Check the built file before every upload. The list 
 
 - `android.permission.CAMERA`, `android.permission.INTERNET`, `android.permission.USE_BIOMETRIC`;
 - `android.permission.USE_FINGERPRINT` (from `androidx.biometric`, needed on API 24-27);
+- `android.permission.ACCESS_NETWORK_STATE` (from `androidx.media3` and Google's `datatransport` libraries: only
+  shows whether the phone is online, and Android grants it without asking);
 - `nl.gekophetweb.vault.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (from `androidx.core`: a signature
   permission of the app itself, which no user sees).
 

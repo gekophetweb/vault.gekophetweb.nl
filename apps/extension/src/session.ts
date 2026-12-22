@@ -1,7 +1,7 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
 import { clearClipboardIfPending } from "./clipboard";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -27,7 +27,21 @@ export type SessionDeps = {
   deviceName?: string;
   /** Empties the clipboard at a lock or sign-out when a copied password is still on it (default: clipboard.ts). */
   clearClipboard?: () => Promise<void>;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: the
+   * account default (off). background.ts sets it from the build (`WXT_ROTATE_SIGN_KEY`; on unless switched off).
+   * This app starts no account-key change itself.
+   */
+  rotateSignKey?: boolean;
 };
+
+/**
+ * Whether this build replaces the signing key with the account key: yes, unless the variable is `0` or `false`.
+ * Off, a stolen old account key keeps its signing key valid.
+ */
+export function rotateSignKeyFromEnv(value: string | undefined): boolean {
+  return value !== "0" && value !== "false";
+}
 
 /** The result of prelogin + one Argon2 run, kept to re-send with a TOTP code. */
 type LoginAttempt = {
@@ -102,6 +116,8 @@ export class ExtensionSession {
   private queue: Promise<unknown> = Promise.resolve();
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
+  /** During a sign-out: the refresh token the logout request sends, held here while storage is already emptied. */
+  private signingOutToken: string | null = null;
   /** Bumped whenever the timers are stopped (lock, sign-out): a `touch` that started before must not write after. */
   private timerGen = 0;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -266,6 +282,8 @@ export class ExtensionSession {
       await this.tokenWrite(() => local.setRefreshToken(res.userId, res.refreshToken));
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -389,6 +407,28 @@ export class ExtensionSession {
     }
   }
 
+  /**
+   * Re-authentication for a sensitive action (deleting a vault): checks the master password against this browser's
+   * cached account record (no network) and returns the `authKey` to send where the server needs proof. Throws
+   * WrongPasswordError for a wrong password.
+   */
+  async confirmPassword(password: string): Promise<string> {
+    const userId = this.st.userId;
+    const rec = this.st.phase === "unlocked" && userId ? await this.deps.storage.getAccount(userId) : null;
+    if (!userId || !rec) throw new VaultError("not_signed_in", "Sign in again on this device");
+    assertKdfParams(rec.kdf, KDF_MIN);
+    const { authKey, wrapKey } = await deriveLoginKeys(password, rec.salt, rec.kdf);
+    try {
+      (await openAccountKey(wrapKey, rec.wrappedAccountKey)).fill(0);
+    } catch (e) {
+      if (e instanceof DecryptError) throw new WrongPasswordError();
+      throw e;
+    } finally {
+      wrapKey.fill(0);
+    }
+    return authKey;
+  }
+
   /** Locks the account and removes the account key and access token from `storage.session`. */
   lock(): Promise<void> {
     return this.run(() => this.doLock());
@@ -415,6 +455,9 @@ export class ExtensionSession {
       // The key in session storage goes before the deadline does (eighth review): a background that stops in between
       // must not find a key with no deadline and open the vault again.
       await session.clearUnlocked();
+      // Locked, the refresh token is only on disk, sealed under the account key (a refresh still under way may put
+      // its new one back in memory: the next unlock seals that).
+      await this.tokenWrite(() => local.lockRefreshTokens());
       await this.stopTimers();
     }
     // The clipboard last: a slow clear doesn't hold the lock up.
@@ -537,7 +580,10 @@ export class ExtensionSession {
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
+    // The logout request still sends the refresh token: held here, not in storage, while it is asked.
+    this.signingOutToken = userId ? await local.getRefreshToken(userId).catch(() => null) : null;
     await attempt(() => session.clearUnlocked());
+    await attempt(() => this.tokenWrite(() => local.lockRefreshTokens()));
     await attempt(() => this.stopTimers());
     await this.clearCopied();
     if (userId) {
@@ -549,6 +595,7 @@ export class ExtensionSession {
     }
     const account = this.acct;
     this.newApi(this.st.server);
+    this.signingOutToken = null;
     this.acct = null;
     this.accessToken = null;
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
@@ -602,7 +649,8 @@ export class ExtensionSession {
     this.newApi(server);
     this.st = { ...this.st, server };
     const last = await local.getLastUser();
-    const refresh = last ? await local.getRefreshToken(last.userId) : null;
+    // Sealed on disk after a browser restart (it opens at the unlock): having one is enough here.
+    const refresh = last ? await local.hasRefreshToken(last.userId) : false;
     const rec = last && refresh ? await this.deps.storage.getAccount(last.userId).catch(() => null) : null;
     const unlocked = await session.getUnlocked();
     if (!last || !refresh || !rec) {
@@ -615,7 +663,10 @@ export class ExtensionSession {
     this.st = { ...this.st, userId: last.userId, email: last.email };
     if (!unlocked || unlocked.userId !== last.userId) {
       unlocked?.accountKey.fill(0);
-      if (unlocked) await session.clearUnlocked();
+      if (unlocked) {
+        await session.clearUnlocked();
+        await local.lockRefreshTokens();
+      }
       await this.stopTimers();
       this.set({ ...this.st, phase: "locked" });
       return;
@@ -626,6 +677,7 @@ export class ExtensionSession {
       unlocked.accountKey.fill(0);
       await this.stopTimers();
       await session.clearUnlocked().catch(() => undefined);
+      await local.lockRefreshTokens().catch(() => undefined);
       this.set({ ...this.st, phase: "locked" });
       return;
     }
@@ -653,6 +705,9 @@ export class ExtensionSession {
     accountKeyVersion: number,
     remember: boolean,
   ): Promise<void> {
+    // The refresh token needs the account key: sealed to disk now (a new or rotated one), or opened from there into
+    // memory (after a browser restart), before anything here asks the server.
+    await this.tokenWrite(() => local.syncRefreshToken(userId, accountKey));
     // The server may end the session while this awaits (a 401 on the keypair upload): then the
     // account opened here is locked again and the key leaves storage.session.
     const epoch = this.epoch;
@@ -693,6 +748,7 @@ export class ExtensionSession {
           accountKeyVersion,
           userKeys: keys ?? null,
           now: () => new Date(this.now()),
+          ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
         });
         account = opened;
         this.acct = account;
@@ -779,7 +835,7 @@ export class ExtensionSession {
 
   private async tokens(): Promise<Tokens | null> {
     const userId = this.st.userId;
-    const refreshToken = userId ? await local.getRefreshToken(userId) : null;
+    const refreshToken = this.signingOutToken ?? (userId ? await local.getRefreshToken(userId) : null);
     if (!refreshToken) return null;
     // No access token yet (after lock or a restart without one): send none, the 401 refreshes.
     return { accessToken: this.accessToken ?? "", refreshToken };

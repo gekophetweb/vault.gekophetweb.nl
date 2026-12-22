@@ -66,11 +66,14 @@ function useActiveTab(): Tab | null {
 export function Main({
   state,
   onSettings,
+  onVaultSettings,
   onStateChanged,
   now,
 }: {
   state: PopupState;
   onSettings: () => void;
+  /** Opens the settings of an extra personal vault (shown while one is chosen in the switcher). */
+  onVaultSettings?: (id: string) => void;
   /** Asks the background for its state again, after a change made here (vault choice). */
   onStateChanged?: () => void;
   now?: () => number;
@@ -198,6 +201,7 @@ export function Main({
   }
 
   const showVault = state.vaultChoice === "all";
+  const chosenPersonal = state.vaults.find((v) => v.id === state.vaultChoice && v.kind === "personal");
   const rows = (list: Row[], suggested: boolean) => list.map((row) => rowOf(row, suggested));
   const rowOf = (row: Row, suggested: boolean) => (
       <ItemRow
@@ -223,6 +227,11 @@ export function Main({
       )}
       <header className="main-head">
         <VaultSwitcher state={state} onStateChanged={onStateChanged} />
+        {onVaultSettings && chosenPersonal && (
+          <button type="button" className="btn btn-small" aria-label="Vault settings" title="Vault settings" onClick={() => onVaultSettings(chosenPersonal.id)}>
+            ⚙
+          </button>
+        )}
         <button type="button" className="btn btn-small" aria-label="Add item" title="Add item" onClick={() => setScreen({ kind: "form", item: null })}>
           +
         </button>

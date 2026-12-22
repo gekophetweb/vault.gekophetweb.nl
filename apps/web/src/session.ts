@@ -18,6 +18,7 @@ import {
   LOGIN_EXPIRED,
   LOGIN_EXPIRED_MESSAGE,
   assertLoginMatchesPrelogin,
+  assertSignKeyKept,
   PASSWORD_CHANGED_ELSEWHERE,
   PASSWORD_CHANGED_MESSAGE,
   ROTATION_UNCERTAIN,
@@ -177,7 +178,8 @@ export type LoginAttempt = {
 
 /**
  * Recovery after the recovery key checked out. `rewrap` (the new password's keys) is kept only to
- * re-send the same material with a TOTP code; it is tied to the exact password it was made from.
+ * re-send the same material with a TOTP code or after a lost reply. The password itself is not kept:
+ * a password given again is checked against `material` with one more Argon2 run.
  */
 export type RecoveryState = {
   readonly email: string;
@@ -186,7 +188,6 @@ export type RecoveryState = {
   /** When the recovery key was taken: the new password is taken for RECOVERY_TTL_MS at most (ninth review). */
   readonly at: number;
   rewrap: {
-    password: string;
     material: Awaited<ReturnType<typeof rewrapForNewPassword>>;
     /** The new recovery key sent with it (the one just used stops working). */
     recovery: Awaited<ReturnType<typeof createRecoveryMaterial>>;
@@ -198,6 +199,19 @@ export const RECOVERY_TTL_MS = LOGIN_ATTEMPT_TTL_MS;
 /** `VaultError` code: the recovery took longer than RECOVERY_TTL_MS. */
 export const RECOVERY_EXPIRED = "recovery_expired";
 export const RECOVERY_EXPIRED_MESSAGE = "The recovery took too long. Enter your recovery key again.";
+
+/** `VaultError` code: finishRecovery was asked to re-send kept keys, but none are kept (enter the new password again). */
+export const RECOVERY_PASSWORD_NEEDED = "recovery_password_needed";
+export const RECOVERY_PASSWORD_NEEDED_MESSAGE = "Enter your new master password again.";
+
+/** Whether `password` is the one `material` was made from: one Argon2 run with its salt and KDF. */
+async function sameRewrapPassword(material: RecoveryRewrap["material"], password: string): Promise<boolean> {
+  const { authKey, wrapKey } = await deriveLoginKeys(password, material.salt, material.kdf);
+  wrapKey.fill(0);
+  return authKey === material.authKey;
+}
+
+type RecoveryRewrap = NonNullable<RecoveryState["rewrap"]>;
 
 /** Wipes a recovery's keys (it can't be finished after). */
 export function wipeRecovery(r: RecoveryState): void {
@@ -245,6 +259,11 @@ export type SessionDeps = {
    * default applies: on (release B). main.tsx sets it from the build (`signedRostersFromEnv`).
    */
   signedRosters?: boolean;
+  /**
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: the account default (off); the build passes on unless switched off.
+   * main.tsx sets it from the build (`rotateSignKeyFromEnv`).
+   */
+  rotateSignKey?: boolean;
 };
 
 /**
@@ -253,6 +272,14 @@ export type SessionDeps = {
  */
 export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boolean {
   return env.VITE_SIGNED_ROSTERS !== "false";
+}
+
+/**
+ * Whether this build replaces the signing key with the account key: yes, unless it is built with
+ * `VITE_ROTATE_SIGN_KEY` as `0` or `false`. Off, a stolen old account key keeps its signing key valid.
+ */
+export function rotateSignKeyFromEnv(env: { VITE_ROTATE_SIGN_KEY?: string }): boolean {
+  return env.VITE_ROTATE_SIGN_KEY !== "0" && env.VITE_ROTATE_SIGN_KEY !== "false";
 }
 
 type LastUser = { userId: string; email: string };
@@ -284,7 +311,12 @@ export const writerLockName = (userId: string) => `vault:${userId}`;
  *   old ones) get no guard: the session proceeds as if the lock were free.
  */
 export class Session {
-  readonly api: ApiClient;
+  /**
+   * The client of this signed-in stretch, replaced at every sign-in (`newApi`): read it here each time, don't keep it.
+   * A request still running from the user before belongs to an older one, whose token callbacks do nothing.
+   */
+  api!: ApiClient;
+  private apiEpoch = 0;
   /** The open account: the personal vault and the teams (locked or unlocked), or null when signed out. */
   account: VaultAccount | null = null;
   /** The account's personal vault (locked or unlocked), or null when signed out. */
@@ -323,13 +355,7 @@ export class Session {
 
   constructor(private readonly deps: SessionDeps) {
     this.kdfMin = deps.kdfMin ?? KDF_MIN;
-    this.api = createApiClient({
-      baseUrl: deps.baseUrl ?? "",
-      ...(deps.fetch ? { fetch: deps.fetch } : {}),
-      getTokens: () => this.tokens(),
-      setTokens: (t) => this.storeTokens(t),
-      onLoggedOut: (presented) => this.signedOutByServer(presented),
-    });
+    this.newApi();
     this.ready = this.restore();
     // Signed out in another tab (it removed the last user): this tab closes its vault too, at once.
     const target = deps.events ?? (typeof window !== "undefined" ? window : null);
@@ -489,6 +515,7 @@ export class Session {
     // From here the server holds a session for us: any failure below must end it again, or a
     // half-signed-in state (tokens stored, no vault) would be left behind.
     this.notice = null;
+    this.newApi();
     this.accessToken = res.accessToken;
     // Not announced yet: listeners hear "unlocked" once the vault is open.
     this.st = { phase: this.st.phase, userId: res.userId, email: a.email };
@@ -496,6 +523,8 @@ export class Session {
     try {
       assertKdfParams(res.kdf, this.kdfMin);
       assertLoginMatchesPrelogin(a, res);
+      // The server never removes a signing key: an answer without the one this device had is refused.
+      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -747,6 +776,8 @@ export class Session {
     const account = this.openAccountOrNull();
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
     if (!userId || !account || !rec) throw new VaultError("not_signed_in", "Unlock the vault first");
+    // Without a signing key the keypair can't be replaced (SIGN_KEYS_UNAVAILABLE): said before the password is asked for.
+    account.signKeys();
     const { authKey, accountKey } = await this.confirmPassword(password);
     let rotated: RotatedAccount | null = null;
     try {
@@ -773,6 +804,14 @@ export class Session {
         currentAuthKey: authKey,
         ...(totpCode ? { totpCode } : {}),
         userKeys: account.userKeysDto(),
+        // With the signing key replaced too, the change needs the hand-overs and the former key's record (it refuses without).
+        ...(account.rotateSignKey
+          ? {
+              rotateSignKey: true,
+              handovers: (next, oldSign) => account.handoverLists(next, oldSign),
+              recordFormerSignKey: (k) => account.addFormerSignKey(k),
+            }
+          : {}),
       });
       return await this.openRotated(userId, rec, account, accountKey, rotated, ended);
     } catch (e) {
@@ -940,10 +979,12 @@ export class Session {
 
   /**
    * Sets the new master password. The keys derived from it are re-used only to re-send the very
-   * same password with a TOTP code (`totp_required` / `totp_invalid`); a different password, or
-   * any other failure, derives them again, so the server never gets keys for a stale password.
+   * same password with a TOTP code (`totp_required` / `totp_invalid`) or after a lost reply; a
+   * different password, or any other failure, derives them again, so the server never gets keys for
+   * a stale password. `newPassword` null re-sends the kept keys (the TOTP step, where the form no
+   * longer holds the password); it throws RECOVERY_PASSWORD_NEEDED when none are kept.
    */
-  async finishRecovery(r: RecoveryState, newPassword: string, totpCode?: string): Promise<{ recoveryKey: string }> {
+  async finishRecovery(r: RecoveryState, newPassword: string | null, totpCode?: string): Promise<{ recoveryKey: string }> {
     // A recovery left open (the account key in memory, the next step only a new password away) ends: whoever comes
     // to this screen later starts again with the recovery key (ninth review).
     if ((this.deps.now ?? Date.now)() - r.at > RECOVERY_TTL_MS) {
@@ -951,9 +992,10 @@ export class Session {
       throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
     }
     if (r.accountKey.every((b) => b === 0)) throw new VaultError(RECOVERY_EXPIRED, RECOVERY_EXPIRED_MESSAGE);
-    if (!r.rewrap || r.rewrap.password !== newPassword) {
+    if (newPassword === null) {
+      if (!r.rewrap) throw new VaultError(RECOVERY_PASSWORD_NEEDED, RECOVERY_PASSWORD_NEEDED_MESSAGE);
+    } else if (!r.rewrap || !(await sameRewrapPassword(r.rewrap.material, newPassword))) {
       r.rewrap = {
-        password: newPassword,
         material: await rewrapForNewPassword(r.accountKey, newPassword),
         recovery: await createRecoveryMaterial(r.accountKey),
       };
@@ -1099,6 +1141,7 @@ export class Session {
             accountKeyVersion,
             userKeys: keys,
             ...(this.deps.signedRosters === undefined ? {} : { signedRosters: this.deps.signedRosters }),
+            ...(this.deps.rotateSignKey === undefined ? {} : { rotateSignKey: this.deps.rotateSignKey }),
           });
           this.account = account;
           this.vault = account.personal;
@@ -1224,6 +1267,27 @@ export class Session {
     this.releasing = settled;
     void settled.then(() => {
       if (this.releasing === settled) this.releasing = null;
+    });
+  }
+
+  /**
+   * A fresh ApiClient; the previous one's callbacks go quiet. Without it, an answer for the last user that came after
+   * the next one signed in on this tab would store that user's tokens as this one's, or send their request again as
+   * this one.
+   */
+  private newApi(): void {
+    const epoch = ++this.apiEpoch;
+    const current = () => epoch === this.apiEpoch;
+    this.api = createApiClient({
+      baseUrl: this.deps.baseUrl ?? "",
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      getTokens: () => (current() ? this.tokens() : null),
+      setTokens: (t) => {
+        if (current()) this.storeTokens(t);
+      },
+      onLoggedOut: (presented) => {
+        if (current()) this.signedOutByServer(presented);
+      },
     });
   }
 

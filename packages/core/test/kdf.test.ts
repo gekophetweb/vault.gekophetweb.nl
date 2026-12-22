@@ -7,6 +7,7 @@ import {
   deriveSubKeys,
   fromB64url,
   hkdf,
+  KDF_MAX,
   KdfParamsError,
   setArgon2id,
   toB64url,
@@ -67,7 +68,8 @@ describe("setArgon2id", () => {
     const calls: Parameters<Argon2idFn>[0][] = [];
     const out = new Uint8Array(32).fill(9);
     setArgon2id(async (args) => {
-      calls.push(args);
+      // A copy: deriveMasterKey wipes the password bytes once Argon2id has run.
+      calls.push({ ...args, password: args.password.slice() });
       return out;
     });
     const salt = new Uint8Array(16).fill(1);
@@ -121,6 +123,47 @@ describe("deriveMasterKey validation", () => {
     const err = await deriveMasterKey("pw", new Uint8Array(16), FAST).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(KdfParamsError);
     expect((err as KdfParamsError).code).toBe("kdf_params");
+  });
+
+  it("refuses params above KDF_MAX or below what Argon2id can run, before running it", async () => {
+    let calls = 0;
+    setArgon2id(async () => {
+      calls++;
+      return new Uint8Array(32);
+    });
+    for (const p of [
+      { memoryKiB: KDF_MAX.memoryKiB + 1 },
+      { iterations: KDF_MAX.iterations + 1 },
+      { parallelism: KDF_MAX.parallelism + 1 },
+      { parallelism: 0 },
+      { parallelism: 1.5 },
+      { memoryKiB: 0 },
+      { memoryKiB: -1 },
+      { memoryKiB: 1024.5 },
+      { memoryKiB: Number.NaN },
+      { memoryKiB: 16, parallelism: 4 },
+      { iterations: 0 },
+      { iterations: 1.5 },
+    ]) {
+      await expect(deriveMasterKey("pw", new Uint8Array(16), { ...FAST, ...p }), JSON.stringify(p)).rejects.toBeInstanceOf(
+        KdfParamsError,
+      );
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("allows cheap params below the login minimum (exports and tests use them)", async () => {
+    await expect(deriveMasterKey("pw", new Uint8Array(16), { ...FAST, memoryKiB: 8 })).resolves.toHaveLength(32);
+  });
+
+  it("wipes the encoded password bytes once Argon2id has run", async () => {
+    let seen: Uint8Array | undefined;
+    setArgon2id(async (args) => {
+      seen = args.password;
+      return new Uint8Array(32);
+    });
+    await deriveMasterKey("hunter2", new Uint8Array(16), FAST);
+    expect(seen).toEqual(new Uint8Array(7));
   });
 
   it("DEFAULT_KDF is frozen", () => {

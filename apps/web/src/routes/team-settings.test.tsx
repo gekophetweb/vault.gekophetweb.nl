@@ -326,3 +326,78 @@ describe("team settings: a warning about the key this device holds", () => {
     w.session.dispose();
   });
 });
+
+describe("team settings: allowed networks", () => {
+  it("an admin sees the list and their current IP, and saves one entry per line", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.ipAllowlist = ["10.0.0.0/8"];
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    expect(await block.findByText(/Your current IP: 203\.0\.113\.9/)).toBeTruthy();
+    // Locked out admins can't undo it: the block says how that happens.
+    expect(block.getByText(/Add both your IPv4 and IPv6 address/)).toBeTruthy();
+    expect(block.getByText(/an address that changes \(most home connections\)/)).toBeTruthy();
+    const box = block.getByLabelText("IP addresses and ranges, one per line") as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("10.0.0.0/8"));
+    await user.clear(box);
+    await user.type(box, " 203.0.113.9 {enter}{enter}10.0.0.0/8");
+    await user.click(block.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(w.server.state.requests.some((r) => r.path.endsWith("/ip-allowlist") && JSON.stringify(r.body) === JSON.stringify({ entries: ["203.0.113.9", "10.0.0.0/8"], previous: ["10.0.0.0/8"] }))).toBe(true));
+    await waitFor(() => expect(box.value).toBe("203.0.113.9/32\n10.0.0.0/8"));
+    w.session.dispose();
+  });
+
+  it("shows why a list that would lock the admin out was refused", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.ipLockOut = true;
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    await user.type(block.getByLabelText("IP addresses and ranges, one per line"), "10.0.0.0/8");
+    await user.click(block.getByRole("button", { name: "Save" }));
+    expect((await block.findByRole("alert")).textContent).toMatch(/must include the network you are on now/);
+    w.session.dispose();
+  });
+
+  it("shows the list as it is now when another admin saved first", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    const box = block.getByLabelText("IP addresses and ranges, one per line") as HTMLTextAreaElement;
+    await block.findByText(/Your current IP: 203\.0\.113\.9/);
+    w.server.state.ipAllowlist = ["198.51.100.0/24", "203.0.113.9/32"];
+    await user.type(box, "10.0.0.0/8");
+    await user.click(block.getByRole("button", { name: "Save" }));
+    expect((await block.findByRole("alert")).textContent).toMatch(/Another admin changed the allowed networks/);
+    await waitFor(() => expect(box.value).toBe("198.51.100.0/24\n203.0.113.9/32"));
+    // Saving again is over the list now shown.
+    await user.click(block.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(block.queryByRole("alert")).toBeNull());
+    expect(w.server.state.ipAllowlist).toEqual(["198.51.100.0/24", "203.0.113.9/32"]);
+    w.session.dispose();
+  });
+
+  it("a member doesn't see it", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByRole("heading", { level: 1, name: "Ops" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Allowed networks" })).toBeNull();
+    w.session.dispose();
+  });
+
+  it("a team used from outside its networks says so", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    w.world.team(teamId).ipRestricted = true;
+    await w.session.syncAndWait();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("This team can only be used from approved networks. You're not on one right now.")).toBeTruthy();
+    w.session.dispose();
+  });
+});
