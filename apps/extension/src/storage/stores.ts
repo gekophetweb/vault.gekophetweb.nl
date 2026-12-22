@@ -1,6 +1,17 @@
 import { browser } from "wxt/browser";
 import type { RegionsInfo } from "@vault/api-client";
-import { DEFAULT_PASSWORD_OPTIONS, fromB64url, toB64url, type PassphraseOptions, type PasswordOptions } from "@vault/core";
+import {
+  DEFAULT_PASSWORD_OPTIONS,
+  decrypt,
+  encrypt,
+  fromB64url,
+  fromUtf8,
+  hkdf,
+  toB64url,
+  utf8,
+  type PassphraseOptions,
+  type PasswordOptions,
+} from "@vault/core";
 
 export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
 export const AUTO_LOCK_CHOICES = [1, 5, 15, 60, 0] as const;
@@ -29,7 +40,64 @@ async function read<T>(a: "local" | "session", key: string): Promise<T | undefin
   return (await area[a].get(key))[key] as T | undefined;
 }
 
-/** Settings and the refresh token: persisted, never the account key. */
+/**
+ * The refresh token is never on disk in the clear (a copied browser profile, or malware reading it, would get a
+ * live server session for up to 30 days). On disk (`storage.local`, REFRESH_DISK) it is AES-GCM under a key derived
+ * from the account key, bound to the user id, so it needs the master password to use; in the clear only in
+ * `storage.session` (REFRESH_MEMORY: memory, gone when the browser closes), where every use reads it. An unlock moves
+ * it between the two (`local.syncRefreshToken`). LEGACY_DISK is the plaintext map of older versions, moved over then.
+ */
+const REFRESH_DISK = "refreshTokensEnc";
+const REFRESH_MEMORY = "refreshTokens";
+const LEGACY_DISK = "refreshTokens";
+const REFRESH_INFO = "vault-ext-refresh-v1";
+const refreshAad = (userId: string) => utf8(`ext-refresh:${userId}`);
+
+async function refreshKey(accountKey: Uint8Array): Promise<Uint8Array> {
+  return hkdf(accountKey, REFRESH_INFO);
+}
+
+async function sealRefresh(userId: string, token: string, accountKey: Uint8Array): Promise<string> {
+  const key = await refreshKey(accountKey);
+  try {
+    return await encrypt(key, utf8(token), refreshAad(userId));
+  } finally {
+    key.fill(0);
+  }
+}
+
+async function openRefresh(userId: string, enc: string, accountKey: Uint8Array): Promise<string | null> {
+  const key = await refreshKey(accountKey);
+  try {
+    return fromUtf8(await decrypt(key, enc, refreshAad(userId)));
+  } catch {
+    // Another account key (changed on another device since): this copy is no use, sign in again.
+    return null;
+  } finally {
+    key.fill(0);
+  }
+}
+
+/** This user's account key, while the account is unlocked in this browser (the caller wipes it). */
+async function unlockedKeyOf(userId: string): Promise<Uint8Array | null> {
+  const u = await read<{ userId: string; accountKey: string }>("session", "unlocked");
+  return u && u.userId === userId ? fromB64url(u.accountKey) : null;
+}
+
+async function writeDisk(userId: string, token: string, accountKey: Uint8Array): Promise<void> {
+  const enc = await sealRefresh(userId, token, accountKey);
+  const all = (await read<Record<string, string>>("local", REFRESH_DISK)) ?? {};
+  await area.local.set({ [REFRESH_DISK]: { ...all, [userId]: enc } });
+  // The plaintext of an older version goes once this user's token is sealed.
+  const legacy = await read<Record<string, string>>("local", LEGACY_DISK);
+  if (legacy && userId in legacy) {
+    const { [userId]: _gone, ...rest } = legacy;
+    if (Object.keys(rest).length === 0) await area.local.remove(LEGACY_DISK);
+    else await area.local.set({ [LEGACY_DISK]: rest });
+  }
+}
+
+/** Settings and the refresh token (sealed, see REFRESH_DISK): persisted, never the account key. */
 export const local = {
   async getServer(): Promise<string> {
     return (await read<string>("local", "server")) ?? DEFAULT_SERVER;
@@ -47,19 +115,78 @@ export const local = {
   },
   setLastUser: (u: { userId: string; email: string }) => area.local.set({ lastUser: u }),
 
+  /**
+   * The refresh token to send: the one in memory, or an older version's plaintext one (until the next unlock seals
+   * it). Null after a browser restart until the unlock: the sealed copy needs the account key (`syncRefreshToken`).
+   */
   async getRefreshToken(userId: string): Promise<string | null> {
-    return (await read<Record<string, string>>("local", "refreshTokens"))?.[userId] ?? null;
+    return (
+      (await read<Record<string, string>>("session", REFRESH_MEMORY))?.[userId] ??
+      (await read<Record<string, string>>("local", LEGACY_DISK))?.[userId] ??
+      null
+    );
   },
+  /** Whether this user has a refresh token here at all (in memory, sealed on disk, or an older plaintext one). */
+  async hasRefreshToken(userId: string): Promise<boolean> {
+    if ((await local.getRefreshToken(userId)) !== null) return true;
+    return (await read<Record<string, string>>("local", REFRESH_DISK))?.[userId] !== undefined;
+  },
+  /**
+   * A new refresh token: in memory, and sealed on disk while this user's account is unlocked. While it is locked
+   * (a refresh that was under way) the disk copy is sealed again at the next unlock (`syncRefreshToken`).
+   */
   async setRefreshToken(userId: string, token: string): Promise<void> {
-    const all = (await read<Record<string, string>>("local", "refreshTokens")) ?? {};
-    await area.local.set({ refreshTokens: { ...all, [userId]: token } });
+    const all = (await read<Record<string, string>>("session", REFRESH_MEMORY)) ?? {};
+    await area.session.set({ [REFRESH_MEMORY]: { ...all, [userId]: token } });
+    const key = await unlockedKeyOf(userId);
+    if (!key) return;
+    try {
+      await writeDisk(userId, token, key);
+    } finally {
+      key.fill(0);
+    }
   },
-  clearRefreshTokens: () => area.local.remove("refreshTokens"),
+  /**
+   * At an unlock with `accountKey`: the token in memory (or an older version's plaintext one) is sealed to disk;
+   * without one (after a browser restart) the sealed copy is opened into memory. A copy the key can't open is dropped.
+   */
+  async syncRefreshToken(userId: string, accountKey: Uint8Array): Promise<void> {
+    const current = await local.getRefreshToken(userId);
+    if (current !== null) {
+      await writeDisk(userId, current, accountKey);
+      const all = (await read<Record<string, string>>("session", REFRESH_MEMORY)) ?? {};
+      if (all[userId] !== current) await area.session.set({ [REFRESH_MEMORY]: { ...all, [userId]: current } });
+      return;
+    }
+    const enc = (await read<Record<string, string>>("local", REFRESH_DISK))?.[userId];
+    if (enc === undefined) return;
+    const token = await openRefresh(userId, enc, accountKey);
+    if (token === null) {
+      const { [userId]: _gone, ...rest } = (await read<Record<string, string>>("local", REFRESH_DISK)) ?? {};
+      await area.local.set({ [REFRESH_DISK]: rest });
+      return;
+    }
+    const all = (await read<Record<string, string>>("session", REFRESH_MEMORY)) ?? {};
+    await area.session.set({ [REFRESH_MEMORY]: { ...all, [userId]: token } });
+  },
+  /** At a lock: the refresh token in the clear goes from memory; the sealed copy on disk opens at the next unlock. */
+  async lockRefreshTokens(): Promise<void> {
+    await area.session.remove(REFRESH_MEMORY);
+  },
+  async clearRefreshTokens(): Promise<void> {
+    await area.session.remove(REFRESH_MEMORY);
+    await area.local.remove([REFRESH_DISK, LEGACY_DISK]);
+  },
   /** Drops every other user's refresh token (one signed-in user per browser profile). */
   async retainRefreshToken(userId: string): Promise<void> {
-    const token = await local.getRefreshToken(userId);
-    if (token === null) await area.local.remove("refreshTokens");
-    else await area.local.set({ refreshTokens: { [userId]: token } });
+    const only = async (a: "local" | "session", key: string) => {
+      const v = (await read<Record<string, string>>(a, key))?.[userId];
+      if (v === undefined) await area[a].remove(key);
+      else await area[a].set({ [key]: { [userId]: v } });
+    };
+    await only("session", REFRESH_MEMORY);
+    await only("local", REFRESH_DISK);
+    await only("local", LEGACY_DISK);
   },
 
   async getAutoLockMinutes(): Promise<number> {

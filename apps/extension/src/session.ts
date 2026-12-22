@@ -116,6 +116,8 @@ export class ExtensionSession {
   private queue: Promise<unknown> = Promise.resolve();
   /** Refresh-token writes in order: a stale write checks again right before it lands. */
   private tokenWrites: Promise<unknown> = Promise.resolve();
+  /** During a sign-out: the refresh token the logout request sends, held here while storage is already emptied. */
+  private signingOutToken: string | null = null;
   /** Bumped whenever the timers are stopped (lock, sign-out): a `touch` that started before must not write after. */
   private timerGen = 0;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -453,6 +455,9 @@ export class ExtensionSession {
       // The key in session storage goes before the deadline does (eighth review): a background that stops in between
       // must not find a key with no deadline and open the vault again.
       await session.clearUnlocked();
+      // Locked, the refresh token is only on disk, sealed under the account key (a refresh still under way may put
+      // its new one back in memory: the next unlock seals that).
+      await this.tokenWrite(() => local.lockRefreshTokens());
       await this.stopTimers();
     }
     // The clipboard last: a slow clear doesn't hold the lock up.
@@ -575,7 +580,10 @@ export class ExtensionSession {
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
+    // The logout request still sends the refresh token: held here, not in storage, while it is asked.
+    this.signingOutToken = userId ? await local.getRefreshToken(userId).catch(() => null) : null;
     await attempt(() => session.clearUnlocked());
+    await attempt(() => this.tokenWrite(() => local.lockRefreshTokens()));
     await attempt(() => this.stopTimers());
     await this.clearCopied();
     if (userId) {
@@ -587,6 +595,7 @@ export class ExtensionSession {
     }
     const account = this.acct;
     this.newApi(this.st.server);
+    this.signingOutToken = null;
     this.acct = null;
     this.accessToken = null;
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
@@ -640,7 +649,8 @@ export class ExtensionSession {
     this.newApi(server);
     this.st = { ...this.st, server };
     const last = await local.getLastUser();
-    const refresh = last ? await local.getRefreshToken(last.userId) : null;
+    // Sealed on disk after a browser restart (it opens at the unlock): having one is enough here.
+    const refresh = last ? await local.hasRefreshToken(last.userId) : false;
     const rec = last && refresh ? await this.deps.storage.getAccount(last.userId).catch(() => null) : null;
     const unlocked = await session.getUnlocked();
     if (!last || !refresh || !rec) {
@@ -653,7 +663,10 @@ export class ExtensionSession {
     this.st = { ...this.st, userId: last.userId, email: last.email };
     if (!unlocked || unlocked.userId !== last.userId) {
       unlocked?.accountKey.fill(0);
-      if (unlocked) await session.clearUnlocked();
+      if (unlocked) {
+        await session.clearUnlocked();
+        await local.lockRefreshTokens();
+      }
       await this.stopTimers();
       this.set({ ...this.st, phase: "locked" });
       return;
@@ -664,6 +677,7 @@ export class ExtensionSession {
       unlocked.accountKey.fill(0);
       await this.stopTimers();
       await session.clearUnlocked().catch(() => undefined);
+      await local.lockRefreshTokens().catch(() => undefined);
       this.set({ ...this.st, phase: "locked" });
       return;
     }
@@ -691,6 +705,9 @@ export class ExtensionSession {
     accountKeyVersion: number,
     remember: boolean,
   ): Promise<void> {
+    // The refresh token needs the account key: sealed to disk now (a new or rotated one), or opened from there into
+    // memory (after a browser restart), before anything here asks the server.
+    await this.tokenWrite(() => local.syncRefreshToken(userId, accountKey));
     // The server may end the session while this awaits (a 401 on the keypair upload): then the
     // account opened here is locked again and the key leaves storage.session.
     const epoch = this.epoch;
@@ -818,7 +835,7 @@ export class ExtensionSession {
 
   private async tokens(): Promise<Tokens | null> {
     const userId = this.st.userId;
-    const refreshToken = userId ? await local.getRefreshToken(userId) : null;
+    const refreshToken = this.signingOutToken ?? (userId ? await local.getRefreshToken(userId) : null);
     if (!refreshToken) return null;
     // No access token yet (after lock or a restart without one): send none, the 401 refreshes.
     return { accessToken: this.accessToken ?? "", refreshToken };

@@ -40,6 +40,48 @@ describe("local store", () => {
     expect(await local.getRefreshToken("B")).toBeNull();
   });
 
+  it("seals the refresh token on disk under the account key; only an unlock with that key opens it", async () => {
+    const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    await session.setUnlocked({ userId: "A", accountKey: key, accessToken: null });
+    await local.setRefreshToken("A", "secret-token");
+    expect(JSON.stringify(await browser.storage.local.get())).not.toContain("secret-token");
+    expect(await local.getRefreshToken("A")).toBe("secret-token");
+    // The browser closes: only the sealed copy is left.
+    await browser.storage.session.clear();
+    expect(await local.getRefreshToken("A")).toBeNull();
+    expect(await local.hasRefreshToken("A")).toBe(true);
+    // Another key (the account key changed elsewhere) can't open it, and the copy is dropped.
+    await local.syncRefreshToken("A", new Uint8Array(32).fill(9));
+    expect(await local.getRefreshToken("A")).toBeNull();
+    expect(await local.hasRefreshToken("A")).toBe(false);
+  });
+
+  it("the sealed copy opens with the right key, bound to its user", async () => {
+    const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    await session.setUnlocked({ userId: "A", accountKey: key, accessToken: null });
+    await local.setRefreshToken("A", "secret-token");
+    await browser.storage.session.clear();
+    // Moved to another user id, it doesn't open (the user id is in the associated data).
+    const { refreshTokensEnc } = (await browser.storage.local.get("refreshTokensEnc")) as { refreshTokensEnc: Record<string, string> };
+    await browser.storage.local.set({ refreshTokensEnc: { B: refreshTokensEnc.A } });
+    await local.syncRefreshToken("B", key);
+    expect(await local.getRefreshToken("B")).toBeNull();
+    await browser.storage.local.set({ refreshTokensEnc });
+    await local.syncRefreshToken("A", key);
+    expect(await local.getRefreshToken("A")).toBe("secret-token");
+  });
+
+  it("lockRefreshTokens drops only the copy in memory; clearRefreshTokens drops both", async () => {
+    const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    await session.setUnlocked({ userId: "A", accountKey: key, accessToken: null });
+    await local.setRefreshToken("A", "t");
+    await local.lockRefreshTokens();
+    expect(await local.getRefreshToken("A")).toBeNull();
+    expect(await local.hasRefreshToken("A")).toBe(true);
+    await local.clearRefreshTokens();
+    expect(await local.hasRefreshToken("A")).toBe(false);
+  });
+
   it("auto-lock defaults to 15, accepts the choices and falls back for anything else", async () => {
     expect(await local.getAutoLockMinutes()).toBe(15);
     for (const m of [1, 5, 15, 60, 0]) {
