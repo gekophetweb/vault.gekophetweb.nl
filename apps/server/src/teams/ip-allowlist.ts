@@ -1,3 +1,4 @@
+import { Resolver } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 
 /** Most entries one team's allowlist may hold. */
@@ -58,7 +59,7 @@ function bigToV6(n: bigint): string {
 }
 
 /**
- * One allowlist entry as stored: an address or a CIDR range, trimmed, with its host bits zeroed (`10.1.2.3/8` →
+ * One address or range as stored: an address or a CIDR range, trimmed, with its host bits zeroed (`10.1.2.3/8` →
  * `10.0.0.0/8`); a bare address gets /32 or /128. Null when it is neither.
  */
 export function normalizeEntry(raw: string): string | null {
@@ -84,36 +85,193 @@ export function normalizeEntry(raw: string): string | null {
   return `${family === 4 ? bigToV4(net) : bigToV6(net)}/${prefix}`;
 }
 
-/** Matchers of lists checked lately, by the list: a team is checked on every request, its list seldom changes. */
-const matchers = new Map<string, BlockList>();
+/** Most host names one team's allowlist may hold: each one is a DNS lookup while a request waits. */
+export const MAX_HOST_ENTRIES = 10;
+/** Longest comment behind an entry. */
+export const MAX_COMMENT = 60;
+
+export type Entry = {
+  /** What is matched: a normalized range, or a host name in lower case. */
+  value: string;
+  host: boolean;
+  comment: string;
+  /** The entry as stored and shown: the value, and `# comment` when there is one. */
+  text: string;
+};
+
+const LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * A full host name (`remote.example.com`) in lower case, or null. A name without a dot is refused: it would be looked
+ * up as another container or machine near the server. So is one whose last part has no letter (`1.2.3.999`).
+ */
+function normalizeHost(raw: string): string | null {
+  const host = raw.toLowerCase().replace(/\.$/, "");
+  const labels = host.split(".");
+  if (host.length > 253 || labels.length < 2 || !labels.every((l) => LABEL.test(l))) return null;
+  return /[a-z]/.test(labels.at(-1)!) ? host : null;
+}
+
+/** One line of an allowlist: an address, range or host name, with an optional `# comment`. Null when it is none. */
+export function parseEntry(raw: string): Entry | null {
+  const at = raw.indexOf("#");
+  const head = (at < 0 ? raw : raw.slice(0, at)).trim();
+  const net = normalizeEntry(head);
+  const value = net ?? normalizeHost(head);
+  if (!value) return null;
+  // One line, nothing invisible: a line break would show as another entry in the settings.
+  const comment = at < 0 ? "" : raw.slice(at + 1).replace(/[\p{C}\p{Z}]+/gu, " ").trim();
+  return { value, host: net === null, comment, text: comment ? `${value} # ${comment}` : value };
+}
+
+type Family = 4 | 6;
+type Resolve = (host: string, family: Family) => Promise<string[]>;
+type Known = {
+  addrs: ReadonlySet<string>;
+  /** When DNS last gave an answer (also "no such name"). */
+  answered: number;
+  /** When to ask again. */
+  next: number;
+};
+
+const LOOKUP_TTL_MS = 60_000;
+/** After a failed lookup: not again on every request. */
+const RETRY_MS = 10_000;
+/** How long the last addresses stay good while DNS gives no answer. */
+const OUTAGE_GRACE_MS = 3_600_000;
+const LOOKUP_TIMEOUT_MS = 2_000;
+/** A waiting request holds a database connection (of 10), so DNS may never hold them all. */
+const MAX_WAITING = 4;
+const MAX_KNOWN = 2_000;
+const NONE: ReadonlySet<string> = new Set();
+
+const systemResolve: Resolve = (host, family) => {
+  const r = new Resolver({ timeout: 1_500, tries: 1 });
+  return family === 4 ? r.resolve4(host) : r.resolve6(host);
+};
+
+/** The addresses allowlist host names point to, remembered for a minute. A name without an answer matches nobody. */
+export class HostLookup {
+  resolve: Resolve;
+  private readonly clock: () => number;
+  private readonly timeoutMs: number;
+  private readonly known = new Map<string, Known>();
+  private readonly pending = new Map<string, Promise<void>>();
+  private waiting = 0;
+
+  constructor(opts: { resolve?: Resolve; clock?: () => number; timeoutMs?: number } = {}) {
+    this.resolve = opts.resolve ?? systemResolve;
+    this.clock = opts.clock ?? Date.now;
+    this.timeoutMs = opts.timeoutMs ?? LOOKUP_TIMEOUT_MS;
+  }
+
+  /** Forgets everything looked up (tests). */
+  clear(): void {
+    this.known.clear();
+    this.pending.clear();
+  }
+
+  /** `host`'s addresses, as normalizeEntry writes them. `again`: ask even if a moment ago there were none. */
+  async addresses(host: string, family: Family, again = false): Promise<ReadonlySet<string>> {
+    const key = `${family} ${host}`;
+    const k = this.known.get(key);
+    if (k && this.clock() < k.next && !(again && k.addrs.size === 0)) return this.current(key);
+    let p = this.pending.get(key);
+    if (!p) {
+      p = this.lookUp(key, host, family).finally(() => {
+        if (this.pending.get(key) === p) this.pending.delete(key);
+      });
+      this.pending.set(key, p);
+    }
+    if (this.waiting < MAX_WAITING) {
+      this.waiting++;
+      try {
+        await p;
+      } finally {
+        this.waiting--;
+      }
+    }
+    return this.current(key);
+  }
+
+  private current(key: string): ReadonlySet<string> {
+    const k = this.known.get(key);
+    return k && this.clock() - k.answered < OUTAGE_GRACE_MS ? k.addrs : NONE;
+  }
+
+  /** Never rejects. */
+  private async lookUp(key: string, host: string, family: Family): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    let found: string[] | null;
+    try {
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("dns timeout")), this.timeoutMs);
+      });
+      found = await Promise.race([this.resolve(host, family), late]);
+    } catch (e) {
+      const code = (e as { code?: unknown }).code;
+      // DNS says the name, or an address of this family, doesn't exist. Anything else is no answer.
+      found = code === "ENOTFOUND" || code === "ENODATA" ? [] : null;
+    } finally {
+      clearTimeout(timer);
+    }
+    const now = this.clock();
+    const old = this.known.get(key);
+    this.known.delete(key);
+    if (this.known.size >= MAX_KNOWN) this.known.delete(this.known.keys().next().value as string);
+    this.known.set(
+      key,
+      found
+        ? { addrs: new Set(found.map(normalizeEntry).filter((a) => a !== null)), answered: now, next: now + LOOKUP_TTL_MS }
+        : { addrs: old?.addrs ?? NONE, answered: old?.answered ?? -Infinity, next: now + RETRY_MS },
+    );
+  }
+}
+
+/** The server's one lookup, shared by every team. */
+export const hostLookup = new HostLookup();
+
+/** The ranges and host names of lists checked lately: a team is checked on every request, its list seldom changes. */
+type Matcher = { ranges: BlockList; hosts: string[] };
+const matchers = new Map<string, Matcher>();
 const MAX_MATCHERS = 1000;
 
-function matcher(list: readonly string[]): BlockList {
-  const key = list.join(",");
+function matcher(list: readonly string[]): Matcher {
+  // JSON, not a joined string: a comment may hold any separator, and two lists must never share a matcher.
+  const key = JSON.stringify(list);
   const hit = matchers.get(key);
   if (hit) return hit;
-  const bl = new BlockList();
-  for (const e of list) {
-    const n = normalizeEntry(e);
-    if (!n) continue;
-    const [net, prefix] = n.split("/") as [string, string];
-    bl.addSubnet(net, Number(prefix), isIP(net) === 4 ? "ipv4" : "ipv6");
+  const m: Matcher = { ranges: new BlockList(), hosts: [] };
+  for (const raw of list) {
+    const e = parseEntry(raw);
+    if (!e) continue;
+    if (e.host) {
+      m.hosts.push(e.value);
+      continue;
+    }
+    const [net, prefix] = e.value.split("/") as [string, string];
+    m.ranges.addSubnet(net, Number(prefix), isIP(net) === 4 ? "ipv4" : "ipv6");
   }
   if (matchers.size >= MAX_MATCHERS) matchers.delete(matchers.keys().next().value as string);
-  matchers.set(key, bl);
-  return bl;
+  matchers.set(key, m);
+  return m;
 }
 
 /**
  * Whether `ip` may use a team with this allowlist: always with an empty list; otherwise only a known address inside
- * one of the entries (stored entries are normalized; an unreadable one is skipped).
+ * one of the ranges, or one a host name points to (an unreadable entry is skipped). Host names are only looked up
+ * when no range matches.
  */
-export function ipAllowed(list: readonly string[], ip: string | undefined): boolean {
+export async function ipAllowed(list: readonly string[], ip: string | undefined): Promise<boolean> {
   if (list.length === 0) return true;
   if (!ip) return false;
   // A link-local client address may carry its zone id (`fe80::1%eth0`); the address is what is matched.
   const addr = unmap(ip.trim().replace(/%.*$/, ""));
   const family = isIP(addr);
-  if (family === 0) return false;
-  return matcher(list).check(addr, family === 4 ? "ipv4" : "ipv6");
+  if (family !== 4 && family !== 6) return false;
+  const m = matcher(list);
+  if (m.ranges.check(addr, family === 4 ? "ipv4" : "ipv6")) return true;
+  const self = normalizeEntry(addr);
+  if (!self || m.hosts.length === 0) return false;
+  return (await Promise.all(m.hosts.map((h) => hostLookup.addresses(h, family)))).some((a) => a.has(self));
 }

@@ -576,10 +576,18 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     <Block title="Allowed networks">
       <form onSubmit={submit} noValidate>
         <div className="field">
-          <label htmlFor={`${id}-ips`}>IP addresses and ranges, one per line</label>
+          <label htmlFor={`${id}-ips`}>IP addresses, ranges and host names, one per line</label>
           <textarea id={`${id}-ips`} rows={4} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
           <p className="hint">
             Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
+          </p>
+          <p className="hint">
+            Add a comment after #, for example 203.0.113.10 # Office. Comments aren&apos;t encrypted: whoever runs the server
+            can read them.
+          </p>
+          <p className="hint">
+            A host name allows the addresses it points to, checked about once a minute. Only use one your organization
+            controls: whoever manages its DNS decides who gets in.
           </p>
           <p className="hint">
             Admins are held to this list too, and nobody in the team can change it from outside it. Add both your IPv4 and

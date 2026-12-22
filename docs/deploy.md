@@ -347,6 +347,11 @@ by mistake) is counted at its own socket address, so it can't send its own heade
 a team's IP allowlist. Cloudflare's tunnel can't add a secret header to the requests it forwards, which is why the
 check is on the peer address.
 
+A team's allowed networks may hold host names. The app container looks them up itself (A and AAAA records, straight from
+DNS, so names in a hosts file don't count), at most once a minute per name. A name without an answer lets nobody in; during a DNS outage its last
+addresses stay good for up to an hour. Only the exact addresses count: a name behind a proxy such as Cloudflare points to
+the proxy, and a visitor's own IPv6 address usually differs from the one in DNS (add the IPv6 range as well).
+
 Left empty (an empty `TRUSTED_PROXIES=` in `.env`), the header is believed from anyone, as before; the app then
 warns at start in production. That is only safe while the tunnel is the sole way in. If you run cloudflared under
 another service name or outside this stack, set `TRUSTED_PROXIES` to its name or address.

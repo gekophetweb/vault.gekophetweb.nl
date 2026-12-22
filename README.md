@@ -94,7 +94,7 @@ Take a manual backup first when a release contains a migration
 cron; see [Automatic updates](docs/deploy.md#automatic-updates).
 
 **A team locked out by its allowed networks:** admins are held to a team's IP allowlist too, so if
-every admin's address falls outside it (a changed home IP, IPv6 instead of IPv4), nobody can fix it in
+every admin's address falls outside it (a changed home IP, IPv6 instead of IPv4, a host name that no longer resolves), nobody can fix it in
 the app. Clear the list (user and database as in `.env`; the team id is in the settings URL,
 `/teams/<id>/settings`):
 
