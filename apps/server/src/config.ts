@@ -154,6 +154,16 @@ const envSchema = z.object({
     }),
 });
 
+/**
+ * The secrets in .env.example (SERVER_ENC_KEY normalized): public, so a production server never starts with one.
+ * A test reads that file, so changing it there without changing it here fails.
+ */
+const EXAMPLE_SECRETS = {
+  JWT_SECRET: "dev-only-jwt-secret-change-me-0123456789abcdef",
+  SERVER_ENC_KEY: "ZGV2LW9ubHktc2VydmVyLWVuYy1rZXktMzItYnl0ZXM",
+  PRELOGIN_SECRET: "dev-only-prelogin-secret-change-me",
+} as const;
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   // Treat empty strings (e.g. `TUNNEL_TOKEN=` in .env) as unset.
   const cleaned = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== ""));
@@ -166,6 +176,13 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     throw new Error(`Invalid environment configuration:\n${lines.join("\n")}`);
   }
   const e = parsed.data;
+  if (e.NODE_ENV === "production") {
+    const names = (Object.keys(EXAMPLE_SECRETS) as (keyof typeof EXAMPLE_SECRETS)[]).filter((n) => e[n] === EXAMPLE_SECRETS[n]);
+    if (names.length > 0) {
+      const lines = names.map((n) => `  ${n}: is the public example value from .env.example; generate your own (docs/deploy.md)`);
+      throw new Error(`Invalid environment configuration:\n${lines.join("\n")}`);
+    }
+  }
   const regions = loadRegions(e);
   if (Array.isArray(regions)) throw new Error(`Invalid environment configuration:\n${regions.join("\n")}`);
   return {

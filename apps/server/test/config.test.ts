@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 
@@ -62,6 +63,36 @@ describe("loadConfig", () => {
       expect(msg).toMatch(/SERVER_ENC_KEY/);
       expect(msg).not.toContain(bad);
     }
+  });
+
+  describe("the public secrets of .env.example", () => {
+    // Read from the file itself, so a changed example can't slip past the check.
+    const example = Object.fromEntries(
+      [...readFileSync(new URL("../../../.env.example", import.meta.url), "utf8").matchAll(/^([A-Z_]+)=(.*?)\r?$/gm)].map((m) => [m[1]!, m[2]!]),
+    );
+
+    it.each(["JWT_SECRET", "SERVER_ENC_KEY", "PRELOGIN_SECRET"])("%s is refused in production, naming it and never its value", (name) => {
+      const value = example[name]!;
+      expect(value).toBeTruthy();
+      let msg = "";
+      try {
+        loadConfig({ ...valid, NODE_ENV: "production", [name]: value });
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toContain(`${name}: is the public example value`);
+      expect(msg).not.toContain(value);
+    });
+
+    it("SERVER_ENC_KEY is refused in its padded form too", () => {
+      const padded = `${example.SERVER_ENC_KEY}=`;
+      expect(() => loadConfig({ ...valid, NODE_ENV: "production", SERVER_ENC_KEY: padded })).toThrow(/SERVER_ENC_KEY: is the public example value/);
+    });
+
+    it("work outside production, and other secrets work in it", () => {
+      expect(loadConfig({ ...valid, ...example }).jwtSecret).toBe(example.JWT_SECRET);
+      expect(loadConfig({ ...valid, NODE_ENV: "production" }).production).toBe(true);
+    });
   });
 
   it("parses a valid env with defaults", () => {
