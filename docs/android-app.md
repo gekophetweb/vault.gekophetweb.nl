@@ -213,6 +213,9 @@ vaultReleaseKeyAlias=vault
 vaultReleaseKeyPassword=...
 ```
 
+Add `-PreactNativeArchitectures=arm64-v8a` to build for 64-bit phones only (about 50 MB). With all four processor
+types the APK is over 150 MB, more than the 100 MB GitHub accepts for a file.
+
 Back the keystore and its password up: without them no update installs over the app. An APK from EAS has another key,
 so pick one of the two for the phones you hand the app to.
 
@@ -226,6 +229,8 @@ release asks for (spec §9). Check the built file before every upload. The list 
 
 - `android.permission.CAMERA`, `android.permission.INTERNET`, `android.permission.USE_BIOMETRIC`;
 - `android.permission.USE_FINGERPRINT` (from `androidx.biometric`, needed on API 24-27);
+- `android.permission.ACCESS_NETWORK_STATE` (from `androidx.media3` and Google's `datatransport` libraries: only
+  shows whether the phone is online, and Android grants it without asking);
 - `nl.gekophetweb.vault.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (from `androidx.core`: a signature
   permission of the app itself, which no user sees).
 
