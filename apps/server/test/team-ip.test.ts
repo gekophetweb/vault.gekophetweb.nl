@@ -222,3 +222,26 @@ describe("team IP allowlist: enforcement", () => {
     expect((await req(member, "GET", `/api/teams/${team.id}/sync`)).status).toBe(200);
   });
 });
+
+describe("team IP allowlist behind a proxy (security audit 2026-12-22)", () => {
+  // The proxy (cloudflared) at 172.18.0.7 is not trusted yet: its host name isn't resolved, or a restart moved it.
+  const TRUSTED = "172.30.0.0/16";
+  const PROXY_NOT_YET_TRUSTED = "172.18.0.7";
+  const via = (w: Awaited<ReturnType<typeof world>>, u: U, peer: string, cf: string) =>
+    w.s.app.request(
+      `/api/teams/${w.team.id}/sync`,
+      { method: "GET", headers: { "content-type": "application/json", ...u.auth, "cf-connecting-ip": cf } },
+      { incoming: { socket: { remoteAddress: peer } } },
+    );
+
+  it("an untrusted peer that names a client is an unknown address, not a pass for a private-range allowlist", async () => {
+    const w = await world(["172.16.0.0/12"], { trustedProxies: [TRUSTED] });
+    await expectRestricted(await via(w, w.member, PROXY_NOT_YET_TRUSTED, HOME));
+  });
+
+  it("a trusted proxy still passes on the client it names", async () => {
+    const w = await world(["172.16.0.0/12"], { trustedProxies: [TRUSTED] });
+    expect((await via(w, w.member, "172.30.0.2", "172.18.0.50")).status).toBe(200);
+    await expectRestricted(await via(w, w.member, "172.30.0.2", HOME));
+  });
+});

@@ -92,7 +92,8 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         setBusy("file");
         const data = collectExport(view.vault);
         if (kind === "json") download(exportFileName("json"), exportPlainJson(data), "application/json");
-        else download(exportFileName("csv"), exportCsv(data), "text/csv");
+        // A team's items come from every member: a formula one of them planted mustn't run for the admin.
+        else download(exportFileName("csv"), exportCsv(data, { defuseFormulas: teamId !== undefined }), "text/csv");
         setMaster("");
         setDone("Export downloaded. It is not encrypted: store it safely and delete it when you are done.");
         void record("plain");
@@ -179,7 +180,9 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
               </p>
               <p>
                 {kind === "csv"
-                  ? "A CSV file opened in a spreadsheet can run formulas hidden in your items. Import it into another password manager as a file, and don't open it in Excel or Sheets."
+                  ? teamId
+                    ? "Every member of this team wrote items in it, so a formula one of them hid could run when the file is opened in a spreadsheet. Values that start with =, +, - or @ get a ' in front so a spreadsheet shows them as text: remove it from such a password when you import the file elsewhere. Still, import it as a file and don't open it in Excel or Sheets."
+                    : "A CSV file opened in a spreadsheet can run formulas hidden in your items. Import it into another password manager as a file, and don't open it in Excel or Sheets."
                   : "Store it somewhere safe and delete it as soon as you no longer need it."}
               </p>
             </div>

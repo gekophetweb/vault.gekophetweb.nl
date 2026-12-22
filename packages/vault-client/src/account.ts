@@ -1785,6 +1785,38 @@ export class VaultAccount {
   }
 
   /**
+   * Members of a signed team's trusted list who left, as far as the server says: missing from the members view as
+   * confirmed members, with a recorded departure (`pendingRemovals`). A key change stops on them (DEPARTURE_UNCONFIRMED)
+   * until this admin confirms (`confirmDepartures`). Only shown: the server could make a departure up. Empty unless this
+   * user is an admin in the list. Sorted by user id.
+   */
+  async departuresToConfirm(teamId: string): Promise<{ userId: string; email: string }[]> {
+    const s = this.spaces.get(teamId);
+    if (!s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+    const list = s.roster?.current();
+    if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+    const { members, pendingRemovals } = await this.api.listMembers(teamId);
+    const listed = new Set(members.flatMap((m) => (m.userId && m.status === "confirmed" ? [m.userId.toLowerCase()] : [])));
+    const departed = new Map((pendingRemovals ?? []).flatMap((r) => (r.userId ? [[r.userId.toLowerCase(), r.email] as const] : [])));
+    return list.body.members
+      .map((m) => m.userId.toLowerCase())
+      .filter((id) => id !== this.userId.toLowerCase() && !listed.has(id) && departed.has(id))
+      .map((id) => ({ userId: id, email: departed.get(id) ?? "" }))
+      .sort((a, b) => (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
+  }
+
+  /**
+   * The admin's confirmation that these members left (see `departuresToConfirm`): one key change without all of them,
+   * signed by this device, the same as removing them (`remove`). The server accepts the ids of people already gone.
+   */
+  async confirmDepartures(teamId: string, departures: readonly { userId: string; email: string }[]): Promise<void> {
+    const [first, ...rest] = departures;
+    if (!first) return;
+    const emails = new Map(departures.filter((d) => d.email).map((d) => [d.userId.toLowerCase(), d.email]));
+    await this.remove(teamId, first.userId, { alongWith: rest.map((d) => d.userId), emails });
+  }
+
+  /**
    * Members of a signed team's trusted list (not this user) whose account keys changed (signing-key rotation design
    * §4.3): the admin members view serves another signing key for them than the list holds, and that key's `keySig`
    * verifies the encryption key it serves. The admin's device re-confirms them (`reconfirm`). Only shown: the server

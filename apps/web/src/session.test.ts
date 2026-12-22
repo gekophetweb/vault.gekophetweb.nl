@@ -902,14 +902,15 @@ describe("Session.rotateAccountKey", () => {
 });
 
 describe("rotateSignKeyFromEnv", () => {
-  it("is on only for 1 or true", () => {
-    expect(rotateSignKeyFromEnv({})).toBe(false);
-    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "" })).toBe(false);
-    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "false" })).toBe(false);
+  it("is on unless switched off with 0 or false", () => {
+    expect(rotateSignKeyFromEnv({})).toBe(true);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "" })).toBe(true);
     expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "1" })).toBe(true);
     expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "true" })).toBe(true);
-    // The build in tests sets none.
-    expect(rotateSignKeyFromEnv(import.meta.env)).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "false" })).toBe(false);
+    expect(rotateSignKeyFromEnv({ VITE_ROTATE_SIGN_KEY: "0" })).toBe(false);
+    // The build in tests sets none: on.
+    expect(rotateSignKeyFromEnv(import.meta.env)).toBe(true);
   });
 });
 

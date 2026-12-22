@@ -111,14 +111,19 @@ const socketPeer = (c: Context): string | undefined => {
  * the cloudflared container) the header counts only from those peers: anything else that reaches the app's port
  * directly is taken at its own socket address, so it can't pick an address. Unset, the header is believed from
  * anyone, which holds only while the tunnel is the sole way in. Outside production we fall back to the socket address.
+ *
+ * An untrusted peer that does send cf-connecting-ip is the client of nobody we know: it is most likely the proxy itself
+ * while its host name isn't resolved (yet, or again after a restart gave it a new address). Its own address would then
+ * stand for every client behind it, and satisfy a team allowlist that covers the proxy's private range. So the address
+ * is unknown: team allowlists refuse it, and the rate limits put it in the "unknown" bucket.
  */
 export function clientIp(c: Context): string | undefined {
   const trust = c.get("proxyTrust");
+  const cf = c.req.header("cf-connecting-ip")?.trim();
   if (trust?.configured) {
     const peer = socketPeer(c);
-    if (!trust.trusts(peer)) return peer;
+    if (!trust.trusts(peer)) return cf ? undefined : peer;
   }
-  const cf = c.req.header("cf-connecting-ip")?.trim();
   if (cf) return cf;
   if (process.env.NODE_ENV === "production") return undefined;
   return socketPeer(c);

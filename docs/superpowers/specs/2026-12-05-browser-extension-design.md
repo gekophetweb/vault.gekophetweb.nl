@@ -134,6 +134,12 @@ without asking for the password again.
   the moment the response arrives. If the browser stops the background in the gap between the server
   rotating it and the write, the old token is refused later and the user signs in again. That is rare
   and accepted *(my call: closing it fully needs a server change, which this design avoids)*.
+  *(Since the 2026-12-22 security audit it is never on disk in the clear: `storage.local` holds it sealed
+  (AES-GCM, key HKDF'd from the account key, the user id as associated data), so a copied profile can't use it
+  without the master password. In the clear it is only in `storage.session` while unlocked, and the unlock opens
+  the sealed copy after a browser restart. A lock drops the clear copy; a refresh still under way at the lock
+  keeps its new token in `storage.session` until the next unlock seals it. Older versions' plaintext tokens are
+  sealed at the next unlock.)*
 - **Account record** (email, KDF params, salt, wrapped account key, keypair upload) and the encrypted
   space caches: IndexedDB, as in the web app, for offline unlock.
 - **Argon2** runs in the background *(my call: Chrome's service worker can't start a dedicated

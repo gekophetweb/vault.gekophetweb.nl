@@ -26,7 +26,7 @@ ARG APP_VERSION=
 # (docker/compose.e2e.yml) builds with "true", to run release B. Vite reads VITE_* from the environment.
 ARG VITE_SIGNED_ROSTERS=
 # A new signing key on every account-key change (docs/deploy.md, "A new signing key on every account-key change"):
-# unset, so off. "1" or "true" turns it on, in the same release as the extension and Android app switches.
+# unset, so on. "0" or "false" turns it off, in the same release as the extension and Android app switches.
 ARG VITE_ROTATE_SIGN_KEY=
 RUN pnpm --filter @vault/web build && pnpm --filter @vault/server build
 

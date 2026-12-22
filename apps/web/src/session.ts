@@ -260,7 +260,7 @@ export type SessionDeps = {
    */
   signedRosters?: boolean;
   /**
-   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: the account default (off); the build passes on unless switched off.
    * main.tsx sets it from the build (`rotateSignKeyFromEnv`).
    */
   rotateSignKey?: boolean;
@@ -274,9 +274,12 @@ export function signedRostersFromEnv(env: { VITE_SIGNED_ROSTERS?: string }): boo
   return env.VITE_SIGNED_ROSTERS !== "false";
 }
 
-/** Whether this build replaces the signing key with the account key: only with `VITE_ROTATE_SIGN_KEY` as `1` or `true`. */
+/**
+ * Whether this build replaces the signing key with the account key: yes, unless it is built with
+ * `VITE_ROTATE_SIGN_KEY` as `0` or `false`. Off, a stolen old account key keeps its signing key valid.
+ */
 export function rotateSignKeyFromEnv(env: { VITE_ROTATE_SIGN_KEY?: string }): boolean {
-  return env.VITE_ROTATE_SIGN_KEY === "1" || env.VITE_ROTATE_SIGN_KEY === "true";
+  return env.VITE_ROTATE_SIGN_KEY !== "0" && env.VITE_ROTATE_SIGN_KEY !== "false";
 }
 
 type LastUser = { userId: string; email: string };

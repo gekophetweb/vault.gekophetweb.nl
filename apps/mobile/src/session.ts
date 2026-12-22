@@ -52,7 +52,7 @@ export type SessionDeps = {
   fetch?: typeof fetch;
   now?: () => number;
   /**
-   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: off.
+   * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: the account default (off); the build passes on unless switched off.
    * _layout.tsx sets it from the build (`EXPO_PUBLIC_ROTATE_SIGN_KEY`, see rotate-sign-key.ts). This app starts no account-key change itself.
    */
   rotateSignKey?: boolean;

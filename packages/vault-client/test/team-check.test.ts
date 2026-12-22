@@ -13,6 +13,7 @@ import {
   openUserKeys,
   rosterHash,
   safetyNumber,
+  safetyQrPayload,
   sealTeamKey,
   signEncryptionKey,
   signKeyHash,
@@ -34,6 +35,7 @@ import {
   type AccountApi,
   type CheckSession,
   REMOVED_MEMBER_BACK,
+  DEPARTURE_UNCONFIRMED,
   ROSTER_INVALID,
   RosterTrust,
 } from "../src/index.js";
@@ -183,7 +185,12 @@ describe("startCheck", () => {
     expect(await s.submit([...number.slice(6, 11), "00000"])).toBe(false);
     expect(s.ask).toEqual(THEIRS);
     expect(passed).toBe(0);
-    expect(await s.submitQr(s.qr)).toBe(true);
+    // This device's own QR holds its own half only, and never passes its own check.
+    expect(s.qr).toBe(safetyQrPayload(number, 0));
+    expect(await s.submitQr(s.qr)).toBe(false);
+    expect(passed).toBe(0);
+    // The other device's QR (their half) passes.
+    expect(await s.submitQr(safetyQrPayload(number, 1))).toBe(true);
     expect(passed).toBe(1);
   });
 
@@ -191,7 +198,7 @@ describe("startCheck", () => {
     const { mine, theirs } = await pair();
     const levels = new CheckLevels();
     const s = await startCheck(mine, theirs, async () => {}, levels.for("t", "u"));
-    expect(await s.submitQr("vault-safety:3:" + "0".repeat(60))).toBe(false);
+    expect(await s.submitQr("vault-safety:4:" + "0".repeat(30))).toBe(false);
     expect(await s.submit(["0", "0", "0", "0"])).toBe(false);
     expect(s.ask).toEqual(THEIRS);
     // Their own code read back is no use: only theirs passes.
@@ -250,7 +257,8 @@ describe("startCheck", () => {
       },
       levels.for("t", "u"),
     );
-    await expect(s.submitQr(s.qr)).rejects.toBeInstanceOf(VaultLockedError);
+    // "a-me" sorts first: the other device shows half 1.
+    await expect(s.submitQr(safetyQrPayload(await safetyNumber(mine, theirs), 1))).rejects.toBeInstanceOf(VaultLockedError);
     expect(s.ask).toHaveLength(4);
   });
 
@@ -267,7 +275,7 @@ describe("startCheck", () => {
       expect(s.ask.length).toBeGreaterThanOrEqual(4);
       expect(await s.submit(typedReal(s))).toBe(false);
     }
-    expect(await s.submitQr("vault-safety:3:" + real.join(""))).toBe(false);
+    expect(await s.submitQr(safetyQrPayload(real, 1))).toBe(false);
   });
 
   it("a server that shows both sides one made-up person never passes either check (eighth review)", async () => {
@@ -330,13 +338,14 @@ describe("removing someone only invited (seventh review)", () => {
     // Later the held-back list reaches it: A is told.
     hide = false;
     await a.sync();
-    expect(a.team(teamId)!.lastError?.code).toBe(REMOVED_MEMBER_BACK);
+    // B is gone on the server with a recorded departure: the key change waits for the admin (who removed them here).
+    expect(a.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
     expect(a.team(teamId)!.removedBack).toEqual([B]);
     // Kept on the device (eighth review): a lock and a new unlock still show it.
     const again = await open(w, A, storageA, true, apiA);
     await again.sync();
     expect(again.team(teamId)!.removedBack).toEqual([B]);
-    expect(again.team(teamId)!.lastError?.code).toBe(REMOVED_MEMBER_BACK);
+    expect(again.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
     // Another removal of this device, not (yet) back: the dismissal keeps watching it (ninth review).
     const OTHER = "0190a0a0-0000-7000-8000-0000000000e5";
     (again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.set(teamId, new Set([OTHER]));
@@ -344,9 +353,11 @@ describe("removing someone only invited (seventh review)", () => {
     await again.dismissRemovedBack(teamId);
     expect([...((again as unknown as { removedUnlisted: Map<string, Set<string>> }).removedUnlisted.get(teamId) ?? [])]).toEqual([OTHER]);
     expect(again.team(teamId)!.removedBack).toEqual([]);
-    expect(again.team(teamId)!.lastError).toBeNull();
     await again.sync();
     expect(again.team(teamId)!.removedBack).toEqual([]);
+    // Confirming the departure finishes it.
+    await again.confirmDepartures(teamId, await again.departuresToConfirm(teamId));
+    expect(again.team(teamId)!.lastError).toBeNull();
   });
 });
 
@@ -386,7 +397,8 @@ describe("the safety-number check", () => {
     expect(check.groups).toHaveLength(6);
     expect(member.groups).toHaveLength(6);
     expect(check.groups).not.toEqual(member.groups);
-    expect(check.qr).toBe(member.qr);
+    // Each QR holds only its own device's half.
+    expect(check.qr).not.toBe(member.qr);
 
     // Each types what the other reads out.
     expect(await member.submit(readOut(member, check))).toBe(true);
@@ -453,8 +465,7 @@ describe("the safety-number check", () => {
     expect(check.groups).not.toEqual(member.groups);
     const [victim, other] = fooled === "admin" ? [check, member] : [member, check];
     for (let i = 0; i < 20; i++) expect(await victim.submit(readOut(victim, other))).toBe(false);
-    expect(await check.submitQr(member.qr)).toBe(false);
-    expect(await member.submitQr(check.qr)).toBe(false);
+    expect(await victim.submitQr(other.qr)).toBe(false);
     await expect(check.commit()).rejects.toMatchObject({ code: CHECK_REQUIRED });
   }
 

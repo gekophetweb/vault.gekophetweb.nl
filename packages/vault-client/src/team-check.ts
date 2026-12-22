@@ -22,8 +22,10 @@ import { nextRoster } from "./roster-trust.js";
  * server that hands both devices one key of its own makes the two numbers share that half, so reading groups
  * of the whole number would let both read the server's half to each other and pass. A submit that doesn't match answers false and
  * asks again, for more groups (see `ASK_SIZES`); one that matches answers true once what it unlocks is done
- * (if that throws, so does the submit, and the check has neither passed nor missed). `submitQr` takes the
- * other device's `qr` and compares the whole number, at any level.
+ * (if that throws, so does the submit, and the check has neither passed nor missed). `qr` holds this device's own
+ * half only; `submitQr` takes the other device's `qr` and compares it with the other person's half, all six groups,
+ * at any level. So, like the typed check, a scan passes only on a side whose key for the other person is real, and a
+ * device's own QR (or its user's other device's) never passes.
  */
 export type CheckSession = {
   readonly groups: readonly string[];
@@ -183,7 +185,8 @@ class Check implements CheckSession {
     private readonly theirHalf: 0 | 1,
   ) {
     this.groups = Object.freeze(number.slice((1 - theirHalf) * 6, (1 - theirHalf) * 6 + 6));
-    this.qr = safetyQrPayload([...number]);
+    // Only this device's own half: the other person's device checks it against the half it computed for this user.
+    this.qr = safetyQrPayload(number, (1 - theirHalf) as 0 | 1);
     this.#ask = this.pick();
   }
 
@@ -201,7 +204,7 @@ class Check implements CheckSession {
   }
 
   submitQr(payload: string): Promise<boolean> {
-    return this.settle(checkQrPayload([...this.number], payload));
+    return this.settle(checkQrPayload(this.number, this.theirHalf, payload));
   }
 
   private async settle(ok: boolean): Promise<boolean> {

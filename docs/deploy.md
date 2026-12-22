@@ -189,19 +189,21 @@ switch unset, which is on from release B.
 
 An account-key change also replaces the Ed25519 signing key, so whoever had the old account key can no longer vouch
 for keys as the user; teammates take the new keys only after a safety-number check (design:
-`docs/superpowers/specs/2026-12-21-signing-key-rotation-design.md`). It is behind a build switch, off by default:
+`docs/superpowers/specs/2026-12-21-signing-key-rotation-design.md`). It is on by default in all three apps; a build
+switch turns it off:
 
-| App | Switch | On when |
+| App | Switch | Off when |
 | --- | --- | --- |
-| Web | `VITE_ROTATE_SIGN_KEY` (set in `.env`, passed as a build arg by `docker/compose.yml`) | `1` or `true` |
-| Extension | `WXT_ROTATE_SIGN_KEY` (at build time) | `1` or `true` |
-| Android app | `EXPO_PUBLIC_ROTATE_SIGN_KEY` (at build time) | `1` or `true` |
+| Web | `VITE_ROTATE_SIGN_KEY` (set in `.env`, passed as a build arg by `docker/compose.yml`) | `0` or `false` |
+| Extension | `WXT_ROTATE_SIGN_KEY` (at build time) | `0` or `false` |
+| Android app | `EXPO_PUBLIC_ROTATE_SIGN_KEY` (at build time) | `0` or `false` |
 
-Turn on all three **in the same release**. Never turn on one of them alone: teammates' devices with it off keep
-taking a new key on the old signing key's word, so the gap stays open for them. Only the web app changes account
+Ship all three **in the same release**, and never switch one of them off alone: teammates' devices with it off keep
+taking a new key on the old signing key's word, so the gap stays open for them. Devices still on an older app
+version (before it was on by default) behave the same until they update. Only the web app changes account
 keys; the extension and the Android app only apply the new rules to teammates and show "Waiting for an admin to
 check your new key". The server needs no setting: the commit replaces the signing key when the client sends one.
-After switching on, a web rebuild is needed (`docker compose build app`, or `docker/update.sh`).
+After changing the switch, a web rebuild is needed (`docker compose build app`, or `docker/update.sh`).
 
 ## Granting an operator
 

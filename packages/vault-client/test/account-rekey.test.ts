@@ -898,6 +898,8 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     await b.setRole(theirs, A, "admin");
     await b.leave(theirs);
     await a.sync();
+    // A confirms B's departure: the key change without B runs.
+    await a.confirmDepartures(theirs, await a.departuresToConfirm(theirs));
     await c.sync();
     expect(await a.membersAwaitingMyCheck(theirs)).toEqual([]);
     expect(await a.membersToRecheckAfterHandover(theirs)).toEqual([]);
