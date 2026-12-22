@@ -1547,12 +1547,13 @@ describe("MobileSession: team check", () => {
 });
 
 describe("rotateSignKey", () => {
-  it("is on only for 1 or true", () => {
-    expect(rotateSignKeyFromEnv(undefined)).toBe(false);
-    expect(rotateSignKeyFromEnv("")).toBe(false);
-    expect(rotateSignKeyFromEnv("false")).toBe(false);
+  it("is on unless switched off with 0 or false", () => {
+    expect(rotateSignKeyFromEnv(undefined)).toBe(true);
+    expect(rotateSignKeyFromEnv("")).toBe(true);
     expect(rotateSignKeyFromEnv("1")).toBe(true);
     expect(rotateSignKeyFromEnv("true")).toBe(true);
+    expect(rotateSignKeyFromEnv("false")).toBe(false);
+    expect(rotateSignKeyFromEnv("0")).toBe(false);
   });
 
   it("reaches the account the session opens, and is off when left out", async () => {

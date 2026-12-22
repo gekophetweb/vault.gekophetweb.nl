@@ -1,6 +1,6 @@
 # Vault — A New Signing Key on Every Account-Key Change — Design
 
-Date: 2026-12-21. Status: implemented behind `rotateSignKey` (default off; switch-on in `docs/deploy.md`).
+Date: 2026-12-21. Status: implemented behind `rotateSignKey`; on by default in the web, extension and Android builds since the 2026-12-22 security audit (switch-off in `docs/deploy.md`).
 
 Builds on: `2026-12-15-account-key-new-keypair-design.md`, `2026-12-11-signed-team-rosters-design.md`,
 `2026-12-10-team-key-anchors-design.md`, `2026-12-20-fresh-device-rollback-design.md`.
