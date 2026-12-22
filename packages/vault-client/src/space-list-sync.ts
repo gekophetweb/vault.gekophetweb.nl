@@ -257,6 +257,11 @@ export class SpaceListSync {
     return this.list.entries[id];
   }
 
+  /** The ids of the personal vaults this account knows. */
+  personalVaults(): string[] {
+    return Object.entries(this.list.entries).flatMap(([id, e]) => (e.kind === "personal" && e.state === "known" ? [id] : []));
+  }
+
   /**
    * Team ids whose anchors disagreed (same key version, different hash) in a merge on this device,
    * as long as their anchor is still the one the merge left (a reset or a new anchor clears it).

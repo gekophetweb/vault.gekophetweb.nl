@@ -59,13 +59,13 @@ export async function rekeySpaceList(
   newAccountKey: Uint8Array,
   userId: string,
   enc: string,
-  keyVersions: ReadonlyMap<string, number> = new Map(),
+  keyVersions?: ReadonlyMap<string, number>,
   now: string = new Date().toISOString(),
 ): Promise<EncString> {
   const aad = spaceListAad(userId);
   const plaintext = await decrypt(oldAccountKey, enc, aad);
   try {
-    return await encrypt(newAccountKey, keyVersions.size > 0 ? markVaultRekeys(plaintext, keyVersions, now) : plaintext, aad);
+    return await encrypt(newAccountKey, keyVersions ? markVaultRekeys(plaintext, keyVersions, now) : plaintext, aad);
   } finally {
     plaintext.fill(0);
   }

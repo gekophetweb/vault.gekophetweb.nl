@@ -39,6 +39,7 @@ export {
   assertSignKeyKept,
   SIGN_KEYS_UNAVAILABLE,
   HANDOVER_REFUSED,
+  INVITE_REFUSED,
   HandoverRefusedError,
   TEAM_ANCHOR_CONFLICT,
   TEAM_UNVERIFIED,
@@ -82,6 +83,7 @@ export {
   type KeyChangeAnswer,
 } from "./key-change.js";
 export {
+  PERSONAL_VAULT_MISSING,
   ROTATION_REFUSED,
   ROTATION_UNCERTAIN,
   rotateAccountKey,

@@ -81,6 +81,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   const [checkingMember, setCheckingMember] = useState<{ userId: string; email: string } | null>(null);
   /** Members of the signed list the server says left: the key change waits until this admin confirms. */
   const [departures, setDepartures] = useState<readonly { userId: string; email: string }[]>([]);
+  /** Members of the signed list the server doesn't show (user ids): they may still have the team key. */
+  const [hidden, setHidden] = useState<readonly string[]>([]);
   const [confirming, setConfirming] = useState<{ userId: string; email: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -96,7 +98,19 @@ function TeamSettings({ team }: { team: TeamView }) {
     // Empty while signing-key rotation is off.
     setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
     setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
-    setDepartures(account.signedRosters ? await account.departuresToConfirm(team.id).catch(() => []) : []);
+    if (account.signedRosters) {
+      // Failures are said, not skipped: a server could fail just one of these requests to keep its warning away.
+      try {
+        setDepartures(await account.departuresToConfirm(team.id));
+      } catch (e) {
+        setError(describeError(e));
+      }
+      try {
+        setHidden(await account.hiddenMembers(team.id));
+      } catch (e) {
+        setError(describeError(e));
+      }
+    }
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -158,6 +172,29 @@ function TeamSettings({ team }: { team: TeamView }) {
           </p>
           <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void act(() => account.dismissRemovedBack(team.id))}>
             An admin invited them again
+          </button>
+        </div>
+      )}
+      {hidden.length > 0 && (
+        <div className="notice notice-danger" role="alert">
+          <p>
+            The server doesn&apos;t show {hidden.length} {hidden.length === 1 ? "person" : "people"} in this team&apos;s signed member
+            list. They may still be able to read the team&apos;s items, even if you removed them. Ask your team who is missing
+            below. If they shouldn&apos;t have access, remove them here.
+          </p>
+          <button
+            type="button"
+            className="btn danger"
+            disabled={busy}
+            onClick={() => {
+              if (!window.confirm(`Remove everyone the server doesn't show from ${team.name}? The team key is changed without them.`)) return;
+              void act(async () => {
+                await account.confirmDepartures(team.id, hidden.map((userId) => ({ userId, email: "" })));
+                await load();
+              });
+            }}
+          >
+            Remove them and change the team key
           </button>
         </div>
       )}

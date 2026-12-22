@@ -54,7 +54,7 @@ import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
@@ -198,6 +198,8 @@ export function assertSignKeyKept(previous: UserKeysDto | null | undefined, fres
 }
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
 export const TEAM_UNVERIFIED = "team_unverified";
+/** `VaultError` code: an invite names one of the user's own personal vaults, which only a hostile server makes up. */
+export const INVITE_REFUSED = "invite_refused";
 /**
  * `SyncError` code (`spaceListError`): the user's devices wrote different anchors for the same key
  * version of a team, so one of them took a key the other did not.
@@ -441,6 +443,8 @@ export class VaultAccount {
    * the user acknowledges it.
    */
   private readonly tombstones = new Map<string, number>();
+  /** Names of the personal vaults dropped since the last unlock (`missingVaultName`). Never saved; cleared by `lock()`. */
+  private readonly droppedNames = new Map<string, string>();
   /** Teams the space list marks as personal vaults (persisted in CachedTeams.personal). */
   private readonly personalIds = new Set<string>();
   /**
@@ -1048,6 +1052,7 @@ export class VaultAccount {
     const s = this.spaces.get(teamId);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
+    if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
@@ -1806,6 +1811,34 @@ export class VaultAccount {
   }
 
   /**
+   * Members of a signed team's trusted list the server's members view leaves out without saying they left: they may
+   * still have the team's key, under another id or not shown at all. An admin removes them with `confirmDepartures`.
+   * Checked again after a refresh, since another admin may just have removed them. Empty unless this user is an admin
+   * in the list. Sorted.
+   */
+  async hiddenMembers(teamId: string): Promise<string[]> {
+    const find = async (): Promise<string[]> => {
+      const s = this.spaces.get(teamId);
+      if (!s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
+      const { members, pendingRemovals } = await this.api.listMembers(teamId);
+      // Read after the answer: the list may have moved on meanwhile.
+      const list = s.roster?.current();
+      if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
+      const shown = new Set([
+        ...members.flatMap((m) => (m.userId && m.status === "confirmed" ? [m.userId.toLowerCase()] : [])),
+        ...(pendingRemovals ?? []).flatMap((r) => (r.userId ? [r.userId.toLowerCase()] : [])),
+      ]);
+      return list.body.members
+        .map((m) => m.userId.toLowerCase())
+        .filter((id) => id !== this.userId.toLowerCase() && !shown.has(id))
+        .sort();
+    };
+    if ((await find()).length === 0) return [];
+    await this.refreshTeams();
+    return find();
+  }
+
+  /**
    * The admin's confirmation that these members left (see `departuresToConfirm`): one key change without all of them,
    * signed by this device, the same as removing them (`remove`). The server accepts the ids of people already gone.
    */
@@ -2294,6 +2327,14 @@ export class VaultAccount {
       const id = userId.toLowerCase();
       const list = this.signedList(s, this.currentKey(teamId).ref)!;
       if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
+        // The id shown for someone isn't in the list while someone in the list isn't shown: it may be theirs, and a
+        // plain removal of it would leave them the key (security review 2026-12-22).
+        if ((await this.hiddenMembers(teamId)).length > 0) {
+          throw new VaultError(
+            TRUSTED_MEMBER_MISSING,
+            "The server doesn't show everyone in the team's signed member list, so it isn't sure who this is. Nothing was changed.",
+          );
+        }
         const { members } = await this.api.listMembers(teamId);
         // Confirmed on the server but not in the list this device trusts: they may hold the key (an admin confirmed
         // them without listing them), so they go out with a key change like a listed member, below. Refusing here
@@ -2814,6 +2855,12 @@ export class VaultAccount {
   async acceptInvite(inviteId: string): Promise<void> {
     const teamId =
       this.inviteTeams.get(inviteId) ?? (await this.api.listTeams()).invites.find((i) => i.id === inviteId)?.teamId;
+    // Accepted, the vault would count as a team, and the record of which of its keys to trust with it (security review
+    // 2026-12-22). Ids are compared without case, as the server may write them either way.
+    const own = teamId?.toLowerCase();
+    if ([...this.lists.personalVaults(), ...this.personalIds].some((id) => id.toLowerCase() === own)) {
+      throw new VaultError(INVITE_REFUSED, "This invite names one of your own vaults, so it isn't a real one. Nothing was changed.");
+    }
     await this.api.acceptInvite(inviteId);
     await this.refreshTeams();
     if (teamId === undefined) return;
@@ -2854,6 +2901,25 @@ export class VaultAccount {
       s.dto = { ...s.dto, notesEnc };
       await this.saveCache();
     });
+  }
+
+  /** Personal vaults the account knows that the server doesn't list (any more): deleted, or hidden by it. */
+  missingVaults(): string[] {
+    return this.lists.personalVaults().filter((id) => this.spaces.get(id)?.dto.status !== "confirmed");
+  }
+
+  /** The name of a vault in `missingVaults`, when this device had it open since the last unlock; null otherwise. */
+  missingVaultName(id: string): string | null {
+    return this.droppedNames.get(id) ?? null;
+  }
+
+  /**
+   * The user's word that these `missingVaults` are gone: taken off the account's list, on every device. Exactly the
+   * ones the user was shown (`ids`), never one the server hid since; one it lists again meanwhile stays. Listed again
+   * later, a vault opens only after the user acknowledges it (`rejoinedTeams`).
+   */
+  async forgetMissingVaults(ids: readonly string[]): Promise<void> {
+    for (const id of ids) if (this.missingVaults().includes(id)) await this.forget(id);
   }
 
   /** The user's own leave or delete: wiped here, and dropped in the space list. */
@@ -2971,6 +3037,7 @@ export class VaultAccount {
     this.lockGen++;
     this.personal.lock();
     this.lists.lock();
+    this.droppedNames.clear();
     for (const s of this.spaces.values()) s.lock();
     this.userKeys?.privateKey.fill(0);
     this.userKeys = null;

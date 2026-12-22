@@ -166,16 +166,20 @@ export function nextVaultRekey(prev: unknown, version: number, now: string): { v
 }
 
 /**
- * Internal (account-key change): the plaintext of a list with a `vault-rekey:` entry for each personal vault it holds
- * as known, at the key version in `versions` (by lowercased id). Everything else stays as it was written.
+ * Internal (account-key change): the plaintext of a list with a `vault-rekey:` entry for each personal vault in it, at
+ * the key version in `versions` (by lowercased id). One taken off the list is marked too, at the highest version the
+ * account knows of (at least 1): a server that only hid it can show it again, still on the key the old account key
+ * opened. Everything else stays as it was written.
  */
 export function markVaultRekeys(plaintext: Uint8Array, versions: ReadonlyMap<string, number>, now: string): Uint8Array {
   const list = decodeSpaceList(plaintext);
   const raw = JSON.parse(fromUtf8(plaintext)) as { version: number; entries: Record<string, unknown> };
   let changed = false;
   for (const [id, e] of Object.entries(list.entries)) {
-    const v = versions.get(id.toLowerCase());
-    if (e.kind !== "personal" || e.state !== "known" || v === undefined) continue;
+    if (e.kind !== "personal") continue;
+    const listed = versions.get(id.toLowerCase());
+    const v = e.state === "dropped" ? Math.max(listed ?? 1, e.highestVersion ?? 1) : listed;
+    if (v === undefined) continue;
     raw.entries[VAULT_REKEY_PREFIX + id] = nextVaultRekey(raw.entries[VAULT_REKEY_PREFIX + id], v, now);
     changed = true;
   }

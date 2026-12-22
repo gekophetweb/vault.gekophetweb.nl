@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
 import { VaultError, createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
-import { materialApplied, replyLost } from "@vault/vault-client";
+import { PERSONAL_VAULT_MISSING, materialApplied, replyLost } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
 import { SecretInput } from "../components/SecretInput";
@@ -275,6 +275,8 @@ function WaitingTeams({ teams }: { teams: readonly { id: string; name: string }[
   );
 }
 
+const UNNAMED_VAULT = "A vault whose name this device doesn't have";
+
 /**
  * Re-encrypts the whole vault under a new account key (someone may have had it unlocked, or held the old recovery
  * key), with a new recovery key shown once afterwards. The master password stays; other devices are signed out.
@@ -296,13 +298,18 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
   const teams = useTeams();
   const waiting = teams.filter((t) => t.kind === "team" && t.role !== "admin" && t.rotationPending);
   // With the signing key replaced too, each team's admins check the new key with this user again.
-  const rechecks = useAccount()?.rotateSignKey === true;
+  const account = useAccount();
+  const rechecks = account?.rotateSignKey === true;
+  /** Personal vaults the last try stopped on (PERSONAL_VAULT_MISSING) that this device doesn't see listed either. */
+  const [gone, setGone] = useState<readonly { id: string; name: string | null }[]>([]);
+  const one = gone.length === 1;
   const recheck = teams.filter((t) => t.kind === "team");
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!pw || busy || (showCode && !code.trim())) return;
     setDone(false);
+    setGone([]);
     await run(async () => {
       try {
         await session.rotateAccountKey(pw, showCode ? code.trim() : undefined);
@@ -310,8 +317,22 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
         setCode("");
       } catch (err) {
         if (err instanceof ApiError && err.code === "totp_required") setNeedCode(true);
+        if (account && err instanceof VaultError && err.code === PERSONAL_VAULT_MISSING) {
+          setGone(account.missingVaults().map((id) => ({ id, name: account.missingVaultName(id) })));
+        }
         throw err;
       }
+    });
+  };
+
+  const forgetGone = () => {
+    if (!account) return;
+    const list = gone.map((v) => `- ${v.name ?? UNNAMED_VAULT}`).join("\n");
+    if (!window.confirm(`Take ${one ? "this vault" : `these ${gone.length} vaults`} off your list? Only do this if you deleted ${one ? "it" : "them"} yourself.\n\n${list}`)) return;
+    void run(async () => {
+      // Exactly the ones shown: the server may have hidden another since.
+      await account.forgetMissingVaults(gone.map((v) => v.id));
+      setGone([]);
     });
   };
 
@@ -375,6 +396,22 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
             </div>
           )}
           <Alert error={error} />
+          {gone.length > 0 && (
+            <div className="notice notice-warn">
+              <p>
+                If you deleted {one ? "this vault" : `these ${gone.length} vaults`} yourself, take {one ? "it" : "them"} off
+                your list and try again. If you didn&apos;t, don&apos;t: the server may be hiding {one ? "it" : "them"}.
+              </p>
+              <ul>
+                {gone.map((v) => (
+                  <li key={v.id}>{v.name ?? UNNAMED_VAULT}</li>
+                ))}
+              </ul>
+              <button type="button" className="btn btn-quiet" disabled={busy} onClick={forgetGone}>
+                I deleted {one ? "it" : "them"}
+              </button>
+            </div>
+          )}
           {done && (
             <>
               <p className="notice" role="status">

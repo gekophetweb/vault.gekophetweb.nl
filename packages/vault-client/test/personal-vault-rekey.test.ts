@@ -14,8 +14,18 @@ import {
   wrapTeamKeyLink,
   type KdfParams,
 } from "@vault/core";
-import { ApiError } from "@vault/api-client";
-import { MemoryStorage, PERSONAL_VAULT_SHARED, TEAM_KEY_UNTRUSTED, VaultAccount, rotateAccountKey } from "../src/index.js";
+import { ApiError, type TeamDto } from "@vault/api-client";
+import {
+  INVITE_REFUSED,
+  MemoryStorage,
+  PERSONAL_VAULT_MISSING,
+  PERSONAL_VAULT_SHARED,
+  TEAM_KEY_UNTRUSTED,
+  VaultAccount,
+  rotateAccountKey,
+  type AccountApi,
+  type KeyRotationApi,
+} from "../src/index.js";
 import { FakeServer } from "./fake-api.js";
 
 /*
@@ -189,5 +199,155 @@ describe("a personal vault after an account-key change", () => {
     expect(server.team(id).space.keyVersion).toBe(3);
     expect(names(b, id)).toEqual(["One"]);
     expect((await decryptSpaceList(r.accountKey, A, server.user(A).spaceList!.enc)).entries[id]!.kind).toBe("personal");
+  });
+});
+
+/** An account with a personal vault; `change` runs the account-key change with the server answering through `edit`. */
+async function hiding(edit: (teams: TeamDto[]) => TeamDto[]) {
+  const server = new FakeServer();
+  server.addUser(A, "a@example.com");
+  const accountKey = generateKey();
+  const a = await open(server, accountKey);
+  const id = await a.createVault("Mine");
+  await a.sync();
+  const api = (a as unknown as { api: AccountApi & KeyRotationApi }).api;
+  const sync = api.sync.bind(api);
+  const listTeams = api.listTeams.bind(api);
+  api.sync = async (...args) => {
+    const r = await sync(...args);
+    return { ...r, teams: edit(r.teams ?? []) };
+  };
+  api.listTeams = async () => {
+    const r = await listTeams();
+    return { ...r, teams: edit(r.teams) };
+  };
+  await a.sync();
+  const change = () =>
+    rotateAccountKey({
+      api,
+      userId: A,
+      email: "a@example.com",
+      accountKey,
+      accountKeyVersion: 1,
+      askAgainMs: 0,
+      password: "correct horse battery staple",
+      kdf: FAST,
+      currentAuthKey: "x".repeat(43),
+      userKeys: server.user(A).keys!,
+      held: () => a.heldForRotation(),
+    });
+  return { server, a, id, change };
+}
+
+describe("an account-key change while the server hides a personal vault", () => {
+  it.each<[string, (t: TeamDto[]) => TeamDto[]]>([
+    ["left out", () => []],
+    ["listed as not confirmed", (t) => t.map((x) => ({ ...x, status: "accepted" as const }))],
+    ["listed without a key version", (t) => t.map((x) => ({ ...x, keyVersion: null }))],
+  ])("is refused, with nothing changed: %s", async (_how, edit) => {
+    const { server, change } = await hiding(edit);
+    await expect(change()).rejects.toMatchObject({ code: PERSONAL_VAULT_MISSING });
+    expect(server.keyRotationCommits).toEqual([]);
+    expect(server.user(A).accountKeyVersion).toBe(1);
+  });
+
+  it("goes ahead once the user says the vault is gone; listed again later, it isn't opened by itself", async () => {
+    const { server, a, id, change } = await hiding(() => []);
+    expect(a.missingVaults()).toEqual([id]);
+    await a.forgetMissingVaults([id]);
+    expect(a.missingVaults()).toEqual([]);
+    // The server still holds the vault, so the fake refuses a commit without its key: really gone here.
+    const gone = server.teams.get(id)!;
+    server.teams.delete(id);
+    const r = await change();
+    server.teams.set(id, gone);
+    const b = await open(server, r.accountKey);
+    await b.sync();
+    expect(b.team(id)).toBeUndefined();
+  });
+
+  it("takes off only the vaults the user confirmed, not one hidden since, nor one listed again", async () => {
+    const hidden = new Set<string>();
+    const { a, id } = await hiding((t) => t.filter((x) => !hidden.has(x.id)));
+    const bank = await a.createVault("Bank");
+    const back = await a.createVault("Back");
+    hidden.add(id).add(back);
+    await a.sync();
+    const confirmed = a.missingVaults();
+    expect([...confirmed].sort()).toEqual([id, back].sort());
+    hidden.add(bank);
+    hidden.delete(back);
+    await a.sync();
+    await a.acknowledgeTeam(back);
+    await a.forgetMissingVaults(confirmed);
+    expect(a.missingVaults()).toEqual([bank]);
+    expect(a.team(back)?.name).toBe("Back");
+  });
+
+  it("knows the name of a vault hidden since this device had it open, until it locks", async () => {
+    const hidden = new Set<string>();
+    const { a, id } = await hiding((t) => t.filter((x) => !hidden.has(x.id)));
+    expect(a.missingVaultName(id)).toBeNull();
+    hidden.add(id);
+    await a.sync();
+    expect(a.missingVaultName(id)).toBe("Mine");
+    a.lock();
+    expect(a.missingVaultName(id)).toBeNull();
+  });
+
+  it("gives a vault taken off the list a new key when the server shows it again and the user takes it back", async () => {
+    const server = new FakeServer();
+    server.addUser(A, "a@example.com");
+    const oldKey = generateKey();
+    const first = await open(server, oldKey);
+    const id = await first.createVault("Mine");
+    await first.sync();
+    const oldUser = await openUserKeys(oldKey, server.user(A).keys!);
+    const ref = { teamId: id, keyVersion: 1 };
+    const k1 = await openTeamKey(oldUser, server.team(id).members.get(A)!.wrappedTeamKey!, ref, A);
+    const team = server.team(id);
+    server.teams.delete(id);
+    await first.sync();
+    await first.forgetMissingVaults([id]);
+    const r = await rotateAccountKey({
+      api: server.client(A), userId: A, email: "a@example.com", accountKey: oldKey, accountKeyVersion: 1,
+      askAgainMs: 0, password: "correct horse battery staple", kdf: FAST, currentAuthKey: "x".repeat(43), userKeys: server.user(A).keys!,
+      held: () => first.heldForRotation(),
+    });
+    first.close();
+    // Shown again by a server that knows K1: sealed to the new keypair, and no key change owed, it says.
+    server.teams.set(id, team);
+    team.rotationPending = false;
+    team.members.get(A)!.wrappedTeamKey = await sealTeamKey(k1, fromB64url(server.user(A).keys!.publicKey), ref, A);
+    const b = await open(server, r.accountKey);
+    await b.sync();
+    if (b.deviceUnvouched()) await b.vouchThisDevice();
+    await b.acknowledgeTeam(id);
+    await b.sync();
+    expect(server.team(id).space.keyVersion).toBe(2);
+    await b.team(id)!.vault.saveItem(null, login("After"), null);
+    await b.sync();
+    expect(server.team(id).space.itemRows.size).toBe(1);
+    for (const row of server.team(id).space.itemRows.values()) {
+      await expect(decryptTeamItem(k1, { teamId: id, keyVersion: 2 }, row.id, row.wrappedItemKey, row.payloadEnc)).rejects.toThrow();
+      await expect(decryptTeamItem(k1, ref, row.id, row.wrappedItemKey, row.payloadEnc)).rejects.toThrow();
+    }
+  });
+
+  it("names no vault as missing while the server lists them all", async () => {
+    const { a } = await hiding((t) => t);
+    expect(a.missingVaults()).toEqual([]);
+  });
+});
+
+describe("an invite that names one of the user's personal vaults", () => {
+  it.each(["as it is", "in capitals"])("is refused before it is accepted, and the vault stays personal: id %s", async (how) => {
+    const { server, a, id } = await hiding((t) => t);
+    const teamId = how === "in capitals" ? id.toUpperCase() : id;
+    server.invites.push({ id: "0190a0a0-0000-7000-8000-00000000f001", teamId, email: "a@example.com", expiresAt: "2099-01-01T00:00:00.000Z" } as (typeof server.invites)[number]);
+    const [invite] = await a.invites();
+    await expect(a.acceptInvite(invite!.id)).rejects.toMatchObject({ code: INVITE_REFUSED });
+    expect(server.calls.filter((c) => c.includes("acceptInvite"))).toEqual([]);
+    expect(a.team(id)!.kind).toBe("personal");
   });
 });

@@ -3681,6 +3681,47 @@ describe("VaultAccount", () => {
         expect(await a.departuresToConfirm(teamId)).toEqual([{ userId: C, email: EMAIL[C] }]);
       });
 
+      describe("a hostile server that shows a member under another user id", () => {
+        /** The members view with B's row under D's id and `status`; B themselves left out. */
+        const relabel = (acct: VaultAccount, w: World, status: () => "accepted" | "confirmed") => {
+          const api = (acct as unknown as { api: AccountApi }).api;
+          const real = api.listMembers.bind(api);
+          w.server.hideFromMembers.add(B);
+          api.listMembers = async (id) => {
+            const r = await real(id);
+            return { ...r, members: [...r.members, { userId: D, email: EMAIL[B]!, role: "member" as const, status: status() }] } as typeof r;
+          };
+          api.removeMember = async () => ({});
+        };
+
+        it("can't turn their removal into one that changes nothing", async () => {
+          const { w, a, teamId } = await team3();
+          relabel(a, w, () => "accepted");
+          await expect(a.remove(teamId, D)).rejects.toMatchObject({ code: TRUSTED_MEMBER_MISSING });
+        });
+
+        it("is shown to the admin as hiding them, and they can still be removed with a key change", async () => {
+          const { w, a, b, teamId } = await team3();
+          expect(await a.hiddenMembers(teamId)).toEqual([]);
+          relabel(a, w, () => "confirmed");
+          expect(await a.hiddenMembers(teamId)).toEqual([B]);
+          (a as unknown as { api: AccountApi }).api.listMembers = w.server.client(A).listMembers;
+          await a.confirmDepartures(teamId, [{ userId: B, email: "" }]);
+          expect(w.server.team(teamId).space.keyVersion).toBe(2);
+          expect(trusted(a, teamId)!.body.members.map((m) => m.userId)).toEqual([A, C].sort());
+          expect(await a.hiddenMembers(teamId)).toEqual([]);
+          await b.sync();
+          expect(b.team(teamId)).toBeUndefined();
+        });
+      });
+
+      it("a departure the server recorded, and a member shown as they are, are not called hidden", async () => {
+        const { w, a, teamId } = await team3();
+        w.server.hideFromMembers.add(C);
+        w.server.team(teamId).pendingRemovals.push({ email: EMAIL[C]!, userId: C, at: new Date(Date.UTC(2026, 11, 22)).toISOString() });
+        expect(await a.hiddenMembers(teamId)).toEqual([]);
+      });
+
       it("a server hiding a trusted member who never left can't get them dropped from the next signed list", async () => {
         const { w, a, teamId } = await team3();
         const seq = w.server.team(teamId).rosterSeq!;

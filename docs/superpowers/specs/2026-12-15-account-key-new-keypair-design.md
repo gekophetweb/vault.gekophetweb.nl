@@ -125,6 +125,17 @@ Accepted limits: a server can refuse the key change, and the vault then stays on
 account key changed before this release there is no `vault-rekey` entry, so the first key change there still depends on the
 server's `rotation_pending`.
 
+**A vault the server hides (security review 2026-12-22).** The commit can only mark a vault whose key version it knows.
+A personal vault the space list knows but the server doesn't list as confirmed, with a key version, stops the
+account-key change (PERSONAL_VAULT_MISSING, nothing changed): it would otherwise stay on the old key with no record of
+it. When the vault was really deleted, the user takes it off the list first (`forgetMissingVaults`, with exactly the
+vaults the screen showed: one hidden since stays on the list); listed again later, it opens only after an
+acknowledgement. The change marks a personal vault taken off the list as well, at the highest version the account knows
+of (at least 1): if the server only hid it and shows it again, it still gets a new key.
+
+**Invites.** `acceptInvite` refuses an invite that names one of the user's own personal vaults (INVITE_REFUSED),
+before anything is sent: accepted, the vault would count as a team and the two entries above would no longer apply.
+
 ## 4. Tests
 
 - core: keypair + keySig round trip; former-key entry classified as own, other signing key as swapped.

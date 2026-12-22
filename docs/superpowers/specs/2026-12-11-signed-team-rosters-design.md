@@ -537,3 +537,14 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   but any passed check in the team lowered it again. Now a miss raises both the team's level and the member's; a pass
   lowers them only when it clears that member's own misses. Confirming someone else, or the same person under a new id,
   keeps the higher level.
+
+## Security review changes, 2026-12-22
+
+- **A member shown under another id.** Removing an id that isn't in the signed list was a plain removal. A server could
+  show a member under a made-up id, so removing them changed nothing while they kept the key. `remove` now refuses
+  (TRUSTED_MEMBER_MISSING) while someone in the signed list isn't shown and has no recorded departure.
+- **Hidden members are shown.** A server can also answer the removal honestly and hide the member on the next screen.
+  Team settings on the web therefore warns whenever someone in the signed list isn't shown (`hiddenMembers`), and
+  offers to remove them with a key change. Swapped email labels stay a known limit (fourth round).
+- **A failed check is said.** Team settings also shows the error when it can't find out who left (`departuresToConfirm`):
+  a server could record a made-up departure, which keeps that member out of `hiddenMembers`, and fail this request.

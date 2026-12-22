@@ -538,7 +538,45 @@ describe("Members (admin) with rotateSignKey: a member's new account key", () =>
   });
 });
 
+describe("Members (admin): someone in the signed list the server doesn't show", () => {
+  it("warns, and removes them with a key change only when the admin says so", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    let removed = false;
+    vi.spyOn(account, "hiddenMembers").mockImplementation(async () => (removed ? [] : [B_ID]));
+    const confirm = vi.spyOn(account, "confirmDepartures").mockImplementation(async () => {
+      removed = true;
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText(/doesn't show 1 person in this team's signed member list/)).toBeTruthy();
+    expect(confirm).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Remove them and change the team key" }));
+    expect(confirm).toHaveBeenCalledWith(teamId, [{ userId: B_ID, email: "" }]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Remove them and change the team key" })).toBeNull());
+    w.session.dispose();
+  });
+});
+
 describe("Members (admin): a departure the server recorded", () => {
+  it("says so when it can't be checked who left", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    // Everything else answers: a server could fail just this request to keep the departure from the admin.
+    vi.spyOn(account, "hiddenMembers").mockResolvedValue([]);
+    vi.spyOn(account, "departuresToConfirm").mockRejectedValue(new VaultError("internal", "Couldn't check who left."));
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("Couldn't check who left.")).toBeTruthy();
+    w.session.dispose();
+  });
+
   it("names who left and changes the key only when the admin confirms", async () => {
     const w = await teamWorld();
     const account = w.session.account!;
