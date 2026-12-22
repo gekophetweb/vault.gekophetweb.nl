@@ -156,6 +156,31 @@ describe("lockout", () => {
     expect(res.status).toBe(423);
   });
 
+  it("one IPv6 site (/48) can't lock the email everywhere from its many /64s: it is stopped by a lock of its own", async () => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 } } });
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 60; i++) {
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": `2001:db8:1:${(i + 1).toString(16)}::1` });
+    }
+    // Another /64 of the site is refused; the owner on a network they never used is not.
+    expect((await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": "2001:db8:1:ffff::1" })).status).toBe(423);
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" })).status).toBe(200);
+  });
+
+  it.each([
+    ["an IPv4 address", () => "198.51.100.1"],
+    ["an IPv6 site", (i: number) => `2001:db8:1:${(i + 1).toString(16)}::1`],
+  ])("%s that tries again after every lock doesn't reach the email-wide lock either", async (_name, ip) => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 } } });
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 70; i++) {
+      // Between tries, not after the last one: a lock it set would still be there.
+      if (i > 0) s.now.t += 3_601_000;
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": ip(i) });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" })).status).toBe(200);
+  });
+
   it("the email-wide lock never refuses a network the owner signed in from lately, nor recovery", async () => {
     const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 }, recover: { limit: 1000, windowMs: 3_600_000 } } });
     const { authKey } = await registerAndVerify(s);
