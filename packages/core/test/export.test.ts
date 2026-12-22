@@ -9,6 +9,7 @@ import {
   ImportError,
   KdfParamsError,
   exportCsv,
+  defuseFormula,
   exportEncrypted,
   exportPlainJson,
   importEncrypted,
@@ -103,6 +104,20 @@ describe("plain exports", () => {
   it("does not alter values that look like spreadsheet formulas", () => {
     const rows = exportCsv(data).split("\n");
     expect(rows.some((r) => r.startsWith(",=SUM(A1),,+1,"))).toBe(true);
+  });
+
+  it("with defuseFormulas, a cell that would start a formula gets a leading ' (and nothing else changes)", () => {
+    const rows = exportCsv(data, { defuseFormulas: true }).split("\n");
+    expect(rows.some((r) => r.startsWith(",'=SUM(A1),,'+1,"))).toBe(true);
+    expect(defuseFormula("-x")).toBe("'-x");
+    expect(defuseFormula("@x")).toBe("'@x");
+    expect(defuseFormula("\tx")).toBe("'\tx");
+    expect(defuseFormula("a=b")).toBe("a=b");
+    expect(defuseFormula("")).toBe("");
+    // The header and every other value are as without it.
+    const plain = exportCsv(data).split("\n");
+    expect(rows[0]).toBe(plain[0]);
+    expect(rows.length).toBe(plain.length);
   });
 
   it("exportCsv -> generic-csv import keeps every CSV column (and only those)", async () => {

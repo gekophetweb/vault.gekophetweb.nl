@@ -52,6 +52,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "decryptTeamName",
   "decryptTeamNotes",
   "decryptTeamRoster",
+  "defuseFormula",
   "deriveAuthKey",
   "deriveLoginKeys",
   "deriveMasterKey",
