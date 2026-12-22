@@ -130,10 +130,12 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: fail(c, 409, "conflict", "Two-factor authentication is already enabled"), failed: false };
       }
       const secret = base32Encode(randomBytes(SECRET_BYTES));
-      await db.orm
-        .update(users)
-        .set({ totpLoginPendingEnc: await encryptSecret(deps, u.id, secret) })
-        .where(eq(users.id, u.id));
+      const pending = await encryptSecret(deps, u.id, secret);
+      // Not when the password changed since it was checked: that change drops a pending setup, and must not miss this one.
+      await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u, c.get("sessionId"));
+        await tx.update(users).set({ totpLoginPendingEnc: pending }).where(eq(users.id, u.id));
+      });
       await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
       await notifyTwoFactor(deps, u.email, "setup");
       const otpauthUri = toOtpauthUri({

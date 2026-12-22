@@ -693,3 +693,15 @@ describe("account-key rotation", () => {
     expect(await db.sql`select 1 from key_rotations`).toHaveLength(0);
   });
 });
+
+describe("account-key rotation and a 2FA setup that wasn't confirmed", () => {
+  it("drops it: whoever started it with the old password can't turn 2FA on afterwards", async () => {
+    const w = await world();
+    expect((await w.send("POST", "/api/account/2fa/setup", { authKey: w.reg.authKey })).status).toBe(200);
+    const id = await start(w);
+    const { body } = await commitBody(w);
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
+    const [u] = await db.sql`select totp_login_pending_enc from users where id = ${w.userId}`;
+    expect(u!.totp_login_pending_enc).toBeNull();
+  });
+});

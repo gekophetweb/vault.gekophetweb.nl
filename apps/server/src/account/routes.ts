@@ -48,6 +48,8 @@ const materialSet = (b: { kdf: S.KdfParamsDto; salt: string; wrappedAccountKey: 
   kdfSalt: b.salt,
   authHash,
   wrappedAccountKey: b.wrappedAccountKey,
+  // A 2FA setup not confirmed yet was started with the old password: whoever kept its secret must not turn it on now.
+  totpLoginPendingEnc: null,
 });
 
 /** What the server stores for a new recovery key: the hash of its auth secret, and the account key wrapped under it. */
