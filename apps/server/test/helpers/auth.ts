@@ -11,10 +11,13 @@ export const EMAIL = "Alice@Example.com";
 export const START = Date.parse("2026-01-01T00:00:00Z");
 
 /** A fresh app (and so fresh rate limiters) with a controllable clock. */
-export function setup(db: Db, opts: { rateLimits?: AppDeps["rateLimits"]; now?: number } = {}) {
+export function setup(db: Db, opts: { rateLimits?: AppDeps["rateLimits"]; now?: number; trustedProxies?: string[] } = {}) {
   const now = { t: opts.now ?? START };
   const mailer = new MemoryMailer();
-  const config = testConfig({ kdfMin: { memoryKiB: 1024, iterations: 1 } });
+  const config = testConfig({
+    kdfMin: { memoryKiB: 1024, iterations: 1 },
+    ...(opts.trustedProxies ? { trustedProxies: opts.trustedProxies } : {}),
+  });
   const app = createApp({ config, db, mailer, clock: () => new Date(now.t), rateLimits: opts.rateLimits });
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
     app.request(path, {
