@@ -34,7 +34,6 @@ import {
   VaultLockedError,
   type AccountApi,
   type CheckSession,
-  REMOVED_MEMBER_BACK,
   DEPARTURE_UNCONFIRMED,
   ROSTER_INVALID,
   RosterTrust,
