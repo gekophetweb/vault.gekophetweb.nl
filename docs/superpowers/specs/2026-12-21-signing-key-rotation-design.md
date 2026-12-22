@@ -225,7 +225,8 @@ the old one. So:
   be prevented without the member telling an admin, so the member is told: the account-key change records each team's key
   version, as held on that device, in the space list (`team-rekey:<id>` = `{ v, at }`), and when the trusted list is on a newer key while it
   still names the user under replaced keys, their devices warn (SENT_TO_OLD_KEY). Not seen: a team whose key the device
-  making the change didn't hold, and lists the server withholds. A device behind on the team's key at the change
+  making the change didn't hold, and member lists the server withholds. (A space list it withholds is noticed: a device
+  from before the change keeps its teams closed until that list comes, fourth round.) A device behind on the team's key at the change
   can warn once without cause; a re-confirm ends it.
 
 ## 7. Open questions

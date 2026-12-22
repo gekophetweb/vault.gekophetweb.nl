@@ -119,6 +119,24 @@ describe("account-key rotation helpers", () => {
     expect(list.opaque).toEqual({ "vault-rekey:gone": { v: 2, at } });
   });
 
+  it("rekeySpaceList marks a vault at the newest key the account recorded, not the older one it is told of", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const opaque = {
+      "vault-key:mine:2:hash": { at },
+      "vault-key:mine:10:hash": { at },
+      "vault-key:mine:x:hash": { at },
+      "vault-key:other:12:hash": { at },
+      "vault-key:unlisted:3:hash": { at },
+    };
+    const enc = await encryptSpaceList(oldKey, USER, {
+      version: 1,
+      entries: { mine: { state: "known", kind: "personal", at }, unlisted: { state: "known", kind: "personal", at } },
+      opaque,
+    });
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map([["mine", 1]]), at));
+    expect(list.opaque).toEqual({ ...opaque, "vault-rekey:mine": { v: 10, at }, "vault-rekey:unlisted": { v: 3, at } });
+  });
+
   it("rekeyFolderName and rekeySpaceList keep the plaintext, bound to the same id", async () => {
     const name = await rekeyFolderName(oldKey, newKey, FOLDER, await encryptFolderName(oldKey, FOLDER, "Work"));
     expect(await decryptFolderName(newKey, FOLDER, name)).toBe("Work");

@@ -325,6 +325,98 @@ describe("a server that puts a personal vault back on its old key after the chan
   });
 });
 
+/*
+ * Security review 2026-12-22, fourth round: the vault was on K2 when the account key changed, but the server showed the
+ * device making the change K1. K2 counted as unknown to the old key's holder then, and was taken back without a word.
+ */
+describe("a server that hides a personal vault's newest key from the device making the change", () => {
+  it.each(["existing", "fresh"] as const)("gets nothing saved after it under that key (%s device changes)", async (changer) => {
+    const server = new FakeServer();
+    server.addUser(A, "a@example.com");
+    const oldKey = generateKey();
+    const a = await open(server, oldKey);
+    const id = await a.createVault("Mine");
+    await a.team(id)!.vault.saveItem(null, login("One"), null);
+    await a.sync();
+    const t = server.team(id);
+    const state = () => ({
+      version: t.space.keyVersion,
+      rows: structuredClone([...t.space.itemRows]),
+      wrapped: t.members.get(A)!.wrappedTeamKey,
+      nameEnc: t.nameEnc,
+      notesEnc: t.notesEnc,
+      rosterEnc: t.rosterEnc,
+      links: structuredClone([...t.keyLinks]),
+    });
+    const show = (s: ReturnType<typeof state>) => {
+      t.space.keyVersion = s.version;
+      t.space.itemRows.clear();
+      for (const [k, v] of s.rows) t.space.itemRows.set(k, v);
+      t.members.get(A)!.wrappedTeamKey = s.wrapped;
+      t.nameEnc = s.nameEnc;
+      t.notesEnc = s.notesEnc;
+      t.rosterEnc = s.rosterEnc;
+      t.keyLinks.clear();
+      for (const [k, v] of s.links) t.keyLinks.set(k, v);
+      t.rotationPending = false;
+    };
+    const onK1 = state();
+    t.rotationPending = true;
+    await a.sync();
+    await a.sync();
+    expect(t.space.keyVersion).toBe(2);
+    const onK2 = state();
+    const ref = { teamId: id, keyVersion: 2 };
+    const k2 = await openTeamKey(await openUserKeys(oldKey, server.user(A).keys!), onK2.wrapped!, ref, A);
+
+    let device = a;
+    if (changer === "existing") {
+      // Left out of one answer, the vault's keys go from the device; it comes back on K1.
+      const member = t.members.get(A)!;
+      t.members.delete(A);
+      await a.sync();
+      t.members.set(A, member);
+      show(onK1);
+      await a.sync();
+    } else {
+      show(onK1);
+      const client = server.client(A);
+      const api = new Proxy(client, {
+        get: (target, p, self) =>
+          p === "rotateTeam" ? () => Promise.reject(new ApiError("internal", "no", 500)) : (Reflect.get(target, p, self) as unknown),
+      });
+      device = await VaultAccount.open({
+        signedRosters: true, api, storage: new MemoryStorage(), userId: A, accountKey: oldKey,
+        accountKeyVersion: server.user(A).accountKeyVersion, userKeys: server.user(A).keys,
+      });
+      await device.sync();
+    }
+    const r = await rotateAccountKey({
+      api: server.client(A), userId: A, email: "a@example.com", accountKey: oldKey, accountKeyVersion: server.user(A).accountKeyVersion,
+      askAgainMs: 0, password: "correct horse battery staple", kdf: FAST, currentAuthKey: "x".repeat(43), userKeys: server.user(A).keys!,
+      held: () => device.heldForRotation(),
+    });
+    a.close();
+    if (device !== a) device.close();
+
+    // The old key's holder opens K2 and seals it to the new keypair; the server says nothing is owed.
+    show(onK2);
+    t.members.get(A)!.wrappedTeamKey = await sealTeamKey(k2, fromB64url(server.user(A).keys!.publicKey), ref, A);
+    const after = await open(server, r.accountKey);
+    await after.sync();
+    await after.sync();
+    expect(names(after, id)).toEqual(["One"]);
+    await after.team(id)!.vault.saveItem(null, login("Secret"), null);
+    await after.sync();
+    expect(t.space.keyVersion).toBe(3);
+    expect(t.space.itemRows.size).toBe(2);
+    for (const row of t.space.itemRows.values()) {
+      await expect(decryptTeamItem(k2, ref, row.id, row.wrappedItemKey, row.payloadEnc)).rejects.toThrow();
+    }
+    after.close();
+  });
+});
+
 /** An account with a personal vault; `change` runs the account-key change with the server answering through `edit`. */
 async function hiding(edit: (teams: TeamDto[]) => TeamDto[]) {
   const server = new FakeServer();

@@ -39,6 +39,7 @@ import {
   ROTATION_UNCERTAIN,
   SIGNED_ROSTERS_OFF,
   SIGN_KEYS_UNAVAILABLE,
+  SPACE_LIST_MISSING,
   VaultAccount,
   KEY_WENT_BACK,
   OLD_PASSWORD_NEEDED,
@@ -790,6 +791,61 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       await a3.sync();
       expect(a3.team(theirs)!.lastError?.message).toBe(SENT_TO_OLD_KEY);
       a3.close();
+      b.close();
+    });
+
+    it.each(["none", "withheld"] as const)("a device from before the change, with teams only, waits for the list that says so (list %s)", async (list) => {
+      const { w, a, b, theirs } = await teams();
+      const storage = new MemoryStorage();
+      const d = await openR(w, A, storage);
+      await d.sync();
+      expect(d.team(theirs)!.keyVersion).toBe(1);
+      d.close();
+      const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      const { before } = await change(w, a);
+      a.close();
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      await b.sync();
+      expect(w.server.team(theirs).space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+
+      const stored = w.server.user(A).spaceList!.enc;
+      let hide = true;
+      const client = w.server.client(A);
+      const api = new Proxy(client, {
+        get(target, p, self) {
+          if (p !== "sync") return Reflect.get(target, p, self) as unknown;
+          return async (...args: Parameters<typeof client.sync>) => {
+            const { spaceList, ...rest } = await target.sync(...args);
+            if (!hide) return { ...rest, spaceList };
+            return list === "none" ? { ...rest, spaceList: null } : rest;
+          };
+        },
+      });
+      const d2 = await VaultAccount.open({
+        signedRosters: true,
+        rotateSignKey: true,
+        api,
+        storage,
+        userId: A,
+        accountKey: w.keys[A]!,
+        accountKeyVersion: w.server.user(A).accountKeyVersion,
+        userKeys: w.server.user(A).keys,
+      });
+      await d2.sync();
+      await d2.sync();
+      expect(d2.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
+      expect(d2.team(theirs)?.vault ?? null).toBeNull();
+      // Its own list, from before the change, doesn't replace the account's.
+      expect(w.server.user(A).spaceList!.enc).toBe(stored);
+
+      hide = false;
+      await d2.sync();
+      await d2.sync();
+      expect(d2.spaceListError()).toBeNull();
+      expect(d2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      d2.close();
       b.close();
     });
   });

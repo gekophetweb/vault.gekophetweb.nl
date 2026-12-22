@@ -171,11 +171,24 @@ export function nextVaultRekey(prev: unknown, version: number, now: string): { v
   return { v: Math.max(vaultRekeyVersion(prev), version), at };
 }
 
+/** The newest key version of vault `id` with a `vault-key:` entry in `entries`; 0 when it has none. */
+function recordedVaultKey(entries: Record<string, unknown>, id: string): number {
+  const prefix = `${VAULT_KEY_PREFIX}${id}:`;
+  let newest = 0;
+  for (const k of Object.keys(entries)) {
+    if (!k.startsWith(prefix)) continue;
+    const v = Number(k.slice(prefix.length).split(":")[0]);
+    if (Number.isSafeInteger(v) && v > newest) newest = v;
+  }
+  return newest;
+}
+
 /**
  * Internal (account-key change): the plaintext of a list with a `vault-rekey:` entry for each personal vault in it, at
- * the key version in `versions` (by lowercased id). One taken off the list is marked too, at the highest version the
- * account knows of (at least 1): a server that only hid it can show it again, still on the key the old account key
- * opened. Each known team in `teams` (key versions by lowercased id) gets its `team-rekey:` entry. Everything else
+ * the key version in `versions` (by lowercased id), or the newest one the account recorded (`vault-key:`) when that is
+ * higher: a server can show the device making the change an older key, and bring the newer one back after it (security
+ * review 2026-12-22, fourth round). One taken off the list is marked too, at the highest version the account knows of
+ * (at least 1): a server that only hid it can show it again, still on the key the old account key opened. Each known team in `teams` (key versions by lowercased id) gets its `team-rekey:` entry. Everything else
  * stays as it was written.
  */
 export function markVaultRekeys(
@@ -196,8 +209,8 @@ export function markVaultRekeys(
       continue;
     }
     const listed = versions.get(id.toLowerCase());
-    const v = e.state === "dropped" ? Math.max(listed ?? 1, e.highestVersion ?? 1) : listed;
-    if (v === undefined) continue;
+    const v = Math.max(listed ?? 0, recordedVaultKey(raw.entries, id), e.state === "dropped" ? (e.highestVersion ?? 1) : 0);
+    if (v === 0) continue;
     raw.entries[VAULT_REKEY_PREFIX + id] = nextVaultRekey(raw.entries[VAULT_REKEY_PREFIX + id], v, now);
     changed = true;
   }

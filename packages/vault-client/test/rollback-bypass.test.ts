@@ -187,6 +187,55 @@ describe("a refused save that doesn't say what the server holds", () => {
   });
 });
 
+describe("a refused save that carries an older copy", () => {
+  /** The next `times` saves of `id` are refused with `old`, at the revision held or a new one each time. */
+  const refuseWith = (api: FakeApi, id: string, old: NonNullable<ReturnType<FakeApi["itemRows"]["get"]>>, at: "held" | "newer", times: number) => {
+    const put = api.putItem.bind(api);
+    let left = times;
+    api.putItem = async (i, b) => {
+      if (i !== id || left === 0) return put(i, b);
+      left--;
+      const current = { ...old, revision: at === "held" ? api.itemRows.get(id)!.revision : ++api.revision };
+      api.itemRows.set(id, current);
+      throw new ApiError("conflict", "conflict", 409, { code: "conflict", message: "conflict", current }, true);
+    };
+    return () => left;
+  };
+
+  it("at the revision this device holds: the edit is built on it, and the user is told", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const { id, old } = await twoSaves(api, a);
+    await a.saveItem(id, login("Edit"), null);
+    const left = refuseWith(api, id, old, "held", 1);
+    await a.sync();
+    await a.sync();
+    expect(left()).toBe(0);
+    expect(names(a)).toEqual(["Edit"]);
+    expect(a.status()).toMatchObject({ pending: 0, lastError: { code: "rolled_back" } });
+    const b = await open(api);
+    await b.sync();
+    expect(names(b)).toEqual(["Edit"]);
+  });
+
+  it.each(["held", "newer"] as const)("again and again in one push (%s revision): the newer copy stays, next to the edit", async (at) => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const { id, old } = await twoSaves(api, a);
+    await a.saveItem(id, login("Edit"), null);
+    const left = refuseWith(api, id, old, at, 2);
+    for (let n = 0; n < 3; n++) await a.sync();
+    expect(left()).toBe(0);
+    expect(a.status()).toMatchObject({ pending: 0, lastError: { code: "rolled_back" } });
+    for (const v of [a, await open(api)]) {
+      await v.sync();
+      expect(v.items().find((i) => i.id === id)?.payload.name).toBe("New");
+      expect(names(v).filter((n) => n.startsWith("Edit (conflict "))).toHaveLength(1);
+      expect(v.items()).toHaveLength(2);
+    }
+  });
+});
+
 describe("a pull that a lock overtakes", () => {
   it("takes no other content for a held item; after the unlock the older copy is caught", async () => {
     const api = new FakeApi();

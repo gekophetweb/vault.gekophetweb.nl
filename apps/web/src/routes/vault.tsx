@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
@@ -318,6 +318,17 @@ export function VaultLayout() {
     ...(account?.mismatchedTeams() ?? []),
   ]).size;
 
+  /**
+   * What the spaces shown say about the key this device holds for them (someone else may read what is saved there):
+   * said here, where items are read and saved, not only on the Teams page (security review 2026-12-22, fourth round).
+   */
+  const keyWarnings = shown.flatMap((s) => (s.team?.lastError?.code === TEAM_KEY_UNTRUSTED ? [{ id: s.id, name: s.name, error: s.team.lastError }] : []));
+  const keyNotices = keyWarnings.map((x) => (
+    <p key={x.id} className="notice notice-warn" role="alert">
+      <strong>{x.name}:</strong> {x.error.message}
+    </p>
+  ));
+
   const createVault = async (name: string) => {
     try {
       const id = await account!.createVault(name);
@@ -370,7 +381,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} listError={account?.spaceListError() ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} listError={account?.spaceListError() ?? keyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>
@@ -494,6 +505,7 @@ export function VaultLayout() {
 
       {wide ? (
         <main className="main-wide">
+          {keyNotices}
           <Outlet />
         </main>
       ) : (
@@ -505,6 +517,7 @@ export function VaultLayout() {
                 New item
               </Link>
             </div>
+            {keyNotices}
             <ItemList
               items={matching}
               unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
@@ -528,6 +541,8 @@ export function VaultLayout() {
             />
           </main>
           <div className="detail-pane">
+            {/* Narrow screens show this pane alone, without the list and its notice. */}
+            {detailOpen && keyNotices.length > 0 && <div className="narrow-only">{keyNotices}</div>}
             {detailOpen ? <Outlet /> : <p className="detail-empty">Select an item to see its details.</p>}
           </div>
         </>

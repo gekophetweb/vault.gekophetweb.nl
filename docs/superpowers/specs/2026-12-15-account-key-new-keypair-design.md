@@ -113,7 +113,8 @@ space list says which keys count, in two opaque entries (older clients keep them
 
 - `vault-rekey:<id>` = `{ v, at }`: keys up to version `v` may be known to someone else. The account-key change writes it
   into the re-encrypted list, so it lands in the same commit. While the vault is on such a key it owes a key change,
-  whatever the server says.
+  whatever the server says. `v` is never below the newest version with a `vault-key:` entry, so a server that shows
+  the device making the change an older key gains nothing (security review 2026-12-22, fourth round).
 - `vault-key:<id>:<version>:<anchor>` = `{ at }`: a key one of the account's devices made. It is on the server before
   the key itself is, so an accepted key is always recorded; a refused one leaves an unused entry.
 

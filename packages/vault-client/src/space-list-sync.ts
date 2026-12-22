@@ -241,13 +241,15 @@ export class SpaceListSync {
   }
 
   /**
-   * The account key was changed on another device: this device's list doesn't say which vault keys someone else may know
-   * since (`vaultRekey`), and the account's own list on the server does, since the change wrote it. Until that one comes,
-   * `received` is false and this one never goes up (security review 2026-12-22, second round: a server that withheld the
-   * new list could put a vault back on its old key here). Without a personal vault in it nothing depends on that.
+   * The account key was changed since this device's list was written: it doesn't say which vault keys someone else may
+   * know since (`vaultRekey`), nor which key each team was on (`teamRekey`), and the account's own list on the server
+   * does, since the change wrote it. Until that one comes, `received` is false and this one never goes up (security
+   * review 2026-12-22, second round: a server that withheld the new list could put a vault back on its old key here;
+   * fourth round: or hide that a team's new key went to the replaced account key). Without a personal vault or a team
+   * in it nothing depends on that.
    */
   outdate(): void {
-    if (Object.values(this.list.entries).some((e) => e.kind === "personal")) this.outdated = true;
+    if (Object.values(this.list.entries).some((e) => e.kind === "personal" || e.state === "known")) this.outdated = true;
   }
 
   /**

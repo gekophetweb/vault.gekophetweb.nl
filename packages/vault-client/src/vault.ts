@@ -1061,7 +1061,8 @@ export class Vault {
     const parsed = ItemConflictBody.safeParse(errBody);
     const current = parsed.success && parsed.data.current?.id === id ? parsed.data.current : undefined;
     const held = this.srvItems.get(id);
-    if (!current || !held || current.revision <= held.revision) return null;
+    // At the held revision too: a server can put older content under it (security review 2026-12-22, fourth round).
+    if (!current || !held || current.revision < held.revision) return null;
     const verdict = await this.usingKey(() => this.judgeItem(held, current));
     // Unreadable (a team): nothing of it can be lost by building on it. If the team's key changed instead, the server
     // refuses this too, and the write waits for the key (staleKeyStop).
@@ -1163,7 +1164,20 @@ export class Vault {
     if (await this.keyChanged(current, (c, cur) => c.decryptItem(cur.id, cur.wrappedItemKey, cur.payloadEnc))) {
       return this.staleKeyStop(body.keyVersion);
     }
-    return this.moveItem(w, body, current ?? "unknown");
+    return this.moveItem(w, body, current && (await this.takesOver(current)) ? current : "unknown");
+  }
+
+  /**
+   * Whether the copy a 409 carried may replace the one held here. An older save (or one that can't be judged) may not,
+   * also when this push already met one: the held copy stays, and the next pull finds the older one and sends it again
+   * (security review 2026-12-22, fourth round).
+   */
+  private async takesOver(current: ItemDto): Promise<boolean> {
+    const held = this.srvItems.get(current.id);
+    if (!held || current.revision < held.revision) return true;
+    const verdict = await this.usingKey(() => this.judgeItem(held, current));
+    if (verdict === "older") this.noteRollback(1);
+    return verdict === "take";
   }
 
   /**
