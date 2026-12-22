@@ -2881,7 +2881,8 @@ export class VaultAccount {
   /**
    * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
    * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
-   * changes is synced first; one that still has unsynced changes is refused.
+   * changes is synced first; one that still has unsynced changes is refused. Its password history goes along only to
+   * a personal vault, never to a team.
    */
   /**
    * Of `items` (items the server says moved from the personal vault into a team), the ones an open team of this
@@ -2933,7 +2934,10 @@ export class VaultAccount {
     if (!item) throw new VaultError("not_found", "No such item");
     if (item.deletedAt !== null) throw new VaultError("invalid_argument", "Restore the item before moving it");
     await this.withKey(teamId, async (key, ref, ready) => {
-      const enc = await encryptTeamItem(key, ref, itemId, item.payload);
+      // Teammates get the current password only: an old one may still be in use elsewhere. A vault only this user is in
+      // keeps the history.
+      const payload = this.team(teamId)?.kind === "personal" ? item.payload : { ...item.payload, passwordHistory: [] };
+      const enc = await encryptTeamItem(key, ref, itemId, payload);
       ready();
       if (this.spaces.get(teamId)?.vault !== vault) throw new VaultError("not_found", "No such team");
       await this.api.moveItemToTeam(itemId, {

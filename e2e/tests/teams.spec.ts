@@ -107,7 +107,7 @@ test("team sharing: invite, confirm, move, edit, remove with rotation", async ({
     await page.getByRole("button", { name: "Move to team…" }).click();
     await expect(
       page.getByText(
-        "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.",
+        "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team. Its password history isn't shared with the team: it is deleted.",
       ),
     ).toBeVisible();
     await page.getByRole("button", { name: "Move to team", exact: true }).click();

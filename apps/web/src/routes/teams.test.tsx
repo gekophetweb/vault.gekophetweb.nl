@@ -12,7 +12,7 @@ beforeEach(() => {
 });
 
 const MOVE_WARNING =
-  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team.";
+  "This item will belong to the team. You can copy it back to your vault later, but you can't take it out of the team. Its password history isn't shared with the team: it is deleted.";
 const MOVE_WARNING_VAULT =
   "This item will belong to the vault. You can copy it back to My vault later, but you can't move it back.";
 

@@ -1590,6 +1590,31 @@ describe("VaultAccount", () => {
       expect(w.server.team(teamId).space.itemRows.get(id)!.wrappedItemKey).not.toBe(personalKey);
     });
 
+    it("a move to a team leaves the password history behind; a move to a personal vault keeps it", async () => {
+      const w = world();
+      const a = await open(w, A);
+      const teamId = await a.createTeam("Ops");
+      const vaultId = await a.createVault("Mine too");
+      const changed = async (name: string) => {
+        const id = await a.personal.saveItem(null, login(name, { password: "old-private" }), null);
+        await a.personal.saveItem(id, login(name, { password: "current" }), null);
+        return id;
+      };
+      const toTeam = await changed("Shared");
+      const toVault = await changed("Kept");
+      await a.sync();
+
+      await a.moveToTeam(toTeam, teamId, null);
+      const shared = a.team(teamId)!.vault.items().find((i) => i.id === toTeam)!.payload;
+      expect(shared.password).toBe("current");
+      expect(shared.passwordHistory).toEqual([]);
+      expect(JSON.stringify(shared)).not.toContain("old-private");
+
+      await a.moveToTeam(toVault, vaultId, null);
+      const kept = a.team(vaultId)!.vault.items().find((i) => i.id === toVault)!.payload;
+      expect(kept.passwordHistory.map((h) => h.password)).toEqual(["old-private"]);
+    });
+
     it("a move that a lock, a dropped team or a new key overtakes never sends the item under a wiped or old key", async () => {
       const w = world();
       const a = await open(w, A);
