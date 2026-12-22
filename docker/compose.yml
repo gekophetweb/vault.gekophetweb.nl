@@ -25,7 +25,7 @@ services:
       # Optional: every region of this vault and which one this is (docs/deploy.md, "More regions").
       REGIONS: ${REGIONS:-}
       REGION: ${REGION:-}
-      # Optional: "true" from release B of signed member lists on (docs/deploy.md, "Signed member lists").
+      # Optional: on unless "false" or "0" (docs/deploy.md, "Signed member lists").
       REQUIRE_SIGNED_ROSTERS: ${REQUIRE_SIGNED_ROSTERS:-}
       # Only these peers may name the client in CF-Connecting-IP: the cloudflared container, looked up by name on
       # the edge network (docs/deploy.md, "Client addresses"). Anything else that reaches app:3000 counts as itself.

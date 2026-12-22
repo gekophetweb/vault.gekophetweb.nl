@@ -166,19 +166,15 @@ team has a signed list. So every app must be able to read the new data before an
 2. **Wait** until the release-A builds of the extension (Chrome Web Store and Firefox Add-ons) and the Android app
    (Google Play, or the APK you hand out) have reached users (done).
 3. **Release B** (0.1.23, now): `signedRosters` defaults to on in `VaultAccount`, and the web app turns it on
-   unless built with `VITE_SIGNED_ROSTERS=false`. Ship it to the web app, the extension and the Android app. Then
-   turn on the server's check, so an app that missed the update can't change a signed team's members without a
-   signed list:
+   unless built with `VITE_SIGNED_ROSTERS=false`. Ship it to the web app, the extension and the Android app. The
+   server's check is on by default, so an app that missed the update can't change a signed team's members without a
+   signed list. An `.env` made from an older `.env.example` can still switch it off: remove a
+   `REQUIRE_SIGNED_ROSTERS=false` line, then run `docker compose up -d`.
 
-   ```sh
-   echo 'REQUIRE_SIGNED_ROSTERS=true' >> .env
-   docker compose up -d          # recreates app with the new setting
-   ```
-
-   From then on the server answers `426 upgrade_required` to a confirm, role change or key rotation without a
+   The server answers `426 upgrade_required` to a confirm, role change or key rotation without a
    signed list for a team that has one (teams without a signed list are unaffected until an admin signs one, and
    making a new team is never refused: an older app makes it without a list, and its admin signs one later).
-   Taking it out again (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
+   Switching it off (`REQUIRE_SIGNED_ROSTERS=false`, `docker compose up -d`) only stops the refusal; signed lists
    and checks made so far stay.
 
 The e2e stack (`docker/e2e.sh`) already runs release B: it builds the web app with `VITE_SIGNED_ROSTERS=true` and

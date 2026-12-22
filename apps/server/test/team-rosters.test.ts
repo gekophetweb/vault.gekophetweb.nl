@@ -384,6 +384,7 @@ describe("signed member list chain", () => {
 
   it("flag off: an unsigned confirm on a signed team is still refused; role change and rotate apply but leave the chain alone", async () => {
     const s = setup(db);
+    s.config.requireSignedRosters = false;
     const { admin, t } = await signedTeam(s);
     const bob = await accepted(s, admin, t, "bob@example.com");
     const chain = async () => (await json<Rosters>(await rosters(s, admin, t, 0))).rosters.map((r) => r.seq);
@@ -440,7 +441,7 @@ describe("signed member list chain", () => {
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ admins: [{ userId: admin.userId, email: "admin@example.com" }] });
     // Every confirmed admin, the caller included; accepted members and plain members never.
-    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await call(s, "PATCH", `/api/teams/${t.id}/members/${bob.userId}`, admin.auth, { role: "admin", rosterEnc: await roster(t, 3), rosterSeq: 3, keyVersion: 1 })).status).toBe(204);
     expect(await (await admins(admin)).json()).toEqual({
       admins: [
         { userId: admin.userId, email: "admin@example.com" },

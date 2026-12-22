@@ -24,6 +24,12 @@ describe("loadConfig", () => {
     expect(run).toThrow(/SERVER_ENC_KEY/);
   });
 
+  it("REQUIRE_SIGNED_ROSTERS is on unless switched off", () => {
+    const on = (v?: string) => loadConfig({ ...valid, ...(v === undefined ? {} : { REQUIRE_SIGNED_ROSTERS: v }) }).requireSignedRosters;
+    for (const v of [undefined, "", "true", "1", "typo"]) expect(on(v), String(v)).toBe(true);
+    for (const v of ["false", "0", " FALSE "]) expect(on(v), v).toBe(false);
+  });
+
   it("SERVER_ENC_KEY: accepts openssl rand -base64 32 output (+, / and =) and stores it as base64url", () => {
     const bytes = new Uint8Array(32);
     bytes.set([0xfb, 0xef, 0xbe, 0xff, 0xff, 0xff]); // base64 "++++////"

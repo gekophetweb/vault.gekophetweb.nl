@@ -36,7 +36,7 @@ export type Config = {
   region: string;
   /** NODE_ENV=production: enables HSTS. */
   production: boolean;
-  /** REQUIRE_SIGNED_ROSTERS: refuse unsigned member-list changes to a team that has a signed list (426). */
+  /** REQUIRE_SIGNED_ROSTERS: refuse unsigned member-list changes to a team that has a signed list (426). On unless "false" or "0". */
   requireSignedRosters: boolean;
   /**
    * TRUSTED_PROXIES: the peers (IPs, CIDRs or host names such as `cloudflared`) whose cf-connecting-ip is believed.
@@ -141,7 +141,7 @@ const envSchema = z.object({
   REQUIRE_SIGNED_ROSTERS: z
     .string()
     .optional()
-    .transform((v) => v !== undefined && ["true", "1"].includes(v.trim().toLowerCase())),
+    .transform((v) => v === undefined || !["false", "0"].includes(v.trim().toLowerCase())),
   TRUSTED_PROXIES: z
     .string()
     .optional()
