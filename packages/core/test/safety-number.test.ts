@@ -144,13 +144,17 @@ describe("pickGroups", () => {
 
 describe("safety QR payload", () => {
   const number = vectors.vectors[0]!.number;
-  it("round trips and detects mismatch", () => {
-    const p = safetyQrPayload(number);
-    expect(p).toBe("vault-safety:3:" + number.join(""));
-    expect(checkQrPayload(number, p)).toBe(true);
-    expect(checkQrPayload(number, p.slice(0, -1) + "x")).toBe(false);
-    expect(checkQrPayload(number, "vault-safety:2:" + number.join(""))).toBe(false);
-    expect(checkQrPayload(number, number.join(""))).toBe(false);
-    expect(checkQrPayload(vectors.vectors[1]!.number, p)).toBe(false);
+  it("holds one half only, round trips and detects mismatch", () => {
+    const p = safetyQrPayload(number, 1);
+    expect(p).toBe("vault-safety:4:" + number.slice(6).join(""));
+    expect(safetyQrPayload(number, 0)).toBe("vault-safety:4:" + number.slice(0, 6).join(""));
+    expect(checkQrPayload(number, 1, p)).toBe(true);
+    // The other half, a changed digit, the whole number, an older format or another number never pass.
+    expect(checkQrPayload(number, 0, p)).toBe(false);
+    expect(checkQrPayload(number, 1, p.slice(0, -1) + "x")).toBe(false);
+    expect(checkQrPayload(number, 1, "vault-safety:4:" + number.join(""))).toBe(false);
+    expect(checkQrPayload(number, 1, "vault-safety:3:" + number.join(""))).toBe(false);
+    expect(checkQrPayload(number, 1, number.slice(6).join(""))).toBe(false);
+    expect(checkQrPayload(vectors.vectors[1]!.number, 1, p)).toBe(false);
   });
 });

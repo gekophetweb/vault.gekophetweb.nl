@@ -34,6 +34,7 @@ import {
   type SignedRoster,
   type TeamNotes,
   safetyQrPayload,
+  halfIndex,
 } from "@vault/core";
 import { ApiError, type UserKeysDto } from "@vault/api-client";
 import {
@@ -85,6 +86,12 @@ const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]
   newItemPayload({ name, ...extra });
 
 type World = { server: FakeServer; keys: Record<string, Uint8Array> };
+
+/** The QR `them`'s device shows in their check with `me`: their own half of the pair's number (keys as served). */
+async function qrOf(w: World, them: string, me: string): Promise<string> {
+  const party = (id: string) => ({ userId: id, key: fromB64url(w.server.user(id).keys!.signPublicKey!) });
+  return safetyQrPayload(await safetyNumber(party(me), party(them)), halfIndex(party(them), party(me)));
+}
 
 function world(): World {
   const server = new FakeServer();
@@ -2064,7 +2071,7 @@ describe("VaultAccount", () => {
       await b.acceptInvite((await b.invites())[0]!.id);
       // The admin checks and confirms; the member's device never did its side.
       const check = await a.confirm(teamId, B);
-      expect(await check.submitQr(check.qr)).toBe(true);
+      expect(await check.submitQr(await qrOf(w, B, A))).toBe(true);
       await check.commit();
       await b.sync();
       expect(b.team(teamId)).toBeUndefined();
@@ -2111,12 +2118,12 @@ describe("VaultAccount", () => {
 
       const signPub = (w: World, userId: string) => fromB64url(w.server.user(userId).keys!.signPublicKey!);
       /** A check that passes on this side only (as if the other person read the right digits out). */
-      const pass = async (s: CheckSession) => expect(await s.submitQr(s.qr)).toBe(true);
+      const pass = async (w: World, s: CheckSession, me: string, them: string) => expect(await s.submitQr(await qrOf(w, them, me))).toBe(true);
       /** `member` and `admin` both do their side of the check, each typing what the other one shows. */
       async function checkBoth(admin: VaultAccount, member: VaultAccount, teamId: string, memberId: string) {
         const mine = await member.checkWithAdmin(teamId);
         const theirs = await admin.checkMember(teamId, memberId);
-        expect(theirs.qr).toBe(mine.qr);
+        expect(theirs.qr).not.toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
       }
@@ -2676,7 +2683,7 @@ describe("VaultAccount", () => {
         const a2 = await openSigned(w, A);
         await a2.sync();
         await expect(a2.setRole(teamId, C, "admin")).rejects.toMatchObject({ code: CHECK_REQUIRED });
-        await pass(await a2.checkMember(teamId, C));
+        await pass(w, await a2.checkMember(teamId, C), A, C);
         await a2.setRole(teamId, C, "admin");
         expect(w.server.team(teamId).members.get(C)!.role).toBe("admin");
       });
@@ -2710,7 +2717,8 @@ describe("VaultAccount", () => {
         await b.sync();
         // B's own device refuses a starting list that holds a signing key that isn't B's.
         await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
-        expect(theirs.qr).not.toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
+        // B's real device's QR never passes A's check of the planted key.
+        expect(await theirs.submitQr(await qrOf(w, B, A))).toBe(false);
 
         // The server (with a removed member's K1) signs seq 2 "as B" with the planted key, for a team key of its own.
         const forgedKey = createTeamKey();
@@ -2735,7 +2743,7 @@ describe("VaultAccount", () => {
       });
 
       it("an unchecked member reads and writes with the held key after seq 1, and takes no new list", async () => {
-        const { a, b, teamId } = await legacyTeam();
+        const { w, a, b, teamId } = await legacyTeam();
         await a.signFirstList(teamId, await a.firstListDraft(teamId));
         await b.sync();
         const view = b.team(teamId)!;
@@ -2749,7 +2757,7 @@ describe("VaultAccount", () => {
         await a.sync();
         expect(names(a.team(teamId)!.vault.items())).toEqual(["One", "Two"]);
         // A later list (same key) isn't taken before the check.
-        await pass(await a.checkMember(teamId, C));
+        await pass(w, await a.checkMember(teamId, C), A, C);
         await a.setRole(teamId, C, "admin");
         await b.sync();
         expect(trusted(b, teamId)).toBeNull();
@@ -2773,7 +2781,7 @@ describe("VaultAccount", () => {
         const mine = await b.checkWithAdmin(teamId);
         expect(mine.admin).toEqual({ userId: A, email: EMAIL[A] });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.qr).toBe(mine.qr);
+        expect(theirs.qr).not.toBe(mine.qr);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         const from = w.server.calls.length;
         expect(await theirs.submit(theirs.ask.map((i) => mine.groups[i]!))).toBe(true);
@@ -2804,13 +2812,14 @@ describe("VaultAccount", () => {
         const forged = await createSignKeys(generateKey());
         w.server.signKeyOverride.set(B, { signPublicKey: forged.upload.signPublicKey });
         const theirs = await a.checkMember(teamId, B);
-        expect(theirs.qr).toBe(safetyQrPayload(await safetyNumber({ userId: A, key: signPub(w, A) }, { userId: B, key: signPub(w, B) })));
         const mine = await b.checkWithAdmin(teamId);
-        expect(mine.qr).toBe(theirs.qr);
         // A miss asks more groups in the admin's next session for that member.
         expect(theirs.ask).toHaveLength(4);
         expect(await theirs.submit(theirs.ask.map(() => "00000"))).toBe(false);
-        expect((await a.checkMember(teamId, B)).ask).toHaveLength(6);
+        const next = await a.checkMember(teamId, B);
+        expect(next.ask).toHaveLength(6);
+        // The admin's number uses B's real key, not the swapped one: B's own device's QR passes it.
+        expect(await next.submitQr(mine.qr)).toBe(true);
         expect(await mine.submit(mine.ask.map((i) => theirs.groups[i]!))).toBe(true);
         await b.sync();
         expect(b.team(teamId)!.trustState).toBe("trusted");
@@ -3107,7 +3116,7 @@ describe("VaultAccount", () => {
         await a2.sync();
         expect(a2.team(teamId)!.trustState).toBe("trusted");
         const check = await a2.checkMember(teamId, C);
-        expect(await check.submitQr(check.qr)).toBe(true);
+        expect(await check.submitQr(await qrOf(w, C, A))).toBe(true);
         await a2.setRole(teamId, C, "admin");
         await a.sync();
         expect(trusted(a, teamId)!.body.seq).toBe(w.server.team(teamId).rosterSeq);
@@ -3174,7 +3183,7 @@ describe("VaultAccount", () => {
         expect(recheck.admin.userId).toBe(A);
         // Two histories: the one offered may be from an admin removed in the other (review 4).
         expect(recheck.warning).toBe("admin_unconfirmed");
-        expect(await recheck.submitQr(recheck.qr)).toBe(true);
+        expect(await recheck.submitQr(await qrOf(w, A, C))).toBe(true);
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.teamsAwaitingCheck()).toEqual([]);
         await c.sync();
@@ -3757,7 +3766,7 @@ describe("VaultAccount", () => {
         await b0.acceptInvite((await b0.invites())[0]!.id);
         // The admin's side of the check passes; B's release-A device can't do its side (signed lists off).
         const check = await a.confirm(teamId, B);
-        expect(await check.submitQr(check.qr)).toBe(true);
+        expect(await check.submitQr(await qrOf(w, B, A))).toBe(true);
         await expect(b0.checkWithAdmin(teamId)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
         await check.commit();
         await a.team(teamId)!.vault.saveItem(null, login("One"), null);
