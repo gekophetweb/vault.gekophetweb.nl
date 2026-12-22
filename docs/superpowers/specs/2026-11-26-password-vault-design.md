@@ -556,3 +556,16 @@ have had the vault open or held the recovery key. The master password stays.
   account as before. Per space: a team admin who keeps emptying the trash (each purge makes members' next team sync a
   reset) uses up that team's syncs only. Emptying a team's trash is limited to 20 an hour per account.
 - **A deleted account's email leaves team logs after 90 days**, and at once from the log of a team that is gone.
+
+## Security review changes, 2026-12-22
+
+- **Pre-login answers unknown emails with shipped KDF settings only.** It gave the settings most accounts have, and
+  anyone could confirm enough accounts on settings of their own to choose that answer and make every ordinary account
+  stand out. Only the settings the apps have shipped count now (`SHIPPED_KDFS` in the server's `config.ts`): a release
+  that changes `DEFAULT_KDF` must add the old one there.
+- **An IPv6 site (/48) has its own sign-in lock** (15 tries per email), next to the one per /64. And a network counts
+  towards the email-wide lock only up to its own lock: one that tries again after every lock no longer reaches it.
+- **An unconfirmed 2FA setup ends with the password.** A password change, a recovery and an account-key change drop it,
+  and a setup whose password check was overtaken by one of them isn't stored.
+- **The web app has a new API client for every sign-in**, as the extension does: a late answer for the user before can't
+  store their tokens as the next user's, or send their request again as the next user.

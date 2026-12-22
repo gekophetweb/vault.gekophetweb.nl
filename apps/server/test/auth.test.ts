@@ -26,7 +26,8 @@ const { db } = withTestDb();
 
 function setup(now = { t: Date.parse("2026-01-01T00:00:00Z") }) {
   const mailer = new MemoryMailer();
-  const config = testConfig({ kdfMin: { memoryKiB: 1024, iterations: 1 } });
+  // FAST and its successor stand in for the KDF settings the apps have shipped.
+  const config = testConfig({ kdfMin: { memoryKiB: 1024, iterations: 1 }, shippedKdfs: [FAST, { ...FAST, iterations: 2 }] });
   const app = createApp({ config, db, mailer, clock: () => new Date(now.t) });
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
     app.request(path, {
@@ -175,6 +176,20 @@ describe("auth: register, verify, prelogin, login", () => {
     s.now.t += 3_600_000 + 1000;
     const later = (await (await s.post("/api/auth/prelogin", { email: "nobody@x.com" })).json()) as { kdf: KdfParams };
     expect(later.kdf).toEqual({ ...FAST, iterations: 2 });
+  });
+
+  it("prelogin never answers an unknown email with a KDF no app has shipped, however many accounts have it", async () => {
+    const s = setup();
+    await registerAndVerify(s);
+    // Someone confirms more accounts than there are real ones, on settings of their own, to make the real ones stand out.
+    for (const email of ["m1@evil.example", "m2@evil.example", "m3@evil.example"]) {
+      const { acct, body } = await makeAccount(email, PASSWORD, { ...FAST, memoryKiB: 1025 });
+      expect((await s.post("/api/auth/register", body)).status).toBe(201);
+      const token = tokenFrom(s.mailer.sent.at(-1)!.text);
+      expect((await s.post("/api/auth/verify-email", { token, authKey: acct.registration.authKey })).status).toBe(204);
+    }
+    const kdfOf = async (email: string) => ((await (await s.post("/api/auth/prelogin", { email })).json()) as { kdf: KdfParams }).kdf;
+    expect(await kdfOf("nobody@x.com")).toEqual(await kdfOf(EMAIL));
   });
 
   it("an unconfirmed sign-up answers like an unknown email: prelogin and login don't tell if it had an account", async () => {

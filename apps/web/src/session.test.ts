@@ -391,6 +391,68 @@ describe("Session logout", () => {
   });
 });
 
+describe("one tab, two users after each other", () => {
+  const OTHER_ID = "0190a000-0000-7000-8000-0000000000b2";
+  beforeEach(() => {
+    installFastArgon2();
+  });
+
+  /**
+   * A signs in and out, then B signs in on the same tab, all while the answer to A's request on `path` is held.
+   * `release` lets it through; `sent` is every request with the access token it carried.
+   */
+  async function switched(path: string, answer: () => Response) {
+    const [a, b] = [await fakeServer(), await fakeServer()];
+    let current = a;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let hold = true;
+    const sent: { path: string; token: string | null }[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const p = pathOf(input);
+      sent.push({ path: p, token: new Headers(init?.headers).get("authorization") });
+      if (p === path && hold) {
+        hold = false;
+        await held;
+        return answer();
+      }
+      if (p === "/api/account" && current === a) return unauthorized();
+      const res = await current.fetch(input, init);
+      if (current !== b || p !== "/api/auth/login") return res;
+      const body = (await res.json()) as object;
+      return Response.json({ ...body, userId: OTHER_ID, accessToken: "access-b", refreshToken: "refresh-b" });
+    };
+    const s = new Session({ storage: freshStorage(), local: localStorage, fetch, baseUrl: "" });
+    await s.completeLogin(await s.prepareLogin("a@example.com", a.password));
+    const late = s.api.getAccount().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(hold).toBe(false));
+    expect(await s.logout(() => true)).toBe(true);
+    current = b;
+    await s.completeLogin(await s.prepareLogin("b@example.com", b.password));
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    await s.syncAndWait();
+    sent.length = 0;
+    release();
+    await late;
+    return { s, sent };
+  }
+  const unauthorized = () => Response.json({ code: "unauthorized", message: "Authentication required" }, { status: 401 });
+
+  it("a refresh for the first answered after the second signed in doesn't replace the second's tokens", async () => {
+    const { s } = await switched("/api/auth/refresh", () => Response.json({ accessToken: "late-a", refreshToken: "late-refresh-a" }));
+    expect(localStorage.getItem(`vault.refresh.${OTHER_ID}`)).toBe("refresh-b");
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    s.dispose();
+  });
+
+  it("a request of the first refused after the second signed in isn't sent again as the second", async () => {
+    const { s, sent } = await switched("/api/account", unauthorized);
+    expect(sent.filter((r) => r.token === "Bearer access-b")).toEqual([]);
+    expect(s.state()).toMatchObject({ phase: "unlocked", userId: OTHER_ID });
+    s.dispose();
+  });
+});
+
 describe("Session recover", () => {
   beforeEach(() => {
     installFastArgon2();

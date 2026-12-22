@@ -436,12 +436,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const out = await inTx(deps, async (t) => {
       // The member's user row first, like every path that takes a user and a team: an account-key change of theirs
       // (which locks it) then lands wholly before or after this, never between the key check below and the write.
-      const [k] = await t
-        .select({ publicKey: userKeys.publicKey })
-        .from(users)
-        .leftJoin(userKeys, eq(userKeys.userId, users.id))
-        .where(eq(users.id, target))
-        .for("no key update", { of: users });
+      // The key is read by a statement of its own, after the lock: joined to it, a confirm that waited for such a change
+      // would still see the key from before (only the locked row is read again after the wait).
+      await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
+      const [k] = await t.select({ publicKey: userKeys.publicKey }).from(userKeys).where(eq(userKeys.userId, target));
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
         .select({

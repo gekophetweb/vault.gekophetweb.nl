@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { decrypt, fromB64url, fromUtf8, generateTotp, utf8 } from "@vault/core";
-import { EMAIL, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
+import { createRecoveryMaterial, decrypt, deriveRecoveryAuth, fromB64url, fromUtf8, generateTotp, rewrapForNewPassword, utf8 } from "@vault/core";
+import { EMAIL, FAST, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 
 const { db } = withTestDb();
@@ -220,5 +220,60 @@ describe("account info", () => {
     expect((await info()).twoFactorEnabled).toBe(false);
     await enabled(s, auth, authKey);
     expect((await info()).twoFactorEnabled).toBe(true);
+  });
+});
+
+describe("a 2FA setup that was started but not confirmed", () => {
+  const pendingOf = async () => (await db.sql`select totp_login_pending_enc from users`)[0]!.totp_login_pending_enc as string | null;
+
+  /** An account on which someone who knew the password started a setup, and kept its secret. */
+  async function started() {
+    const s = setup(db);
+    const { acct, authKey } = await registerAndVerify(s);
+    const auth = bearer((await loginOk(s, authKey)).accessToken);
+    const res = await s.post("/api/account/2fa/setup", { authKey }, auth);
+    expect(res.status).toBe(200);
+    const { secret } = (await res.json()) as { secret: string };
+    expect(await pendingOf()).not.toBeNull();
+    const next = await rewrapForNewPassword(acct.secrets.accountKey, "another long password", FAST);
+    return { s, acct, authKey, auth, secret, next };
+  }
+
+  it("can't be confirmed any more after a password change", async () => {
+    const { s, authKey, auth, secret, next } = await started();
+    expect((await s.post("/api/account/password", { currentAuthKey: authKey, ...next }, auth)).status).toBe(204);
+    expect((await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, auth)).status).toBe(400);
+    expect(await pendingOf()).toBeNull();
+  });
+
+  it("can't be confirmed any more after a recovery", async () => {
+    const { s, acct, secret, next } = await started();
+    const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
+    const { recoveryKey: _shown, ...newRecovery } = await createRecoveryMaterial(acct.secrets.accountKey);
+    expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next, newRecovery })).status).toBe(204);
+    const auth = bearer((await loginOk(s, next.authKey)).accessToken);
+    expect((await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, auth)).status).toBe(400);
+  });
+
+  it("isn't stored when the password changed while it was being started", async () => {
+    const s = setup(db);
+    const { authKey } = await registerAndVerify(s);
+    const auth = bearer((await loginOk(s, authKey)).accessToken);
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const change = db.sql.begin(async (sql) => {
+      await sql`select 1 from users for no key update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+      await sql`update users set auth_hash = 'changed'`;
+    });
+    await locked;
+    const starting = s.post("/api/account/2fa/setup", { authKey }, auth);
+    await new Promise((r) => setTimeout(r, 500));
+    release();
+    await change;
+    expect((await starting).status).toBe(409);
+    expect(await pendingOf()).toBeNull();
   });
 });

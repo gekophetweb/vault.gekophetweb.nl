@@ -157,6 +157,37 @@ describe("team members", () => {
     expect(ok.status).toBe(204);
   });
 
+  it("confirm refuses the old key also when it waited for the member's key change to finish", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const bob = await newUser(s, "bob@example.com");
+    const t = await makeTeam(s, admin);
+    await join(s, admin, t.id, bob, "bob@example.com");
+    const body = { ...(await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey)), publicKey: toB64url(bob.keys.publicKey) };
+    const fresh = await createUserKeys(generateKey());
+    // Bob's account-key change holds his row, and replaces his keys while the confirm waits for it.
+    let release!: () => void;
+    let isLocked!: () => void;
+    const locked = new Promise<void>((r) => (isLocked = r));
+    const change = db.sql.begin(async (sql) => {
+      await sql`select 1 from users where id = ${bob.userId} for no key update`;
+      isLocked();
+      await new Promise<void>((r) => (release = r));
+      await sql`update users set account_key_version = account_key_version + 1 where id = ${bob.userId}`;
+      await sql`update user_keys set public_key = ${toB64url(fresh.keys.publicKey)} where user_id = ${bob.userId}`;
+    });
+    await locked;
+    const confirming = call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, admin.auth, body);
+    await new Promise((r) => setTimeout(r, 500));
+    release();
+    await change;
+    const res = await confirming;
+    expect(res.status).toBe(409);
+    expect(await code(res)).toBe("member_key_changed");
+    const [m] = await db.orm.select().from(teamMembers).where(eq(teamMembers.userId, bob.userId));
+    expect(m!.status).toBe("accepted");
+  });
+
   it("confirm stores the roster it carries, in the same request, only when built on the current roster", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");

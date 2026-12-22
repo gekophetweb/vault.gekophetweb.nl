@@ -308,7 +308,12 @@ export const writerLockName = (userId: string) => `vault:${userId}`;
  *   old ones) get no guard: the session proceeds as if the lock were free.
  */
 export class Session {
-  readonly api: ApiClient;
+  /**
+   * The client of this signed-in stretch, replaced at every sign-in (`newApi`): read it here each time, don't keep it.
+   * A request still running from the user before belongs to an older one, whose token callbacks do nothing.
+   */
+  api!: ApiClient;
+  private apiEpoch = 0;
   /** The open account: the personal vault and the teams (locked or unlocked), or null when signed out. */
   account: VaultAccount | null = null;
   /** The account's personal vault (locked or unlocked), or null when signed out. */
@@ -347,13 +352,7 @@ export class Session {
 
   constructor(private readonly deps: SessionDeps) {
     this.kdfMin = deps.kdfMin ?? KDF_MIN;
-    this.api = createApiClient({
-      baseUrl: deps.baseUrl ?? "",
-      ...(deps.fetch ? { fetch: deps.fetch } : {}),
-      getTokens: () => this.tokens(),
-      setTokens: (t) => this.storeTokens(t),
-      onLoggedOut: (presented) => this.signedOutByServer(presented),
-    });
+    this.newApi();
     this.ready = this.restore();
     // Signed out in another tab (it removed the last user): this tab closes its vault too, at once.
     const target = deps.events ?? (typeof window !== "undefined" ? window : null);
@@ -513,6 +512,7 @@ export class Session {
     // From here the server holds a session for us: any failure below must end it again, or a
     // half-signed-in state (tokens stored, no vault) would be left behind.
     this.notice = null;
+    this.newApi();
     this.accessToken = res.accessToken;
     // Not announced yet: listeners hear "unlocked" once the vault is open.
     this.st = { phase: this.st.phase, userId: res.userId, email: a.email };
@@ -1264,6 +1264,27 @@ export class Session {
     this.releasing = settled;
     void settled.then(() => {
       if (this.releasing === settled) this.releasing = null;
+    });
+  }
+
+  /**
+   * A fresh ApiClient; the previous one's callbacks go quiet. Without it, an answer for the last user that came after
+   * the next one signed in on this tab would store that user's tokens as this one's, or send their request again as
+   * this one.
+   */
+  private newApi(): void {
+    const epoch = ++this.apiEpoch;
+    const current = () => epoch === this.apiEpoch;
+    this.api = createApiClient({
+      baseUrl: this.deps.baseUrl ?? "",
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      getTokens: () => (current() ? this.tokens() : null),
+      setTokens: (t) => {
+        if (current()) this.storeTokens(t);
+      },
+      onLoggedOut: (presented) => {
+        if (current()) this.signedOutByServer(presented);
+      },
     });
   }
 

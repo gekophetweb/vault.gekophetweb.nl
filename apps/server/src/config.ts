@@ -1,7 +1,11 @@
+import { DEFAULT_KDF, type KdfParams } from "@vault/core";
 import { z } from "zod";
 import { validProxyEntry } from "./security/proxy-trust.js";
 
 export type KdfMin = { memoryKiB: number; iterations: number };
+
+/** Add the old DEFAULT_KDF here when a release changes it: accounts keep the settings they were made with. */
+export const SHIPPED_KDFS: readonly Readonly<KdfParams>[] = [DEFAULT_KDF];
 
 /** One deployment of the vault: its own server, database and accounts (data residency). */
 export type Region = { id: string; name: string; origin: string };
@@ -18,6 +22,11 @@ export type Config = {
   appOrigin: string;
   tunnelToken?: string;
   kdfMin: KdfMin;
+  /**
+   * Every KDF setting the apps have made accounts with (SHIPPED_KDFS). Prelogin answers an unknown email with one of
+   * these only: any client may register with settings of its own.
+   */
+  shippedKdfs: readonly Readonly<KdfParams>[];
   webDistDir?: string;
   /** Drizzle migrations folder; unset means the source-relative default. */
   migrationsDir?: string;
@@ -171,6 +180,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     appOrigin: e.APP_ORIGIN,
     tunnelToken: e.TUNNEL_TOKEN,
     kdfMin: { memoryKiB: 65536, iterations: 3 },
+    shippedKdfs: SHIPPED_KDFS,
     webDistDir: e.WEB_DIST_DIR,
     migrationsDir: e.MIGRATIONS_DIR,
     production: e.NODE_ENV === "production",

@@ -271,6 +271,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
               authHash,
               wrappedAccountKey: b.wrappedAccountKey,
               accountKeyVersion: u.accountKeyVersion + 1,
+              // As with a password change: a 2FA setup started before this and not confirmed is over.
+              totpLoginPendingEnc: null,
               ...recovery,
               ...(b.spaceList
                 ? { spaceListEnc: b.spaceList.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` }
