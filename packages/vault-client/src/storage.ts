@@ -60,6 +60,8 @@ export type CachedVault = {
    * in caches written before it.
    */
   keyVersion?: number;
+  /** The last pull held back rows it couldn't judge (see Vault.heldBack): the next open asks for everything. */
+  heldBack?: true;
   /** The server's sync epoch at the last pull (absent in caches written before epochs existed). */
   epoch?: string;
   folders: FolderDto[];
@@ -134,6 +136,8 @@ export type CachedTeams = {
    * team key is only taken after that. Absent in caches written before it: `spaceListRevision` decides.
    */
   spaceListReceived?: boolean;
+  /** The list is from before an account-key change made on another device (SpaceListSync.outdate). */
+  spaceListOutdated?: true;
   /**
    * Device vouching (fresh-device rollback design): "unvouched" while this device waits for another of the account's
    * devices to answer its question, "vouched" after. Absent: not decided yet, or a cache from before it (a cache that

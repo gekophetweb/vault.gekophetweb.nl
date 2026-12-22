@@ -52,7 +52,8 @@ export async function rekeyFolderName(
 
 /**
  * The encrypted space list (padding included, so its length still says nothing new), with each personal vault marked
- * as owing a new key: `keyVersions` holds the vaults' key versions by lowercased id (see `VAULT_REKEY_PREFIX`).
+ * as owing a new key: `keyVersions` holds the vaults' key versions by lowercased id (see `VAULT_REKEY_PREFIX`), and
+ * `teamVersions` those of the teams, as this device holds them (`TEAM_REKEY_PREFIX`).
  */
 export async function rekeySpaceList(
   oldAccountKey: Uint8Array,
@@ -61,11 +62,12 @@ export async function rekeySpaceList(
   enc: string,
   keyVersions?: ReadonlyMap<string, number>,
   now: string = new Date().toISOString(),
+  teamVersions?: ReadonlyMap<string, number>,
 ): Promise<EncString> {
   const aad = spaceListAad(userId);
   const plaintext = await decrypt(oldAccountKey, enc, aad);
   try {
-    return await encrypt(newAccountKey, keyVersions ? markVaultRekeys(plaintext, keyVersions, now) : plaintext, aad);
+    return await encrypt(newAccountKey, keyVersions ? markVaultRekeys(plaintext, keyVersions, now, teamVersions) : plaintext, aad);
   } finally {
     plaintext.fill(0);
   }

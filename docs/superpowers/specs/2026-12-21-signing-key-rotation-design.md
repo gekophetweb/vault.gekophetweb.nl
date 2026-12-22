@@ -220,6 +220,14 @@ the old one. So:
   whose team is closed on this device
   (`HANDOVER_REFUSED`).
 
+- **A server can keep showing admins a member's replaced keys** (security review 2026-12-22, second round). The admins'
+  devices then can't know about the change, and seal the next team key to the keypair the old key holder has. That can't
+  be prevented without the member telling an admin, so the member is told: the account-key change records each team's key
+  version, as held on that device, in the space list (`team-rekey:<id>` = `{ v, at }`), and when the trusted list is on a newer key while it
+  still names the user under replaced keys, their devices warn (SENT_TO_OLD_KEY). Not seen: a team whose key the device
+  making the change didn't hold, and lists the server withholds. A device behind on the team's key at the change
+  can warn once without cause; a re-confirm ends it.
+
 ## 7. Open questions
 
 1. Should the change be refused while the user is the only admin of a team with members who can't check soon?

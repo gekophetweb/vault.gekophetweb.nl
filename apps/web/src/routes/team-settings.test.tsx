@@ -183,7 +183,7 @@ describe("team settings as an admin", () => {
     renderAt(w.session, `/teams/${teamId}/settings`);
     await user.click(await region("Members").findByRole("button", { name: `Finish removing ${B_EMAIL}` }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This also finishes removing c@example.com."));
-    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, { alongWith: [C_ID], emails: new Map([[B_ID, "b@example.com"], [C_ID, "c@example.com"]]) }));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(teamId, B_ID, expect.objectContaining({ alongWith: [C_ID], emails: new Map([[B_ID, "b@example.com"], [C_ID, "c@example.com"]]) })));
     w.session.dispose();
   });
 

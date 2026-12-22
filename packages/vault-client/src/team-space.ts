@@ -31,6 +31,22 @@ function ownFormerKey(entry: { publicKey: string; signPublicKey: string; keySig:
   }
 }
 
+/**
+ * Whose keys a member-list entry for this user holds: their current ones; ones they replaced (an encryption key vouched
+ * for by their signing key, or by one in `former`: account-key new keypair design §3.3); or someone else's.
+ */
+function whoseEntry(
+  entry: { publicKey: string; signPublicKey: string; keySig: string; userId: string },
+  me: { publicKey: string; signPublicKey: string },
+  former: ReadonlySet<string>,
+): "current" | "replaced" | "other" {
+  const sign = canonicalKey(entry.signPublicKey);
+  const same = sign !== null && sign === canonicalKey(me.signPublicKey);
+  if (same && canonicalKey(entry.publicKey) === canonicalKey(me.publicKey)) return "current";
+  const own = same || [...former].some((k) => sign !== null && canonicalKey(k) === sign);
+  return own && ownFormerKey(entry, entry.userId) ? "replaced" : "other";
+}
+
 /** What TeamSpace.activate needs from its account. */
 export type ActivateContext = {
   me: UserKeys;
@@ -103,6 +119,10 @@ export type SignedContext = {
    * a former key isn't someone else's.
    */
   ownFormer?: () => ReadonlySet<string>;
+  /** The same keys whether or not signing-key rotation is on: only to tell this user's own replaced keys from a swap. */
+  replacedSignKeys?: () => ReadonlySet<string>;
+  /** The team's key version at the account's last account-key change (0: none known), see SENT_TO_OLD_KEY. */
+  versionAtKeyChange?: (teamId: string) => number;
 };
 
 /**
@@ -141,6 +161,9 @@ export const TEAM_KEY_ANCHOR_MISMATCH = "team_key_anchor_mismatch";
 /** Said when a team's list holds this user with keys that aren't theirs (warnIfListedWithOtherKeys). */
 export const LISTED_WITH_OTHER_KEYS =
   "This team's member list has a key for you that isn't yours: someone may be reading this team in your place. Tell an admin, so they remove you and invite you again.";
+/** Said when a team got a new key after this user's account-key change, but its list still has their replaced keys. */
+export const SENT_TO_OLD_KEY =
+  "This team's new key was made for the account key you replaced, so someone who has your old key may be able to read this team. Don't save anything here until an admin has checked your new key with you.";
 /**
  * SyncError code: the account's devices saw two histories of this team's member list (design §5.5): the
  * team is closed until a new check with an admin.
@@ -198,6 +221,11 @@ export class TeamSpace {
   name = "";
   /** Why the last key rotation, or opening or verifying the team key, failed; null after a success. */
   lastError: SyncError | null = null;
+  /**
+   * What the trusted list says about this user's own keys, when that is wrong (`checkOwnEntry`): apart from `lastError`,
+   * so nothing else that goes wrong or right here hides it. Judged again after every walk that ends trusted.
+   */
+  ownEntryError: SyncError | null = null;
   /**
    * The team's key doesn't match the account's anchor (TEAM_KEY_ANCHOR_MISMATCH): a first key offered
    * that was refused (cleared when a key is taken), or the key held here no longer trusted (cleared
@@ -408,6 +436,7 @@ export class TeamSpace {
           spaceId: this.id,
           userId: ctx.userId,
           now: ctx.clock,
+          holdWrites: (v) => v <= (ctx.vaultRekey?.(this.id)?.v ?? 0),
         });
         this.vaultVersion = version;
         if (!ctx.stillUnlocked()) {
@@ -552,7 +581,7 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
-      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, sc.ownFormer?.() ?? new Set(), ctx.clock().toISOString());
+      if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, sc.replacedSignKeys?.() ?? new Set(), ctx.clock().toISOString());
       const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
         const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
@@ -580,19 +609,34 @@ export class TeamSpace {
     former: ReadonlySet<string>,
     at: string,
   ): Promise<void> {
-    const formerKeys = new Set([...former].map(canonicalKey).filter((k) => k !== null));
     for (const l of lists) {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
-      if (!mine || (formerKeys.has(canonicalKey(mine.signPublicKey) ?? "") && ownFormerKey(mine, mine.userId))) continue;
-      // An encryption key my own signing key vouched for is one I had before an account-key change, not a swap
-      // (account-key new keypair design §3.3): an admin's next key change brings the current one.
-      if (mine.signPublicKey !== me.signPublicKey || (mine.publicKey !== me.publicKey && !ownFormerKey(mine, mine.userId))) {
+      if (mine && whoseEntry(mine, me, former) === "other") {
         this.untrusted(LISTED_WITH_OTHER_KEYS, at);
         return;
       }
     }
+  }
+
+  /**
+   * This user's own entry in the list `now` that this device trusts. A walk accepts any change an admin signed, so
+   * whether that entry still holds this user's keys is checked here. False when it holds someone else's: an admin put
+   * them there, and whoever has them gets every new team key in this user's place, also after that admin was removed. The
+   * user is told, and nothing new is taken. An entry with keys this user replaced is normal until an admin checked the
+   * new ones, unless the team got a newer key since the change: an admin's device that saw the new keys would have
+   * stopped, so the server kept serving it the old ones, and that team key went to those (SENT_TO_OLD_KEY).
+   */
+  private checkOwnEntry(sc: SignedContext, now: SignedRoster, at: string): boolean {
+    const mine = now.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
+    const whose = mine && sc.me.signPublicKey ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
+    const before = sc.versionAtKeyChange?.(this.id) ?? 0;
+    const message =
+      whose === "other" ? LISTED_WITH_OTHER_KEYS : whose === "replaced" && before > 0 && now.body.keyVersion > before ? SENT_TO_OLD_KEY : null;
+    if (message === null) this.ownEntryError = null;
+    else if (this.ownEntryError?.message !== message) this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message, at };
+    return whose !== "other";
   }
 
   /** True when one of `lists` opens under a team key this device holds (not one only offered or derived). */
@@ -785,6 +829,10 @@ export class TeamSpace {
     this.checkAdmin = undefined;
     if (this.lastError?.code === TEAM_TRUST_CONFLICT) this.lastError = null;
     await sc.verified(this.id, now);
+    if (!this.checkOwnEntry(sc, now, at())) {
+      this.pending = null;
+      return;
+    }
     if (d) await this.takeCovered(ctx, d, derived);
   }
 
@@ -1012,11 +1060,12 @@ export class TeamSpace {
     }
     const opened = [...this.keys.keys()].filter((v) => v < target);
     if (opened.length === 0) {
+      // Also with an anchor known: after an account-key change it can be from before it, when this device doesn't know
+      // yet which keys someone else may have (SpaceListSync.outdate).
+      if (!ctx.listKnown()) return;
       const anchor = ctx.anchor(this.id);
       if (anchor && !("reset" in anchor)) return this.verifyFirst(ctx, d, anchor);
       if (this.sealed.size === 0) {
-        // No anchor known yet: the space list hasn't come. The key waits for it.
-        if (!ctx.listKnown()) return;
         return this.trustFirst(ctx, d);
       }
       this.pending = null;

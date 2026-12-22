@@ -185,7 +185,20 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       const readable = new Set(held?.rows.filter((r) => r.readable).map((r) => r.id));
       await uploadRows(i, newKey, rotationId, s.items, s.folders, readable);
       const spaceList = s.spaceList
-        ? { enc: await rekeySpaceList(i.accountKey, newKey, i.userId, s.spaceList.enc, keyVersions(s.teams ?? [], held?.teamKeys ?? [])), baseRevision: s.spaceList.revision }
+        ? {
+            enc: await rekeySpaceList(
+              i.accountKey,
+              newKey,
+              i.userId,
+              s.spaceList.enc,
+              keyVersions(s.teams ?? [], held?.teamKeys ?? []),
+              undefined,
+              // Only as held here: a server naming a higher version would keep the account's devices from noticing a
+              // later team key that went to the keys replaced now.
+              keyVersions([], held?.teamKeys ?? []),
+            ),
+            baseRevision: s.spaceList.revision,
+          }
         : null;
       // Made again for each try: the teams, or their key versions, may have changed since the last one.
       const keypair: ReplacedUserKeys | ReplacedAccountKeys = await newKeypair(i, newKey, sign, s.teams ?? [], held?.teamKeys ?? [], rotateSign);

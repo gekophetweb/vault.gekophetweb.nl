@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
@@ -87,30 +87,39 @@ function TeamSettings({ team }: { team: TeamView }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  /** The newest `load`: one that a later one overtook shows nothing more, so rows and warnings are of one answer. */
+  const loads = useRef(0);
+
   const load = useCallback(async () => {
+    const mine = ++loads.current;
+    const current = () => loads.current === mine;
+    let view: Members | null = null;
     try {
-      setMembers(await account.members(team.id));
+      view = await account.members(team.id);
+      if (current()) setMembers(view);
     } catch (e) {
-      setError(describeError(e));
+      if (current()) setError(describeError(e));
     }
-    // Signed lists on: the members whose check is with this admin (R38). Shown only; nothing else depends on it.
-    if (account.signedRosters) setMine(await account.membersAwaitingMyCheck(team.id).catch(() => []));
+    if (!account.signedRosters || !current()) return;
+    // A failure is said, not skipped: a server could fail just one of these requests to keep its warning away.
+    const check = async <T,>(find: Promise<T>, show: (found: T) => void) => {
+      try {
+        const found = await find;
+        if (current()) show(found);
+      } catch (e) {
+        if (current()) setError(describeError(e));
+      }
+    };
+    // The members whose check is with this admin (R38). Shown only; nothing else depends on it.
+    await check(account.membersAwaitingMyCheck(team.id), setMine);
     // Empty while signing-key rotation is off.
-    setToReconfirm(account.signedRosters ? await account.membersToReconfirm(team.id).catch(() => []) : []);
-    setToRecheck(account.signedRosters ? await account.membersToRecheckAfterHandover(team.id).catch(() => []) : []);
-    if (account.signedRosters) {
-      // Failures are said, not skipped: a server could fail just one of these requests to keep its warning away.
-      try {
-        setDepartures(await account.departuresToConfirm(team.id));
-      } catch (e) {
-        setError(describeError(e));
-      }
-      try {
-        setHidden(await account.hiddenMembers(team.id));
-      } catch (e) {
-        setError(describeError(e));
-      }
-    }
+    await check(account.membersToRecheckAfterHandover(team.id), setToRecheck);
+    // About the very answer the rows come from: asked for again, a server could leave a member out of the rows and have
+    // them in the answer the warning is made from. Without one, the rows and warnings shown stay as they are.
+    if (!view) return;
+    await check(account.membersToReconfirm(team.id, view), setToReconfirm);
+    await check(account.departuresToConfirm(team.id, view), setDepartures);
+    await check(account.hiddenMembers(team.id, view), setHidden);
   }, [account, team.id]);
   // Also after a new error: a key change stopped for a member's check (MEMBER_CHECK_NEEDED) makes them one to check with.
   useEffect(() => {
@@ -344,6 +353,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                             await account.remove(team.id, m.userId!, {
                               alongWith: along.map((x) => x.userId!),
                               emails: new Map([m, ...along].map((x) => [x.userId!, x.email])),
+                              view: members,
                             });
                           } finally {
                             // Also when it failed: their access may have been stopped.

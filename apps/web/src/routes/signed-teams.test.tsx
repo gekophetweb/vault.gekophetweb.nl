@@ -562,6 +562,52 @@ describe("Members (admin): someone in the signed list the server doesn't show", 
   });
 });
 
+describe("Members (admin): one members answer for the rows and every check", () => {
+  it("the checks and a removal get the very view on screen, and nothing asks for another", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    const view = {
+      members: [
+        { userId: B_ID, email: B_EMAIL, role: "member", status: "accepted" },
+        { userId: "me", email: "a@example.com", role: "admin", status: "confirmed" },
+      ],
+      invites: [],
+      pendingRemovals: [],
+    } as never;
+    vi.spyOn(account, "members").mockResolvedValue(view);
+    const checks = (["membersToReconfirm", "departuresToConfirm", "hiddenMembers"] as const).map((c) => vi.spyOn(account, c).mockResolvedValue([]));
+    const remove = vi.spyOn(account, "remove").mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await screen.findByRole("button", { name: `Remove ${B_EMAIL}` }));
+    await waitFor(() => expect(remove).toHaveBeenCalled());
+    expect(remove.mock.calls[0]![2]!.view).toBe(view);
+    for (const c of checks) {
+      expect(c).toHaveBeenCalled();
+      for (const call of c.mock.calls) expect(call[1]).toBe(view);
+    }
+    w.session.dispose();
+  });
+});
+
+describe("Members (admin): a check of the signed list that can't be made", () => {
+  it.each(["membersAwaitingMyCheck", "membersToReconfirm", "membersToRecheckAfterHandover"] as const)("is said, not skipped: %s", async (check) => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, check).mockRejectedValue(new VaultError("internal", "Couldn't check the members."));
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText("Couldn't check the members.")).toBeTruthy();
+    w.session.dispose();
+  });
+});
+
 describe("Members (admin): a departure the server recorded", () => {
   it("says so when it can't be checked who left", async () => {
     const w = await teamWorld();

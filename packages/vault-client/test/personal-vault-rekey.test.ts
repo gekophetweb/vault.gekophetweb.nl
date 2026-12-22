@@ -20,7 +20,9 @@ import {
   MemoryStorage,
   PERSONAL_VAULT_MISSING,
   PERSONAL_VAULT_SHARED,
+  SPACE_LIST_MISSING,
   TEAM_KEY_UNTRUSTED,
+  VAULT_KEY_CHANGE_NEEDED,
   VaultAccount,
   rotateAccountKey,
   type AccountApi,
@@ -199,6 +201,127 @@ describe("a personal vault after an account-key change", () => {
     expect(server.team(id).space.keyVersion).toBe(3);
     expect(names(b, id)).toEqual(["One"]);
     expect((await decryptSpaceList(r.accountKey, A, server.user(A).spaceList!.enc)).entries[id]!.kind).toBe("personal");
+  });
+});
+
+/**
+ * Security review 2026-12-22, second round: the server undoes a finished key change on the user's other devices. It puts
+ * the vault back on K1 (sealed to the new keypair by the commit), says nothing is owed and refuses another change.
+ */
+async function undone(how: { existing?: boolean; list?: "served" | "withheld" | "none" } = {}) {
+  const server = new FakeServer();
+  server.addUser(A, "a@example.com");
+  const oldKey = generateKey();
+  const first = await open(server, oldKey);
+  const id = await first.createVault("Mine");
+  await first.team(id)!.vault.saveItem(null, login("One"), null);
+  await first.sync();
+  const storage = new MemoryStorage();
+  if (how.existing) {
+    const d = await open(server, oldKey, storage);
+    await d.sync();
+    d.close();
+  }
+  const oldUser = await openUserKeys(oldKey, server.user(A).keys!);
+  const ref = { teamId: id, keyVersion: 1 };
+  const k1 = await openTeamKey(oldUser, server.team(id).members.get(A)!.wrappedTeamKey!, ref, A);
+  const r = await rotateAccountKey({
+    api: server.client(A), userId: A, email: "a@example.com", accountKey: oldKey, accountKeyVersion: 1,
+    askAgainMs: 0, password: "correct horse battery staple", kdf: FAST, currentAuthKey: "x".repeat(43), userKeys: server.user(A).keys!,
+    held: () => first.heldForRotation(),
+  });
+  first.close();
+  const t = server.team(id);
+  const before = { rows: structuredClone([...t.space.itemRows]), wrapped: t.members.get(A)!.wrappedTeamKey, nameEnc: t.nameEnc, rosterEnc: t.rosterEnc };
+  const c = await open(server, r.accountKey);
+  await c.sync();
+  expect(t.space.keyVersion).toBe(2);
+  t.space.keyVersion = 1;
+  t.space.itemRows.clear();
+  for (const [k, v] of before.rows) t.space.itemRows.set(k, v);
+  t.keyLinks.clear();
+  t.members.get(A)!.wrappedTeamKey = before.wrapped;
+  t.nameEnc = before.nameEnc;
+  t.rosterEnc = before.rosterEnc;
+  t.rotationPending = false;
+  const hostile = { on: true };
+  const client = server.client(A);
+  const api = new Proxy(client, {
+    get(target, p, self) {
+      if (p === "rotateTeam") {
+        return (...args: Parameters<typeof client.rotateTeam>) =>
+          hostile.on ? Promise.reject(new ApiError("internal", "no", 500)) : target.rotateTeam(...args);
+      }
+      if (p === "sync" && (how.list ?? "served") !== "served") {
+        return async (...args: Parameters<typeof client.sync>) => {
+          const answer = await target.sync(...args);
+          if (!hostile.on) return answer;
+          const { spaceList: _list, ...rest } = answer;
+          return how.list === "none" ? { ...rest, spaceList: null } : rest;
+        };
+      }
+      return Reflect.get(target, p, self) as unknown;
+    },
+  });
+  const d = await VaultAccount.open({
+    signedRosters: true, api, storage, userId: A, accountKey: r.accountKey,
+    accountKeyVersion: server.user(A).accountKeyVersion, userKeys: server.user(A).keys,
+  });
+  await d.sync();
+  /** The names of everything the server has that the old key's holder reads. */
+  const leaked = async () => {
+    const out: string[] = [];
+    for (const row of t.space.itemRows.values()) {
+      const p = await decryptTeamItem(k1, ref, row.id, row.wrappedItemKey, row.payloadEnc).catch(() => null);
+      if (p) out.push(p.name);
+    }
+    return out.sort();
+  };
+  return { server, t, id, d, hostile, leaked };
+}
+
+describe("a server that puts a personal vault back on its old key after the change", () => {
+  it.each([false, true])("gets nothing saved after it: edits wait for the new key (existing device: %s)", async (existing) => {
+    const { t, id, d, hostile, leaked } = await undone({ existing });
+    const v = d.team(id)!;
+    expect(v.lastError).not.toBeNull();
+    await v.vault.saveItem(null, login("Secret"), null);
+    await d.sync();
+    expect(await leaked()).toEqual(["One"]);
+    expect(d.team(id)!.vault.status()).toMatchObject({ pending: 1, rejected: 0, lastError: { code: VAULT_KEY_CHANGE_NEEDED } });
+    // The key change goes through: the edit goes out under the new key.
+    hostile.on = false;
+    await d.sync();
+    expect(t.space.keyVersion).toBe(2);
+    expect(await leaked()).toEqual([]);
+    expect(t.space.itemRows.size).toBe(2);
+    expect(d.team(id)!.vault.status()).toMatchObject({ pending: 0, rejected: 0, lastError: null });
+    expect(names(d, id)).toEqual(["One", "Secret"]);
+  });
+
+  it("gets no item moved into it, and no new name", async () => {
+    const { id, d, leaked } = await undone();
+    const item = await d.personal.saveItem(null, login("Moved"), null);
+    await d.sync();
+    await expect(d.moveToTeam(item, id, null)).rejects.toMatchObject({ code: VAULT_KEY_CHANGE_NEEDED });
+    await expect(d.rename(id, "New name")).rejects.toMatchObject({ code: VAULT_KEY_CHANGE_NEEDED });
+    expect(await leaked()).toEqual(["One"]);
+    expect(d.personal.items().map((i) => i.payload.name)).toEqual(["Moved"]);
+  });
+
+  it.each(["withheld", "none"] as const)("a device from before the change opens no vault until it has the list from after it (list %s)", async (list) => {
+    const { server, id, d, hostile, t } = await undone({ existing: true, list });
+    const stored = server.user(A).spaceList!.enc;
+    expect(d.team(id)?.vault ?? null).toBeNull();
+    expect(d.spaceListError()?.code).toBe(SPACE_LIST_MISSING);
+    // Its own list, from before the change, doesn't replace the account's.
+    await d.sync();
+    expect(server.user(A).spaceList!.enc).toBe(stored);
+    hostile.on = false;
+    await d.sync();
+    await d.sync();
+    expect(t.space.keyVersion).toBe(2);
+    expect(names(d, id)).toEqual(["One"]);
   });
 });
 

@@ -94,6 +94,24 @@ describe("account-key rotation helpers", () => {
     });
   });
 
+  it("rekeySpaceList records the key version of each known team it is told of, apart from the vaults' marks", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const now = "2026-01-02T00:00:00.000Z";
+    const enc = await encryptSpaceList(oldKey, USER, {
+      version: 1,
+      entries: {
+        team: { state: "known", kind: "team", at },
+        untold: { state: "known", kind: "team", at },
+        left: { state: "dropped", kind: "team", highestVersion: 2, at },
+        mine: { state: "known", kind: "personal", at },
+      },
+      opaque: { "team-rekey:team": { v: 2, at } },
+    });
+    const teams = new Map([["team", 3], ["left", 2], ["mine", 9]]);
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map([["mine", 1]]), now, teams));
+    expect(list.opaque).toEqual({ "team-rekey:team": { v: 3, at: now }, "vault-rekey:mine": { v: 1, at: now } });
+  });
+
   it("rekeySpaceList marks a vault taken off the list when the server lists no vault at all", async () => {
     const at = "2026-01-01T00:00:00.000Z";
     const enc = await encryptSpaceList(oldKey, USER, { version: 1, entries: { gone: { state: "dropped", kind: "personal", highestVersion: 2, at } } });

@@ -73,7 +73,7 @@ import {
 } from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type HandoverMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
-import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
+import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -587,7 +587,8 @@ export class VaultAccount {
             memberCount: s.dto.memberCount ?? 0,
             ipRestricted: s.ipRestricted,
             vault: s.vault,
-            lastError: s.lastError ? { ...s.lastError } : this.backError(s.id),
+            // About this user's own keys first: a later error must not hide it.
+            lastError: s.ownEntryError ? { ...s.ownEntryError } : s.lastError ? { ...s.lastError } : this.backError(s.id),
             removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),
             unverified: !this.known.has(s.id),
             kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
@@ -1103,6 +1104,8 @@ export class VaultAccount {
               // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
               selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
               ...(this.ownFormer ? { ownFormer: this.ownFormer } : {}),
+              replacedSignKeys: () => this.lists.formerSignKeys(),
+              versionAtKeyChange: (id: string) => this.lists.teamRekey(id),
             },
           }
         : {}),
@@ -1795,12 +1798,12 @@ export class VaultAccount {
    * until this admin confirms (`confirmDepartures`). Only shown: the server could make a departure up. Empty unless this
    * user is an admin in the list. Sorted by user id.
    */
-  async departuresToConfirm(teamId: string): Promise<{ userId: string; email: string }[]> {
+  async departuresToConfirm(teamId: string, view?: MembersList): Promise<{ userId: string; email: string }[]> {
     const s = this.spaces.get(teamId);
     if (!s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
-    const { members, pendingRemovals } = await this.api.listMembers(teamId);
+    const { members, pendingRemovals } = view ?? (await this.api.listMembers(teamId));
     const listed = new Set(members.flatMap((m) => (m.userId && m.status === "confirmed" ? [m.userId.toLowerCase()] : [])));
     const departed = new Map((pendingRemovals ?? []).flatMap((r) => (r.userId ? [[r.userId.toLowerCase(), r.email] as const] : [])));
     return list.body.members
@@ -1815,12 +1818,16 @@ export class VaultAccount {
    * still have the team's key, under another id or not shown at all. An admin removes them with `confirmDepartures`.
    * Checked again after a refresh, since another admin may just have removed them. Empty unless this user is an admin
    * in the list. Sorted.
+   *
+   * `view`: the members view the admin looks at (`members`), here and in the other checks of it. Without it each check
+   * asks for one of its own, and a server could show the admin one without a member and answer the check with one that
+   * has them (security review 2026-12-22, second round).
    */
-  async hiddenMembers(teamId: string): Promise<string[]> {
+  async hiddenMembers(teamId: string, view?: MembersList): Promise<string[]> {
     const find = async (): Promise<string[]> => {
       const s = this.spaces.get(teamId);
       if (!s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
-      const { members, pendingRemovals } = await this.api.listMembers(teamId);
+      const { members, pendingRemovals } = view ?? (await this.api.listMembers(teamId));
       // Read after the answer: the list may have moved on meanwhile.
       const list = s.roster?.current();
       if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
@@ -1833,9 +1840,11 @@ export class VaultAccount {
         .filter((id) => id !== this.userId.toLowerCase() && !shown.has(id))
         .sort();
     };
-    if ((await find()).length === 0) return [];
+    const first = new Set(await find());
+    if (first.size === 0) return [];
     await this.refreshTeams();
-    return find();
+    // Only those of the first time: someone confirmed since `view` was taken isn't in it either.
+    return (await find()).filter((id) => first.has(id));
   }
 
   /**
@@ -1856,12 +1865,12 @@ export class VaultAccount {
    * could serve a key of its own, which the check in `reconfirm` refuses. Empty unless this user is an admin in the
    * list, and while signing-key rotation is off. Sorted by user id.
    */
-  async membersToReconfirm(teamId: string): Promise<string[]> {
+  async membersToReconfirm(teamId: string, view?: MembersList): Promise<string[]> {
     const s = this.spaces.get(teamId);
     if (!this.rotateSignKey || !s || !this.signedTeam(s) || s.trustState !== "trusted") return [];
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
-    const { members } = await this.api.listMembers(teamId);
+    const { members } = view ?? (await this.api.listMembers(teamId));
     return list.body.members
       .filter((entry) => entry.userId !== this.userId && servesNewKeys(members, entry))
       .map((entry) => entry.userId)
@@ -1977,7 +1986,9 @@ export class VaultAccount {
       }
       if (s.trustState !== "trusted") continue;
       const own = s.roster?.current()?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
-      if (own && canonicalKey(own.signPublicKey) !== mine) out.push(s.id);
+      // Under a key this account never had, it isn't waiting: someone else is in its place (LISTED_WITH_OTHER_KEYS).
+      const listed = own ? canonicalKey(own.signPublicKey) : null;
+      if (listed !== null && listed !== mine && former.has(listed)) out.push(s.id);
     }
     return out;
   }
@@ -2315,11 +2326,12 @@ export class VaultAccount {
   /**
    * `alongWith`: other members whose removal isn't finished (`suspended`) that the admin said to finish in the same
    * step: a rotation stops at every suspended member it doesn't remove, so two of them would block each other.
+   * `view`: the members view the admin picked them from (see `hiddenMembers`).
    */
   async remove(
     teamId: string,
     userId: string,
-    opts: { alongWith?: readonly string[]; /** Their addresses by user id, for the passwords to change. */ emails?: ReadonlyMap<string, string> } = {},
+    opts: { alongWith?: readonly string[]; /** Their addresses by user id, for the passwords to change. */ emails?: ReadonlyMap<string, string>; view?: MembersList } = {},
   ): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s && this.signedTeam(s)) {
@@ -2329,7 +2341,8 @@ export class VaultAccount {
       if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
         // The id shown for someone isn't in the list while someone in the list isn't shown: it may be theirs, and a
         // plain removal of it would leave them the key (security review 2026-12-22).
-        if ((await this.hiddenMembers(teamId)).length > 0) {
+        // Both in the view the admin saw and in one asked for now: the server can answer them differently.
+        if ((opts.view && (await this.hiddenMembers(teamId, opts.view)).length > 0) || (await this.hiddenMembers(teamId)).length > 0) {
           throw new VaultError(
             TRUSTED_MEMBER_MISSING,
             "The server doesn't show everyone in the team's signed member list, so it isn't sure who this is. Nothing was changed.",
@@ -2481,6 +2494,12 @@ export class VaultAccount {
     return !!rekey && s.version <= rekey.v;
   }
 
+  /** Throws VAULT_KEY_CHANGE_NEEDED for such a vault: nothing new is sent under a key someone else may know. */
+  private requireOwnKey(teamId: string): void {
+    const s = this.spaces.get(teamId);
+    if (s && this.vaultKeyKnown(s)) throw new VaultError(VAULT_KEY_CHANGE_NEEDED, VAULT_KEY_CHANGE_MESSAGE);
+  }
+
   /** A personal vault by the account's own space list (never by the server's member count). */
   private isPersonal(id: string): boolean {
     return this.lists.entry(id)?.kind === "personal";
@@ -2520,6 +2539,7 @@ export class VaultAccount {
   }
 
   async rename(teamId: string, name: string): Promise<void> {
+    this.requireOwnKey(teamId);
     const { nameEnc, version } = await this.withKey(teamId, async (key, ref, ready) => {
       const nameEnc = await encryptTeamName(key, ref, name);
       ready();
@@ -2889,6 +2909,7 @@ export class VaultAccount {
 
   /** Saves the "passwords to change" list (admins), e.g. with items ticked off. */
   async saveNotes(teamId: string, notes: TeamNotes): Promise<void> {
+    this.requireOwnKey(teamId);
     const { notesEnc, version } = await this.withKey(teamId, async (key, ref, ready) => {
       const notesEnc = await encryptTeamNotes(key, ref, notes);
       ready();
@@ -2982,6 +3003,7 @@ export class VaultAccount {
   async moveToTeam(itemId: string, teamId: string, folderId: string | null): Promise<void> {
     const openTeam = () => {
       this.currentKey(teamId);
+      this.requireOwnKey(teamId);
       const open = this.spaces.get(teamId)?.vault;
       if (!open) throw new VaultError("not_found", "No such team");
       if (!this.known.has(teamId)) {
@@ -3235,6 +3257,7 @@ export class VaultAccount {
     for (const k of cached.sealedKeys) {
       this.floors.set(k.teamId, Math.max(this.floors.get(k.teamId) ?? 0, k.keyVersion));
     }
+    this.lists.outdate();
     return [];
   }
 

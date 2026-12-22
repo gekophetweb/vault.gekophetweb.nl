@@ -8,6 +8,7 @@ export {
   StaleKeyError,
   Vault,
   VaultLockedError,
+  VAULT_KEY_CHANGE_NEEDED,
   VaultStorageError,
   filterItems,
   urlHost,
