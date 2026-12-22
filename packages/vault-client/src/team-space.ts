@@ -19,7 +19,7 @@ import {
 } from "@vault/core";
 import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { VaultStorage } from "./storage.js";
+import type { HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
 
 /** True when the entry's own signing key vouches for its encryption key: the user's, before an account-key change. */
@@ -224,15 +224,12 @@ export class TeamSpace {
   private selfConflict = false;
   /**
    * Closed: the walk stopped at an admin's hand-over (design §4.4) and waits for the user's check with them. The key
-   * held here stays, but nothing is synced or written until a check roots a list past it.
+   * held here stays, but nothing is synced or written until a check roots a list past it (`settleHandover`): lists that
+   * can't be fetched, or that end before the hand-over again, don't open it. Persisted (CachedTeams.handovers).
+   * Its `own` is this user's signing key (canonical) in the newest list this device opened on that walk, null when there
+   * is none or it doesn't list this user. Shown only (VaultAccount.teamsAwaitingReconfirm): nothing is trusted from it.
    */
-  private handover = false;
-  /**
-   * While closed at an admin's hand-over: this user's signing key (canonical) in the newest list this device opened on
-   * that walk, null when there is none or it doesn't list this user. Shown only (VaultAccount.teamsAwaitingReconfirm):
-   * nothing is trusted from it.
-   */
-  handoverOwnSignKey: string | null = null;
+  handover: HandoverMark | null = null;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
   private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
@@ -383,13 +380,15 @@ export class TeamSpace {
         if (trust !== undefined || ctx.signed.trust(this.id) !== undefined || this.roster?.current()) this.seenSigned = true;
       } else {
         this.trustState = "legacy";
+        // Without signed lists there is no check that could end it (and none was asked for).
+        if (!ctx.signed) this.handover = null;
         await this.verifyPending(ctx);
       }
       await this.checkHeld(ctx);
       const version = this.version;
       const ref = { teamId: this.id, keyVersion: version };
       const key = this.keys.get(version);
-      if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.handover || this.closedForCheck()) {
+      if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.handover !== null || this.closedForCheck()) {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
         this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
@@ -442,7 +441,7 @@ export class TeamSpace {
    */
   /** Closed on this device for a reason `activate` closes it on besides the anchor and a list conflict. */
   closedHere(): boolean {
-    return this.selfConflict || this.handover || this.unvouched || this.closedForCheck();
+    return this.selfConflict || this.handover !== null || this.unvouched || this.closedForCheck();
   }
 
   private closedForCheck(): boolean {
@@ -492,8 +491,6 @@ export class TeamSpace {
     const at = () => ctx.clock().toISOString();
     this.roster ??= new RosterTrust(this.id, sc.me, sc.ownFormer ?? null);
     this.selfConflict = false;
-    this.handover = false;
-    this.handoverOwnSignKey = null;
     let trust = sc.trust(this.id);
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const derived = new Map<number, Uint8Array>();
@@ -514,7 +511,22 @@ export class TeamSpace {
       await this.walkRoster(ctx, sc, trust, d, derived, keyFor, mine);
     } finally {
       for (const k of derived.values()) k.fill(0);
+      this.settleHandover(ctx.userId, sc.trust(this.id));
     }
+  }
+
+  /**
+   * After a walk: a team closed at a hand-over stays closed and waiting for that admin, whatever the walk ended on, until
+   * a list at or past the hand-over is trusted here or the account made another check since (here or on another device).
+   */
+  private settleHandover(me: string, trust: TeamTrust | undefined): void {
+    const h = this.handover;
+    if (!h) return;
+    if ((this.roster?.current()?.body.seq ?? 0) >= h.seq || (trust !== undefined && trust.at !== h.at)) {
+      this.handover = null;
+      return;
+    }
+    if (this.trustState !== "conflict" && !this.selfConflict) this.setWaiting(h.admin, me);
   }
 
   /**
@@ -733,7 +745,8 @@ export class TeamSpace {
       }
       if (result.state === "handover") {
         // The re-check path (`checkWithAdmin`): the user checks the admin's new key, which roots the newest list.
-        this.handover = true;
+        const mark: HandoverMark = { admin: result.admin, seq: rt.current()!.body.seq + 1, at: trust.at, own: null };
+        this.handover = mark;
         this.setWaiting(result.admin, ctx.userId);
         // When this user's own key changed too, the newest list may still name the key it replaced: then the admin
         // has to re-confirm this user before the check can pass (VaultAccount.teamsAwaitingReconfirm).
@@ -741,7 +754,7 @@ export class TeamSpace {
         newest?.key.fill(0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
         const own = newest?.list.body.members.find((m) => m.userId.toLowerCase() === ctx.userId.toLowerCase());
-        this.handoverOwnSignKey = canonicalKey(own?.signPublicKey);
+        this.handover = { ...mark, own: canonicalKey(own?.signPublicKey) };
         return;
       }
       if (result.state === "broken") {
@@ -1335,6 +1348,7 @@ export class TeamSpace {
     this.trustedAt = null;
     this.checkedAnchor = null;
     this.seenSigned = false;
+    this.handover = null;
     this.selfConflict = false;
     this.roster = null;
     this.trustState = "legacy";

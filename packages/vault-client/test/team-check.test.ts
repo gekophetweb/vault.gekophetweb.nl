@@ -839,6 +839,77 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     expect(b.teamsAwaitingCheck()).toEqual([]);
   });
 
+  describe("stays closed until the check, also when the lists can't be had", () => {
+    const waiting = (teamId: string) => [{ id: teamId, trustState: "waiting_check", admin: A, adminEmail: EMAIL[A] }];
+
+    async function closed() {
+      const x = await team();
+      const rot = await newSignKeys(x.w, A);
+      await handover(x.w, x.teamId, rot.old, rot.keys, rot.keySig);
+      await x.b.sync();
+      expect(x.b.team(x.teamId)).toBeUndefined();
+      return { ...x, rot };
+    }
+
+    it("a failed fetch of the member lists", async () => {
+      const { w, b, teamId } = await closed();
+      w.server.rostersFail = true;
+      await b.sync();
+      expect(b.team(teamId)).toBeUndefined();
+      expect(b.teamsAwaitingCheck()).toEqual(waiting(teamId));
+    });
+
+    it("a server that names the list before the hand-over again", async () => {
+      const { w, b, teamId } = await closed();
+      const t = w.server.team(teamId);
+      t.rosters = t.rosters.filter((r) => r.seq <= 2);
+      t.rosterSeq = 2;
+      t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+      await b.sync();
+      expect(b.team(teamId)).toBeUndefined();
+      expect(b.teamsAwaitingCheck()).toEqual(waiting(teamId));
+    });
+
+    it("a reload while the lists can't be fetched", async () => {
+      const { w, b, storageB, teamId } = await closed();
+      b.close();
+      w.server.rostersFail = true;
+      const again = await openR(w, B, storageB);
+      await again.sync();
+      expect(again.team(teamId)).toBeUndefined();
+      expect(again.teamsAwaitingCheck()).toMatchObject([{ id: teamId, trustState: "waiting_check", admin: A }]);
+    });
+
+    it("a team the server leaves out once and then lists again", async () => {
+      const { w, b, teamId } = await closed();
+      const t = w.server.team(teamId);
+      const mine = t.members.get(B)!;
+      t.members.delete(B);
+      await b.sync();
+      t.members.set(B, mine);
+      t.rosters = t.rosters.filter((r) => r.seq <= 2);
+      t.rosterSeq = 2;
+      t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+      await b.sync();
+      expect(b.team(teamId)).toBeUndefined();
+    });
+
+    it("and the check opens it for good: a reload without the lists keeps it open", async () => {
+      const { w, b, storageB, teamId, rot } = await closed();
+      w.server.rostersFail = true;
+      await b.sync();
+      w.server.rostersFail = false;
+      const member = await b.checkWithAdmin(teamId);
+      const theirs = await adminHalf(w, rot.keys.publicKey);
+      expect(await member.submit(member.ask.map((i) => theirs[i]!))).toBe(true);
+      expect(b.team(teamId)?.trustState).toBe("trusted");
+      b.close();
+      w.server.rostersFail = true;
+      const again = await openR(w, B, storageB);
+      expect(again.team(teamId)?.trustState).toBe("trusted");
+    });
+  });
+
   it("a re-check on the first hand-over list alone is refused", async () => {
     const { w, b, storageB, teamId } = await team();
     const rot = await newSignKeys(w, A);

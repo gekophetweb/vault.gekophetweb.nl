@@ -71,7 +71,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { PERSONAL_SPACE, type CachedTeams, type VaultStorage } from "./storage.js";
+import { PERSONAL_SPACE, type CachedTeams, type HandoverMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
 import { Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
 
@@ -449,6 +449,8 @@ export class VaultAccount {
    * leaving it out of the list once.
    */
   private readonly droppedSigned = new Set<string>();
+  /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
+  private readonly droppedHandovers = new Map<string, HandoverMark>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
@@ -1026,6 +1028,8 @@ export class VaultAccount {
         this.spaces.set(d.id, (s = new TeamSpace(d, new Map(), this.floors.get(d.id) ?? 0)));
         s.rejoin = this.tombstones.has(d.id);
         s.seenSigned = this.droppedSigned.has(d.id);
+        s.handover = this.droppedHandovers.get(d.id) ?? null;
+        this.droppedHandovers.delete(d.id);
       }
       // A status the server lists ("accepted", or an invite) never makes a team known: the server
       // could list a team it made itself. Only this user's own actions do (accepting here, the synced
@@ -1043,6 +1047,7 @@ export class VaultAccount {
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
+    if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
     this.pendingResets.delete(teamId);
@@ -1901,7 +1906,7 @@ export class VaultAccount {
     for (const s of this.spaces.values()) {
       if (!this.signedTeam(s)) continue;
       if (s.trustState === "waiting_check") {
-        const own = s.handoverOwnSignKey;
+        const own = s.handover?.own ?? null;
         if (own !== null && own !== mine && former.has(own)) out.push(s.id);
         continue;
       }
@@ -2742,8 +2747,11 @@ export class VaultAccount {
   private async wipeTeamLocally(s: TeamSpace): Promise<void> {
     // That it has signed lists was proven under a key held here; a fresh start doesn't make the server's word enough.
     const signed = s.seenSigned;
+    // Nor does it end the wait for a check with an admin who handed over.
+    const handover = s.handover;
     await s.wipe(this.storage, this.userId);
     s.seenSigned = signed;
+    s.handover = handover;
     s.vault = null;
     s.vaultVersion = null;
     s.anchorMismatch = false;
@@ -3067,6 +3075,8 @@ export class VaultAccount {
       const seenSigned = new Set(cached.signedTeams ?? []);
       const held = new Set(cached.teams.map((t) => t.id));
       for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
+      const handovers = new Map((cached.handovers ?? []).map(({ teamId, ...mark }) => [teamId, mark]));
+      for (const [id, mark] of handovers) if (!held.has(id)) this.droppedHandovers.set(id, mark);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
@@ -3077,6 +3087,7 @@ export class VaultAccount {
         s.trustedAt = trustedAt.get(d.id) ?? null;
         s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
         s.seenSigned = seenSigned.has(d.id);
+        s.handover = handovers.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
           s.anchorMismatch = true;
@@ -3142,6 +3153,10 @@ export class VaultAccount {
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
       signedTeams: [
         ...new Set([...this.droppedSigned, ...[...this.spaces.values()].filter((s) => s.seenSigned).map((s) => s.id)]),
+      ],
+      handovers: [
+        ...[...this.droppedHandovers].map(([teamId, mark]) => ({ teamId, ...mark })),
+        ...[...this.spaces.values()].flatMap((s) => (s.handover ? [{ teamId: s.id, ...s.handover }] : [])),
       ],
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
