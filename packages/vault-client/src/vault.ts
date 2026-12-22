@@ -1258,15 +1258,11 @@ export class Vault {
     if (this.lockGen !== gen || !this.key) throw new VaultLockedError();
 
     this.drop(w);
-    if (lostTo === "unknown") {
-      // No server copy in the reply: forget ours and fetch everything on the next pull.
-      this.srvItems.delete(w.id);
-      this.forceFull = true;
-    } else if (lostTo === "moved") {
-      this.srvItems.delete(w.id);
-    } else if (lostTo) {
-      this.setSrvItem(lostTo);
-    }
+    // Without a server copy in the reply, ours stays until the pull: forgotten, there would be nothing left to compare
+    // the next copy with, and an older one would pass unseen (security review 2026-12-22, third round). The pull
+    // replaces it, or drops it when it was purged (everything is fetched) or moved to a team (listed in `moved`).
+    if (lostTo === "unknown") this.forceFull = true;
+    else if (lostTo && lostTo !== "moved") this.setSrvItem(lostTo);
     // Inside a batch enqueue only applies the new write: the original must show the server's copy now.
     this.rebuildView();
     const folderId = body.folderId !== null && this.liveFolder(body.folderId) ? body.folderId : null;

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "@vault/api-client";
 import { createTeamKey, decryptTeamItem, encryptTeamItem, generateKey, newItemPayload, type TeamRef } from "@vault/core";
 import { MemoryStorage, Vault, personalCrypto, spaceApi, teamCrypto, type SpaceCrypto } from "../src/index.js";
 import { FakeApi } from "./fake-api.js";
@@ -70,6 +71,119 @@ describe("an unreadable copy served over one this device can read", () => {
     api.folderRows.set(f, { ...old, revision: ++api.revision });
     await a.sync();
     expect(a.folders().map((x) => x.name)).toEqual(["New"]);
+  });
+});
+
+describe("a refused save that doesn't say what the server holds", () => {
+  const refuse = (code: "conflict" | "not_found", status: number) => new ApiError(code, code, status, { code, message: code }, true);
+
+  it.each([
+    ["conflict", 409, 1],
+    ["not_found", 404, 2], // the save, and the create under the same id after it
+  ] as const)("(%s) keeps the held copy, so the older one after it is caught and the edit is kept", async (code, status, times) => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const { id, old, serve } = await twoSaves(api, a);
+    await a.saveItem(id, login("Edit"), null);
+    serve(old);
+    const put = api.putItem.bind(api);
+    let left: number = times;
+    api.putItem = async (i, b) => {
+      if (i === id && left > 0) {
+        left--;
+        throw refuse(code, status);
+      }
+      return put(i, b);
+    };
+    await a.sync();
+    expect(left).toBe(0);
+    expect(a.status().lastError?.code).toBe("rolled_back");
+    await a.sync();
+    const original = a.items().find((i) => i.id === id);
+    expect(original?.payload.name).toBe("New");
+    expect(names(a).filter((n) => n.startsWith("Edit (conflict "))).toHaveLength(1);
+    expect(a.items()).toHaveLength(2);
+    expect(a.status().pending).toBe(0);
+    // The newer copy is back on the server too.
+    const b = await open(api);
+    await b.sync();
+    expect(b.items().find((i) => i.id === id)?.payload.name).toBe("New");
+  });
+
+  it("another device's newer save is taken as usual, without a rollback notice", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const { id } = await twoSaves(api, a);
+    const b = await open(api);
+    await b.sync();
+    await b.saveItem(id, login("Newest"), null);
+    await b.sync();
+    await a.saveItem(id, login("Edit"), null);
+    const put = api.putItem.bind(api);
+    let refused = false;
+    api.putItem = async (i, body) => {
+      if (i === id && !refused) {
+        refused = true;
+        throw refuse("conflict", 409);
+      }
+      return put(i, body);
+    };
+    await a.sync();
+    expect(a.items().find((i) => i.id === id)?.payload.name).toBe("Newest");
+    expect(a.items()).toHaveLength(2);
+    expect(a.status().lastError?.code).not.toBe("rolled_back");
+  });
+
+  it("an item the server purged goes, and only the edit's copy is left", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const { id } = await twoSaves(api, a);
+    await a.saveItem(id, login("Edit"), null);
+    const put = api.putItem.bind(api);
+    let refused = false;
+    api.putItem = async (i, body) => {
+      if (i === id && !refused) {
+        refused = true;
+        api.itemRows.delete(id);
+        api.purgedRevision = ++api.revision;
+        throw refuse("conflict", 409);
+      }
+      return put(i, body);
+    };
+    await a.sync();
+    await a.sync();
+    expect(a.items().map((i) => i.id)).not.toContain(id);
+    expect(a.items()).toHaveLength(1);
+  });
+
+  it("a folder rename: it stays queued and wins over an older name served after it", async () => {
+    const api = new FakeApi();
+    const a = await open(api);
+    const f = await a.saveFolder(null, "Old", null);
+    await a.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    await a.saveFolder(f, "New", null);
+    await a.sync();
+    await a.saveFolder(f, "Newest", null);
+    api.folderRows.set(f, { ...old, revision: ++api.revision });
+    const put = api.putFolder.bind(api);
+    let refused = false;
+    api.putFolder = async (i, b) => {
+      if (i === f && !refused) {
+        refused = true;
+        throw refuse("conflict", 409);
+      }
+      return put(i, b);
+    };
+    await a.sync();
+    expect(refused).toBe(true);
+    expect(a.folders().map((x) => x.name)).toEqual(["Newest"]);
+    await a.sync();
+    expect(a.folders().map((x) => x.name)).toEqual(["Newest"]);
+    expect(a.status().pending).toBe(0);
+    const b = await open(api);
+    await b.sync();
+    expect(b.folders().map((x) => x.name)).toEqual(["Newest"]);
   });
 });
 
