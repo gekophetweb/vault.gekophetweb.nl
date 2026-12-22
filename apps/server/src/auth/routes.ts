@@ -296,7 +296,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /**
-   * The KDF an unknown email is answered with: the one most confirmed accounts have, not DEFAULT_KDF. Accounts keep
+   * The KDF an unknown email is answered with: of those the apps have shipped (`shippedKdfs`), the one most confirmed
+   * accounts have, not DEFAULT_KDF. Only shipped ones count: anyone can register with settings of their own, and with
+   * enough such accounts would otherwise pick the answer and make every ordinary account stand out. Accounts keep
    * the params they were made with, so after a default bump the built-in default would mark every older account as
    * real. With the most common params only the minority (accounts on other params) stands out, and that is the
    * least we can do without inventing params per email (which would change as accounts come and go, itself a tell).
@@ -309,7 +311,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       const kdf = db.orm
         .select({ kdf: users.kdfParams })
         .from(users)
-        .where(and(isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
+        .where(
+          and(
+            isNull(users.deletedAt),
+            isNotNull(users.emailVerifiedAt),
+            or(...config.shippedKdfs.map((k) => sql`${users.kdfParams} = ${JSON.stringify(k)}::text::jsonb`)),
+          ),
+        )
         .groupBy(users.kdfParams)
         .orderBy(sql`count(*) desc`, sql`${users.kdfParams}::text`)
         .limit(1)
