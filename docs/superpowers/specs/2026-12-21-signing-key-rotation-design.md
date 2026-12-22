@@ -227,3 +227,12 @@ the old one. So:
    when no hand-over can be signed: `HANDOVER_REFUSED`.)
 2. Should the pending re-check also block the user's own writes to the team? Decided: no; their writes use the team
    key they hold, which the commit re-sealed to their new keypair, and the old key holder already knows that key.
+
+## Changes after the security review of 2026-12-22
+
+- **A team closed at a hand-over stays closed until the check** (§4.4), also when the member lists can't be fetched, the
+  server names an older list again, or leaves the team out once, and after a reload (`CachedTeams.handovers`). It opens
+  once a list at or past the hand-over is trusted, or the account made a newer check. Before, the next failed fetch
+  opened it again under the key held.
+- **A confirm that waited for the member's key change sees the new key**: the server reads it after it has the lock, so
+  it answers `member_key_changed` instead of sealing the team key to the replaced one.
