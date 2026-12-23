@@ -7,13 +7,14 @@ import {
   type ItemDto,
   plainServerMessage,
 } from "@vault/api-client";
-import { VaultError, newItemPayload, nextCount, nextEditSeq, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
+import { VaultError, countOf, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
   PERSONAL_SPACE,
   spaceOf,
   type CachedVault,
+  type DroppedRow,
   type PendingOp,
   type PendingWrite,
   type PutFolderBody,
@@ -71,6 +72,9 @@ const folderVersion = (dto: FolderDto) => `${dto.parentId ?? ""}~${dto.nameEnc}`
 
 /** The notice for a team row served in a form this device can't open while it holds one it can (see `judge`). */
 const UNREADABLE_COPY = "unreadable_copy";
+
+/** The notice for a row that came back as an older save than the copy this device had to drop (see Vault.dropped). */
+export const OLDER_COPY_RETURNED = "older_copy_returned";
 
 type Verdict = "take" | "older" | "unreadable" | "unknown";
 type Judged<T> = { older: T[]; unknown: T[]; unreadable: number };
@@ -311,6 +315,13 @@ export class Vault {
    * next unlock asks for everything again. Saved, so a restart doesn't forget it.
    */
   private heldBack = false;
+  /**
+   * The save counts of rows (`i:id`, `f:id`) this device held and the server took away (a purge, a restore from a
+   * backup, a "not found"). Without them a server could drop a row first and then serve an older save of it, with
+   * nothing left to compare it with. A row the count of which isn't known yet (locked, or its plaintext is of a local
+   * edit) keeps its ciphertext until the next decrypt reads it (settleDropped). Saved with the cache.
+   */
+  private readonly dropped = new Map<string, DroppedRow>();
   private saving: Promise<void> = Promise.resolve();
 
   private lastSyncAt: string | null = null;
@@ -343,6 +354,7 @@ export class Vault {
     for (const i of cache.items) this.srvItems.set(i.id, i);
     this.pending = cache.pending;
     this.rejectedEntries = cache.rejected ?? [];
+    for (const [k, d] of cache.dropped ?? []) this.dropped.set(k, d);
     this.rebuildView();
   }
 
@@ -480,7 +492,7 @@ export class Vault {
       rejected: this.rejectedEntries.length,
       syncing: this.running !== null,
       lastSyncAt: this.lastSyncAt,
-      lastError: this.lastError ? { ...this.lastError } : this.notice ? { ...this.notice } : null,
+      lastError: this.lastError ? { ...this.lastError } : (this.returnedOlder() ?? (this.notice ? { ...this.notice } : null)),
       consecutiveFailures: this.consecutiveFailures,
     };
   }
@@ -715,7 +727,7 @@ export class Vault {
     let builtOnOld: { revision: number; json: string } | undefined;
     if (existing) {
       const prev = await this.plainPayload(key, existing);
-      next = newItemPayload({ ...withPasswordChange(prev, next, now), editSeq: nextEditSeq(prev) });
+      next = newItemPayload({ ...withPasswordChange(prev, next, now), editSeq: this.countAboveDropped("i:" + itemId, prev.editSeq) });
       // A cached row from before a rotation has its item key wrapped by an older team key: it gets
       // a fresh item key under the current one instead, and the content of the server row it is
       // built on is remembered, so the rotated row's 409 can be told apart from a remote edit.
@@ -731,7 +743,7 @@ export class Vault {
         return key.encryptItem(itemId, next);
       });
     } else {
-      next = newItemPayload({ ...next, editSeq: nextEditSeq(null) });
+      next = newItemPayload({ ...next, editSeq: this.countAboveDropped("i:" + itemId) });
       enc = await key.encryptItem(itemId, next);
     }
     // A crypto swapped by unlock() is not a lock: the body is brought to the new key before its push.
@@ -797,7 +809,7 @@ export class Vault {
     const seenVersion = b ? b.version : existing ? folderVersion(existing) : undefined;
     // The save count goes up from the highest this device has seen of the folder (served or its own).
     const prev = this.plainFolders.get(folderId);
-    const seq = nextCount(prev && "seq" in prev ? prev.seq : undefined);
+    const seq = this.countAboveDropped("f:" + folderId, prev && "seq" in prev ? prev.seq : undefined);
     const nameEnc = await key.encryptFolderName(folderId, { name, seq });
     const locked = this.lockGen !== gen || !this.key;
     if (!locked) this.plainFolders.set(folderId, { enc: nameEnc, name, seq });
@@ -1314,6 +1326,7 @@ export class Vault {
             return this.staleKeyStop(body.keyVersion);
           }
           if (!current) {
+            this.noteDropped("f:" + w.id, this.srvFolders.get(w.id));
             this.srvFolders.delete(w.id);
             this.forceFull = true;
             throw e;
@@ -1368,6 +1381,7 @@ export class Vault {
         if (w.op === "deleteItem") {
           // Already gone on the server.
           this.drop(w);
+          this.noteDropped("i:" + w.id, this.srvItems.get(w.id));
           this.srvItems.delete(w.id);
           this.rebuildView();
           return this.ackPersist();
@@ -1439,6 +1453,7 @@ export class Vault {
           }
         }
         this.drop(w);
+        this.noteDropped("f:" + w.id, this.srvFolders.get(w.id));
         this.srvFolders.delete(w.id);
         this.rebuildView();
         return this.ackPersist();
@@ -1480,6 +1495,10 @@ export class Vault {
     const droppedLive =
       res.reset && servedIds ? [...this.srvItems.values()].filter((i) => i.deletedAt === null && !servedIds.has(i.id)).length : 0;
     if (res.reset) {
+      // Also a trashed row, and one dropped without a word: an older save of it may be served next.
+      const served = new Set([...res.items, ...res.folders].map((x) => x.id));
+      for (const i of this.srvItems.values()) if (!served.has(i.id)) this.noteDropped("i:" + i.id, i);
+      for (const f of this.srvFolders.values()) if (!served.has(f.id)) this.noteDropped("f:" + f.id, f);
       this.srvItems.clear();
       this.srvFolders.clear();
     }
@@ -1577,6 +1596,7 @@ export class Vault {
       (w: PendingWrite): w is PutItemWrite =>
         w.op === "putItem" && w.id === id;
     for (const id of ids) {
+      this.noteDropped("i:" + id, this.srvItems.get(id));
       this.srvItems.delete(id);
       const edit =
         [...this.pending].reverse().find(isPut(id)) ??
@@ -1597,6 +1617,112 @@ export class Vault {
       this.clearRejected(id);
       this.deferredOnce.delete(id);
     }
+  }
+
+  /** The save count of a row's plaintext, when what is decrypted here is of this very ciphertext; null: not known. */
+  private countHeld(k: string, row: ItemDto | FolderDto): { count: number | undefined } | null {
+    if ("payloadEnc" in row) {
+      const p = this.plainItems.get(k.slice(2));
+      return p && "payload" in p && p.enc === row.payloadEnc ? { count: countOf(p.payload.editSeq) } : null;
+    }
+    const p = this.plainFolders.get(k.slice(2));
+    return p && "name" in p && p.enc === row.nameEnc ? { count: countOf(p.seq) } : null;
+  }
+
+  /** The server's copy `row` is about to be forgotten here: its save count stays (see `dropped`). */
+  private noteDropped(k: string, row: ItemDto | FolderDto | undefined): void {
+    if (!row) return;
+    const held = this.countHeld(k, row);
+    const before = this.droppedCount(k);
+    if (!held) this.dropped.set(k, { ...(before === undefined ? {} : { count: before }), row });
+    else this.keepDroppedCount(k, before, held.count);
+  }
+
+  private keepDroppedCount(k: string, ...counts: (number | undefined)[]): void {
+    const known = counts.filter((c) => c !== undefined);
+    if (known.length > 0) this.dropped.set(k, { count: Math.max(...known) });
+    else this.dropped.delete(k);
+  }
+
+  private droppedCount(k: string): number | undefined {
+    return this.dropped.get(k)?.count;
+  }
+
+  /** The count of a save of a row: above `held` and above the copy this device had to drop, if any. */
+  private countAboveDropped(k: string, held?: number): number {
+    const was = this.droppedCount(k);
+    const next = nextCount(held, was);
+    // Counting started again (nextCount): the old count would be above every later save.
+    if (was !== undefined && next <= was) this.dropped.delete(k);
+    return next;
+  }
+
+  /**
+   * With the key: reads the counts of dropped rows kept as ciphertext (the ciphertext then goes), and forgets those of
+   * rows the server holds again at that count or above. True when anything changed.
+   */
+  private async settleDropped(key: SpaceCrypto): Promise<boolean> {
+    let changed = false;
+    for (const [k, d] of [...this.dropped]) {
+      const id = k.slice(2);
+      if (d.row) {
+        const row = d.row;
+        const read = (c: SpaceCrypto): Promise<number | undefined> =>
+          "payloadEnc" in row
+            ? c.decryptItem(id, row.wrappedItemKey, row.payloadEnc).then((p) => p.editSeq)
+            : c.decryptFolderName(id, row.nameEnc).then((n) => n.seq);
+        // One no kept key opens says nothing about a count.
+        const count = await this.openWithKept(key, read).catch(() => undefined);
+        if (this.key !== key) return changed;
+        if (this.dropped.get(k) !== d) continue;
+        this.keepDroppedCount(k, d.count, countOf(count));
+        changed = true;
+      }
+      const srv = k.startsWith("i:") ? this.srvItems.get(id) : this.srvFolders.get(id);
+      const now = srv ? this.countHeld(k, srv)?.count : undefined;
+      const was = this.droppedCount(k);
+      if (now !== undefined && was !== undefined && now >= was) {
+        this.dropped.delete(k);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Live rows the server brought back as an older save than the one this device had to drop. Its own newer copy is
+   * gone, and a restored backup can do this too, so the row is shown, with this warning until the user saves it again
+   * (that save counts above the dropped one) or deletes it. Null while locked.
+   */
+  private returnedOlder(): SyncError | null {
+    if (!this.key) return null;
+    let items = 0;
+    let folders = 0;
+    let name = "";
+    for (const [k, d] of this.dropped) {
+      if (d.count === undefined) continue;
+      const id = k.slice(2);
+      const item = k.startsWith("i:");
+      const srv = item ? this.srvItems.get(id) : this.srvFolders.get(id);
+      const view = item ? this.viewItems.get(id) : this.viewFolders.get(id);
+      if (!srv || !view || view.deletedAt !== null) continue;
+      // What is shown is the user's own edit (the plaintext is of that one), or it isn't decrypted: nothing to say.
+      const held = this.countHeld(k, srv);
+      if (!held || (held.count !== undefined && held.count >= d.count)) continue;
+      if (item) items++;
+      else folders++;
+      const p = item ? this.plainItems.get(id) : this.plainFolders.get(id);
+      name ||= p && "payload" in p ? p.payload.name : p && "name" in p ? p.name : "";
+    }
+    const n = items + folders;
+    if (n === 0) return null;
+    if (name.length > 60) name = `${name.slice(0, 60)}…`;
+    const what = n === 1 ? `"${name}"` : `"${name}" and ${n - 1} more`;
+    return {
+      code: OLDER_COPY_RETURNED,
+      message: `The server removed ${what} and brought back an older version. Check it (an old password may be back), then save it again or delete it.`,
+      at: this.lastSyncAt ?? this.clock().toISOString(),
+    };
   }
 
   /** How many pulls completed since this vault opened. */
@@ -2218,6 +2344,11 @@ export class Vault {
     for (const id of this.plainFolders.keys()) {
       if (!this.viewFolders.has(id) && !this.srvFolders.has(id) && !kept.has(id)) this.plainFolders.delete(id);
     }
+    if (this.dropped.size > 0 && (await this.settleDropped(key))) {
+      changed = true;
+      // A failed save must not fail an unlock; the next one saves this too.
+      await this.persist().catch(() => undefined);
+    }
     if (changed) this.changed();
   }
 
@@ -2238,6 +2369,7 @@ export class Vault {
       items: [...this.srvItems.values()],
       pending: this.pending.map((w) => ({ ...w })),
       rejected: this.rejectedEntries.map((r) => ({ ...r })),
+      ...(this.dropped.size > 0 ? { dropped: [...this.dropped] } : {}),
     };
     const run = this.saving.then(async () => {
       try {

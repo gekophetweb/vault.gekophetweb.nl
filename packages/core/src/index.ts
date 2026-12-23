@@ -68,6 +68,7 @@ export {
   decryptItem,
   withPasswordChange,
   nextEditSeq,
+  countOf,
   nextCount,
   MAX_SAVE_COUNT,
   olderSave,

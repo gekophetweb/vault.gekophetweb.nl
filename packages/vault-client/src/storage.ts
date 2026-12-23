@@ -68,7 +68,12 @@ export type CachedVault = {
   items: ItemDto[];
   pending: PendingWrite[];
   rejected: RejectedEntry[];
+  /** Rows the server took away, by `i:id` / `f:id` (see Vault.dropped). Absent when there are none, and in older caches. */
+  dropped?: [string, DroppedRow][];
 };
+
+/** The highest save count held of a dropped row, and its ciphertext while its count still has to be read. */
+export type DroppedRow = { count?: number; row?: ItemDto | FolderDto };
 
 /**
  * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the
