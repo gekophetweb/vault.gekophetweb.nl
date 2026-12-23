@@ -8,7 +8,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: "Vault",
   slug: "vault",
-  version: "0.1.30",
+  version: "0.1.31",
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "vault",
