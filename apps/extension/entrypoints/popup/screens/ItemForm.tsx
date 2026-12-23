@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
+import { folderLabels } from "../components/FolderTree";
 import { newItemPayload, parseTotpInput, siteOrigin, type ItemPayload, type TotpConfig } from "@vault/core";
 import { send, type BuiltOn, type FolderRow, type ItemRow, type VaultOption } from "../../../src/messages";
 import { Generator } from "../components/Generator";
@@ -64,26 +65,6 @@ function initialDraft(item: ItemRow | null, tabUrl: string | null, vaults: Vault
     vault: vaultChoice !== "all" && vaults.some((v) => v.id === vaultChoice) ? vaultChoice : "personal",
     folderId: null,
   };
-}
-
-/** Folders as "Parent / Child" labels, in tree order. */
-function folderLabels(folders: FolderRow[]): { id: string; label: string }[] {
-  const byParent = new Map<string | null, FolderRow[]>();
-  const ids = new Set(folders.map((f) => f.id));
-  for (const f of folders) {
-    const parent = f.parentId !== null && ids.has(f.parentId) ? f.parentId : null;
-    byParent.set(parent, [...(byParent.get(parent) ?? []), f]);
-  }
-  const out: { id: string; label: string }[] = [];
-  const walk = (parent: string | null, prefix: string, seen: Set<string>) => {
-    for (const f of [...(byParent.get(parent) ?? [])].sort((a, b) => a.name.localeCompare(b.name))) {
-      if (seen.has(f.id)) continue;
-      out.push({ id: f.id, label: prefix + f.name });
-      walk(f.id, `${prefix}${f.name} / `, new Set(seen).add(f.id));
-    }
-  };
-  walk(null, "", new Set());
-  return out;
 }
 
 /** The version of the item this form was opened on: a change made elsewhere since then becomes a conflict copy. */

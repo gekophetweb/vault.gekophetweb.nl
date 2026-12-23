@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { fakeBrowser } from "wxt/testing/fake-browser";
 import { KdfParamsError, newItemPayload } from "@vault/core";
-import { KEY_WENT_BACK, VaultAccount } from "@vault/vault-client";
+import { KEY_WENT_BACK, Vault, VaultAccount } from "@vault/vault-client";
 import { ExtensionSession, deviceName, rotateSignKeyFromEnv } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
@@ -498,6 +498,19 @@ describe("ExtensionSession", () => {
     expect(await s.pendingCount()).toBeGreaterThan(0);
     await s.signOut();
     expect(await s.pendingCount()).toBe(0);
+  });
+
+  it("counts a change the server refused as unsynced: signing out would drop it (security review 2026-12-23)", async () => {
+    const server = await fakeServer();
+    const storage = freshStorage();
+    const s = await signedIn(server, storage);
+    const vault = s.account()!.personal;
+    const real = vault.status.bind(vault);
+    vi.spyOn(vault, "status").mockImplementation(() => ({ ...real(), pending: 0, rejected: 1 }));
+    expect(await s.pendingCount()).toBe(1);
+    await s.lock();
+    vi.spyOn(Vault, "peekStatus").mockResolvedValue({ pending: 0, rejected: 1 });
+    expect(await s.pendingCount()).toBe(1);
   });
 
   it("recovers to locked when restoring from storage throws", async () => {

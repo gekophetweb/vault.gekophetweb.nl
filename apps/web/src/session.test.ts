@@ -1142,7 +1142,7 @@ describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
     await s.vault!.saveItem(null, newItemPayload({ name: "Made offline" }), null);
     await s.syncAndWait();
     const { accountKey } = await s.confirmPassword(server.password);
-    await s.updateAccountCache(await rewrapForNewPassword(accountKey, OLD_PW));
+    await s.updateAccountCache(USER_ID, await rewrapForNewPassword(accountKey, OLD_PW));
     s.lock();
     server.state.offline = false;
     const other = new Session({ storage: freshStorage(), local: otherLocal(), fetch: server.fetch, baseUrl: "", locks: null });

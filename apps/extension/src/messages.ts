@@ -86,8 +86,8 @@ export type PopupState = SessionState & {
    * design): its teams stay closed until then, or until the user says they have no other device (`vouchDevice`).
    */
   deviceUnvouched: boolean;
-  /** `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `lastError`. */
-  status: { pending: number; lastError: string | null; warnings: string[] };
+  /** `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `lastError`. `rejected`: changes the server refused. */
+  status: { pending: number; rejected: number; lastError: string | null; warnings: string[] };
 };
 
 /** The version of an item an edit was made from; a save on top of a newer one becomes a conflict copy. */

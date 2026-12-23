@@ -175,7 +175,7 @@ function TeamSettings({ team }: { team: TeamView }) {
       {team.removedBack.length > 0 && (
         <div className="notice notice-warn" role="alert">
           <p>
-            Someone you removed while they were only invited is a member now:{" "}
+            Someone you removed is a member now:{" "}
             {team.removedBack.map((u) => members?.members.find((m) => m.userId === u)?.email ?? u).join(", ")}. If no admin
             invited them again, remove them.
           </p>
@@ -584,7 +584,9 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // The list as last read from the server: a save over another admin's newer one is refused (409).
+  // Nothing is typed or saved before that: it would replace a list the admin never saw (security review 2026-12-23).
   const [loaded, setLoaded] = useState<string[] | null>(null);
+  const [tries, setTries] = useState(0);
   const show = (r: { entries: string[]; yourIp: string | null }) => {
     setText(r.entries.join("\n"));
     setYourIp(r.yourIp);
@@ -599,15 +601,15 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     return () => {
       live = false;
     };
-  }, [session, teamId]);
+  }, [session, teamId, tries]);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !loaded) return;
     setBusy(true);
     setError(null);
     const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
     try {
-      show(await session.api.setTeamIpAllowlist(teamId, loaded ? { entries, previous: loaded } : { entries }));
+      show(await session.api.setTeamIpAllowlist(teamId, { entries, previous: loaded }));
     } catch (err) {
       // The answer names the line that is wrong: the user's own words, without the comment.
       setError(describeError(err, entries.flatMap((l) => [l, l.split("#")[0]!.trim(), l.split("#")[0]!.trim().toLowerCase()])));
@@ -625,7 +627,7 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
       <form onSubmit={submit} noValidate>
         <div className="field">
           <label htmlFor={`${id}-ips`}>IP addresses, ranges and host names, one per line</label>
-          <textarea id={`${id}-ips`} rows={4} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+          <textarea id={`${id}-ips`} rows={4} value={text} disabled={!loaded} spellCheck={false} onChange={(e) => setText(e.target.value)} />
           <p className="hint">
             Leave empty to allow any network. Your current IP: {yourIp ?? "unknown"}
           </p>
@@ -644,7 +646,19 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
           </p>
         </div>
         <Alert error={error} />
-        <button type="submit" className="btn" disabled={busy}>
+        {!loaded && error && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setError(null);
+              setTries((n) => n + 1);
+            }}
+          >
+            Try again
+          </button>
+        )}
+        <button type="submit" className="btn" disabled={busy || !loaded}>
           Save
         </button>
       </form>

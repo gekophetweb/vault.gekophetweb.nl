@@ -6,7 +6,7 @@ import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq, clientIp, type AuditReq } from "../audit.js";
-import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInviteMails, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { lockOn } from "../db/locks.js";
@@ -158,10 +158,14 @@ export async function sendMail(deps: AppDeps, m: TeamMail): Promise<void> {
   }
 }
 
-/** Runs `fn` in a transaction; a thrown Stop rolls back and becomes the response. */
-async function inTx<T>(deps: AppDeps, fn: (tx: Tx) => Promise<T>): Promise<T | Response> {
+/** Runs `fn` in a transaction; a thrown Stop, or a session signed out meanwhile, rolls back and becomes the response. */
+async function inTx<T>(deps: AppDeps, c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> {
   try {
-    return await deps.db.orm.transaction(fn);
+    return await deps.db.orm.transaction(async (tx) => {
+      const out = await fn(tx);
+      if (!(await stillSignedIn(tx, c))) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
+      return out;
+    });
   } catch (e) {
     if (e instanceof Stop) return e.res;
     throw e;
@@ -233,7 +237,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const email = normEmail(b.email);
     const userId = c.get("userId");
     const now = deps.clock();
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       // Locks the team (serializing the limit checks) without bumping its revision: invites are not synced.
       const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
@@ -397,7 +401,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const inviteId = uuidParam(c, "inviteId");
     if (!teamId || !inviteId) return nf(c);
     const userId = c.get("userId");
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
       // Again under the team row lock: a demotion that committed while this waited wins.
       await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
@@ -454,7 +458,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const b = await parseBody(c, S.ConfirmMemberRequest);
     const userId = c.get("userId");
     const now = deps.clock();
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       // Before any lock: only an admin the member waits for can hold up that member's account changes.
       await requireAdminOver(c, t, userId, teamId, target, "accepted");
       // The member's user row first, like every path that takes a user and a team: an account-key change of theirs
@@ -514,7 +518,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.ReconfirmMemberRequest);
     const userId = c.get("userId");
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
       // Nobody re-confirms themselves: the check is another admin's.
       if (target === userId) throw new Stop(fail(c, 400, "validation", "Invalid request: you cannot re-confirm yourself"));
@@ -548,7 +552,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.SetMemberRoleRequest);
     const userId = c.get("userId");
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
       const [team] = await t
         .select({ keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
@@ -591,7 +595,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const self = target === userId;
     const now = deps.clock();
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       if (self) {
         // Leaving needs a membership of any status, but not one an admin is removing: that removal finishes as a
         // removal (audit, mail, the key change it owes), and a leaving admin can't leave a list behind that nobody
@@ -646,7 +650,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !target) return nf(c);
     const userId = c.get("userId");
     if (target === userId) return fail(c, 400, "validation", "Use leave to remove yourself");
-    const out = await inTx(deps, async (t) => {
+    const out = await inTx(deps, c, async (t) => {
       // Giving access back counts their teams: under their user row lock, taken first like accept and create do
       // (user row, then team row), so an accept racing this can't take them past the limit.
       if (!on) {
@@ -845,7 +849,7 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const now = deps.clock();
     try {
-      const out = await inTx(deps, async (t) => {
+      const out = await inTx(deps, c, async (t) => {
         // The user row lock serializes this user's joins and creations, so the per-user limit cannot be raced.
         const [me] = await t
           .select({ email: users.email, verified: users.emailVerifiedAt, deleted: users.deletedAt })

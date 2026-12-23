@@ -367,6 +367,24 @@ describe("team settings: allowed networks", () => {
     w.session.dispose();
   });
 
+  it("nothing can be typed or saved before the list was read; a failed read can be tried again", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    w.server.state.ipAllowlist = ["10.0.0.0/8"];
+    vi.spyOn(w.session.api, "teamIpAllowlist").mockRejectedValueOnce(new ApiError("network", "offline"));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    const again = await block.findByRole("button", { name: "Try again" });
+    const box = block.getByLabelText("IP addresses, ranges and host names, one per line") as HTMLTextAreaElement;
+    const save = block.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect([box.disabled, save.disabled]).toEqual([true, true]);
+    await user.click(again);
+    await waitFor(() => expect(box.value).toBe("10.0.0.0/8"));
+    expect([box.disabled, save.disabled]).toEqual([false, false]);
+    w.session.dispose();
+  });
+
   it("shows why a list that would lock the admin out was refused", async () => {
     const w = await teamWorld();
     const teamId = await w.session.account!.createTeam("Ops");
@@ -374,6 +392,7 @@ describe("team settings: allowed networks", () => {
     const user = userEvent.setup();
     renderAt(w.session, `/teams/${teamId}/settings`);
     const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    await block.findByText(/Your current IP: 203\.0\.113\.9/);
     await user.type(block.getByLabelText("IP addresses, ranges and host names, one per line"), "10.0.0.0/8");
     await user.click(block.getByRole("button", { name: "Save" }));
     expect((await block.findByRole("alert")).textContent).toMatch(/must include the network you are on now/);

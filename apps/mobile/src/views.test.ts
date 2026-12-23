@@ -23,7 +23,7 @@ function row(over: Partial<{ name: string; favorite: boolean; username: string; 
   };
 }
 const names = (rows: ItemRow[]) => rows.map((r) => r.payload.name);
-const NO_FOLDERS: { id: string; parentId: string | null }[] = [];
+const NO_FOLDERS: { id: string; parentId: string | null; vault: string }[] = [];
 
 describe("buildList order", () => {
   it("puts favourites first, then sorts by name ignoring case", () => {
@@ -67,11 +67,13 @@ describe("buildList query", () => {
 });
 
 describe("buildList folder", () => {
+  const at = (id: string, vault = "personal") => ({ id, vault });
+
   const folders = [
-    { id: "work", parentId: null },
-    { id: "work-sub", parentId: "work" },
-    { id: "work-deep", parentId: "work-sub" },
-    { id: "home", parentId: null },
+    { id: "work", parentId: null, vault: "personal" },
+    { id: "work-sub", parentId: "work", vault: "personal" },
+    { id: "work-deep", parentId: "work-sub", vault: "personal" },
+    { id: "home", parentId: null, vault: "personal" },
   ];
   const rows = [
     row({ name: "root" }),
@@ -87,20 +89,31 @@ describe("buildList folder", () => {
   });
 
   it("a folder includes the items of its subfolders, at any depth", () => {
-    expect(names(buildList(rows, "", "work", folders))).toEqual(["w", "wd", "ws"]);
-    expect(names(buildList(rows, "", "work-sub", folders))).toEqual(["wd", "ws"]);
-    expect(names(buildList(rows, "", "home", folders))).toEqual(["h"]);
+    expect(names(buildList(rows, "", at("work"), folders))).toEqual(["w", "wd", "ws"]);
+    expect(names(buildList(rows, "", at("work-sub"), folders))).toEqual(["wd", "ws"]);
+    expect(names(buildList(rows, "", at("home"), folders))).toEqual(["h"]);
   });
 
   it("combines with the query", () => {
-    expect(names(buildList(rows, "ws", "work", folders))).toEqual(["ws"]);
+    expect(names(buildList(rows, "ws", at("work"), folders))).toEqual(["ws"]);
+  });
+
+  it("goes by vault and id: another team can have a folder with the same id (security review 2026-12-23)", () => {
+    const both = [
+      { id: "same", parentId: null, vault: "personal" },
+      { id: "same", parentId: null, vault: "team1" },
+      { id: "below", parentId: "same", vault: "team1" },
+    ];
+    const r = [row({ name: "mine", folderId: "same" }), { ...row({ name: "theirs", folderId: "same" }), vault: "team1" }, { ...row({ name: "deep", folderId: "below" }), vault: "team1" }];
+    expect(names(buildList(r, "", at("same"), both))).toEqual(["mine"]);
+    expect(names(buildList(r, "", at("same", "team1"), both))).toEqual(["deep", "theirs"]);
   });
 
   it("survives a folder loop and an unknown folder", () => {
-    const loop = [{ id: "a", parentId: "b" }, { id: "b", parentId: "a" }];
+    const loop = [{ id: "a", parentId: "b", vault: "personal" }, { id: "b", parentId: "a", vault: "personal" }];
     const r = [row({ name: "x", folderId: "a" }), row({ name: "y", folderId: "b" })];
-    expect(names(buildList(r, "", "a", loop))).toEqual(["x", "y"]);
-    expect(buildList(r, "", "nope", loop)).toEqual([]);
+    expect(names(buildList(r, "", at("a"), loop))).toEqual(["x", "y"]);
+    expect(buildList(r, "", at("nope"), loop)).toEqual([]);
   });
 });
 
@@ -115,6 +128,12 @@ describe("folderOutline", () => {
   it("lists folders starting with ~ last, at every level", () => {
     const out = folderOutline([f("z", "~Archive", null), f("a", "Work", null), f("s1", "~Old", "a"), f("s2", "Clients", "a")]);
     expect(out.map((o) => o.name)).toEqual(["Work", "Clients", "~Old", "~Archive"]);
+  });
+
+  it("20,000 levels don't run out of stack (security review 2026-12-23)", () => {
+    const out = folderOutline(Array.from({ length: 20_000 }, (_, i) => f(`f${i}`, `F${i}`, i === 0 ? null : `f${i - 1}`)));
+    expect(out).toHaveLength(20_000);
+    expect(out[19_999]).toMatchObject({ id: "f19999", depth: 19_999 });
   });
 
   it("groups by vault, in the order the vaults come", () => {

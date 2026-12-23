@@ -1,6 +1,6 @@
 import { decrypt, encrypt, type EncString } from "./crypto/aead.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
-import { countOf } from "./item.js";
+import { countOf, laterCount } from "./item.js";
 
 /** Internal (vector generation only): not exported from index. Changing it locks users out. */
 export const folderAad = (folderId: string) => utf8("folder:" + folderId);
@@ -46,11 +46,11 @@ export function unpackFolderName(plain: string): FolderName {
   return { name: plain };
 }
 
-/** True when `served` is an older save of a folder name than `held`: `held` counted, `served` uncounted or lower. */
+/** True when `served` is an older save of a folder name than `held`: `held` counted, `served` uncounted or counted before it. */
 export const olderFolderName = (held: FolderName, served: FolderName): boolean => {
   const h = countOf(held.seq);
   const s = countOf(served.seq);
-  return h !== undefined && (s === undefined || s < h);
+  return h !== undefined && (s === undefined || laterCount(h, s));
 };
 
 /** `forkedSave` for a folder name: the same count, another name. */

@@ -302,7 +302,7 @@ describe("handle", () => {
     const acct = s.account()!;
     const view = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } };
     vi.spyOn(acct, "teams").mockReturnValue([view] as never);
-    expect((await ask<PopupState>(s, { type: "state" })).status).toEqual({ pending: 0, lastError: null, warnings: [`Ops: ${message}`] });
+    expect((await ask<PopupState>(s, { type: "state" })).status).toEqual({ pending: 0, rejected: 0, lastError: null, warnings: [`Ops: ${message}`] });
   });
 
   it("status lists what every vault warns about, next to another vault's sync error", async () => {
@@ -316,6 +316,7 @@ describe("handle", () => {
     vi.spyOn(s.account()!.personal, "status").mockReturnValue({ ...status, lastError: { code: "internal", message: "Server error", at }, warning: null });
     expect((await ask<PopupState>(s, { type: "state" })).status).toEqual({
       pending: 0,
+      rejected: 0,
       lastError: "Server error",
       warnings: ["Ops: The server brought back an older version."],
     });

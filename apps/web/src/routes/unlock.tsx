@@ -52,7 +52,7 @@ export function UnlockPage() {
       <RegionLine />
       {pending > 0 && (
         <p className="notice" role="status">
-          {pending === 1 ? "1 change is" : `${pending} changes are`} waiting to sync.
+          {pending === 1 ? "1 change is" : `${pending} changes are`} not synced yet.
         </p>
       )}
       <form onSubmit={submit} noValidate>

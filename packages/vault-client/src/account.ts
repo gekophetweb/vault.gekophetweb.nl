@@ -358,7 +358,18 @@ async function ensureSignKeys(
  * list the account verified last (another list, two histories, or an admin only named by the server): they may have
  * been removed since (security review 2026-12-21, finding 10; login and teams review 4).
  */
-export type AdminCheckWarning = "not_admin_before" | "other_admin" | "admin_unconfirmed";
+/**
+ * `never_opened`: this account passed a check with this admin before and no member list followed from it. A server can
+ * have kept that confirmation back to use it after a later invite, on the team as it was then; no list tells the two
+ * apart (security review 2026-12-23, third round), so the user is asked to compare what they see with the admin.
+ */
+export type AdminCheckWarning = "not_admin_before" | "other_admin" | "admin_unconfirmed" | "never_opened";
+
+const departureUnconfirmed = () =>
+  new VaultError(
+    DEPARTURE_UNCONFIRMED,
+    "This person was in the team before and is still in its member list. Confirm their removal under Members first (or remove them there), then invite them again.",
+  );
 
 /** A member's check with an admin (`checkWithAdmin`). */
 export type AdminCheck = CheckSession & { admin: { userId: string; email: string }; warning: AdminCheckWarning | null };
@@ -418,6 +429,8 @@ export class VaultAccount {
    * pending, and are never sealed the new key.
    */
   private readonly removedMembers = new Map<string, Set<string>>();
+  /** While a team list the server just sent is applied (ActivateContext.serverAnswered). */
+  private serverAnswered = false;
   /** See CachedTeams.removedUnlisted. */
   private readonly removedUnlisted = new Map<string, Set<string>>();
   /** See CachedTeams.removedBack. */
@@ -1031,6 +1044,15 @@ export class VaultAccount {
       const d = listed.get(id);
       if (!d || (d.status !== "confirmed" && (s.vault || s.sealed.size > 0))) await this.dropTeam(id);
     }
+    this.serverAnswered = true;
+    try {
+      await this.applyListed(list);
+    } finally {
+      this.serverAnswered = false;
+    }
+  }
+
+  private async applyListed(list: TeamDto[]): Promise<void> {
     const at = this.clock().toISOString();
     for (const d of list) {
       let s = this.spaces.get(d.id);
@@ -1115,6 +1137,7 @@ export class VaultAccount {
       storage: this.storage,
       clock: this.clock,
       keyLinks: async (teamId, since) => (await this.api.teamKeyLinks(teamId, since)).links,
+      serverAnswered: this.serverAnswered,
       stillUnlocked: () => this.lockGen === gen && this.userKeys === me,
       // A team reset here waits for its next key to take on trust: the anchor it replaced doesn't apply
       // until that key is anchored (a different real anchor that arrived since does).
@@ -1166,6 +1189,7 @@ export class VaultAccount {
    * when it is newer than the one recorded and rests on the same check (its `at` stays: the check's time).
    */
   private async recordVerified(id: string, roster: SignedRoster): Promise<void> {
+    await this.removalsDone(id);
     await this.owedIfListed(id, roster);
     const t = this.teamTrust(id);
     if (!t || !this.spaces.get(id)?.roster?.rootedOn(t)) return;
@@ -1324,7 +1348,7 @@ export class VaultAccount {
   private backError(teamId: string): SyncError | null {
     if (!this.removedBack.get(teamId)?.size) return null;
     const message =
-      "Someone you removed from this team while they were only invited is a member now. If no admin invited them again, remove them.";
+      "Someone you removed from this team is a member now. If no admin invited them again, remove them.";
     return { code: REMOVED_MEMBER_BACK, message, at: this.clock().toISOString() };
   }
 
@@ -1494,10 +1518,7 @@ export class VaultAccount {
     // Someone who left and was invited again before an admin confirmed that they left: added now, no list would show that
     // they came back, and their device couldn't tell this list from one of before (security review 2026-12-23).
     if (listed.some((m) => m.userId.toLowerCase() === userId.toLowerCase())) {
-      throw new VaultError(
-        DEPARTURE_UNCONFIRMED,
-        "This person was in the team before and is still in its member list. Confirm their removal under Members first (or remove them there), then invite them again.",
-      );
+      throw departureUnconfirmed();
     }
     const member = await this.api.memberPublicKey(teamId, userId);
     const pub = fromB64url(member.publicKey);
@@ -1529,6 +1550,14 @@ export class VaultAccount {
         if (!passed) throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you confirm them.");
         await this.sendConfirm(teamId, userId, async (key, ref) => {
           const current = this.requireList(teamId, ref);
+          // Again, on the list as it is now (third round): another admin may have added them since. Confirmed there, it is
+          // done (also when the answer to this very request was lost); if not, they left after it, as above.
+          const there = current.body.members.find((m) => m.userId.toLowerCase() === userId.toLowerCase());
+          if (there) {
+            const now = (await this.api.listMembers(teamId)).members.find((m) => m.userId?.toLowerCase() === userId.toLowerCase());
+            if (now?.status === "confirmed" && there.publicKey === entry.publicKey && there.signPublicKey === entry.signPublicKey) return null;
+            throw departureUnconfirmed();
+          }
           const next = await rosterAdding(current, entry, { userId: this.userId, keys: this.signKeys() }, key, ref);
           return {
             wrappedTeamKey: await sealTeamKey(key, pub, ref, userId),
@@ -1563,22 +1592,26 @@ export class VaultAccount {
     });
   }
 
-  /** Sends a confirm built on the current key; on a 409 reloads the team list and builds it once more. */
+  /**
+   * Sends a confirm built on the current key; on a 409, or when the member isn't waiting any more, reloads the team list
+   * and builds it once more. `build` gives null when there is nothing left to send.
+   */
   private async sendConfirm(
     teamId: string,
     userId: string,
-    build: (key: Uint8Array, ref: TeamRef) => Promise<Parameters<AccountApi["confirmMember"]>[2]>,
+    build: (key: Uint8Array, ref: TeamRef) => Promise<Parameters<AccountApi["confirmMember"]>[2] | null>,
   ): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
         await this.withKey(teamId, async (key, ref, ready) => {
           const body = await build(key, ref);
           ready();
+          if (!body) return;
           await this.api.confirmMember(teamId, userId, body);
         });
         break;
       } catch (err) {
-        if (!(err instanceof ApiError && err.code === "conflict") || attempt >= 2) throw err;
+        if (!(err instanceof ApiError && (err.code === "conflict" || err.code === "not_found")) || attempt >= 2) throw err;
         await this.refreshTeams();
       }
     }
@@ -1652,7 +1685,7 @@ export class VaultAccount {
     // team can't confirm anyone without it, so asking for an acknowledgement first would leave both sides stuck.
     const back = e?.state === "dropped" && s?.dto.status === "accepted";
     const trustAtStart = e?.trust;
-    const startedAt = this.clock().toISOString();
+    const floorAtStart = this.lists.teamListFloor(teamId);
     if (!e || e.kind !== "team" || (e.state !== "known" && !back)) throw unknown();
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
@@ -1689,7 +1722,12 @@ export class VaultAccount {
           // The user's other device finished this check meanwhile, and verified a list since: that one stays the start.
           // Judged by what the user's devices say only, never by the server's word that they are confirmed (security
           // review 2026-12-23).
-          const elsewhere = before?.s !== undefined && before.h !== undefined && !returning && (back || !trustAtStart || before.at > startedAt);
+          // A new check after an earlier one leaves a floor (below), so a floor that rose meanwhile, with a list above it,
+          // is such a check. Never by the time of a check: a clock that is off, or a second device that started a moment
+          // later, gave the wrong answer both ways (third round).
+          const floor = this.lists.teamListFloor(teamId);
+          const elsewhere =
+            before?.s !== undefined && before.h !== undefined && !returning && before.s > floor && (trustAtStart?.s === undefined || floor > floorAtStart);
           // Else the new trust names no list yet: the confirmation adds one above the newest one verified before.
           if (before?.s !== undefined && !elsewhere) this.lists.addTeamListFloor(teamId, before.s);
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, ...(elsewhere ? { s: before!.s!, h: before!.h! } : {}), at })) throw unknown();
@@ -1828,6 +1866,7 @@ export class VaultAccount {
     // This account verified a list (`s`/`h`), and that they are an admin in it or after it shows only when it is the
     // one offered, or the walk here got to it without meeting another history. Otherwise the server may be hiding
     // the list that removed them.
+    if (trust && trust.s === undefined && !list) return "never_opened";
     if (trust?.s === undefined || (list?.seq === trust.s && list.h === trust.h)) return null;
     const reached = !!last && last.body.seq >= trust.s && !this.lists.trustConflicts().includes(teamId);
     return reached ? null : "admin_unconfirmed";
@@ -2504,6 +2543,27 @@ export class VaultAccount {
       throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
     }
     await this.forgetRemoval(teamId, id);
+  }
+
+  /**
+   * Removals this device still owed that another admin finished: the lists just taken show the person off the team under
+   * a new key. Owed any longer, this device would remove them again, unasked, once somebody let them back in (security
+   * review 2026-12-23, third round). Kept as removed, so a list that has them again is told (`owedIfListed`).
+   */
+  private async removalsDone(teamId: string): Promise<void> {
+    const owed = this.removedMembers.get(teamId);
+    const left = this.spaces.get(teamId)?.roster?.lastLeft();
+    const done = [...(owed ?? [])].filter((u) => left?.has(u));
+    if (!owed || done.length === 0) return;
+    const unlisted = this.removedUnlisted.get(teamId) ?? new Set<string>();
+    for (const u of done) {
+      owed.delete(u);
+      unlisted.add(u);
+    }
+    if (owed.size === 0) this.removedMembers.delete(teamId);
+    this.removedUnlisted.set(teamId, unlisted);
+    this.view = null;
+    await this.saveCache();
   }
 
   /**

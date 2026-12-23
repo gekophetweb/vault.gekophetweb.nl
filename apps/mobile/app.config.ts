@@ -8,7 +8,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: "Vault",
   slug: "vault",
-  version: "0.1.30",
+  version: "0.1.32",
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "vault",
@@ -43,6 +43,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     "expo-router",
     // FLAG_SECURE from the first frame (spec §8.9). This plugin is the only screen guard.
     "./plugins/with-flag-secure",
+    // No other app's screen in the vault's task (Android 7 to 10).
+    "./plugins/with-own-task",
     // Refuses a release build signed with the public debug key; assembleRelease also writes
     // releases/vault-<version>.apk (tracked in git).
     "./plugins/with-versioned-apk",

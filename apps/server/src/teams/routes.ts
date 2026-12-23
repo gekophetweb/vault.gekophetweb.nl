@@ -10,7 +10,7 @@ import { accountTotpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, listDetail } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
-import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
@@ -19,8 +19,9 @@ import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { folderDto, itemDto } from "../vault/dto.js";
 import { syncBase, syncCost, syncQuery, syncSpace, type Space } from "../vault/space.js";
 import { removedMail } from "../mail/team-mails.js";
-import { IpRestricted, blockedByIp, teamAccess } from "./access.js";
-import { hostLookup, ipAllowed, MAX_COMMENT, MAX_HOST_ENTRIES, parseEntry, type Entry } from "./ip-allowlist.js";
+import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
+import { hostLookup, ipAllowed, ipCheck, MAX_COMMENT, MAX_HOST_ENTRIES, parseEntry, type Entry } from "./ip-allowlist.js";
+import { hangUp, keepBody, paced, readEnded } from "../security/uploads.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, rateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
@@ -44,88 +45,6 @@ export const ROTATE_SMALL_BYTES = 8 * 1024 * 1024;
 export const ROTATE_SMALL_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
 /** Key change uploads at once from one network (an IPv4 address or an IPv6 /48), all accounts together. */
 export const ROTATES_PER_NETWORK = 2;
-/** How long a key change body may take to arrive in full (408 after), at most: see rotateReadMs. */
-export const ROTATE_READ_MS = 60_000;
-/** The slowest upload a key change may be, beyond ROTATE_GRACE_MS. */
-export const ROTATE_BYTES_PER_SECOND = 64 * 1024;
-/**
- * A key change body must keep pace (ninth review): after ROTATE_GRACE_MS, at least its share of the bytes it reserved
- * for the time gone by, as if it arrived evenly within rotateReadMs. A slow trickle holding a big reservation is cut
- * off early.
- */
-export const ROTATE_GRACE_MS = 5_000;
-/**
- * How long a body of `reserved` bytes may take: a small one gets less. Else a tiny one that never sends its last byte
- * keeps pace for a minute, and two of them hold every key change from their network (security review 2026-12-23).
- */
-const rotateReadMs = (reserved: number): number => Math.min(ROTATE_READ_MS, ROTATE_GRACE_MS + (reserved / ROTATE_BYTES_PER_SECOND) * 1000);
-
-/**
- * Reads a key change body, keeping it to its pace (ninth review): "late" when it hasn't arrived after rotateReadMs,
- * or after ROTATE_GRACE_MS has fewer bytes than its even share of `reserved` for the time gone by; "large" when it has
- * more than `reserved`. Not Hono's bodyLimit: that reads a body without a stated length to its end before anything here
- * runs, at whatever pace it comes (security review 2026-12-23). Errors of the stream are thrown.
- */
-async function paced(c: Context, reserved: number): Promise<{ text: string } | "late" | "large"> {
-  const body = c.req.raw.body;
-  if (!body) return { text: "" };
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let got = 0;
-  const start = Date.now();
-  const readMs = rotateReadMs(reserved);
-  const behind = () => {
-    const gone = Date.now() - start;
-    if (gone >= readMs) return true;
-    if (gone < ROTATE_GRACE_MS) return false;
-    return got < (reserved * (gone - ROTATE_GRACE_MS)) / (readMs - ROTATE_GRACE_MS);
-  };
-  let next = reader.read();
-  try {
-    for (;;) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const tick = new Promise<"tick">((resolve) => {
-        timer = setTimeout(() => resolve("tick"), 500);
-      });
-      const r = await Promise.race([next, tick]).finally(() => clearTimeout(timer));
-      if (r === "tick") {
-        if (behind()) {
-          next.catch(() => undefined);
-          void reader.cancel().catch(() => undefined);
-          return "late";
-        }
-        continue;
-      }
-      if (r.done) break;
-      chunks.push(r.value);
-      got += r.value.byteLength;
-      if (got > reserved) {
-        void reader.cancel().catch(() => undefined);
-        return "large";
-      }
-      // After every piece too, not only in a silence: a steady trickle of tiny ones never leaves one (security review 2026-12-23).
-      if (behind()) {
-        void reader.cancel().catch(() => undefined);
-        return "late";
-      }
-      next = reader.read();
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // A read still pending after a cancel: the stream goes with the connection.
-    }
-  }
-  const all = new Uint8Array(got);
-  let at = 0;
-  for (const ch of chunks) {
-    all.set(ch, at);
-    at += ch.byteLength;
-  }
-  return { text: new TextDecoder().decode(all) };
-}
-
 type DtoRow = {
   id: string;
   nameEnc: string | null;
@@ -160,12 +79,12 @@ const dtoColumns = {
 /**
  * One membership as the caller sees it from `ip`. Outside the team's allowlist a confirmed member gets no sealed team
  * key, no admin notes and `ipRestricted: true`; the rest stays (it is ciphertext under that key, and a missing key
- * version would look like a rollback to the client).
+ * version would look like a rollback to the client). Host names go by what is known of them (see lookUpTeams).
  */
-async function toDto(r: DtoRow, ip: string | undefined): Promise<S.TeamDto> {
+function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
   const confirmed = r.status === "confirmed";
   const admin = confirmed && r.role === "admin";
-  const blocked = confirmed && !(await ipAllowed(r.ipAllowlist, ip));
+  const blocked = confirmed && !ipCheck(r.ipAllowlist, ip).allowed;
   return {
     id: r.id,
     nameEnc: confirmed ? r.nameEnc : null,
@@ -211,6 +130,16 @@ export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userI
   return new Set(rows.filter((r) => Number(r.notes) > 0 && !gate.spend(userId, `notes:${r.id}`, Number(r.notes))).map((r) => r.id));
 }
 
+/** Looks up the host names in the allowlists of `userId`'s teams that `myTeams` needs. Before a transaction, never in one. */
+export async function lookUpTeams(q: Pick<Tx, "select">, userId: string, ip: string | undefined): Promise<void> {
+  const rows = await q
+    .select({ list: teams.ipAllowlist })
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(and(eq(teamMembers.userId, userId), activeMember));
+  await Promise.all(rows.map((r) => ipAllowed(r.list, ip)));
+}
+
 /**
  * My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. Without the notes of the
  * teams in `notesOut` (spendTeamList).
@@ -224,7 +153,7 @@ export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string 
     // Not one they are being removed from: their devices drop it now, not only once the key changed.
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
-  return Promise.all(rows.map(async (r) => ({ ...(await toDto(r, ip)), ...(notesOut.has(r.id) ? { notesLeftOut: true } : {}) })));
+  return rows.map((r) => ({ ...toDto(r, ip), ...(notesOut.has(r.id) ? { notesLeftOut: true } : {}) }));
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
@@ -255,10 +184,14 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return UUID.test(id) ? id.toLowerCase() : null;
   };
 
-  /** Runs `fn` in a transaction; a thrown Stop rolls back and becomes the response. */
-  const inTx = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T | Response> => {
+  /** Runs `fn` in a transaction; a thrown Stop, or a session signed out meanwhile, rolls back and becomes the response. */
+  const inTx = async <T>(c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> => {
     try {
-      return await db.orm.transaction(fn);
+      return await db.orm.transaction(async (tx) => {
+        const out = await fn(tx);
+        if (!(await stillSignedIn(tx, c))) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
+        return out;
+      });
     } catch (e) {
       if (e instanceof Stop) return e.res;
       throw e;
@@ -284,7 +217,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   // reserves that limit from ROTATE_BYTES_IN_FLIGHT before its body is read, so the server never buffers more than that
   // for key changes at once; each account has one at a time and is charged for it first (oneAtATime, rotations run
   // before this), so one account can't take the whole budget nor make slow uploads for free. Each body must arrive
-  // within ROTATE_READ_MS; a late one is cut off, and its bytes count until the read has really stopped.
+  // within BODY_READ_MS; a late one is cut off, and its bytes count until the read has really stopped.
   // The reservation is what the request says it sends (Content-Length, never above the team's limit), so a small key
   // change of a big team takes little; small ones have a lane of their own; one network runs ROTATES_PER_NETWORK at
   // once; and a body that falls behind its pace is cut off (ninth review). A "busy" answer isn't counted against the
@@ -318,24 +251,18 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (lane === "small") smallNow += maxSize;
     else bytesNow += maxSize;
     networksNow.set(net, (networksNow.get(net) ?? 0) + 1);
-    let reading: Promise<unknown> | null = null;
+    const read = paced(c, maxSize);
     try {
-      const read = paced(c, maxSize);
-      reading = read;
       const got = await read;
       if (got === "large") return tooLarge(c);
       if (got === "late") {
-        // Stop reading: the connection goes, and with it what it would still have buffered.
-        (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
+        hangUp(c);
         return c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
       }
-      // Kept for the handler (Hono reads the body once).
-      (c.req as unknown as { bodyCache: Record<string, unknown> }).bodyCache.text = Promise.resolve(got.text);
+      keepBody(c, got.text);
       return await next();
     } finally {
-      // Given back once the read has ended (or a second after it was cut off, whatever happens to it).
-      const read = reading as Promise<unknown> | null;
-      if (read) await Promise.race([read.catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
+      await readEnded(read);
       if (lane === "small") smallNow -= maxSize;
       else bytesNow -= maxSize;
       const left = (networksNow.get(net) ?? 1) - 1;
@@ -359,7 +286,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.PutTeamNotesRequest);
     const userId = c.get("userId");
-    const out = await inTx(async (t) => {
+    const out = await inTx(c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       // The bump serializes with a rotation, which carries the notes too: one of the two gets a 409.
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
@@ -408,7 +335,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       return fail(c, 400, "validation", "Use leave to remove yourself");
     }
     const removed: { email: string; userId: string }[] = [];
-    const out = await inTx(async (t) => {
+    const out = await inTx(c, async (t) => {
       removed.length = 0;
       const r = await rotateTeamIn(t, userId, teamId, auditReq(c, deps.config.preloginSecret), b, deps.clock(), deps.config.requireSignedRosters, removed);
       if (r === "not_found") throw new Stop(notFound(c));
@@ -435,7 +362,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     let out: S.TeamDto | null | Response;
     try {
-      out = await inTx(async (t) => {
+      out = await inTx(c, async (t) => {
         // Locking the user row serializes their team creations, so the membership limit cannot be raced.
         const locked = await t.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("no key update");
         if (locked.length === 0) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
@@ -479,6 +406,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     try {
       const notesOut = await spendTeamList(db.orm, deps.syncGate!, userId);
       if (!notesOut) return syncBusy(c);
+      await lookUpTeams(db.orm, userId, clientIp(c));
       const mine = await myTeams(db.orm, userId, clientIp(c), notesOut);
       const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
       const invites = me
@@ -519,7 +447,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const userId = c.get("userId");
-    const out = await inTx(async (t) => {
+    const out = await inTx(c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       const revision = await nextTeamRevision(t, teamId);
       if (revision === null) throw new Stop(notFound(c));
@@ -607,7 +535,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RenameTeamRequest);
     const userId = c.get("userId");
-    const out = await inTx(async (t) => {
+    const out = await inTx(c, async (t) => {
       // Admin-only; a member or an outsider is answered exactly like a missing team.
       const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
@@ -668,15 +596,15 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     // A typo shows now. A name saved earlier may stay while DNS has no address for it: it lets nobody in.
     // Outside a transaction, so every name is waited for.
     const fresh = hosts.filter((h) => !before.includes(h));
-    const [v4, v6] = await Promise.all(([4, 6] as const).map((f) => hostLookup.all(fresh, f, { again: true, who: null })));
+    const [v4, v6] = await Promise.all(([4, 6] as const).map((f) => hostLookup.all(fresh, f, true)));
     const missing = fresh.find((_, i) => v4![i]!.size === 0 && v6![i]!.size === 0);
     if (missing) return fail(c, 400, "validation", `No IP address found for ${missing}. Check the name, or try again in a moment.`);
     const entries = parsed.map((e) => e.text);
     // An admin can't shut themselves (and so, often, every admin) out by mistake.
-    if (!(await ipAllowed(entries, ip, true))) {
+    if (!(await ipAllowed(entries, ip))) {
       return fail(c, 400, "would_lock_out", `The list must include the network you are on now (${ip ?? "unknown"})`);
     }
-    const out = await inTx(async (t) => {
+    const out = await inTx(c, async (t) => {
       // Under the team row lock, so a concurrent demotion or removal that commits first wins.
       const [locked] = await t
         .select({ list: teams.ipAllowlist })
@@ -685,7 +613,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         .for("update");
       if (!locked || (await teamAccess(t, userId, teamId, ip))?.role !== "admin") throw new Stop(notFound(c));
       // Saved over a list the caller never saw (another admin was first): they reload and decide again.
-      if (b.previous && JSON.stringify(b.previous) !== JSON.stringify(locked.list)) {
+      if (JSON.stringify(b.previous) !== JSON.stringify(locked.list)) {
         throw new Stop(fail(c, 409, "conflict", "Another admin changed the allowed networks meanwhile. Check the list as it is now and save again."));
       }
       await t.update(teams).set({ ipAllowlist: entries }).where(eq(teams.id, teamId));

@@ -139,13 +139,6 @@ const RETRY_MS = 10_000;
 /** How long the last addresses stay good while DNS gives no answer. */
 const OUTAGE_GRACE_MS = 3_600_000;
 const LOOKUP_TIMEOUT_MS = 2_000;
-/**
- * A waiting request holds a database connection (of 10), so DNS may never hold them all: MAX_WAITING requests wait at
- * once, for all their names together, and MAX_WAITING_EACH of them for one list, so a team whose names never answer
- * doesn't take every place (security review 2026-12-23).
- */
-const MAX_WAITING = 6;
-const MAX_WAITING_EACH = 3;
 const MAX_KNOWN = 2_000;
 const NONE: ReadonlySet<string> = new Set();
 
@@ -161,8 +154,6 @@ export class HostLookup {
   private readonly timeoutMs: number;
   private readonly known = new Map<string, Known>();
   private readonly pending = new Map<string, Promise<void>>();
-  private waiting = 0;
-  private readonly waitingFor = new Map<string, number>();
 
   constructor(opts: { resolve?: Resolve; clock?: () => number; timeoutMs?: number } = {}) {
     this.resolve = opts.resolve ?? systemResolve;
@@ -178,34 +169,29 @@ export class HostLookup {
 
   /** `host`'s addresses, as normalizeEntry writes them. */
   async addresses(host: string, family: Family): Promise<ReadonlySet<string>> {
-    return (await this.all([host], family, { who: host }))[0]!;
+    return (await this.all([host], family))[0]!;
   }
 
   /**
-   * The addresses of each of `hosts`, waiting once for all that have to be asked. `who`: the list they are on, which
-   * has MAX_WAITING_EACH places; null waits whatever else does (never inside a transaction). `again`: ask even if a
-   * moment ago there were none.
+   * The addresses of each of `hosts`, waiting once for all that have to be asked: never inside a transaction (NeedsLookup).
+   * `again`: ask even if a moment ago there were none.
    */
-  async all(hosts: readonly string[], family: Family, opts: { who: string | null; again?: boolean }): Promise<ReadonlySet<string>[]> {
-    const keys = hosts.map((h) => `${family} ${h}`);
-    const asked = hosts.flatMap((h, i) => this.ask(keys[i]!, h, family, opts.again ?? false) ?? []);
-    if (asked.length > 0) {
-      const { who } = opts;
-      if (who === null) await Promise.all(asked);
-      else if (this.waiting < MAX_WAITING && (this.waitingFor.get(who) ?? 0) < MAX_WAITING_EACH) {
-        this.waiting++;
-        this.waitingFor.set(who, (this.waitingFor.get(who) ?? 0) + 1);
-        try {
-          await Promise.all(asked);
-        } finally {
-          this.waiting--;
-          const left = this.waitingFor.get(who)! - 1;
-          if (left > 0) this.waitingFor.set(who, left);
-          else this.waitingFor.delete(who);
-        }
-      }
-    }
-    return keys.map((k) => this.current(k));
+  async all(hosts: readonly string[], family: Family, again = false): Promise<ReadonlySet<string>[]> {
+    await Promise.all(hosts.map((h) => this.ask(`${family} ${h}`, h, family, again)));
+    return this.now(hosts, family);
+  }
+
+  /** What is known of each of `hosts`, without asking. */
+  now(hosts: readonly string[], family: Family): ReadonlySet<string>[] {
+    return hosts.map((h) => this.current(`${family} ${h}`));
+  }
+
+  /** True when one of `hosts` has to be asked for before what is known of them counts. */
+  due(hosts: readonly string[], family: Family): boolean {
+    return hosts.some((h) => {
+      const k = this.known.get(`${family} ${h}`);
+      return !k || this.clock() >= k.next;
+    });
   }
 
   /** The lookup running for `key`, started when one is due; null when what is known still counts. */
@@ -274,7 +260,7 @@ export const hostLookup = new HostLookup();
  * One BlockList per family: Node's reads an IPv4 address as `::ffff:a.b.c.d` against IPv6 ranges, so in a shared one
  * `::/0` (all IPv6) let every IPv4 address in too (security review 2026-12-23).
  */
-type Matcher = { key: string; v4: BlockList; v6: BlockList; hosts: string[] };
+type Matcher = { v4: BlockList; v6: BlockList; hosts: string[] };
 const matchers = new Map<string, Matcher>();
 const MAX_MATCHERS = 1000;
 
@@ -283,7 +269,7 @@ function matcher(list: readonly string[]): Matcher {
   const key = JSON.stringify(list);
   const hit = matchers.get(key);
   if (hit) return hit;
-  const m: Matcher = { key, v4: new BlockList(), v6: new BlockList(), hosts: [] };
+  const m: Matcher = { v4: new BlockList(), v6: new BlockList(), hosts: [] };
   for (const raw of list) {
     const e = parseEntry(raw);
     if (!e) continue;
@@ -300,21 +286,52 @@ function matcher(list: readonly string[]): Matcher {
   return m;
 }
 
+/** Host names DNS has to be asked for before an allowlist can be judged. */
+export type Lookup = { hosts: readonly string[]; family: Family };
+
+/** Thrown inside a transaction (teamAccess) that needs `lookup` first: see db/transactions.ts. */
+export class NeedsLookup extends Error {
+  constructor(readonly lookup: Lookup) {
+    super("needs_lookup");
+    this.name = "NeedsLookup";
+  }
+}
+
+/** Asks for the names; never rejects. */
+export const lookUp = async (n: NeedsLookup): Promise<void> => void (await hostLookup.all(n.lookup.hosts, n.lookup.family));
+
+/** Transactions that go by what is known now: they were started again after a lookup. */
+const settled = new WeakSet<object>();
+export const settle = (tx: object): void => void settled.add(tx);
+export const isSettled = (tx: object): boolean => settled.has(tx);
+
 /**
- * Whether `ip` may use a team with this allowlist: always with an empty list; otherwise only a known address inside
- * one of the ranges, or one a host name points to (an unreadable entry is skipped). Host names are only looked up
- * when no range matches. `wait`: for every name, however many requests already do (never inside a transaction).
+ * Whether `ip` may use a team with this allowlist, by what is known now: always with an empty list; otherwise only a
+ * known address inside one of the ranges, or one a host name points to (an unreadable entry is skipped). `due`: the names to
+ * look up first, when no range matches and one of them was never asked for or too long ago.
  */
-export async function ipAllowed(list: readonly string[], ip: string | undefined, wait = false): Promise<boolean> {
-  if (list.length === 0) return true;
-  if (!ip) return false;
+export function ipCheck(list: readonly string[], ip: string | undefined): { allowed: boolean; due: Lookup | null } {
+  const is = (allowed: boolean, due: Lookup | null = null) => ({ allowed, due });
+  if (list.length === 0) return is(true);
+  if (!ip) return is(false);
   // A link-local client address may carry its zone id (`fe80::1%eth0`); the address is what is matched.
   const addr = unmap(ip.trim().replace(/%.*$/, ""));
   const family = isIP(addr);
-  if (family !== 4 && family !== 6) return false;
+  if (family !== 4 && family !== 6) return is(false);
   const m = matcher(list);
-  if (family === 4 ? m.v4.check(addr, "ipv4") : m.v6.check(addr, "ipv6")) return true;
+  if (family === 4 ? m.v4.check(addr, "ipv4") : m.v6.check(addr, "ipv6")) return is(true);
   const self = normalizeEntry(addr);
-  if (!self || m.hosts.length === 0) return false;
-  return (await hostLookup.all(m.hosts, family, { who: wait ? null : m.key })).some((a) => a.has(self));
+  if (!self || m.hosts.length === 0) return is(false);
+  return is(
+    hostLookup.now(m.hosts, family).some((a) => a.has(self)),
+    hostLookup.due(m.hosts, family) ? { hosts: m.hosts, family } : null,
+  );
+}
+
+/** `ipCheck` once its names were looked up, when that is due. Never inside a transaction. */
+export async function ipAllowed(list: readonly string[], ip: string | undefined): Promise<boolean> {
+  const { allowed, due } = ipCheck(list, ip);
+  if (!due) return allowed;
+  await hostLookup.all(due.hosts, due.family);
+  return ipCheck(list, ip).allowed;
 }

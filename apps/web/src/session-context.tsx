@@ -11,7 +11,7 @@ import type {
 } from "@vault/vault-client";
 import type { Session, SessionState } from "./session";
 
-const SessionContext = createContext<Session | null>(null);
+export const SessionContext = createContext<Session | null>(null);
 
 export function SessionProvider({ session, children }: { session: Session; children: ReactNode }) {
   return <SessionContext.Provider value={session}>{children}</SessionContext.Provider>;

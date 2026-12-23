@@ -5,7 +5,7 @@ import { urlHost } from "@vault/vault-client";
 import { copyWithAutoClear } from "../clipboard";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { endDrag, startDrag } from "./dnd";
-import type { FolderNode } from "./FolderTree";
+import { flatten, MAX_NESTING, type FolderNode } from "./FolderTree";
 
 /** Favourites first, then by name (case-insensitive), then newest first. */
 export function sortItems(items: readonly DecryptedItem[]): DecryptedItem[] {
@@ -36,26 +36,35 @@ export function listRows(
 ): ListRow[] {
   if (!tree) return sortItems(items).map((item) => ({ kind: "item", item, depth: 0 }));
   const byFolder = new Map<string | null, DecryptedItem[]>();
-  for (const i of items) byFolder.set(i.folderId, [...(byFolder.get(i.folderId) ?? []), i]);
+  for (const i of items) {
+    const there = byFolder.get(i.folderId);
+    if (there) there.push(i);
+    else byFolder.set(i.folderId, [i]);
+  }
   const own = (folderId: string, depth: number): ListRow[] =>
     sortItems(byFolder.get(folderId) ?? []).map((item) => ({ kind: "item", item, depth }));
   // Items in a folder and everything below it, collapsed or not.
-  const total = (folder: FolderNode): number =>
-    (byFolder.get(folder.id)?.length ?? 0) + folder.children.reduce((n, c) => n + total(c), 0);
-  const below = (nodes: readonly FolderNode[], depth: number): ListRow[] =>
-    nodes.flatMap((folder) => {
-      const count = total(folder);
-      if (count === 0) return [];
-      const inside = [...own(folder.id, depth + 1), ...below(folder.children, depth + 1)];
-      const shut = collapsed.has(folder.id);
-      return [{ kind: "folder" as const, folder, depth, count, collapsed: shut }, ...(shut ? [] : inside)];
-    });
-  return [...own(tree.folderId, 0), ...below(tree.children, 0)];
+  // From the bottom up, without recursion (see MAX_NESTING).
+  const total = new Map<string, number>();
+  for (const f of flatten(tree.children).reverse()) {
+    total.set(f.id, f.children.reduce((n, c) => n + total.get(c.id)!, byFolder.get(f.id)?.length ?? 0));
+  }
+  const top = tree.children[0]?.depth ?? 0;
+  const rows = own(tree.folderId, 0);
+  for (const folder of flatten(tree.children, (f) => collapsed.has(f.id))) {
+    const count = total.get(folder.id)!;
+    if (count === 0) continue;
+    const depth = folder.depth - top;
+    const shut = collapsed.has(folder.id);
+    rows.push({ kind: "folder", folder, depth, count, collapsed: shut });
+    if (!shut) for (const row of own(folder.id, depth + 1)) rows.push(row);
+  }
+  return rows;
 }
 
 /** Indents a row of a folder tree. */
 const depthStyle = (depth: number): CSSProperties | undefined =>
-  depth > 0 ? ({ "--depth": depth } as CSSProperties) : undefined;
+  depth > 0 ? ({ "--depth": Math.min(depth, MAX_NESTING) } as CSSProperties) : undefined;
 
 export const itemPath = (id: string) => `/vault/item/${id}`;
 

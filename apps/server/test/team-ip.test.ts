@@ -17,7 +17,12 @@ async function world(list: string[] = ["10.0.0.0/8"], opts: Parameters<typeof se
   const s = setup(db, opts);
   const w = await teamWorld(s);
   await db.orm.update(teams).set({ ipAllowlist: list }).where(eq(teams.id, w.team.id));
-  const req = (u: U, method: string, path: string, ip?: string, body?: unknown) => call(s, method, path, from(u, ip), body);
+  /** A save of the allowed networks names the list as it is, unless the body says another. */
+  const req = async (u: U, method: string, path: string, ip?: string, body?: unknown) => {
+    const save = method === "PUT" && path.endsWith("/ip-allowlist");
+    const previous = save ? (await db.sql`select ip_allowlist as l from teams where id = ${w.team.id}`)[0]!.l : undefined;
+    return call(s, method, path, from(u, ip), save ? { previous, ...(body as object) } : body);
+  };
   return { s, ...w, req };
 }
 

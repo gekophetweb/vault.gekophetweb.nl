@@ -7,14 +7,14 @@ import type { z } from "zod";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq, clientIp } from "../audit.js";
-import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
-import { myTeams, spendTeamList } from "../teams/routes.js";
+import { lookUpTeams, myTeams, spendTeamList } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
 import {
@@ -152,6 +152,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       reply = await db.orm.transaction(async (tx) => {
         const r = await fn(tx);
         if (!r.commit) throw r;
+        if (!(await stillSignedIn(tx, c))) throw err(401, "unauthorized", "Authentication required");
         return r;
       });
     } catch (e) {
@@ -231,6 +232,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const done = await deps.syncGate!.enter(userId);
     if (!done) return syncBusy(c);
     try {
+      await lookUpTeams(db.orm, userId, clientIp(c));
       const out = await db.orm.transaction(
         async (tx) => {
           const [u] = await tx

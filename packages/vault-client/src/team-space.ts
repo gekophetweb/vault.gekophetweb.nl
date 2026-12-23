@@ -63,6 +63,8 @@ export type ActivateContext = {
   clock: () => Date;
   /** The team's key chain links above version `since`, oldest first. */
   keyLinks(teamId: string, since: number): Promise<TeamKeyLinkDto[]>;
+  /** True while the team list the server just answered is applied: it can be reached. */
+  serverAnswered?: boolean;
   /** False once the account was locked (or its keys replaced) since the activation started. */
   stillUnlocked(): boolean;
   /**
@@ -283,6 +285,8 @@ export class TeamSpace {
    * is none or it doesn't list this user. Shown only (VaultAccount.teamsAwaitingReconfirm): nothing is trusted from it.
    */
   handover: HandoverMark | null = null;
+  /** Requests for the member lists in a row that broke off right after the server had answered. */
+  private listsDropped = 0;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
   private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
@@ -860,6 +864,7 @@ export class TeamSpace {
       let lists: RosterListDto[];
       try {
         lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
+        this.listsDropped = 0;
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
         result = await rt.adopt(lists, keyFor, trust, this.held, sc.listFloor?.(this.id));
         if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
@@ -881,7 +886,10 @@ export class TeamSpace {
           if (this.checkAdmin === ctx.userId) this.checkAdmin = undefined;
         }
         const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
-        if (!rt.current() && code !== "network") {
+        // A broken connection right after the server answered can be chance once, not twice in a row (security review
+        // 2026-12-23, third round): only this request has to be dropped to keep the lists from being checked.
+        if (code === "network" && ctx.serverAnswered) this.listsDropped++;
+        if (!rt.current() && (code !== "network" || this.listsDropped >= 2)) {
           // After a restart nothing is checked until a list is read: a server that refuses them all doesn't get to do so
           // unseen (security review 2026-12-23).
           const message = `This team's member lists can't be checked now (${code}); they are asked for again on the next sync`;

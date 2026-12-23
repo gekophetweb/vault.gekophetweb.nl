@@ -106,6 +106,7 @@ export function RecoverPage() {
         title="Save your new recovery key"
         lead="Your master password is changed, and you have a new recovery key: the one you just used no longer works."
         onDone={() => {
+          session.recoveredKeySaved(email);
           setNewKey("");
           setStep("done");
         }}

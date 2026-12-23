@@ -605,17 +605,21 @@ export class MobileSession {
 
   // ---- sign out ----
 
-  /** Writes that have not synced yet, in every space (needs no key while locked). Sign-out would discard them. */
+  /**
+   * Writes that aren't on the server (waiting to sync, or refused by it), in every space (needs no key while locked).
+   * Sign-out would discard them.
+   */
   async pendingCount(): Promise<number> {
+    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
     const account = this.acct;
     if (account && this.st.phase === "unlocked") {
-      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + v.status().pending, 0);
+      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + unsynced(v.status()), 0);
     }
     const userId = this.st.userId;
     if (!userId) return 0;
     let n = 0;
     for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
     }
     return n;
   }

@@ -74,6 +74,8 @@ export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled
     if (!ok) return;
     setDone(false);
     const changed = await run(async () => {
+      // Whose password it is: someone else may be signed in by the time the server answers.
+      const { userId } = session.state();
       // Checked on this device first (no network call for a wrong password).
       const { authKey: currentAuthKey, accountKey } = await session.confirmPassword(cur);
       try {
@@ -91,7 +93,7 @@ export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled
           if (!applied) throw err;
         }
         // Offline unlock must use the new password from now on.
-        await session.updateAccountCache(material);
+        await session.updateAccountCache(userId, material);
       } finally {
         accountKey.fill(0);
       }
@@ -628,7 +630,9 @@ export function DevicesSection() {
   }, [load]);
 
   const revoke = async (s: SessionDto) => {
-    const pending = session.vault?.status().pending ?? 0;
+    // Of every vault: signing out here deletes them all.
+    const pending = s.current ? await session.pendingCount() : 0;
+    const { userId } = session.state();
     const lost = pending > 0 ? ` ${pending} unsynced change${pending === 1 ? "" : "s"} will be lost.` : "";
     const msg = s.current
       ? `Sign out of this device?${lost}`
@@ -637,6 +641,7 @@ export function DevicesSection() {
     await run(async () => {
       await session.api.revokeSession(s.id);
       if (s.current) {
+        if (session.state().userId !== userId) return; // someone else signed in meanwhile
         await session.logout(() => true);
         navigate("/login", { replace: true });
       } else {

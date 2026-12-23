@@ -67,3 +67,21 @@ describe("save counts at the top (eighth review)", () => {
     expect(nextCount(MAX_SAVE_COUNT)).toBe(1);
   });
 });
+
+describe("a count that started again (security review 2026-12-23, third round)", () => {
+  const of = (editSeq: number) => newItemPayload({ name: "x", editSeq });
+  const top = MAX_SAVE_COUNT - 1;
+
+  it("a save counted from 1 after one at the top is the newer of the two", () => {
+    expect(olderSave(of(top), of(1))).toBe(false);
+    expect(olderSave(of(1), of(top))).toBe(true);
+    expect(olderFolderName({ name: "a", seq: top }, { name: "b", seq: 1 })).toBe(false);
+    expect(olderFolderName({ name: "a", seq: 1 }, { name: "b", seq: top })).toBe(true);
+  });
+
+  it("the next save counts above the newest of its counts, also across the start", () => {
+    expect(nextCount(1, top)).toBe(2);
+    expect(nextCount(top, 1)).toBe(2);
+    expect(nextCount(3, 9)).toBe(10);
+  });
+});

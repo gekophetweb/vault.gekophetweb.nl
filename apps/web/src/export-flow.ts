@@ -15,10 +15,12 @@ export function collectExport(vault: Pick<Vault, "items" | "folders">): ExportDa
   };
 }
 
-/** `vault-export-YYYY-MM-DD.json` (the local date). */
-export function exportFileName(ext: "json" | "csv", now: Date = new Date()): string {
+/** `vault-export-YYYY-MM-DD.json` (the local date), with the team's or vault's name in it unless it is My vault. */
+export function exportFileName(ext: "json" | "csv", now: Date = new Date(), name: string | null = null): string {
+  // Letters and digits only: a team's name comes from its admins and mustn't shape a path or an extension.
+  const slug = (name ?? "").normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 40);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `vault-export-${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}.${ext}`;
+  return `vault-export-${slug && `${slug}-`}${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}.${ext}`;
 }
 
 export type Download = (fileName: string, text: string, mime: string) => void;

@@ -69,12 +69,26 @@ export const MAX_SAVE_COUNT = 2 ** 52;
 export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n < MAX_SAVE_COUNT ? n : undefined);
 
 /**
- * The count of the next save after the highest of `counts` (none counted: the first). A save that would reach
+ * Whether count `a` is of a later save than `b`. Counts start again at 1 after the top (nextCount), so the nearest way
+ * round decides: 1 comes after MAX_SAVE_COUNT - 1. Compared as plain numbers, a count planted just below the top won
+ * from every later save, and honest devices sent the old password back (security review 2026-12-23, third round).
+ */
+export const laterCount = (a: number, b: number): boolean => {
+  const ahead = (a - b + MAX_SAVE_COUNT) % MAX_SAVE_COUNT;
+  return ahead > 0 && ahead < MAX_SAVE_COUNT / 2;
+};
+
+/** The latest of `counts` (laterCount), leaving out what is no count; undefined when none is. */
+export const latestCount = (...counts: (number | undefined)[]): number | undefined =>
+  counts.map(countOf).reduce((a, b) => (a === undefined || (b !== undefined && laterCount(b, a)) ? b : a), undefined);
+
+/**
+ * The count of the next save after the latest of `counts` (none counted: the first). A save that would reach
  * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again at 1 (ninth review): capped, every
  * later save would have had the same count, and a server could swap them unnoticed.
  */
 export const nextCount = (...counts: (number | undefined)[]): number => {
-  const next = Math.max(0, ...counts.map((c) => countOf(c) ?? 0)) + 1;
+  const next = (latestCount(...counts) ?? 0) + 1;
   return next < MAX_SAVE_COUNT ? next : 1;
 };
 
@@ -82,13 +96,13 @@ export const nextCount = (...counts: (number | undefined)[]): number => {
 export const nextEditSeq = (prev: ItemPayload | null): number => nextCount(prev?.editSeq);
 
 /**
- * True when `served` is an older save of the item than `held`: `held` counted, and `served` counted less or not
+ * True when `served` is an older save of the item than `held`: `held` counted, and `served` counted before it or not
  * at all (a copy from before the count is older than any counted save: every app writing now counts).
  */
 export const olderSave = (held: ItemPayload, served: ItemPayload): boolean => {
   const h = countOf(held.editSeq);
   const s = countOf(served.editSeq);
-  return h !== undefined && (s === undefined || s < h);
+  return h !== undefined && (s === undefined || laterCount(h, s));
 };
 
 /**

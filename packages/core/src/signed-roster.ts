@@ -83,9 +83,15 @@ function verifySig(r: SignedRoster, signPublicKeyB64: string): boolean {
   }
 }
 
-/** True when members are strictly ascending by userId: sorted canonical form, and no userId twice. */
+/**
+ * True for a user id in its one spelling. Ids are compared without case where people are looked for, so the same id in
+ * capitals was a second entry nobody saw, which kept its role (security review 2026-12-23, third round).
+ */
+export const rosterIdCanonical = (userId: string): boolean => userId === userId.toLowerCase();
+
+/** True when members are strictly ascending by userId, each in its one spelling: sorted canonical form, and nobody twice. */
 function membersCanonical(members: RosterMember[]): boolean {
-  return members.every((m, i) => i === 0 || members[i - 1]!.userId < m.userId);
+  return members.every((m, i) => rosterIdCanonical(m.userId) && (i === 0 || members[i - 1]!.userId < m.userId));
 }
 
 function keySigsValid(members: RosterMember[]): boolean {
@@ -105,7 +111,8 @@ export async function verifyRosterStep(prev: SignedRoster, next: SignedRoster, n
   if (next.body.seq !== prev.body.seq + 1) return { ok: false, reason: "seq" };
   if (next.body.prevHash !== (await rosterHash(prev))) return { ok: false, reason: "prev_hash" };
   const signer = prev.body.members.find((m) => m.userId === next.body.signer);
-  if (!signer || signer.role !== "admin") return { ok: false, reason: "not_admin" };
+  // Also in a list trusted before ids had one spelling: such an entry signs nothing any more.
+  if (!signer || signer.role !== "admin" || !rosterIdCanonical(signer.userId)) return { ok: false, reason: "not_admin" };
   // The key is the one listed in prev, never the one next claims for the signer.
   if (!verifySig(next, signer.signPublicKey)) return { ok: false, reason: "signature" };
   const dv = next.body.keyVersion - prev.body.keyVersion;

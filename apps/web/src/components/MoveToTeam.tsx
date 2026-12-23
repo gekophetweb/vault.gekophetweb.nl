@@ -34,12 +34,18 @@ export function MoveToTeam({
   account,
   itemId,
   teams,
+  blocked = false,
+  onBusy,
   onMoved,
   onCancel,
 }: {
   account: VaultAccount;
   itemId: string;
   teams: readonly TeamView[];
+  /** The editor holds unsaved edits: they would be lost (security review 2026-12-23). */
+  blocked?: boolean;
+  /** The move started or failed: no typing meanwhile. */
+  onBusy?: (busy: boolean) => void;
   onMoved: (teamId: string) => void;
   onCancel: () => void;
 }) {
@@ -60,8 +66,9 @@ export function MoveToTeam({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!team || busy) return;
+    if (!team || busy || blocked) return;
     setBusy(true);
+    onBusy?.(true);
     setError(null);
     try {
       await account.moveToTeam(itemId, team.id, folderId === "" ? null : folderId);
@@ -69,6 +76,7 @@ export function MoveToTeam({
     } catch (err) {
       setError(describeError(err));
       setBusy(false);
+      onBusy?.(false);
     }
   };
 
@@ -111,7 +119,7 @@ export function MoveToTeam({
         </p>
       )}
       <div className="actions">
-        <button type="submit" className="btn btn-primary" disabled={!team || busy}>
+        <button type="submit" className="btn btn-primary" disabled={!team || busy || blocked}>
           {busy ? "Moving…" : personal ? "Move to vault" : "Move to team"}
         </button>
         <button type="button" className="btn btn-quiet" onClick={onCancel}>
