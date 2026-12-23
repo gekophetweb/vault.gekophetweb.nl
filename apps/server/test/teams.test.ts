@@ -11,7 +11,7 @@ import {
   sealTeamKey,
   toB64url,
 } from "@vault/core";
-import { FAST, PASSWORD, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
+import { FAST, PASSWORD, bearer, loginBody, newUser, refreshed, setup, type Setup } from "./helpers/auth.js";
 import { purgeDeleted } from "../src/vault/purge.js";
 import { withTestDb } from "./helpers/db.js";
 
@@ -353,7 +353,8 @@ describe("teams", () => {
     const cfg = { secret, algorithm: "SHA1", digits: 6, period: 30 } as const;
     expect((await s.post("/api/account/2fa/enable", { code: await generateTotp(cfg, s.now.t) }, u.auth)).status).toBe(204);
     s.now.t += 31_000;
-    const del = (body: unknown) => call(s, "DELETE", `/api/teams/${t.id}`, u.auth, body);
+    const auth = await refreshed(s, u.refreshToken);
+    const del = (body: unknown) => call(s, "DELETE", `/api/teams/${t.id}`, auth, body);
     const missing = await del({ authKey: u.authKey });
     expect(missing.status).toBe(401);
     expect(await code(missing)).toBe("totp_required");
@@ -373,8 +374,9 @@ describe("teams", () => {
     const cfg = { secret, algorithm: "SHA1", digits: 6, period: 30 } as const;
     expect((await s.post("/api/account/2fa/enable", { code: await generateTotp(cfg, s.now.t) }, u.auth)).status).toBe(204);
     s.now.t += 31_000;
+    const auth = await refreshed(s, u.refreshToken);
     const del = (i: number, totpCode: string) =>
-      call(s, "DELETE", `/api/teams/${t.id}`, { ...u.auth, "cf-connecting-ip": `198.51.${i}.7` }, { authKey: u.authKey, totpCode });
+      call(s, "DELETE", `/api/teams/${t.id}`, { ...auth, "cf-connecting-ip": `198.51.${i}.7` }, { authKey: u.authKey, totpCode });
     for (let i = 0; i < 5; i++) expect(await code(await del(i, "000000"))).toBe("totp_invalid");
     expect((await del(9, await generateTotp(cfg, s.now.t))).status).toBe(423);
     expect(await db.sql`select 1 from teams where id = ${t.id}`).toHaveLength(1);

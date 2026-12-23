@@ -138,6 +138,10 @@ fixed test vectors that run on every platform, like the rest of the crypto (main
   re-invite, its key is not taken and the team stays closed under "Teams you were in before". It opens only
   when the user says they know it, with a notice that says why. An `accepted` listing or an invite does not
   clear the tombstone; only that acknowledgement does. After it, the key is again taken on trust.
+  One other thing clears it (security review 2026-12-23): a safety-number check with the admin that passes while the
+  invite is accepted and waits for confirmation. An admin of a team with signed lists can't confirm anyone without that check,
+  and it was refused for a team this account had left, so neither side could go on. The key then comes only from a list
+  that starts from the check.
 - **The rotating admin is in their own rotation.** A rotation is built only if the admin is listed as a
   confirmed member and is in the roster with their own public key. The admin keeps the sealed copy it built
   for itself, never the one the server answers with.

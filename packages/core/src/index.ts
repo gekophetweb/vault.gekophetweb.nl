@@ -154,6 +154,7 @@ export {
   VAULT_KEY_PREFIX,
   VAULT_REKEY_PREFIX,
   TEAM_REKEY_PREFIX,
+  TEAM_KEY_KNOWN_PREFIX,
   nextVaultRekey,
   vaultRekeyVersion,
 } from "./space-list.js";

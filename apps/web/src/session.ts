@@ -79,7 +79,9 @@ export const IDLE_TICK_MS = 15_000;
 
 /**
  * Calls `onIdle` once when `timeoutMs` have passed since the last activity on `target`. 0 disables
- * it. The deadline is measured with the clock (`now`), not by trusting a timer to fire on time: it
+ * it. The time gone by is measured, not taken from a timer firing on time: at each check the most either of two clocks
+ * moved is added up. The computer's clock (`now`) also runs while it sleeps but can be set back; `monotonic` can't be,
+ * but may stand still in sleep (security review 2026-12-23). It
  * is checked on a timer, on a 15 s tick and on every event before that event counts as activity,
  * so a tab hidden for longer than the timeout locks the moment it becomes visible. Hiding the tab
  * is not activity. Returns a function that stops the timers and the listeners.
@@ -89,10 +91,15 @@ export function createIdleLock(o: {
   onIdle: () => void;
   target: EventTarget & { visibilityState?: DocumentVisibilityState };
   now?: () => number;
+  monotonic?: () => number;
 }): () => void {
   if (o.timeoutMs <= 0) return () => {};
   const now = o.now ?? (() => Date.now());
-  let last = now();
+  const monotonic = o.monotonic ?? (() => performance.now());
+  let wall = now();
+  let mono = monotonic();
+  /** Time since the last activity, as added up so far. */
+  let idle = 0;
   let done = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -106,7 +113,10 @@ export function createIdleLock(o: {
   /** Locks when the deadline has passed; true when it did. */
   const expired = () => {
     if (done) return true;
-    if (now() - last < o.timeoutMs) return false;
+    const [w, m] = [now(), monotonic()];
+    idle += Math.max(0, w - wall, m - mono);
+    [wall, mono] = [w, m];
+    if (idle < o.timeoutMs) return false;
     stop();
     o.onIdle();
     return true;
@@ -116,12 +126,12 @@ export function createIdleLock(o: {
     timer = setTimeout(() => {
       timer = null;
       if (!expired()) arm();
-    }, Math.max(0, o.timeoutMs - (now() - last)));
+    }, Math.max(0, o.timeoutMs - idle));
   };
   const onEvent = (e: Event) => {
     if (expired()) return;
     if (e.type === "visibilitychange" && o.target.visibilityState === "hidden") return;
-    last = now();
+    idle = 0;
     arm();
   };
   const tick = setInterval(expired, IDLE_TICK_MS);

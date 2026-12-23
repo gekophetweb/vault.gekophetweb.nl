@@ -1,7 +1,8 @@
-import { ApiError } from "@vault/api-client";
-import { VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
+import { ApiError, type FolderDto, type ItemDto } from "@vault/api-client";
+import { VaultError, assertKdfParams, countOf, deriveLoginKeys, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
 import type { AccountApi } from "./account.js";
-import { PERSONAL_SPACE, type CachedVault, type PendingWrite, type VaultStorage } from "./storage.js";
+import { personalCrypto } from "./space.js";
+import { PERSONAL_SPACE, type CachedVault, type DroppedRow, type PendingWrite, type VaultStorage } from "./storage.js";
 
 /**
  * The api of an account opened under key version `version`: every write sealed under the account key (personal
@@ -29,7 +30,10 @@ export function withAccountKeyVersion(api: AccountApi, version: number, onKeyCha
 /**
  * The account key was rotated: moves this device's personal cache to the new key. Writes still waiting (and refused
  * ones) are sealed again under it; what neither key opens is dropped and counted. The cached server rows are under
- * the old key, so they go and the next sync fetches them all. Team caches don't depend on the account key and stay.
+ * the old key, so they go and the next sync fetches them all; their save counts stay (`CachedVault.dropped`), so an older
+ * save among what the server then serves is told: the device that changed the key may have been kept on one (security
+ * review 2026-12-23). `unchecked`: there were rows here no key at hand opens, so their counts are gone. Team caches
+ * don't depend on the account key and stay.
  * `oldKey` null: it can't be opened any more. Running it again changes nothing, so a crash halfway is harmless.
  * No vault may have the cache open meanwhile. `onLost` runs before anything is saved when something would be dropped:
  * throw from it to leave the cache as it is.
@@ -40,7 +44,7 @@ export async function moveCacheToNewKey(
   oldKey: Uint8Array | null,
   newKey: Uint8Array,
   onLost?: (lost: number) => void,
-): Promise<{ lost: number }> {
+): Promise<{ lost: number; unchecked?: true }> {
   const cache = await storage.load(userId, PERSONAL_SPACE);
   if (!cache) return { lost: 0 };
   let lost = 0;
@@ -57,8 +61,57 @@ export async function moveCacheToNewKey(
   const rejected: CachedVault["rejected"] = [];
   for (const r of cache.rejected) rejected.push(...(await move(r, r.write)));
   if (lost > 0) onLost?.(lost);
-  await storage.save(userId, PERSONAL_SPACE, { ...cache, revision: 0, items: [], folders: [], pending, rejected });
-  return { lost };
+  const { dropped, unread } = await countsHeld(cache, oldKey, newKey);
+  const discarded = (await countsHeld({ ...cache, items: [], folders: [], dropped: cache.discarded ?? [] }, oldKey, newKey)).dropped;
+  const { dropped: _, discarded: __, ...rest } = cache;
+  await storage.save(userId, PERSONAL_SPACE, {
+    ...rest,
+    revision: 0,
+    items: [],
+    folders: [],
+    pending,
+    rejected,
+    ...(dropped.length > 0 ? { dropped } : {}),
+    ...(discarded.length > 0 ? { discarded } : {}),
+  });
+  return { lost, ...(unread && !oldKey ? { unchecked: true as const } : {}) };
+}
+
+/** The save counts of every server row in `cache`, and of those it dropped before; `unread`: some row opened under neither key. */
+async function countsHeld(
+  cache: CachedVault,
+  oldKey: Uint8Array | null,
+  newKey: Uint8Array,
+): Promise<{ dropped: [string, DroppedRow][]; unread: boolean }> {
+  const cryptos = [oldKey, newKey].flatMap((k) => (k ? [personalCrypto(k)] : []));
+  const counts = new Map<string, number>();
+  let unread = false;
+  const note = (k: string, count: number | undefined) => {
+    if (count !== undefined) counts.set(k, Math.max(count, counts.get(k) ?? 0));
+  };
+  const read = async (k: string, row: ItemDto | FolderDto) => {
+    for (const c of cryptos) {
+      try {
+        const id = k.slice(2);
+        const count = "payloadEnc" in row ? (await c.decryptItem(id, row.wrappedItemKey, row.payloadEnc)).editSeq : (await c.decryptFolderName(id, row.nameEnc)).seq;
+        return note(k, countOf(count));
+      } catch {
+        // Not under this key.
+      }
+    }
+    unread = true;
+  };
+  try {
+    for (const i of cache.items) await read("i:" + i.id, i);
+    for (const f of cache.folders) await read("f:" + f.id, f);
+    for (const [k, d] of cache.dropped ?? []) {
+      note(k, d.count);
+      for (const row of d.row ? [d.row, ...(d.more ?? [])] : []) await read(k, row);
+    }
+  } finally {
+    for (const c of cryptos) c.wipe();
+  }
+  return { dropped: [...counts].map(([k, count]) => [k, { count }]), unread };
 }
 
 /** The write under the new key; as it is when the new key already opens it; null when neither key does. */
@@ -260,14 +313,14 @@ export async function followKeyChange(i: {
   wrapKeys: (Uint8Array | undefined)[];
   accountKey: Uint8Array;
   keyIds: string[];
-}): Promise<{ lost: number; older: boolean; keyIds: string[] } | null> {
+}): Promise<{ lost: number; older: boolean; unchecked?: true; keyIds: string[] } | null> {
   if (!i.cached || !i.change) return null;
   let oldKey: Uint8Array | null = null;
   for (const wrapKey of i.wrapKeys) {
     if (wrapKey && !oldKey) oldKey = await openAccountKey(wrapKey, i.cached.wrappedAccountKey).catch(() => null);
   }
   try {
-    const { lost } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey, (n) => {
+    const { lost, unchecked } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey, (n) => {
       if (oldKey || i.answer?.discardChanges) return;
       const what = n === 1 ? "1 change made on this device hasn't" : `${n} changes made on this device haven't`;
       throw new VaultError(
@@ -283,14 +336,14 @@ export async function followKeyChange(i: {
       const old = await accountKeyId(oldKey);
       if (!keyIds.includes(old)) keyIds = [...keyIds.slice(0, -1), old, ...keyIds.slice(-1)].slice(-MAX_KEY_IDS);
     }
-    return { lost, older: i.change === "older", keyIds };
+    return { lost, older: i.change === "older", ...(unchecked ? { unchecked } : {}), keyIds };
   } finally {
     oldKey?.fill(0);
   }
 }
 
 /** What to tell the user after `followKeyChange`, or null when there is nothing to say. */
-export function keyChangeNotice(r: { lost: number; older: boolean } | null): string | null {
+export function keyChangeNotice(r: { lost: number; older: boolean; unchecked?: true } | null): string | null {
   if (!r) return null;
   const parts: string[] = [];
   if (r.older) {
@@ -305,6 +358,11 @@ export function keyChangeNotice(r: { lost: number; older: boolean } | null): str
   if (r.lost > 0) {
     parts.push(
       `${r.lost} ${r.lost === 1 ? "change" : "changes"} made on this device before that ${r.lost === 1 ? "is" : "are"} gone: ${r.lost === 1 ? "it" : "they"} couldn't be opened any more.`,
+    );
+  }
+  if (r.unchecked) {
+    parts.push(
+      "The items this device had couldn't be opened to compare them, so it can't tell whether the server now sends older versions. Check your most important passwords.",
     );
   }
   return parts.join(" ");

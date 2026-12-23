@@ -181,7 +181,7 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
               <p>
                 {kind === "csv"
                   ? teamId
-                    ? "Every member of this team wrote items in it, so a formula one of them hid could run when the file is opened in a spreadsheet. Values that start with =, +, - or @ get a ' in front so a spreadsheet shows them as text: remove it from such a password when you import the file elsewhere. Still, import it as a file and don't open it in Excel or Sheets."
+                    ? "Every member of this team wrote items in it, so a formula one of them hid could run when the file is opened in a spreadsheet. Where a value, or a part of it after a ; or a line break, starts with =, +, - or @, it gets a ' in front so a spreadsheet shows it as text: remove it from such a password when you import the file elsewhere. Still, import it as a file and don't open it in Excel or Sheets."
                     : "A CSV file opened in a spreadsheet can run formulas hidden in your items. Import it into another password manager as a file, and don't open it in Excel or Sheets."
                   : "Store it somewhere safe and delete it as soon as you no longer need it."}
               </p>

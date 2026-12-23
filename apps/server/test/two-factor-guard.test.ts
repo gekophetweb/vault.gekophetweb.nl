@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { generateTotp } from "@vault/core";
-import { EMAIL, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
+import { EMAIL, bearer, loginBody, loginOk, refreshed, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 
 const { db } = withTestDb();
@@ -13,8 +13,8 @@ const body = async (res: Response) => (await res.json()) as { code: string };
 async function withAccount() {
   const s = setup(db);
   const { authKey } = await registerAndVerify(s);
-  const { accessToken } = await loginOk(s, authKey);
-  return { s, authKey, auth: bearer(accessToken) };
+  const { accessToken, refreshToken } = await loginOk(s, authKey);
+  return { s, authKey, auth: bearer(accessToken), refreshToken };
 }
 
 async function enabled(s: Setup, auth: Record<string, string>, authKey: string) {
@@ -60,8 +60,9 @@ async function signIn(s: Setup, authKey: string, secret: string) {
 
 describe("2FA codes on account changes are counted per account (sixth review)", () => {
   it("wrong codes from many networks with a signed-in session lock account changes, and the owner is told once", async () => {
-    const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth, authKey);
+    const { s, auth: first, authKey, refreshToken } = await withAccount();
+    const { secret } = await enabled(s, first, authKey);
+    const auth = await refreshed(s, refreshToken);
     s.now.t += 30_000;
     const from = (i: number) => ({ ...auth, "cf-connecting-ip": `198.51.${i}.7` });
     for (let i = 0; i < 5; i++) {
@@ -80,8 +81,9 @@ describe("2FA codes on account changes are counted per account (sixth review)", 
 
 describe("seventh review", () => {
   it("setting up, turning on and turning off 2FA each mail the owner", async () => {
-    const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth, authKey);
+    const { s, auth: first, authKey, refreshToken } = await withAccount();
+    const { secret } = await enabled(s, first, authKey);
+    const auth = await refreshed(s, refreshToken);
     const subjects = () => s.mailer.sent.map((m) => m.subject);
     expect(subjects()).toContain("Two-step verification is being set up");
     expect(subjects()).toContain("Two-step verification was turned on");
@@ -109,8 +111,9 @@ describe("seventh review", () => {
 
 describe("2fa routes are lockout-guarded", () => {
   it("5 wrong disable codes -> the 6th disable attempt is 423, and the lock also blocks login", async () => {
-    const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth, authKey);
+    const { s, auth: first, authKey, refreshToken } = await withAccount();
+    const { secret } = await enabled(s, first, authKey);
+    const auth = await refreshed(s, refreshToken);
     s.now.t += 30_000;
     for (let i = 0; i < 5; i++) {
       const res = await s.post("/api/account/2fa/disable", { authKey, code: "000000" }, auth);

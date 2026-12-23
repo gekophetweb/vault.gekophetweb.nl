@@ -352,6 +352,6 @@ DNS, so names in a hosts file don't count), at most once a minute per name. A na
 addresses stay good for up to an hour. Only the exact addresses count: a name behind a proxy such as Cloudflare points to
 the proxy, and a visitor's own IPv6 address usually differs from the one in DNS (add the IPv6 range as well).
 
-Left empty (an empty `TRUSTED_PROXIES=` in `.env`), nobody's header is believed in production, and the app warns at
-start: all visitors behind the tunnel then share one rate limit, and teams with allowed networks can't be opened. If you run cloudflared under
+Left empty (an empty `TRUSTED_PROXIES=` in `.env`), nobody's header is believed in production, and no visitor's
+address is known. The app warns at start: all visitors then share one rate limit, and teams with allowed networks can't be opened. If you run cloudflared under
 another service name or outside this stack, set `TRUSTED_PROXIES` to its name or address.

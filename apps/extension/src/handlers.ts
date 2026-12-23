@@ -96,19 +96,22 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   let teamsAwaitingReconfirm: PopupState["teamsAwaitingReconfirm"] = [];
   let pending = 0;
   let lastError: string | null = null;
+  const warnings: string[] = [];
   if (account) {
     for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: t.name });
     for (const id of account.rejoinedTeams()) if (!teamsToConfirm.some((t) => t.id === id)) teamsToConfirm.push({ id, name: null });
-    for (const v of vaults.values()) {
+    for (const [id, v] of vaults) {
       const st = v.status();
       pending += st.pending;
-      lastError ??= st.lastError?.message ?? null;
+      if (st.warning) warnings.push(`${options.find((o) => o.id === id)?.name ?? "A vault"}: ${st.warning.message}`);
+      // The warning is in `lastError` too while nothing else is.
+      if (!st.warning || st.lastError?.code !== st.warning.code) lastError ??= st.lastError?.message ?? null;
     }
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
-    for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
+    for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) warnings.push(`${t.name}: ${t.lastError.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
-    for (const t of account.teams()) if (!t.unverified && t.lastError) lastError ??= t.lastError.message;
+    for (const t of account.teams()) if (!t.unverified && t.lastError && t.lastError.code !== TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
     for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
     // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
     // when that applies, otherwise said what to do.
@@ -143,7 +146,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsAwaitingCheck,
     teamsAwaitingReconfirm,
     deviceUnvouched,
-    status: { pending, lastError },
+    status: { pending, lastError, warnings },
   };
 }
 
@@ -278,7 +281,9 @@ export async function handle(session: ExtensionSession, req: Request, sender: Se
   if (sender.id !== browser.runtime.id || sender.tab) return fail("forbidden", "Not allowed");
   try {
     await session.ready;
-    if (!PASSIVE_REQUESTS.has(req.type)) await session.touch();
+    // A read isn't activity, but it doesn't get items after the deadline either: the alarm can be late (after a sleep).
+    if (PASSIVE_REQUESTS.has(req.type)) await session.lockIfLate();
+    else await session.touch();
     return { ok: true, value: (await run(session, req)) ?? null };
   } catch (e) {
     return failure(e);

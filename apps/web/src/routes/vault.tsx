@@ -323,7 +323,12 @@ export function VaultLayout() {
    * said here, where items are read and saved, not only on the Teams page (security review 2026-12-22, fourth round).
    */
   const keyWarnings = shown.flatMap((s) => (s.team?.lastError?.code === TEAM_KEY_UNTRUSTED ? [{ id: s.id, name: s.name, error: s.team.lastError }] : []));
-  const keyNotices = keyWarnings.map((x) => (
+  /**
+   * What any vault says about the copies the server sent (an older one came back): for all of them, whatever is shown,
+   * and apart from sync errors, which a server could cause to hide it (security review 2026-12-23).
+   */
+  const copyWarnings = spaces.flatMap((s) => (s.status.warning ? [{ id: `${s.id}:copy`, name: s.name, error: s.status.warning }] : []));
+  const notices = [...keyWarnings, ...copyWarnings].map((x) => (
     <p key={x.id} className="notice notice-warn" role="alert">
       <strong>{x.name}:</strong> {x.error.message}
     </p>
@@ -381,7 +386,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} listError={account?.spaceListError() ?? keyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} listError={account?.spaceListError() ?? keyWarnings[0]?.error ?? null} warning={copyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>
@@ -505,7 +510,7 @@ export function VaultLayout() {
 
       {wide ? (
         <main className="main-wide">
-          {keyNotices}
+          {notices}
           <Outlet />
         </main>
       ) : (
@@ -517,7 +522,7 @@ export function VaultLayout() {
                 New item
               </Link>
             </div>
-            {keyNotices}
+            {notices}
             <ItemList
               items={matching}
               unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
@@ -542,7 +547,7 @@ export function VaultLayout() {
           </main>
           <div className="detail-pane">
             {/* Narrow screens show this pane alone, without the list and its notice. */}
-            {detailOpen && keyNotices.length > 0 && <div className="narrow-only">{keyNotices}</div>}
+            {detailOpen && notices.length > 0 && <div className="narrow-only">{notices}</div>}
             {detailOpen ? <Outlet /> : <p className="detail-empty">Select an item to see its details.</p>}
           </div>
         </>

@@ -1,0 +1,1 @@
+ALTER TABLE "sessions" ADD COLUMN "token_gen" integer DEFAULT 0 NOT NULL;

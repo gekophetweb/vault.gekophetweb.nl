@@ -48,6 +48,19 @@ describe("ipAllowed", () => {
     expect(await ipAllowed(["2001:db8::/32"], "2001:db8:1::5")).toBe(true);
     expect(await ipAllowed(["2001:db8::/32"], "2001:db9::5")).toBe(false);
   });
+  it("an IPv6 range never lets an IPv4 client in, however wide", async () => {
+    for (const range of ["::/0", "::/1", "::/64", "::/80"]) {
+      expect(await ipAllowed([range], "203.0.113.9"), range).toBe(false);
+      expect(await ipAllowed([range], "::ffff:203.0.113.9"), range).toBe(false);
+      expect(await ipAllowed([range], "::ffff:cb00:7109"), range).toBe(false);
+    }
+    expect(await ipAllowed(["::/0"], "2001:db8::1")).toBe(true);
+    expect(await ipAllowed(["0.0.0.0/0"], "2001:db8::1")).toBe(false);
+    expect(await ipAllowed(["::/0", "0.0.0.0/0"], "203.0.113.9")).toBe(true);
+  });
+  it("matches an IPv4-mapped client written in hex against an IPv4 rule", async () => {
+    expect(await ipAllowed(["203.0.113.0/24"], "::ffff:cb00:7109")).toBe(true);
+  });
   it("matches a link-local client with a zone id", async () => {
     expect(await ipAllowed(["fe80::/10"], "fe80::1%eth0")).toBe(true);
   });

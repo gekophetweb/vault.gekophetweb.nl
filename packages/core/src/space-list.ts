@@ -157,6 +157,13 @@ export const VAULT_KEY_PREFIX = "vault-key:";
  * account's devices say so (security review 2026-12-22, second round). Same shape as `vault-rekey:`, never read as one.
  */
 export const TEAM_REKEY_PREFIX = "team-rekey:";
+/**
+ * `team-key-known:<id>` = `{"v":N,"at":…}`: the team keys up to version N may be known to whoever had an account key a
+ * member replaced (one was sealed to that member's old keys, or they held it at the change). Written by the member who
+ * finds that out, and by an admin who re-confirms a member's new keys: that admin owes the team a new key while it is on
+ * one of those versions, whatever the server says (security review 2026-12-23). Same shape as `team-rekey:`.
+ */
+export const TEAM_KEY_KNOWN_PREFIX = "team-key-known:";
 
 /** The `v` of a `vault-rekey:` (or `team-rekey:`) entry; 0 when it isn't one. */
 export function vaultRekeyVersion(raw: unknown): number {
@@ -188,8 +195,10 @@ function recordedVaultKey(entries: Record<string, unknown>, id: string): number 
  * the key version in `versions` (by lowercased id), or the newest one the account recorded (`vault-key:`) when that is
  * higher: a server can show the device making the change an older key, and bring the newer one back after it (security
  * review 2026-12-22, fourth round). One taken off the list is marked too, at the highest version the account knows of
- * (at least 1): a server that only hid it can show it again, still on the key the old account key opened. Each known team in `teams` (key versions by lowercased id) gets its `team-rekey:` entry. Everything else
- * stays as it was written.
+ * (at least 1): a server that only hid it can show it again, still on the key the old account key opened. Each known
+ * team gets its `team-rekey:` entry, at its version in `teams` (by lowercased id) or its anchor's when that is higher:
+ * a server can hide a team from the device making the change (security review 2026-12-23). Everything else stays as it
+ * was written.
  */
 export function markVaultRekeys(
   plaintext: Uint8Array,
@@ -202,8 +211,9 @@ export function markVaultRekeys(
   let changed = false;
   for (const [id, e] of Object.entries(list.entries)) {
     if (e.kind !== "personal") {
-      const held = e.state === "known" ? teams.get(id.toLowerCase()) : undefined;
-      if (held === undefined) continue;
+      if (e.state !== "known") continue;
+      const held = Math.max(teams.get(id.toLowerCase()) ?? 0, e.anchor && "v" in e.anchor ? e.anchor.v : 0);
+      if (held === 0) continue;
       raw.entries[TEAM_REKEY_PREFIX + id] = nextVaultRekey(raw.entries[TEAM_REKEY_PREFIX + id], held, now);
       changed = true;
       continue;

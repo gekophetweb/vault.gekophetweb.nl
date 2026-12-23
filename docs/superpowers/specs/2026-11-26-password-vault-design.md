@@ -507,6 +507,70 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-23, apps
+
+- **Auto-lock no longer trusts the computer's or phone's clock alone.** Setting the clock back (or a wrong clock being put
+  right) put the lock off, for hours if it moved that far. Android now measures with the time since boot, sleep included,
+  which can't be set (`elapsedRealtime` in the local `vault-keystore` module). The web app adds up, at every check, the
+  most either the clock or the browser's own timer moved. The extension, whose background stops and starts, keeps a
+  deadline in clock time: it looks every minute, and locks when the clock went back more than 30 seconds since the
+  last look. The 14 days before Android asks for the master password again still run on the phone's clock.
+- **A team's CSV export also defuses formulas inside a value.** Excel splits a CSV on `;` in many countries. A `;`, tab or
+  line break inside a value then starts a cell, whatever the quotes, so a formula after it gets a `'` too. The price: a
+  line in the notes that starts with `-` gets one as well. One's own export is still written exactly as stored.
+
+- **"Listed with other keys" stays until it is put right.** For a member without a check for the team, the next sync
+  cleared the warning. Now only a newer member list with the user's own keys does; a server showing no lists doesn't.
+
+## Security review changes, 2026-12-23, older copies and the extension
+
+- **A vault or team the server hides keeps its save counts here.** Leaving it out of one list made the device drop its
+  copy, and once the user took it back nothing could tell an older save in it. The counts now wait on the device
+  (`CachedTeams.droppedCounts`) until it is open here again; an older save then gets the warning `older_copy_returned`.
+  Only counts stay. A personal vault hidden while the device is locked keeps its ciphertext, as the counts can't be read
+  then. One the user leaves or deletes keeps nothing. *Residual:* a team hidden while this device is locked or has it
+  closed is not compared; edits in a hidden vault that weren't synced yet are lost.
+- **A refused save the user discarded can't pass for the current one.** The next save had the same count, so a server
+  could serve the discarded one in its place. Saves now count above discarded ones (`CachedVault.discarded`).
+- **A folder in a "conflict" answer is compared too.** A rename answered with an older name, in the trash, was taken as it
+  was. The device now keeps its own name and says the server sent an older copy.
+- **An item the server calls moved must have the same content in the team.** Its id and save count were enough, and a
+  team member chooses both: together with the server they could make a personal item disappear without a notice. The
+  personal copy now goes only when the team's has the same content (a move leaves the password history behind). Else it
+  stays and the sync status says so (`moved_changed`). *Residual:* a real move that was edited before or after it, while
+  this device hadn't synced, also leaves the old personal copy here; the user can delete it.
+- **The extension locks before it answers.** Its reads (`state`, `items`, `folders`, `pendingCount`, `regions`) skipped the
+  deadline check, so just after a sleep a popup could show items before the late alarm locked. They now check it too,
+  without counting as activity.
+
+## Security review changes, 2026-12-23, server
+
+- **Tokens copied from the device that changes the password.** A password change, 2FA going on or off and an account-key
+  change signed out every *other* session, so a copy of this device's own tokens kept working. The session now has a
+  token generation (`sessions.token_gen`, in the access token as `gen`) that such a change raises: access tokens from
+  before it are refused at once. The app refreshes right after the change, so a copied refresh token is a replaced one:
+  refused, and taken as theft after the 10-second grace. If the copy is refreshed first, in that moment, the
+  device's own next refresh after the grace signs that session out. Tokens from before this version count as generation 0.
+- **The team list counts towards the sync limits.** `GET /api/teams` and the personal sync carry each team's admin notes
+  and signed member list, up to 30 MB, and nothing limited them. Both are now charged for that list before it is built,
+  1 GiB an hour per account in a share of its own, and `GET /api/teams` takes a sync turn (four at once).
+- **A trickle can't hold a key-change upload's place.** The pace was only checked after half a second of silence, so an
+  upload sending tiny pieces kept its reservation for the full minute. It is now checked after every piece.
+- **A few networks taking turns can't hold the email-wide sign-in lock.** Each network's own count started over after 24
+  quiet hours, the email-wide one never did while some try came in every day: six IPv4 addresses, or three IPv6 sites,
+  could keep an owner out of every network they hadn't signed in from. The email-wide counter now runs per week, and a
+  network adds at most 5 tries to it in that week (an IPv6 site 15; `login_email_shares`). Reaching the lock takes ten
+  addresses, or four sites; holding it all week takes dozens. *Residual:* up to nine addresses that stay below it can
+  each go on guessing at their own pace, about one try an hour.
+- **A member can't use up the others' sync limit.** Deleting a folder, or trashing and restoring an item, is a small request
+  that makes every member fetch those rows again. The rows an account's writes to a team touch now count towards 256 MiB an
+  hour per account and team; over it the write is refused (429) and nothing changes. An answer of up to 1 MiB also still
+  goes when a member's hour is used up, from a reserve of 64 MiB. *Residual:* several members together can still do it.
+- **Confirming a member and giving access back** also check, before the member's user row is locked, that they are in
+  that team. Being an admin was enough, and anyone is one of a team they make.
+- **No proxy named in production means no visitor's address is known**, also without a `CF-Connecting-IP` header. The
+  peer's own address was used then: behind another proxy that one address stood for everyone.
+
 ## Security review changes, 2026-12-22, fifth round
 
 - **A dropped row keeps its save count.** A server could take a row away first (trashed, then left out of a purge reset;
@@ -515,6 +579,15 @@ have had the vault open or held the recovery key. The master password stays.
   the ciphertext goes once the count is read). An older save that comes back is shown, since a restored backup does this
   too, with the warning `older_copy_returned`, which stays, also after a lock or restart, until the user saves it again
   (above the dropped count) or deletes it.
+- **...also when it was trashed, and across an account-key change** *(security review 2026-12-23)*. A purge reset could
+  serve a trashed row live again as an older save at its original, lower revision: that was neither compared nor sent
+  again. Its count is now kept like that of a dropped row, so the older save is told. An account-key change empties a
+  device's cache; the counts of everything in it are read with the old key and kept (`moveCacheToNewKey`), so a device
+  that held newer saves than the one that made the change says so. Without the old key they can't be read, and the
+  notice after the key change says that. Rows dropped several times while locked all keep their ciphertext until read.
+- **These warnings are said apart from sync errors** *(security review 2026-12-23)*. `VaultStatus.warning` holds them,
+  so a server can't hide one behind a failing sync. All three apps show it as text with the vault's name, for every
+  vault, whichever one is shown.
 - **Confirming a member and giving access back** check that the caller is an admin before the member's user row is locked.
 - **`TRUSTED_PROXIES` left empty in production** now means nobody's `CF-Connecting-IP` is believed; it was everybody's.
 

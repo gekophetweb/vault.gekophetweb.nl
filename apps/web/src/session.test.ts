@@ -677,6 +677,40 @@ describe("auto-lock", () => {
     expect(onIdle).toHaveBeenCalledTimes(1);
   });
 
+  it("setting the clock back doesn't put the lock off (security review 2026-12-23)", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    let wall = 1_000_000_000;
+    let mono = 0;
+    createIdleLock({ timeoutMs: 60_000, onIdle, target, now: () => wall, monotonic: () => mono });
+    const pass = (ms: number) => {
+      wall += ms;
+      mono += ms;
+      vi.advanceTimersByTime(ms);
+    };
+    pass(30_000);
+    wall -= 3_600_000;
+    pass(29_000);
+    expect(onIdle).not.toHaveBeenCalled();
+    pass(1_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it("time asleep counts, though the second clock stands still then, also when the clock is set back after it", () => {
+    const target = new EventTarget();
+    const onIdle = vi.fn();
+    let wall = 1_000_000_000;
+    let mono = 0;
+    createIdleLock({ timeoutMs: 60_000, onIdle, target, now: () => wall, monotonic: () => mono });
+    wall += 50_000;
+    // Awake again: the next tick sees it.
+    vi.advanceTimersByTime(15_000);
+    wall -= 50_000;
+    mono += 10_000;
+    vi.advanceTimersByTime(15_000);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
   it("never fires when the timeout is 0 (never)", () => {
     const onIdle = vi.fn();
     createIdleLock({ timeoutMs: 0, onIdle, target: new EventTarget() });

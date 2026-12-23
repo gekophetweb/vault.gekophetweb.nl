@@ -210,7 +210,7 @@ packages/core, vault-client, api-client   used as they are
   changes it asks first, as the extension does.
 - **Auto-lock** choices: `immediately, 1, 5, 15, 60 minutes, never`; default **5 minutes** *(my call: a
   phone is lost more easily than a desktop; "immediately" is added because phones switch apps all the time)*.
-  The clock starts when the app goes to the background and is checked when it returns; it also locks while in
+  The clock (time since boot, which setting the phone's clock doesn't change) starts when the app goes to the background and is checked when it returns; it also locks while in
   the foreground after the same time without a touch. "Never" still locks when the process ends.
 - **Session ended by the server** (refresh refused): back to sign-in with a notice, as on the web
   (`signedOutByServer` in `apps/web/src/session.ts`). The vault locks, the refused refresh token and the

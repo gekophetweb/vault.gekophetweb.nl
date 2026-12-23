@@ -52,6 +52,11 @@ export type SessionDeps = {
   fetch?: typeof fetch;
   now?: () => number;
   /**
+   * Milliseconds on a clock nobody can set, that also runs while the phone sleeps (the time since boot): the auto-lock
+   * runs on it, so setting the phone's clock back doesn't put the lock off (security review 2026-12-23). Left out: `now`.
+   */
+  uptime?: () => number;
+  /**
    * Whether an account-key change also replaces the signing key (`AccountOptions.rotateSignKey`). Left out: the account default (off); the build passes on unless switched off.
    * _layout.tsx sets it from the build (`EXPO_PUBLIC_ROTATE_SIGN_KEY`, see rotate-sign-key.ts). This app starts no account-key change itself.
    */
@@ -168,7 +173,7 @@ export class MobileSession {
 
   constructor(private readonly deps: SessionDeps) {
     this.now = deps.now ?? (() => Date.now());
-    this.autoLock = new AutoLock({ now: this.now, choice: DEFAULT_SETTINGS.autoLock });
+    this.autoLock = new AutoLock({ now: deps.uptime ?? this.now, choice: DEFAULT_SETTINGS.autoLock });
     this.bio = new BiometricUnlock(deps.secrets, deps.settings, this.now);
     this.ready = this.run(() => this.restore());
   }

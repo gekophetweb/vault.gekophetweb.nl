@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
-import { and, eq, lte, sql } from "drizzle-orm";
+import { and, eq, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { loginAttempts, loginKnownNetworks } from "../db/schema.js";
+import { loginAttempts, loginEmailShares, loginKnownNetworks } from "../db/schema.js";
 import { ipBucket, ipNetwork } from "./rate-limit.js";
 
 /**
@@ -22,6 +22,13 @@ export const LOCK_AFTER_SITE = 15;
 export const LOCK_AFTER_EMAIL = 50;
 export const BASE_LOCK_S = 60;
 export const MAX_LOCK_S = 3600;
+/**
+ * The email-wide counter runs per week (of the clock, the same for everyone), and in one week a network adds at most
+ * LOCK_AFTER to it, an IPv6 site LOCK_AFTER_SITE. Without that week, a few networks taking turns would each start over
+ * after DECAY_HOURS while the email-wide counter never did, and six addresses could keep an owner locked out of every new
+ * network (security review 2026-12-23). Now reaching the lock takes ten addresses (four sites), and holding it dozens.
+ */
+export const EMAIL_WEEK_MS = 7 * 86_400_000;
 /** The counter restarts when the last counted attempt is older than this. */
 export const DECAY_HOURS = 24;
 /**
@@ -100,6 +107,7 @@ export async function clearFailures(db: Db, hash: string): Promise<void> {
 /** Deletes rows with no active lock whose last counted attempt is over 24 h old. Returns the count. */
 export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
   const nowTs = sql`${now.toISOString()}::timestamptz`;
+  await db.orm.delete(loginEmailShares).where(lt(loginEmailShares.expiresAt, now));
   await db.orm
     .delete(loginKnownNetworks)
     .where(sql`${loginKnownNetworks.lastOkAt} < ${nowTs} - interval '${sql.raw(String(KNOWN_NETWORK_DAYS))} days'`);
@@ -115,14 +123,18 @@ export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
 
 /**
  * The counters one attempt goes against: this email from this network, from this IPv6 site (null for IPv4 and for an
- * unknown address, where it would be the network again), and from anywhere.
+ * unknown address, where it would be the network again), and from anywhere this week. `share`: what this network (or
+ * site) added to the last one this week.
  */
-export type LockKeys = { pair: string; site: string | null; email: string };
+export type LockKeys = { pair: string; site: string | null; email: string; share: string; weekEnds: Date };
 
-export function lockKeys(secret: string, normalizedEmail: string, ip: string | undefined): LockKeys {
+export function lockKeys(secret: string, normalizedEmail: string, ip: string | undefined, now: Date): LockKeys {
   const site = ip ? ipNetwork(ip) : "";
+  const week = Math.floor(now.getTime() / EMAIL_WEEK_MS);
   return {
-    email: emailHash(secret, normalizedEmail),
+    email: emailHash(secret, `${normalizedEmail}\nweek ${week}`),
+    share: emailHash(secret, `${normalizedEmail}\nweek ${week}\n${site || "unknown"}`),
+    weekEnds: new Date((week + 1) * EMAIL_WEEK_MS),
     site: site.endsWith("::/48") ? emailHash(secret, `${normalizedEmail}\n${site}`) : null,
     // A newline can't be part of an email address, so no email/network pair collides with another.
     pair: emailHash(secret, `${normalizedEmail}\n${ip ? ipBucket(ip) : "unknown"}`),
@@ -150,13 +162,34 @@ export async function rememberNetwork(db: Db, pair: string, now: Date): Promise<
     .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now } });
 }
 
+/** Counts one attempt towards what this network may add to the email-wide counter this week; false when that is used up. */
+async function takeShare(db: Db, keys: LockKeys): Promise<boolean> {
+  const rows = await db.orm
+    .insert(loginEmailShares)
+    .values({ shareHash: keys.share, counted: 1, expiresAt: keys.weekEnds })
+    .onConflictDoUpdate({
+      target: loginEmailShares.shareHash,
+      set: { counted: sql`${loginEmailShares.counted} + 1` },
+      setWhere: lt(loginEmailShares.counted, keys.site ? LOCK_AFTER_SITE : LOCK_AFTER),
+    })
+    .returning({ counted: loginEmailShares.counted });
+  return rows.length > 0;
+}
+
+async function returnShare(db: Db, keys: LockKeys): Promise<void> {
+  await db.orm
+    .update(loginEmailShares)
+    .set({ counted: sql`greatest(${loginEmailShares.counted} - 1, 0)` })
+    .where(eq(loginEmailShares.shareHash, keys.share));
+}
+
 /**
  * Counts one attempt against every counter, before any password work. `locked` (seconds) when
  * one refuses; then nothing stays counted.
  *
- * Email-wide, a network counts only up to its own lock (LOCK_AFTER, LOCK_AFTER_SITE for an IPv6 site). Its later tries,
- * one per lock, are still refused while the email is locked but add nothing: else one patient network would reach that
- * lock in a day or two, and could then hold it.
+ * Email-wide, a network counts only up to its own lock (LOCK_AFTER, LOCK_AFTER_SITE for an IPv6 site), and no more than
+ * that in a week (EMAIL_WEEK_MS). Its later tries are still refused while the email is locked but add nothing: else one
+ * patient network, or a few taking turns, would reach that lock in a day or two, and could then hold it.
  *
  * The site and email-wide counters are skipped for a network where the email signed in lately (`isKnownNetwork`), and with
  * `emailWide: false` (recovery: a 256-bit secret nobody guesses): spread over many networks, someone who only knows
@@ -181,12 +214,15 @@ export async function reserveAttempts(
     if (keys.site && site) await releaseAttempt(db, keys.site, site.tookLock);
     return { locked };
   };
-  if (pair.failed > LOCK_AFTER || (site && site.failed > LOCK_AFTER_SITE)) {
+  if (pair.failed > LOCK_AFTER || (site && site.failed > LOCK_AFTER_SITE) || !(await takeShare(db, keys))) {
     const locked = await lockedFor(db, keys.email, now);
     return locked === null ? { held: { keys, pair, site, email: null } } : refused(locked);
   }
   const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
-  if (!email) return refused((await lockedFor(db, keys.email, now)) ?? 1);
+  if (!email) {
+    await returnShare(db, keys);
+    return refused((await lockedFor(db, keys.email, now)) ?? 1);
+  }
   return { held: { keys, pair, site, email } };
 }
 
@@ -194,7 +230,10 @@ export async function reserveAttempts(
 export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
   await releaseAttempt(db, h.keys.pair, h.pair.tookLock);
   if (h.keys.site && h.site) await releaseAttempt(db, h.keys.site, h.site.tookLock);
-  if (h.email) await releaseAttempt(db, h.keys.email, h.email.tookLock);
+  if (h.email) {
+    await releaseAttempt(db, h.keys.email, h.email.tookLock);
+    await returnShare(db, h.keys);
+  }
 }
 
 /** A success: the counters start over. */

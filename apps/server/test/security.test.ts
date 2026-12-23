@@ -181,6 +181,20 @@ describe("lockout", () => {
     expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" })).status).toBe(200);
   });
 
+  /** Each network rests over 24 hours between its turns, so its own counter starts over, while some try lands every hour. */
+  it.each([
+    ["six IPv4 addresses", 6, 5, (n: number) => `198.51.100.${n + 1}`],
+    ["three IPv6 sites", 3, 15, (n: number, i: number) => `2001:db8:${n + 1}:${(i % 15) + 1}::1`],
+  ])("%s taking turns for over a week can't lock the owner out of a new network (security review 2026-12-23)", async (_name, networks, tries, ip) => {
+    const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 } } });
+    const { authKey } = await registerAndVerify(s);
+    for (let i = 0; i < 200; i++) {
+      if (i > 0) s.now.t += 3_601_000;
+      await s.post("/api/auth/login", loginBody(WRONG), { "cf-connecting-ip": ip(Math.floor(i / tries) % networks, i) });
+    }
+    expect((await s.post("/api/auth/login", loginBody(authKey), { "cf-connecting-ip": "203.0.113.9" })).status).toBe(200);
+  });
+
   it("the email-wide lock never refuses a network the owner signed in from lately, nor recovery", async () => {
     const s = setup(db, { rateLimits: { login: { limit: 1000, windowMs: 60_000 }, recover: { limit: 1000, windowMs: 3_600_000 } } });
     const { authKey } = await registerAndVerify(s);
@@ -224,8 +238,10 @@ describe("lockout", () => {
     const rows = await db.sql`select * from login_attempts order by email_hash`;
     const hmac = (v: string) => createHmac("sha256", s.config.preloginSecret).update(v).digest("hex");
     // One counter for the email from this network, one for the email from anywhere; both only HMACs.
-    expect(rows.map((r) => r.email_hash).sort()).toEqual([hmac("nobody@example.com"), hmac("nobody@example.com\nunknown")].sort());
+    const week = `nobody@example.com\nweek ${Math.floor(s.now.t / (7 * 86_400_000))}`;
+    expect(rows.map((r) => r.email_hash).sort()).toEqual([hmac(week), hmac("nobody@example.com\nunknown")].sort());
     for (const r of rows) expect(r.failed).toBe(1);
+    expect((await db.sql`select share_hash, counted from login_email_shares`)[0]).toEqual({ share_hash: hmac(`${week}\nunknown`), counted: 1 });
     const cols = await db.sql`select column_name from information_schema.columns where table_name = 'users'`;
     const names = cols.map((c) => c.column_name);
     expect(names).not.toContain("failed_logins");

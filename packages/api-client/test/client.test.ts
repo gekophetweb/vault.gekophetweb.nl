@@ -322,12 +322,14 @@ describe("two-factor", () => {
     await expect(client.twoFactorSetup({ authKey: "k" })).resolves.toEqual({ secret: "ABC", otpauthUri: "otpauth://totp/x" });
     await expect(client.twoFactorEnable({ code: "123456" })).resolves.toEqual({});
     await expect(client.twoFactorDisable({ authKey: "k", code: "123456" })).resolves.toEqual({});
-    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+    // Enable and disable refresh right after (see "after a change of the account's credentials").
+    const sent = fetchMock.mock.calls.filter((c) => !String(c[0]).endsWith("/api/auth/refresh"));
+    expect(sent.map((c) => String(c[0]))).toEqual([
       "https://vault.test/api/account/2fa/setup",
       "https://vault.test/api/account/2fa/enable",
       "https://vault.test/api/account/2fa/disable",
     ]);
-    for (const c of fetchMock.mock.calls) expect(auth(c[1]!)).toBe("Bearer old-access");
+    for (const c of sent) expect(auth(c[1]!)).toBe("Bearer old-access");
   });
 });
 
@@ -385,6 +387,41 @@ describe("refresh failure policy", () => {
     ).rejects.toMatchObject({ code: "invalid_credentials" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+});
+
+describe("after a change of the account's credentials (security review 2026-12-23)", () => {
+  const fresh = { accessToken: "new-access", refreshToken: "new-refresh" };
+  const change = (client: ReturnType<typeof setup>["client"]) => [
+    () => client.changePassword({} as never),
+    () => client.commitKeyRotation(ID, {} as never),
+    () => client.twoFactorEnable({ code: "123456" }),
+    () => client.twoFactorDisable({ authKey: "k", code: "123456" }),
+  ];
+
+  it("refreshes right away, so copied tokens of this device stop working", async () => {
+    for (let n = 0; n < 4; n++) {
+      const { client, fetchMock, setTokens } = setup((url) => (url.endsWith("/auth/refresh") ? json(200, fresh) : new Response(null, { status: 204 })));
+      await change(client)[n]!();
+      expect(fetchMock.mock.calls.map((c) => String(c[0]).endsWith("/auth/refresh"))).toEqual([false, true]);
+      expect(JSON.parse(String(fetchMock.mock.calls[1]![1]!.body))).toEqual({ refreshToken: "old-refresh" });
+      expect(setTokens).toHaveBeenCalledWith(fresh);
+    }
+  });
+
+  it("a refresh that doesn't get through doesn't make the change look failed", async () => {
+    const { client, onLoggedOut } = setup((url) => {
+      if (url.endsWith("/auth/refresh")) throw new TypeError("offline");
+      return new Response(null, { status: 204 });
+    });
+    await expect(client.twoFactorEnable({ code: "123456" })).resolves.toEqual({});
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  });
+
+  it("a refused change refreshes nothing", async () => {
+    const { client, fetchMock } = setup(() => json(409, { code: "conflict", message: "no" }));
+    await expect(client.twoFactorEnable({ code: "123456" })).rejects.toMatchObject({ code: "conflict" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

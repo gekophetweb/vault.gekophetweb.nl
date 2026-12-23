@@ -71,9 +71,9 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { PERSONAL_SPACE, type CachedTeams, type HandoverMark, type VaultStorage } from "./storage.js";
+import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
-import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
+import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -453,6 +453,8 @@ export class VaultAccount {
    * leaving it out of the list once.
    */
   private readonly droppedSigned = new Set<string>();
+  /** What was held of dropped teams and vaults (persisted: CachedTeams.droppedCounts), until they are open here again. */
+  private readonly droppedCounts = new Map<string, [string, DroppedRow][]>();
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
@@ -559,7 +561,7 @@ export class VaultAccount {
       crypto: personalCrypto(o.accountKey),
       spaceId: PERSONAL_SPACE,
       userId: o.userId,
-      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Set<string>())),
+      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map<string, boolean>())),
       ...(o.now ? { now: o.now } : {}),
     });
     const account = new VaultAccount(o, dto, keys, sign, personal);
@@ -829,6 +831,7 @@ export class VaultAccount {
       rows: this.personal.heldRows(),
       spaceListVersion: this.lists.acceptedVersion(),
       teamKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+      droppedTeams: [...this.tombstones].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
     };
   }
 
@@ -1051,6 +1054,7 @@ export class VaultAccount {
   /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
+    if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
@@ -1063,6 +1067,26 @@ export class VaultAccount {
     await this.saveCache();
     if (s) await s.wipe(this.storage, this.userId);
     else await this.storage.removeSpace(this.userId, teamId);
+  }
+
+  /**
+   * Before a team or vault goes from this device: the save counts of its rows stay. A server can leave it out of one list
+   * and serve older saves in it once the user took it back, with nothing left here to compare them with (security review
+   * 2026-12-23). Rows whose count can't be read now (locked) stay as ciphertext only of the user's own vaults.
+   */
+  private async keepCounts(s: TeamSpace): Promise<void> {
+    const own = this.personalIds.has(s.id) || this.lists.entry(s.id)?.kind === "personal";
+    const rows = new Map(this.droppedCounts.get(s.id) ?? []);
+    const add = (k: string, d: DroppedRow) => rows.set(k, mergeDropped(rows.get(k), d));
+    if (s.vault) for (const [k, d] of await s.vault.heldCounts()) add(k, d);
+    else {
+      const slot = await this.storage.load(this.userId, s.id).catch(() => null);
+      for (const [k, d] of slot?.dropped ?? []) add(k, d);
+      for (const i of slot?.items ?? []) add("i:" + i.id, { row: i });
+      for (const f of slot?.folders ?? []) add("f:" + f.id, { row: f });
+    }
+    const kept = [...rows].flatMap(([k, d]): [string, DroppedRow][] => (own ? [[k, d]] : d.count !== undefined ? [[k, { count: d.count }]] : []));
+    if (kept.length > 0) this.droppedCounts.set(s.id, kept);
   }
 
   private async activate(s: TeamSpace): Promise<void> {
@@ -1090,6 +1114,8 @@ export class VaultAccount {
       // A fresh device takes no first team key until another device (or the user) vouched for its view.
       unvouched: () => this.lists.unvouched(),
       vaultRekey: (id) => this.lists.vaultRekey(id),
+      droppedCounts: (id) => this.droppedCounts.get(id),
+      countsTaken: (id) => void this.droppedCounts.delete(id),
       anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
       ...(this.signedRosters
         ? {
@@ -1106,6 +1132,8 @@ export class VaultAccount {
               ...(this.ownFormer ? { ownFormer: this.ownFormer } : {}),
               replacedSignKeys: () => this.lists.formerSignKeys(),
               versionAtKeyChange: (id: string) => this.lists.teamRekey(id),
+              keyKnown: (id: string) => this.lists.teamKeyKnown(id),
+              noteKeyKnown: (id: string, version: number) => void this.lists.addTeamKeyKnown(id, version),
             },
           }
         : {}),
@@ -1600,8 +1628,11 @@ export class VaultAccount {
     const gen = this.lockGen;
     const unknown = () => new VaultError("unknown_team", "Accept the invite to this team first");
     const e = this.lists.entry(teamId);
-    if (e?.state !== "known" || e.kind !== "team") throw unknown();
     const s = this.spaces.get(teamId);
+    // Left (or removed) before and invited again: the entry says "dropped" until this check passes. An admin of a signed
+    // team can't confirm anyone without it, so asking for an acknowledgement first would leave both sides stuck.
+    const back = e?.state === "dropped" && s?.dto.status === "accepted";
+    if (!e || e.kind !== "team" || (e.state !== "known" && !back)) throw unknown();
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
     // The server names the admin only once one opened this member's confirmation (404 before), and answers 409
@@ -1631,7 +1662,11 @@ export class VaultAccount {
           const before = this.lists.entry(teamId)?.trust;
           // A new check replaces the stored one: written strictly after it, even when this clock is behind.
           const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
+          const returning = back && this.lists.entry(teamId)?.state === "dropped";
+          if (returning && !this.spaces.has(teamId)) throw unknown();
+          if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
+          if (returning) await this.takeBack(teamId);
           await this.saveCache();
           this.emit();
         });
@@ -1721,6 +1756,23 @@ export class VaultAccount {
       this.checkLevels.forTeam(teamId),
     );
     return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, { seq: list.body.seq, h }) });
+  }
+
+  /**
+   * A team dropped before that the user checked with an admin of: the check says more than an acknowledgement would
+   * (`acknowledgeTeam`). Its key still comes only from a list that starts from that check, never below the version it
+   * was dropped at. Inside `exclusive`; the caller saves.
+   */
+  private async takeBack(teamId: string): Promise<void> {
+    this.known.add(teamId);
+    this.keepFloor(teamId);
+    this.tombstones.delete(teamId);
+    const s = this.spaces.get(teamId);
+    if (!s?.rejoin) return;
+    s.rejoin = false;
+    // Confirmed meanwhile: the key offered then can be judged now.
+    s.offer(s.dto, this.clock().toISOString());
+    await this.activate(s);
   }
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
@@ -1939,6 +1991,7 @@ export class VaultAccount {
    */
   private async sendReconfirm(teamId: string, userId: string, keys: { signPublicKey: string; publicKey: string; keySig: string }): Promise<void> {
     for (let attempt = 1; ; attempt++) {
+      await this.noteReplacedKeys(teamId, userId, keys.publicKey);
       try {
         await this.withKey(teamId, async (key, ref, ready) => {
           const current = this.requireList(teamId, ref);
@@ -1962,6 +2015,20 @@ export class VaultAccount {
     }
     // The new list is the team's now: pick it up.
     await this.refreshTeams();
+  }
+
+  /**
+   * Whoever had the encryption key a re-confirm replaces may know the team's key: this admin owes the team a new one,
+   * whatever the server says (`teamKeyKnown`). Recorded before the re-confirm is sent: the server could keep its answer.
+   */
+  private async noteReplacedKeys(teamId: string, userId: string, publicKey: string): Promise<void> {
+    const s = this.spaces.get(teamId);
+    const listed = s?.roster?.current()?.body.members.find((m) => m.userId === userId);
+    if (!s || !listed || listed.publicKey === publicKey) return;
+    await this.exclusive(async () => {
+      if (this.lists.addTeamKeyKnown(teamId, s.version)) await this.saveCache();
+    });
+    await this.uploadSpaceList();
   }
 
   /**
@@ -2473,7 +2540,8 @@ export class VaultAccount {
    * A team this user administers, with an open vault, that the server or a removal made here says needs a new key,
    * or whose trusted list still has this user's encryption key from before an account-key change (account-key new
    * keypair design §3.2): whoever had the old account key holds that key, so a key change is owed whatever the
-   * server says.
+   * server says. The same while the team is on a key the space list says such a person may know (`teamKeyKnown`): a
+   * hand-over puts the new encryption key in the list at the change itself, and a re-confirm does so for a member.
    *
    * Accepted risk (voluntary leaves): a member's own leave reaches admins only through the server (`rotationPending`,
    * `pendingRemovals`). A server that hides a departure from the signed list is caught in `rotateWith`
@@ -2484,7 +2552,7 @@ export class VaultAccount {
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
     return (
       this.canRotate(s) &&
-      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || this.teamKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
     );
   }
 
@@ -2492,6 +2560,11 @@ export class VaultAccount {
   private vaultKeyKnown(s: TeamSpace): boolean {
     const rekey = this.lists.vaultRekey(s.id);
     return !!rekey && s.version <= rekey.v;
+  }
+
+  /** True for a team still on a key someone who had this user's, or a re-confirmed member's, old account key may know. */
+  private teamKeyKnown(s: TeamSpace): boolean {
+    return !this.isPersonal(s.id) && s.version > 0 && s.version <= this.lists.teamKeyKnown(s.id);
   }
 
   /** Throws VAULT_KEY_CHANGE_NEEDED for such a vault: nothing new is sent under a key someone else may know. */
@@ -2870,7 +2943,7 @@ export class VaultAccount {
   /**
    * Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet).
    * The user's other devices trust it too, unless this device dropped it before (then it waits for
-   * an acknowledgement, see `rejoinedTeams`).
+   * an acknowledgement, see `rejoinedTeams`, or for the check with the admin, see `checkWithAdmin`).
    */
   async acceptInvite(inviteId: string): Promise<void> {
     const teamId =
@@ -2946,7 +3019,10 @@ export class VaultAccount {
   /** The user's own leave or delete: wiped here, and dropped in the space list. */
   private async forget(teamId: string): Promise<void> {
     await this.exclusive(async () => {
+      const here = this.spaces.has(teamId);
       await this.dropTeam(teamId);
+      // One the user leaves goes altogether; of one the server hid first, the counts stay.
+      if (here) this.droppedCounts.delete(teamId);
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.personalIds.delete(teamId);
       this.lists.set(teamId, { state: "dropped", kind, highestVersion: this.tombstones.get(teamId) ?? 0 });
@@ -2966,32 +3042,29 @@ export class VaultAccount {
   // ---- moving items ----
 
   /**
-   * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
-   * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
-   * changes is synced first; one that still has unsynced changes is refused. Its password history goes along only to
-   * a personal vault, never to a team.
-   */
-  /**
    * Of `items` (items the server says moved from the personal vault into a team), the ones an open team of this
-   * account holds after syncing it: only those personal copies go (Vault movedTo). A team whose sync didn't reach the
-   * server confirms nothing, nor a team copy that is an older save than the personal one (eighth review).
+   * account holds after syncing it: true with the same content (only those personal copies go, Vault movedTo), false
+   * with other content. A member picks the id and the save count of what they write, so neither proves a move
+   * (security review 2026-12-23). A team whose sync didn't reach the server confirms nothing, nor a team copy that is
+   * an older save than the personal one (eighth review).
    */
-  async heldInTeams(items: readonly { id: string; editSeq?: number }[]): Promise<ReadonlySet<string>> {
-    const want = new Map(items.map((i) => [i.id, i.editSeq]));
-    const held = new Set<string>();
+  async heldInTeams(items: readonly { id: string; payload?: ItemPayload }[]): Promise<ReadonlyMap<string, boolean>> {
+    // A move to a team leaves the password history behind.
+    const content = ({ passwordHistory: _, editSeq: __, ...rest }: ItemPayload) => JSON.stringify(rest);
+    const want = new Map(items.map((i) => [i.id, i.payload]));
+    const held = new Map<string, boolean>();
     for (const s of [...this.spaces.values()]) {
       const vault = s.vault;
-      if (!vault || held.size === want.size) continue;
+      if (!vault) continue;
       try {
         const before = vault.pullsDone();
         await vault.sync();
         // A stale cache confirms nothing: only a pull that completed just now counts.
         if (vault.pullsDone() === before) continue;
         for (const i of vault.items()) {
-          if (!want.has(i.id)) continue;
-          const seq = want.get(i.id);
-          if (seq !== undefined && olderSave({ editSeq: seq } as ItemPayload, i.payload)) continue;
-          held.add(i.id);
+          if (!want.has(i.id) || held.get(i.id)) continue;
+          const mine = want.get(i.id);
+          held.set(i.id, !mine || (!olderSave(mine, i.payload) && content(mine) === content(i.payload)));
         }
       } catch {
         // Locked, closed or offline: nothing confirmed by this team.
@@ -3000,6 +3073,12 @@ export class VaultAccount {
     return held;
   }
 
+  /**
+   * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
+   * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
+   * changes is synced first; one that still has unsynced changes is refused. Its password history goes along only to
+   * a personal vault, never to a team.
+   */
   async moveToTeam(itemId: string, teamId: string, folderId: string | null): Promise<void> {
     const openTeam = () => {
       this.currentKey(teamId);
@@ -3193,6 +3272,7 @@ export class VaultAccount {
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
+      for (const d of cached.droppedCounts ?? []) this.droppedCounts.set(d.teamId, d.rows);
       for (const r of cached.pendingResets ?? []) this.pendingResets.set(r.teamId, r.replaces);
       const mismatched = new Set(cached.anchorMismatch ?? []);
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
@@ -3270,6 +3350,7 @@ export class VaultAccount {
       known: [...this.known],
       witnessed: [...this.witnessed],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
+      ...(this.droppedCounts.size > 0 ? { droppedCounts: [...this.droppedCounts].map(([teamId, rows]) => ({ teamId, rows })) } : {}),
       personal: [...this.personalIds],
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),

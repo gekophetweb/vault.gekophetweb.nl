@@ -65,6 +65,11 @@ export type HeldVault = {
    * (a request from outside its IP allowlist), so a new keypair still carries it.
    */
   teamKeys?: readonly HeldTeamKey[];
+  /**
+   * The newest key version this device held of each team dropped from it: one the server only hid can be listed again
+   * after the change, and its next key then go to the keys replaced now.
+   */
+  droppedTeams?: readonly { teamId: string; keyVersion: number }[];
 };
 
 export type RotateAccountKeyInput = {
@@ -195,7 +200,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
               undefined,
               // Only as held here: a server naming a higher version would keep the account's devices from noticing a
               // later team key that went to the keys replaced now.
-              keyVersions([], held?.teamKeys ?? []),
+              keyVersions([], [...(held?.teamKeys ?? []), ...(held?.droppedTeams ?? [])]),
             ),
             baseRevision: s.spaceList.revision,
           }
@@ -273,7 +278,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
 }
 
 /** The newest key version of each team (by lowercased id), as the server lists it or as this device holds it, whichever is higher. */
-function keyVersions(teams: readonly { id: string; keyVersion: number | null }[], held: readonly HeldTeamKey[]): Map<string, number> {
+function keyVersions(teams: readonly { id: string; keyVersion: number | null }[], held: readonly { teamId: string; keyVersion: number }[]): Map<string, number> {
   const out = new Map<string, number>();
   for (const t of [...teams.map((t) => ({ teamId: t.id, keyVersion: t.keyVersion ?? 0 })), ...held]) {
     const id = t.teamId.toLowerCase();

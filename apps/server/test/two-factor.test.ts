@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRecoveryMaterial, decrypt, deriveRecoveryAuth, fromB64url, fromUtf8, generateTotp, rewrapForNewPassword, utf8 } from "@vault/core";
-import { EMAIL, FAST, bearer, loginBody, loginOk, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
+import { EMAIL, FAST, bearer, loginBody, loginOk, refreshed, registerAndVerify, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 
 const { db } = withTestDb();
@@ -13,9 +13,9 @@ const body = async (res: Response) => (await res.json()) as { code: string };
 async function withAccount() {
   const s = setup(db);
   const { authKey } = await registerAndVerify(s);
-  const { accessToken, userId } = await loginOk(s, authKey);
+  const { accessToken, refreshToken, userId } = await loginOk(s, authKey);
   const auth = bearer(accessToken);
-  return { s, authKey, auth, userId };
+  return { s, authKey, auth, refreshToken, userId };
 }
 
 async function enabled(s: Setup, auth: Record<string, string>, authKey: string) {
@@ -68,14 +68,14 @@ describe("2fa setup and enable", () => {
   });
 
   it("enable moves pending to the live secret, audits 2fa_enabled, and setup is then a conflict", async () => {
-    const { s, auth, authKey } = await withAccount();
+    const { s, auth, authKey, refreshToken } = await withAccount();
     await enabled(s, auth, authKey);
     const [row] = await db.sql`select * from users`;
     expect(row!.totp_login_secret_enc).toMatch(/^v1\./);
     expect(row!.totp_login_pending_enc).toBeNull();
     expect(Number(row!.totp_login_last_step)).toBe(Math.floor(s.now.t / 30_000));
     expect(await db.sql`select 1 from audit_log where event = '2fa_enabled'`).toHaveLength(1);
-    expect((await s.post("/api/account/2fa/setup", { authKey }, auth)).status).toBe(409);
+    expect((await s.post("/api/account/2fa/setup", { authKey }, await refreshed(s, refreshToken))).status).toBe(409);
   });
 });
 
@@ -157,8 +157,9 @@ describe("login with 2FA", () => {
 
 describe("2fa disable", () => {
   it("needs the authKey and a fresh code, then clears everything and audits", async () => {
-    const { s, auth, authKey } = await withAccount();
-    const { secret } = await enabled(s, auth, authKey);
+    const { s, auth: first, authKey, refreshToken } = await withAccount();
+    const { secret } = await enabled(s, first, authKey);
+    const auth = await refreshed(s, refreshToken);
     s.now.t += 30_000;
     const codeNow = await codeAt(secret, s.now.t);
 
@@ -193,6 +194,8 @@ describe("2fa toggling signs out other sessions", () => {
     const other = await loginOk(s, authKey);
     await enabled(s, bearer(current.accessToken), authKey);
     expect((await refresh(s, other.refreshToken)).status).toBe(401);
+    // Its access token ended (whoever copied it is out); the device refreshes and goes on.
+    expect((await s.app.request("/api/account", { headers: bearer(current.accessToken) })).status).toBe(401);
     expect((await refresh(s, current.refreshToken)).status).toBe(200);
   });
 
@@ -208,18 +211,20 @@ describe("2fa toggling signs out other sessions", () => {
     const res = await s.post("/api/account/2fa/disable", { authKey, code }, bearer(current.accessToken));
     expect(res.status).toBe(204);
     expect((await refresh(s, other.refreshToken)).status).toBe(401);
+    // Its access token ended (whoever copied it is out); the device refreshes and goes on.
+    expect((await s.app.request("/api/account", { headers: bearer(current.accessToken) })).status).toBe(401);
     expect((await refresh(s, current.refreshToken)).status).toBe(200);
   });
 });
 
 describe("account info", () => {
   it("GET /api/account shows twoFactorEnabled once 2FA is confirmed, not while pending", async () => {
-    const { s, auth, authKey } = await withAccount();
-    const info = async () => (await (await s.app.request("/api/account", { headers: auth })).json()) as { twoFactorEnabled: boolean };
+    const { s, auth, authKey, refreshToken } = await withAccount();
+    const info = async (h = auth) => (await (await s.app.request("/api/account", { headers: h })).json()) as { twoFactorEnabled: boolean };
     await s.post("/api/account/2fa/setup", { authKey }, auth);
     expect((await info()).twoFactorEnabled).toBe(false);
     await enabled(s, auth, authKey);
-    expect((await info()).twoFactorEnabled).toBe(true);
+    expect((await info(await refreshed(s, refreshToken))).twoFactorEnabled).toBe(true);
   });
 });
 
@@ -230,19 +235,20 @@ describe("a 2FA setup that was started but not confirmed", () => {
   async function started() {
     const s = setup(db);
     const { acct, authKey } = await registerAndVerify(s);
-    const auth = bearer((await loginOk(s, authKey)).accessToken);
+    const session = await loginOk(s, authKey);
+    const auth = bearer(session.accessToken);
     const res = await s.post("/api/account/2fa/setup", { authKey }, auth);
     expect(res.status).toBe(200);
     const { secret } = (await res.json()) as { secret: string };
     expect(await pendingOf()).not.toBeNull();
     const next = await rewrapForNewPassword(acct.secrets.accountKey, "another long password", FAST);
-    return { s, acct, authKey, auth, secret, next };
+    return { s, acct, authKey, auth, refreshToken: session.refreshToken, secret, next };
   }
 
   it("can't be confirmed any more after a password change", async () => {
-    const { s, authKey, auth, secret, next } = await started();
+    const { s, authKey, auth, refreshToken, secret, next } = await started();
     expect((await s.post("/api/account/password", { currentAuthKey: authKey, ...next }, auth)).status).toBe(204);
-    expect((await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, auth)).status).toBe(400);
+    expect((await s.post("/api/account/2fa/enable", { code: await codeAt(secret, s.now.t) }, await refreshed(s, refreshToken))).status).toBe(400);
     expect(await pendingOf()).toBeNull();
   });
 

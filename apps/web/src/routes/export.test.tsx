@@ -303,7 +303,7 @@ describe("export page: teams", () => {
     );
     await user.click(screen.getByRole("radio", { name: "Export this team" }));
     await user.click(screen.getByRole("radio", { name: /csv/i }));
-    expect(screen.getByText(/get a ' in front/)).toBeTruthy();
+    expect(screen.getByText(/gets a ' in front/)).toBeTruthy();
     await user.type(screen.getByLabelText("Master password"), w.server.password);
     await user.click(screen.getByRole("button", { name: "Download unencrypted file" }));
     await waitFor(() => expect(download).toHaveBeenCalled());

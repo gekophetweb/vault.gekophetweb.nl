@@ -204,6 +204,18 @@ export function createApiClient(opts: ApiClientOptions) {
     return parsed.data;
   }
 
+  /**
+   * A change of the account's credentials, after which the server refuses this device's access token. Refreshed right
+   * away, not at the next request: that makes the refresh token used until now a replaced one, so a copy someone took
+   * from this device is worth nothing (security review 2026-12-23). The change went through whatever comes of it: a
+   * refresh that failed is done by the next request, and an ended session is told by onLoggedOut.
+   */
+  async function credentialChange<Res extends z.ZodTypeAny>(method: Method, path: string, body: unknown, res: Res): Promise<z.infer<Res>> {
+    const out = await call(method, path, body, res, true);
+    await refreshOnce(null).catch(() => undefined);
+    return out;
+  }
+
   const enc = encodeURIComponent;
   const syncPath = (path: string, since?: number, epoch?: string): string => {
     const q = [...(since === undefined ? [] : [`since=${since}`]), ...(epoch === undefined ? [] : [`epoch=${enc(epoch)}`])];
@@ -240,7 +252,7 @@ export function createApiClient(opts: ApiClientOptions) {
     changePassword: (
       b: In<typeof S.ChangePasswordRequest>,
     ): Promise<Out<typeof S.ChangePasswordResponse>> =>
-      call("POST", "/api/account/password", b, S.ChangePasswordResponse, true),
+      credentialChange("POST", "/api/account/password", b, S.ChangePasswordResponse),
     changeRecoveryKey: (
       b: In<typeof S.ChangeRecoveryKeyRequest>,
     ): Promise<Out<typeof S.ChangeRecoveryKeyResponse>> =>
@@ -257,7 +269,7 @@ export function createApiClient(opts: ApiClientOptions) {
       rotationId: string,
       b: In<typeof S.CommitKeyRotationRequest>,
     ): Promise<Out<typeof S.CommitKeyRotationResponse>> =>
-      call("POST", `/api/account/key-rotation/${enc(rotationId)}/commit`, b, S.CommitKeyRotationResponse, true),
+      credentialChange("POST", `/api/account/key-rotation/${enc(rotationId)}/commit`, b, S.CommitKeyRotationResponse),
     twoFactorSetup: (
       b: In<typeof S.TwoFactorSetupRequest>,
     ): Promise<Out<typeof S.TwoFactorSetupResponse>> =>
@@ -265,11 +277,11 @@ export function createApiClient(opts: ApiClientOptions) {
     twoFactorEnable: (
       b: In<typeof S.TwoFactorEnableRequest>,
     ): Promise<Out<typeof S.TwoFactorEnableResponse>> =>
-      call("POST", "/api/account/2fa/enable", b, S.TwoFactorEnableResponse, true),
+      credentialChange("POST", "/api/account/2fa/enable", b, S.TwoFactorEnableResponse),
     twoFactorDisable: (
       b: In<typeof S.TwoFactorDisableRequest>,
     ): Promise<Out<typeof S.TwoFactorDisableResponse>> =>
-      call("POST", "/api/account/2fa/disable", b, S.TwoFactorDisableResponse, true),
+      credentialChange("POST", "/api/account/2fa/disable", b, S.TwoFactorDisableResponse),
     deleteAccount: (
       b: In<typeof S.DeleteAccountRequest>,
     ): Promise<Out<typeof S.DeleteAccountResponse>> =>

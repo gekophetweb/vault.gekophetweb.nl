@@ -8,7 +8,7 @@ export type AuthEnv = { Variables: { userId: string; sessionId: string } };
 
 const unauthorized = { code: "unauthorized", message: "Authentication required" } as const;
 
-/** Valid access JWT (HS256, not expired) whose session exists, is not revoked and is under 30 days old. */
+/** Valid access JWT (HS256, not expired) whose session exists, is not revoked, still has its token generation and is under 30 days old. */
 export function requireAuth(deps: AppDeps) {
   return createMiddleware<AuthEnv>(async (c, next) => {
     const header = c.req.header("authorization");
@@ -19,7 +19,7 @@ export function requireAuth(deps: AppDeps) {
     const [row] = await deps.db.orm
       .select({ id: sessions.id, createdAt: sessions.createdAt })
       .from(sessions)
-      .where(and(eq(sessions.id, claims.sessionId), eq(sessions.userId, claims.userId), isNull(sessions.revokedAt)))
+      .where(and(eq(sessions.id, claims.sessionId), eq(sessions.userId, claims.userId), eq(sessions.tokenGen, claims.gen), isNull(sessions.revokedAt)))
       .limit(1);
     if (!row || row.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return c.json(unauthorized, 401);
     c.set("userId", claims.userId);

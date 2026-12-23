@@ -6,6 +6,7 @@ import { ActivityIndicator, View } from "react-native";
 import { createClipboardGuard } from "../src/platform/expo-clipboard";
 import { ExpoFs } from "../src/platform/expo-fs";
 import { ExpoSecrets } from "../src/platform/expo-secrets";
+import { uptime } from "../src/platform/uptime";
 import { FileSettings } from "../src/platform/settings";
 import { rotateSignKeyFromEnv } from "../src/rotate-sign-key";
 import { MobileSession } from "../src/session";
@@ -25,6 +26,7 @@ function getSession(): MobileSession {
       secrets: new ExpoSecrets(),
       settings: new FileSettings(fs, `${fs.documentRoot}/settings.json`),
       deviceName: Device.modelName ?? "Android phone",
+      uptime,
       allowDevHttp: Constants.expoConfig?.extra?.devHttp === true,
       // Written out in full: Expo inlines EXPO_PUBLIC_ variables only for literal `process.env.NAME` reads.
       rotateSignKey: rotateSignKeyFromEnv(process.env.EXPO_PUBLIC_ROTATE_SIGN_KEY),

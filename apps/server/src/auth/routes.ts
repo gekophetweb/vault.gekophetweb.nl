@@ -350,7 +350,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/login", ipRateLimit("login", limits.login, deps.clock), networkRateLimit("login", limits.login, deps.clock), async (c) => {
     const b = await parseBody(c, S.LoginRequest);
     const email = normEmail(b.email);
-    const keys = lockKeys(config.preloginSecret, email, clientIp(c));
+    const keys = lockKeys(config.preloginSecret, email, clientIp(c), deps.clock());
 
     // Before any Argon2 work: refuses while locked, otherwise counts this attempt up front, per
     // email and network and per email. Keyed by email (known or not) so a lock reveals nothing.
@@ -427,7 +427,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(eq(userKeys.userId, u.id))
       .limit(1);
     return c.json({
-      accessToken: await signAccessToken(config, now, { userId: u.id, sessionId }),
+      accessToken: await signAccessToken(config, now, { userId: u.id, sessionId, gen: 0 }),
       refreshToken: refresh.token,
       kdf: u.kdfParams as KdfParams,
       salt: u.kdfSalt,
@@ -465,11 +465,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         .update(sessions)
         .set({ refreshTokenHash: next.hash, prevRefreshTokenHash: h, rotatedAt: now, lastSeenAt: now })
         .where(and(eq(sessions.id, sessionId), eq(sessions.refreshTokenHash, h), isNull(sessions.revokedAt)))
-        .returning({ id: sessions.id });
+        .returning({ gen: sessions.tokenGen });
       // Lost a concurrent rotation of the same token: the other request won, nothing to revoke.
       if (rotated.length === 0) return superseded();
       return c.json({
-        accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId }),
+        accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId, gen: rotated[0]!.gen }),
         refreshToken: next.token,
       });
     }

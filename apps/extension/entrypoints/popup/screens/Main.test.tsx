@@ -452,9 +452,16 @@ describe("Main", () => {
 
   it("shows the sync status line", async () => {
     answer({ suggested: [], items: [] });
-    render(<Main state={unlocked({ status: { pending: 2, lastError: "Can't reach the server." } })} onSettings={() => undefined} />);
+    render(<Main state={unlocked({ status: { pending: 2, lastError: "Can't reach the server.", warnings: [] } })} onSettings={() => undefined} />);
     expect(screen.getByRole("status").textContent).toContain("2 changes waiting to sync");
     expect(screen.getByRole("status").textContent).toContain("Can't reach the server.");
+  });
+
+  it("shows every warning of the vaults, next to a sync error", async () => {
+    answer({ suggested: [], items: [] });
+    render(<Main state={unlocked({ status: { pending: 0, lastError: "Server error", warnings: ["Ops: older", "My vault: older too"] } })} onSettings={() => undefined} />);
+    expect(screen.getAllByRole("alert").map((x) => x.textContent)).toEqual(["Ops: older", "My vault: older too"]);
+    expect(screen.getByRole("status").textContent).toContain("Server error");
   });
 
   it("opens the details of a row and goes back", async () => {

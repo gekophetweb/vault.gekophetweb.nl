@@ -248,6 +248,11 @@ export function Main({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
+      {state.status.warnings.map((w) => (
+        <p key={w} className="notice" role="alert">
+          {w}
+        </p>
+      ))}
       {(state.status.pending > 0 || state.status.lastError) && (
         <p className="sync-status" role="status">
           {state.status.pending > 0 && `${state.status.pending} change${state.status.pending === 1 ? "" : "s"} waiting to sync. `}

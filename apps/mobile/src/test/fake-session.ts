@@ -52,7 +52,7 @@ export class FakeSession {
     submit: async () => true,
     submitQr: async () => true,
   };
-  status: { pending: number; error: string | null; rejected: number } = { pending: 0, error: null, rejected: 0 };
+  status: { pending: number; error: string | null; rejected: number; warnings: string[] } = { pending: 0, error: null, rejected: 0, warnings: [] };
   private readonly dataListeners = new Set<() => void>();
 
   readonly signIn = jest.fn<Promise<void>, [email: string, password: string]>(async () => {});

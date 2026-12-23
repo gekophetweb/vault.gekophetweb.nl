@@ -11,14 +11,14 @@ export const EMAIL = "Alice@Example.com";
 export const START = Date.parse("2026-01-01T00:00:00Z");
 
 /** A fresh app (and so fresh rate limiters) with a controllable clock. */
-export function setup(db: Db, opts: { rateLimits?: AppDeps["rateLimits"]; now?: number; trustedProxies?: string[] } = {}) {
+export function setup(db: Db, opts: { rateLimits?: AppDeps["rateLimits"]; now?: number; trustedProxies?: string[]; syncGate?: AppDeps["syncGate"] } = {}) {
   const now = { t: opts.now ?? START };
   const mailer = new MemoryMailer();
   const config = testConfig({
     kdfMin: { memoryKiB: 1024, iterations: 1 },
     ...(opts.trustedProxies ? { trustedProxies: opts.trustedProxies } : {}),
   });
-  const app = createApp({ config, db, mailer, clock: () => new Date(now.t), rateLimits: opts.rateLimits });
+  const app = createApp({ config, db, mailer, clock: () => new Date(now.t), rateLimits: opts.rateLimits, syncGate: opts.syncGate });
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
     app.request(path, {
       method: "POST",
@@ -55,11 +55,18 @@ export async function loginOk(s: Setup, authKey: string, totpCode?: string) {
   return (await res.json()) as { accessToken: string; refreshToken: string; userId: string };
 }
 
+/** The bearer header after a refresh, which a change of credentials makes the device do (its access token ends). */
+export async function refreshed(s: Setup, refreshToken: string) {
+  const res = await s.post("/api/auth/refresh", { refreshToken });
+  expect(res.status).toBe(200);
+  return bearer(((await res.json()) as { accessToken: string }).accessToken);
+}
+
 /** Registers, verifies and logs in a user; returns their bearer header. */
 export async function newUser(s: Setup, email: string) {
   const reg = await registerAndVerify(s, email);
   const res = await s.post("/api/auth/login", loginBody(reg.authKey, email));
   expect(res.status).toBe(200);
-  const body = (await res.json()) as { accessToken: string; userId: string };
-  return { auth: bearer(body.accessToken), userId: body.userId, keys: reg.keys, authKey: reg.authKey };
+  const body = (await res.json()) as { accessToken: string; refreshToken: string; userId: string };
+  return { auth: bearer(body.accessToken), refreshToken: body.refreshToken, userId: body.userId, keys: reg.keys, authKey: reg.authKey };
 }

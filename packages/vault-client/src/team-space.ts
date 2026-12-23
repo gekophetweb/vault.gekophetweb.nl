@@ -19,7 +19,7 @@ import {
 } from "@vault/core";
 import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { HandoverMark, VaultStorage } from "./storage.js";
+import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
 
 /** True when the entry's own signing key vouches for its encryption key: the user's, before an account-key change. */
@@ -84,6 +84,10 @@ export type ActivateContext = {
    * a key above version `v` is taken only when it is in `keys`. Its key links prove nothing, nor does a member list.
    */
   vaultRekey?(teamId: string): { v: number; keys: ReadonlySet<string> } | undefined;
+  /** What was held of the team before it was dropped from this device (CachedTeams.droppedCounts). */
+  droppedCounts?(teamId: string): readonly [string, DroppedRow][] | undefined;
+  /** The team's vault is open with them, and saved them. */
+  countsTaken?(teamId: string): void;
 };
 
 /** SyncError code: no other device confirmed this device's view of the account yet; the team waits (closed). */
@@ -123,6 +127,10 @@ export type SignedContext = {
   replacedSignKeys?: () => ReadonlySet<string>;
   /** The team's key version at the account's last account-key change (0: none known), see SENT_TO_OLD_KEY. */
   versionAtKeyChange?: (teamId: string) => number;
+  /** The newest version of the team's key someone else may know (SpaceListSync.teamKeyKnown), see TEAM_KEY_STILL_KNOWN. */
+  keyKnown?: (teamId: string) => number;
+  /** Records in the space list that the team's keys up to `version` went to keys this user replaced. */
+  noteKeyKnown?: (teamId: string, version: number) => void;
 };
 
 /**
@@ -164,6 +172,12 @@ export const LISTED_WITH_OTHER_KEYS =
 /** Said when a team got a new key after this user's account-key change, but its list still has their replaced keys. */
 export const SENT_TO_OLD_KEY =
   "This team's new key was made for the account key you replaced, so someone who has your old key may be able to read this team. Don't save anything here until an admin has checked your new key with you.";
+/**
+ * Said to a member whose new keys an admin checked, while the team is still on a key that whoever had their old account
+ * key may know. An admin's own device makes the new key itself, and says what stops it.
+ */
+export const TEAM_KEY_STILL_KNOWN =
+  "This team still uses a key that someone who has your old account key may know. Don't save anything here until an admin has opened the vault, so that the team gets a new key.";
 /**
  * SyncError code: the account's devices saw two histories of this team's member list (design §5.5): the
  * team is closed until a new check with an admin.
@@ -222,8 +236,9 @@ export class TeamSpace {
   /** Why the last key rotation, or opening or verifying the team key, failed; null after a success. */
   lastError: SyncError | null = null;
   /**
-   * What the trusted list says about this user's own keys, when that is wrong (`checkOwnEntry`): apart from `lastError`,
-   * so nothing else that goes wrong or right here hides it. Judged again after every walk that ends trusted.
+   * What the team's list says about this user's own keys, when that is wrong: apart from `lastError`, so nothing else that
+   * goes wrong or right here hides it. Judged again after every walk that ends trusted (`checkOwnEntry`), and without a
+   * check for the team by the newest list that opens (`warnIfListedWithOtherKeys`).
    */
   ownEntryError: SyncError | null = null;
   /**
@@ -429,6 +444,7 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) return;
       if (!this.vault) {
+        const dropped = ctx.droppedCounts?.(this.id);
         this.vault = await Vault.open({
           api: spaceApi(ctx.api, this.id),
           storage: ctx.storage,
@@ -437,7 +453,9 @@ export class TeamSpace {
           userId: ctx.userId,
           now: ctx.clock,
           holdWrites: (v) => v <= (ctx.vaultRekey?.(this.id)?.v ?? 0),
+          ...(dropped ? { dropped } : {}),
         });
+        if (dropped) ctx.countsTaken?.(this.id);
         this.vaultVersion = version;
         if (!ctx.stillUnlocked()) {
           // Locked while the vault was opening: it must not stay unlocked.
@@ -572,8 +590,9 @@ export class TeamSpace {
   ): Promise<TeamTrust | undefined> {
     const rt = this.roster!;
     let lists: RosterListDto[] | null = null;
-    // Once the first list holding this user is known to be someone else's, no list of its own comes before it.
-    if (this.firstSigner === undefined || this.firstSigner === ctx.userId) {
+    // Once the first list holding this user is known to be someone else's, no list of its own comes before it. A warning
+    // about the user's own entry is looked at again every time: an admin may have put it right.
+    if (this.firstSigner === undefined || this.firstSigner === ctx.userId || this.ownEntryError !== null) {
       try {
         lists = await sc.rosters(this.id, 0);
       } catch {
@@ -602,6 +621,9 @@ export class TeamSpace {
    * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me). An entry under a signing
    * key this account replaced (`former`), with the encryption key that key vouched for, is the user's own from before
    * an account-key change, not a swap.
+   *
+   * The newest such list that holds this user decides, and without one the warning stays as it is (`ownEntryError`,
+   * which a sync doesn't clear): the server can't make it go away by showing nothing (security review 2026-12-23).
    */
   private async warnIfListedWithOtherKeys(
     lists: readonly RosterListDto[],
@@ -609,14 +631,16 @@ export class TeamSpace {
     former: ReadonlySet<string>,
     at: string,
   ): Promise<void> {
-    for (const l of lists) {
+    for (const l of [...lists].sort((x, y) => y.seq - x.seq)) {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
-      if (mine && whoseEntry(mine, me, former) === "other") {
-        this.untrusted(LISTED_WITH_OTHER_KEYS, at);
-        return;
+      if (!mine) continue;
+      if (whoseEntry(mine, me, former) !== "other") this.ownEntryError = null;
+      else if (this.ownEntryError?.message !== LISTED_WITH_OTHER_KEYS) {
+        this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS, at };
       }
+      return;
     }
   }
 
@@ -626,14 +650,19 @@ export class TeamSpace {
    * them there, and whoever has them gets every new team key in this user's place, also after that admin was removed. The
    * user is told, and nothing new is taken. An entry with keys this user replaced is normal until an admin checked the
    * new ones, unless the team got a newer key since the change: an admin's device that saw the new keys would have
-   * stopped, so the server kept serving it the old ones, and that team key went to those (SENT_TO_OLD_KEY).
+   * stopped, so the server kept serving it the old ones, and that team key went to those (SENT_TO_OLD_KEY). That
+   * version is recorded: once an admin checked the new keys the team is still on it, until it gets the next one
+   * (TEAM_KEY_STILL_KNOWN; security review 2026-12-23).
    */
   private checkOwnEntry(sc: SignedContext, now: SignedRoster, at: string): boolean {
     const mine = now.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
     const whose = mine && sc.me.signPublicKey ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
     const before = sc.versionAtKeyChange?.(this.id) ?? 0;
-    const message =
-      whose === "other" ? LISTED_WITH_OTHER_KEYS : whose === "replaced" && before > 0 && now.body.keyVersion > before ? SENT_TO_OLD_KEY : null;
+    const version = now.body.keyVersion;
+    const sentToOld = whose === "replaced" && before > 0 && version > before;
+    if (sentToOld) sc.noteKeyKnown?.(this.id, version);
+    const stillKnown = whose === "current" && mine?.role === "member" && version <= (sc.keyKnown?.(this.id) ?? 0);
+    const message = whose === "other" ? LISTED_WITH_OTHER_KEYS : sentToOld ? SENT_TO_OLD_KEY : stillKnown ? TEAM_KEY_STILL_KNOWN : null;
     if (message === null) this.ownEntryError = null;
     else if (this.ownEntryError?.message !== message) this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message, at };
     return whose !== "other";

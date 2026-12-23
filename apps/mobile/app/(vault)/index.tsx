@@ -74,6 +74,9 @@ export default function VaultScreen() {
           <Text style={{ color: t.ink, fontSize: SIZES.text }}>Folder: {folderName}</Text>
         </Pressable>
       )}
+      {status.warnings.map((w) => (
+        <Notice key={w}>{w}</Notice>
+      ))}
       {(status.pending > 0 || status.rejected > 0 || status.error) && (
         <View testID="sync-status" accessibilityLiveRegion="polite">
           {/* The extension's wording: "N change(s) waiting to sync. <last error>"; the refused count is added. */}

@@ -144,6 +144,8 @@ const ADMINS = THEIRS;
 const trustOf = (s: MemoryStorage, userId: string, teamId: string) =>
   s.teamsSnapshot(userId)?.spaceList?.entries[teamId]?.trust;
 
+const entryOf = (s: MemoryStorage, userId: string, teamId: string) => s.teamsSnapshot(userId)?.spaceList?.entries[teamId];
+
 /** The trust in the space list the server holds; the team's entry must be there. */
 async function serverTrust(w: World, userId: string, teamId: string) {
   const enc = w.server.user(userId).spaceList!.enc;
@@ -576,6 +578,46 @@ describe("the safety-number check", () => {
     await expect(a.confirm(teamId, B)).rejects.toMatchObject({ code: TEAM_NOT_SIGNED });
     expect(w.server.calls.filter((c) => c.startsWith(`${A} memberPublicKey`))).toEqual([]);
     expect(w.server.team(teamId).members.get(B)!.status).toBe("accepted");
+  });
+
+  it("someone who left and was invited again can check with the admin, and the passed check opens the team (security review 2026-12-23)", async () => {
+    const { w, a, b, storageB, teamId } = await setup();
+    const first = await a.confirm(teamId, B);
+    const mine = await b.checkWithAdmin(teamId);
+    expect(await mine.submit(readOut(mine, first))).toBe(true);
+    expect(await first.submit(readOut(first, mine))).toBe(true);
+    await first.commit();
+    await b.sync();
+    expect(b.team(teamId)).toBeDefined();
+    await b.leave(teamId);
+    await a.sync();
+
+    // Not invited: leaving still means no check here.
+    await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+
+    await a.invite(teamId, EMAIL[B]!);
+    await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    await b.acceptInvite((await b.invites())[0]!.id);
+    await b.sync();
+    // Another of the member's devices, that knows the team as left.
+    const other = await open(w, B);
+    await other.sync();
+
+    const check = await a.confirm(teamId, B);
+    const member = await b.checkWithAdmin(teamId);
+    // Looking at the number alone brings nothing back.
+    expect(entryOf(storageB, B, teamId)?.state).toBe("dropped");
+    expect(await member.submit(readOut(member, check))).toBe(true);
+    expect(await check.submit(readOut(check, member))).toBe(true);
+    await check.commit();
+    await b.sync();
+    expect(b.rejoinedTeams()).toEqual([]);
+    const view = b.team(teamId)!;
+    expect(view.unverified).toBe(false);
+    expect(view.trustState).toBe("trusted");
+    expect(view.keyVersion).toBe(w.server.team(teamId).space.keyVersion);
+    await other.sync();
+    expect(other.team(teamId)?.trustState).toBe("trusted");
   });
 
   it("commit builds on the list this device trusts, not on what the server lists at commit time", async () => {
@@ -1079,17 +1121,53 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     w.server.user(B).keys = rot.dto;
     // Looked at on the unlock's activation, the one that reads the lists (a later sync knows who signed them).
     const again = await openR(w, B, storageB);
-    return (again as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(teamId)!;
+    const warning = () => again.realTeams().find((t) => t.id === teamId)?.lastError?.message ?? "";
+    return { w, teamId, again, warning, ownKeys: rot };
   }
 
   it("an own entry under a former signing key is not 'listed with other keys'", async () => {
-    const space = await switchedOver(true);
-    expect(space.lastError?.message ?? "").not.toContain("isn't yours");
+    const { again, warning } = await switchedOver(true);
+    expect(warning()).not.toContain("isn't yours");
+    await again.sync();
+    expect(warning()).not.toContain("isn't yours");
   });
 
   it("an unknown signing key in the own entry still is", async () => {
-    const space = await switchedOver(false);
-    expect(space.lastError?.message).toContain("isn't yours");
+    const { warning } = await switchedOver(false);
+    expect(warning()).toContain("isn't yours");
+  });
+
+  it("the warning stays on every sync, also when the server stops showing the lists", async () => {
+    const { w, teamId, again, warning } = await switchedOver(false);
+    await again.sync();
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+    const t = w.server.team(teamId);
+    const kept = t.rosters.splice(0);
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+    t.rosters.push(...kept);
+    w.server.rostersFail = true;
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+  });
+
+  it("the warning goes once the newest list holds the user's own keys", async () => {
+    const { w, teamId, again, warning } = await switchedOver(false);
+    const t = w.server.team(teamId);
+    const ref = { teamId, keyVersion: 1 };
+    const key = await serverKey(w, teamId, A, 1);
+    const cur = (await decryptAnyRoster(key, ref, t.rosters.at(-1)!.rosterEnc)) as SignedRoster;
+    const mine = w.server.user(B).keys!;
+    const signer = { userId: A, keys: await openSignKeys(w.keys[A]!, w.server.user(A).keys as Parameters<typeof openSignKeys>[1]) };
+    const members = cur.body.members.map((m) => (m.userId === B ? { ...m, publicKey: mine.publicKey, signPublicKey: mine.signPublicKey!, keySig: mine.keySig! } : m));
+    const next = await nextRoster(cur, members, signer, key, ref);
+    const rosterEnc = await encryptSignedRoster(key, ref, next);
+    t.rosters.push({ seq: next.body.seq, keyVersion: 1, rosterEnc, by: A });
+    t.rosterSeq = next.body.seq;
+    t.rosterEnc = rosterEnc;
+    await again.sync();
+    expect(warning()).toBe("");
   });
 });
 

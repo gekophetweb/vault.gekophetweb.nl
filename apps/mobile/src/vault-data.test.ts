@@ -20,7 +20,7 @@ class FakeVault implements VaultLike {
   constructor(
     public itemsList: Item[],
     public folderList: { id: string; name: string; parentId: string | null; deletedAt: string | null }[] = [],
-    public st = { pending: 0, rejected: 0, lastError: null as { message: string } | null },
+    public st: ReturnType<VaultLike["status"]> = { pending: 0, rejected: 0, lastError: null },
   ) {}
   items = () => this.itemsList;
   folders = () => this.folderList;
@@ -325,7 +325,15 @@ describe("VaultData", () => {
     const p = new FakeVault([], [], { pending: 2, rejected: 1, lastError: null });
     const t = new FakeVault([], [], { pending: 1, rejected: 0, lastError: { message: "Can't reach the server" } });
     const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
-    expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1 });
+    expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1, warnings: [] });
+  });
+
+  it("syncStatus lists what every vault warns about, next to another vault's sync error", () => {
+    const older = { code: "older_copy_returned", message: "The server brought back an older version." };
+    const p = new FakeVault([], [], { pending: 0, rejected: 0, lastError: { code: "internal", message: "Server error" } });
+    const t = new FakeVault([], [], { pending: 0, rejected: 0, lastError: older, warning: older });
+    const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
+    expect(d.syncStatus()).toEqual({ pending: 0, error: "Server error", rejected: 0, warnings: ["T: The server brought back an older version."] });
   });
 
   it("mismatchedTeams carries heldKeyMismatch", () => {
@@ -333,15 +341,15 @@ describe("VaultData", () => {
     expect(d.mismatchedTeams()).toEqual([{ id: "m1", name: "Ops", hint: null, canCheckAgain: false, heldKeyMismatch: true }]);
   });
 
-  it("syncStatus shows a warning about a team's key (team_key_untrusted) when no vault has an error", () => {
+  it("syncStatus shows a warning about a team's key (team_key_untrusted), also when a vault has an error", () => {
     const message = "Another of your devices trusts a different key for this team. Check that device.";
     const t = new FakeVault([]);
     const acc = new FakeAccount(new FakeVault([]), [{ id: "t", name: "T", unverified: false, vault: t, lastError: { code: "team_key_untrusted", message } }]);
     const d = setup(acc);
-    expect(d.syncStatus()).toEqual({ pending: 0, error: message, rejected: 0 });
-    // A vault's own error comes first; then the team's key; then other team errors (a failed rotation).
+    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0, warnings: [`T: ${message}`] });
+    // A vault's own error comes next to it, before other team errors (a failed rotation).
     t.st = { pending: 0, rejected: 0, lastError: { message: "Can't reach the server" } };
-    expect(d.syncStatus().error).toBe("Can't reach the server");
+    expect(d.syncStatus()).toMatchObject({ error: "Can't reach the server", warnings: [`T: ${message}`] });
     t.st = { pending: 0, rejected: 0, lastError: null };
     acc.teamList = acc.teamList.map((x) => ({ ...x, lastError: { code: "conflict", message: "Rotation failed" } }));
     expect(d.syncStatus().error).toBe("Rotation failed");
@@ -359,7 +367,7 @@ describe("VaultData", () => {
     expect(d.teamsToConfirm()).toEqual([]);
     expect(d.mismatchedTeams()).toEqual([]);
     expect(d.vaultOptions()).toEqual([]);
-    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0 });
+    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0, warnings: [] });
     expect(d.item("personal", "a")).toBeNull();
     await expect(d.deleteItem("personal", "a")).rejects.toMatchObject({ code: "locked" });
     await expect(d.saveItem({ ...newItemDefaults("all"), name: "X" })).rejects.toMatchObject({ code: "locked" });

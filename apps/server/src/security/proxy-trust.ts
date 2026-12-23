@@ -59,7 +59,12 @@ export class ProxyTrust {
 
   /** Whether only trusted peers may send cf-connecting-ip: always in production, elsewhere once a proxy is configured. */
   get enforced(): boolean {
-    return this.required || this.hosts.length > 0 || this.list.rules.length > 0;
+    return this.required || this.configured;
+  }
+
+  /** Whether TRUSTED_PROXIES names anyone. */
+  get configured(): boolean {
+    return this.hosts.length > 0 || this.list.rules.length > 0;
   }
 
   trusts(peer: string | undefined): boolean {

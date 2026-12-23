@@ -54,11 +54,12 @@ export function parseRefreshToken(jwtSecret: string, token: string): { sessionId
   return { sessionId, hash: hashToken(secret), issued };
 }
 
-export type AccessClaims = { userId: string; sessionId: string };
+/** `gen`: the session's token generation (sessions.tokenGen); tokens from before it existed have none, which is 0. */
+export type AccessClaims = { userId: string; sessionId: string; gen: number };
 
 export function signAccessToken(config: Config, now: Date, c: AccessClaims): Promise<string> {
   const iat = Math.floor(now.getTime() / 1000);
-  return sign({ sub: c.userId, sid: c.sessionId, iat, exp: iat + ACCESS_TTL_S }, config.jwtSecret, "HS256");
+  return sign({ sub: c.userId, sid: c.sessionId, gen: c.gen, iat, exp: iat + ACCESS_TTL_S }, config.jwtSecret, "HS256");
 }
 
 /** Verifies signature and expiry against the injected clock. Returns null on any failure. */
@@ -68,7 +69,9 @@ export async function verifyAccessToken(config: Config, now: Date, token: string
     const p = await verify(token, config.jwtSecret, { alg: "HS256", exp: false, nbf: false, iat: false });
     if (typeof p.sub !== "string" || typeof p.sid !== "string" || typeof p.exp !== "number") return null;
     if (p.exp <= Math.floor(now.getTime() / 1000)) return null;
-    return { userId: p.sub, sessionId: p.sid };
+    const gen = p.gen ?? 0;
+    if (typeof gen !== "number") return null;
+    return { userId: p.sub, sessionId: p.sid, gen };
   } catch {
     return null;
   }

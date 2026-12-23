@@ -332,6 +332,28 @@ describe("teams whose key doesn't match the anchor", () => {
     w.session.dispose();
   });
 
+  it.each([
+    ["My vault", "/vault"],
+    ["All items", "/vault?space=all"],
+    ["import", "/vault/import"],
+  ])("a team that got an older copy back says so on %s, also while a sync error shows", async (_, path) => {
+    const w = await teamWorld();
+    const id = await sharedTeam(w, "Ops");
+    const vault = w.session.account!.teams().find((t) => t.id === id)!.vault;
+    const at = "2026-12-23T00:00:00.000Z";
+    const status = {
+      ...vault.status(),
+      lastError: { code: "internal", message: "Server error", at },
+      warning: { code: "older_copy_returned", message: "The server brought back an older version.", at },
+    };
+    vi.spyOn(vault, "status").mockImplementation(() => status);
+    renderAt(w.session, path);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((x) => x.textContent === "Ops: The server brought back an older version.")).toBe(true);
+    expect(screen.queryByText("Synced")).toBeNull();
+    w.session.dispose();
+  });
+
   it("offers no Check again when canCheckAgain is false", async () => {
     const w = await teamWorld();
     vi.spyOn(w.session.account!, "mismatchedTeamDetails").mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 3, canCheckAgain: false, heldKeyMismatch: false }]);

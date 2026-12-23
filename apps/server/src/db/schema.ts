@@ -92,6 +92,8 @@ export const sessions = pgTable(
     prevRefreshTokenHash: text("prev_refresh_token_hash"),
     /** When the refresh token was last rotated; bounds the grace window for the previous token. */
     rotatedAt: ts("rotated_at"),
+    /** Raised by a change of the account's credentials: only access tokens of this generation are accepted. */
+    tokenGen: integer("token_gen").notNull().default(0),
     createdAt: ts("created_at").notNull().defaultNow(),
     lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
     revokedAt: ts("revoked_at"),
@@ -379,6 +381,17 @@ export const loginAttempts = pgTable("login_attempts", {
 export const loginKnownNetworks = pgTable("login_known_networks", {
   pairHash: text("pair_hash").primaryKey(),
   lastOkAt: ts("last_ok_at").notNull(),
+});
+
+/**
+ * What a network (the HMAC of email + network) already added to the email-wide lockout counter in the week it counts for
+ * (EMAIL_WEEK_MS): kept for the whole week, also when its own counter starts over.
+ */
+export const loginEmailShares = pgTable("login_email_shares", {
+  shareHash: text("share_hash").primaryKey(),
+  counted: integer("counted").notNull(),
+  /** The end of that week; the maintenance job drops the row after it. */
+  expiresAt: ts("expires_at").notNull(),
 });
 
 /**

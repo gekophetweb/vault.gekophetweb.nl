@@ -117,6 +117,19 @@ describe("clientIp with TRUSTED_PROXIES (security review)", () => {
     expect((await login(a, "10.9.9.9", "203.0.113.3")).status).toBe(429);
   });
 
+  it("unset in production, a peer's own address doesn't stand for the client: it may be a proxy (security review 2026-12-23)", async () => {
+    const plain = (a: ReturnType<typeof app>, peer: string) =>
+      a.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }, { incoming: { socket: { remoteAddress: peer } } });
+    // Everyone unknown shares one budget.
+    const unset = app([], true);
+    expect((await plain(unset, "10.9.9.1")).status).toBe(400);
+    expect((await plain(unset, "10.9.9.2")).status).toBe(400);
+    expect((await plain(unset, "10.9.9.3")).status).toBe(429);
+    // With the proxy named, another peer without the header is the client itself.
+    const set = app(["172.18.0.0/16"], true);
+    for (let i = 1; i <= 4; i++) expect((await plain(set, `10.9.9.${i}`)).status).toBe(400);
+  });
+
   it("0.0.0.0/0 and ::/0 believe every peer (the e2e stack)", async () => {
     const a = app(["0.0.0.0/0", "::/0"], true);
     for (let i = 1; i <= 5; i++) expect((await login(a, "172.18.0.5", `203.0.113.${i}`)).status).toBe(400);

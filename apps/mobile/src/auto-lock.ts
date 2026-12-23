@@ -17,7 +17,8 @@ export const HOLD_CAP_MS = 10 * MINUTE_MS;
  *   does not start the clock. Holds nest. Android may deliver the result (and so the release) before
  *   "active": a release in the background followed by "active" within `HOLD_RELEASE_GRACE_MS` counts as
  *   covered. A hold covers at most `HOLD_CAP_MS` from when it began; background time beyond that counts.
- * - A `now()` earlier than a stored mark (the clock moved back) counts as due.
+ * - `now` is the phone's time since boot (SessionDeps.uptime), which can't be set. Should it be earlier than a stored
+ *   mark all the same, that counts as due.
  */
 export class AutoLock {
   private readonly now: () => number;

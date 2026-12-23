@@ -58,7 +58,7 @@ import {
 } from "../src/index.js";
 import type { SpaceListSync } from "../src/space-list-sync.js";
 import { nextRoster } from "../src/roster-trust.js";
-import { LISTED_WITH_OTHER_KEYS, SENT_TO_OLD_KEY, TEAM_KEY_UNTRUSTED, type TeamSpace } from "../src/team-space.js";
+import { LISTED_WITH_OTHER_KEYS, SENT_TO_OLD_KEY, TEAM_KEY_STILL_KNOWN, TEAM_KEY_UNTRUSTED, type TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
@@ -319,6 +319,48 @@ describe("a device that was offline during the rotation", () => {
     d.close();
   });
 
+  /**
+   * Security review 2026-12-23: the server kept the device that changed the key on an older save. This device held the
+   * newer one, and is told: moving its cache to the new key must not forget which save it held.
+   */
+  it("is warned when the key change was made with an older save than it holds", async () => {
+    const s = await seeded();
+    const storage = new MemoryStorage();
+    const d = await open(s.server, s.oldKey, storage);
+    await d.sync();
+    const rows = s.server.user(A).personal.itemRows;
+    const bank = d.personal.items().find((i) => i.payload.name === "Bank")!;
+    const old = structuredClone(rows.get(bank.id)!);
+    await d.personal.saveItem(bank.id, newItemPayload({ name: "Bank", password: "p2" }), bank.folderId, { builtOn: bank });
+    await d.sync();
+    d.close();
+    rows.set(bank.id, { ...old, revision: rows.get(bank.id)!.revision });
+    const r = await rotateAccountKey(input(s.server, s.oldKey));
+
+    expect(await moveCacheToNewKey(storage, A, s.oldKey, r.accountKey)).toEqual({ lost: 0 });
+    // Again after a crash: the counts stay.
+    expect(await moveCacheToNewKey(storage, A, s.oldKey, r.accountKey)).toEqual({ lost: 0 });
+    const e = await open(s.server, r.accountKey, storage);
+    await e.sync();
+    expect(e.personal.items().find((i) => i.id === bank.id)?.payload.password).toBe("p1");
+    expect(e.personal.status().lastError?.code).toBe("older_copy_returned");
+    // Only counts were kept, no ciphertext of the old key; the rows that came back as they were are settled.
+    expect(storage.snapshot(A)!.dropped).toEqual([[`i:${bank.id}`, { count: 2 }]]);
+    e.close();
+  });
+
+  it("without the old key it says that older copies can't be told", async () => {
+    const s = await seeded();
+    const storage = new MemoryStorage();
+    const d = await open(s.server, s.oldKey, storage);
+    await d.sync();
+    d.close();
+    const r = await rotateAccountKey(input(s.server, s.oldKey));
+    expect(await moveCacheToNewKey(storage, A, null, r.accountKey)).toEqual({ lost: 0, unchecked: true });
+    expect(keyChangeNotice({ lost: 0, older: false, unchecked: true })).toContain("older versions");
+    expect(keyChangeNotice({ lost: 0, older: false })).not.toContain("older versions");
+  });
+
   it("moves its queue to the new key at the next sign-in: nothing is lost, and every row opens", async () => {
     const { server, storage, d, r, oldKey, teamId } = await offlineDevice();
     d.close();
@@ -363,7 +405,7 @@ describe("a device that was offline during the rotation", () => {
       answer: { discardChanges: true },
       keyIds: [],
     });
-    expect(moved).toEqual({ lost: 3, older: false, keyIds: [] });
+    expect(moved).toEqual({ lost: 3, older: false, unchecked: true, keyIds: [] });
     expect(keyChangeNotice(moved)).toContain("3 changes");
     expect(storage.snapshot(A)!.pending).toEqual([]);
     // Same version: nothing is touched, nothing is said.
@@ -794,6 +836,33 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       b.close();
     });
 
+    it("a team the server hid during the change: a key sent to the replaced ones is still told", async () => {
+      const { w, a, b, theirs } = await teams();
+      const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      // Left out of the list just before the change, and listed again after it.
+      const hidden = w.server.teams.get(theirs)!;
+      w.server.teams.delete(theirs);
+      await a.sync();
+      expect(a.team(theirs)).toBeUndefined();
+      const { before } = await change(w, a);
+      a.close();
+      w.server.teams.set(theirs, hidden);
+
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      hidden.rotationPending = true;
+      await b.sync();
+      expect(hidden.space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+      const a2 = await openR(w, A);
+      await a2.sync();
+      if (a2.rejoinedTeams().includes(theirs)) await a2.acknowledgeTeam(theirs);
+      await a2.sync();
+      expect(a2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      a2.close();
+      b.close();
+    });
+
     it.each(["none", "withheld"] as const)("a device from before the change, with teams only, waits for the list that says so (list %s)", async (list) => {
       const { w, a, b, theirs } = await teams();
       const storage = new MemoryStorage();
@@ -877,6 +946,73 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     }
     a2.close();
     b.close();
+  });
+
+  /** Security review 2026-12-23: whether a team key someone else may know is replaced can't depend on the server. */
+  it("a team this account alone administers gets a new key after the change, also when the server says none is needed", async () => {
+    const { w, a, b, teamId } = await teams();
+    await change(w, a);
+    a.close();
+    w.server.team(teamId).rotationPending = false;
+    const a2 = await openR(w, A);
+    await a2.sync();
+    expect(w.server.team(teamId).space.keyVersion).toBe(2);
+    expect(a2.team(teamId)!.keyVersion).toBe(2);
+    // Once: nothing is owed after it.
+    await a2.sync();
+    expect(w.server.team(teamId).space.keyVersion).toBe(2);
+    a2.close();
+    b.close();
+  });
+
+  it("a member's keys re-confirmed after a team key went to their old ones: that key is replaced, and they are warned until then", async () => {
+    const { w, a, b, theirs } = await teams();
+    const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+    const { before } = await change(w, a);
+    a.close();
+    w.server.memberKeyOverride.set(A, before.publicKey);
+    w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+    await b.sync();
+    const t = w.server.team(theirs);
+    expect(t.space.keyVersion).toBe(2);
+    // Whoever has A's old key gives the server the new team key, which passes it on to A's real one.
+    const ref = { teamId: theirs, keyVersion: 2 };
+    const m = t.members.get(A)!;
+    m.wrappedTeamKey = await sealTeamKey(await openTeamKey(old, m.wrappedTeamKey!, ref, A), fromB64url(w.server.user(A).keys!.publicKey), ref, A);
+    const storage = new MemoryStorage();
+    const a2 = await openR(w, A, storage);
+    await a2.sync();
+    expect(a2.team(theirs)!.lastError?.message).toBe(SENT_TO_OLD_KEY);
+
+    // Now the server shows A's real keys, and B checks them. The new key it owes can't be made yet.
+    w.server.memberKeyOverride.clear();
+    w.server.signKeyOverride.clear();
+    const adminSide = await b.reconfirm(theirs, A);
+    const memberSide = await a2.showCodeForReconfirm(theirs, B);
+    expect(await memberSide.submit(readOut(memberSide, adminSide))).toBe(true);
+    expect(await adminSide.submit(readOut(adminSide, memberSide))).toBe(true);
+    w.server.rotateGate = () => Promise.reject(new ApiError("internal", "Internal error", 500));
+    await adminSide.commit();
+    await b.sync();
+    t.rotationPending = false;
+    expect(t.space.keyVersion).toBe(2);
+    await a2.sync();
+    expect(a2.teamsAwaitingReconfirm()).toEqual([]);
+    expect(a2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: TEAM_KEY_STILL_KNOWN });
+    a2.close();
+    b.close();
+
+    // Another device of B's knows it is owed too, whatever the server says.
+    w.server.rotateGate = null;
+    const b2 = await openR(w, B);
+    await b2.sync();
+    expect(t.space.keyVersion).toBe(3);
+    const a3 = await openR(w, A, storage);
+    await a3.sync();
+    expect(a3.team(theirs)!.keyVersion).toBe(3);
+    expect(a3.team(theirs)!.lastError).toBeNull();
+    a3.close();
+    b2.close();
   });
 
   /** `asker` typing what `reader` reads out: the groups of `reader`'s own code that `asker` asks for. */

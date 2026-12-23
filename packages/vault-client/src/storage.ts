@@ -70,10 +70,15 @@ export type CachedVault = {
   rejected: RejectedEntry[];
   /** Rows the server took away, by `i:id` / `f:id` (see Vault.dropped). Absent when there are none, and in older caches. */
   dropped?: [string, DroppedRow][];
+  /** Refused saves the user discarded, likewise (see Vault.discarded). */
+  discarded?: [string, DroppedRow][];
 };
 
-/** The highest save count held of a dropped row, and its ciphertext while its count still has to be read. */
-export type DroppedRow = { count?: number; row?: ItemDto | FolderDto };
+/**
+ * The highest save count held of a dropped row, and its ciphertext while its count still has to be read (`more`: of
+ * copies dropped after that one, before any was read).
+ */
+export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (ItemDto | FolderDto)[] };
 
 /**
  * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the
@@ -107,6 +112,12 @@ export type CachedTeams = {
    * taken on trust until the user acknowledges it. Absent in caches written before it.
    */
   dropped?: { teamId: string; highestVersion: number }[];
+  /**
+   * The save counts of the rows held in a team or vault dropped from this device (CachedVault.dropped), until it is open
+   * here again: a server that hid it once could serve older saves in it otherwise. Ciphertext only for a personal vault
+   * dropped while locked, whose counts couldn't be read.
+   */
+  droppedCounts?: { teamId: string; rows: [string, DroppedRow][] }[];
   /**
    * Members this device removed from a team (user ids) whose removal no key rotation has covered yet:
    * the team is rotated without them, whatever the server says. Absent in caches written before it.
