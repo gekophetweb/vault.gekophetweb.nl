@@ -75,8 +75,9 @@ export default function ItemScreen() {
   }
   const { payload } = row;
   const folder = row.folderId ? session.folders("all").find((f) => f.id === row.folderId)?.name : undefined;
-  // The first address that is a web page: an item shared by a team is written by other people (no intent:, file: ...).
-  const openUrl = payload.urls.map((u) => webUrl(u.url)).find((u): u is string => u !== null) ?? null;
+  // Only the first address, and only a web page: an item shared by a team is written by other people (no intent:, file:
+  // ...), and skipping one that can't be opened would open another than the user expects (security review 2026-12-23).
+  const openUrl = payload.urls[0] ? webUrl(payload.urls[0].url) : null;
 
   const remove = async () => {
     if (deleting) return;

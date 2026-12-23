@@ -120,10 +120,15 @@ describe("item details", () => {
     expect(await screen.findByText("Can't copy")).toBeTruthy();
   });
 
-  it("offers Open for the first http(s) URL only", async () => {
-    await setup();
+  it("offers Open for the first address", async () => {
+    await setup([fakeRow("m", { name: "Mail", urls: ["https://mail.example.nl/login", "https://other.example"] })]);
     await fireEvent.press(screen.getByRole("button", { name: "Open" }));
     expect(Linking.openURL).toHaveBeenCalledWith("https://mail.example.nl/login");
+  });
+
+  it("offers no Open when the first address can't be opened, whatever comes after it (security review 2026-12-23)", async () => {
+    await setup([fakeRow("m", { name: "Bank", urls: ["https://x@bank.example", "https://evil.example/login"] })]);
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
   });
 
   it("offers no Open when no URL is http or https", async () => {

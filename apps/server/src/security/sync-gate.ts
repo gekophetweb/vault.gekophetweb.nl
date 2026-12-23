@@ -9,6 +9,13 @@ import type { Context } from "hono";
  */
 export const SYNCS_AT_ONCE = 4;
 export const SYNCS_WAITING = 64;
+/**
+ * Writes to vaults one account has at once, all its spaces together; more wait their turn, without a database connection.
+ * They follow each other on the row lock of the space anyway, and one that is refused costs the server as much as one that
+ * goes in, so without this one account could take every connection (security review 2026-12-23).
+ */
+export const WRITES_AT_ONCE = 2;
+export const WRITES_WAITING = 64;
 export const SYNC_BYTES_PER_HOUR = 1024 * 1024 * 1024;
 /**
  * An answer of at most SMALL_SYNC_BYTES still goes when those bytes are used up, from a reserve of its own: whatever used
@@ -36,8 +43,11 @@ export type SyncGate = {
    * running. Null when too many already wait.
    */
   enter(userId: string): Promise<(() => void) | null>;
+  /** The same for one write to a vault: WRITES_AT_ONCE, and WRITES_WAITING. */
+  enterWrite(userId: string): Promise<(() => void) | null>;
   /**
-   * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, or "teams" for the team list) to `userId`; false when
+   * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
+   * "<team id>:rosters" for its member lists) to `userId`; false when
    * that would go over SYNC_BYTES_PER_HOUR, and a small one over its reserve too (nothing is charged, and the answer
    * isn't built).
    */
@@ -73,14 +83,10 @@ function hourly(now: () => Date, perHour: number): (key: string, bytes: number) 
   };
 }
 
-export function syncGate(now: () => Date): SyncGate {
+/** Turns per account: `atOnce` at the same time, and at most `mayWait` waiting (null for the next). */
+function turns(atOnce: number, mayWait: number): (userId: string) => Promise<(() => void) | null> {
   const running = new Map<string, number>();
   const waiting = new Map<string, (() => void)[]>();
-  const syncs = hourly(now, SYNC_BYTES_PER_HOUR);
-  const reserve = hourly(now, SYNC_RESERVE_PER_HOUR);
-  const writes = hourly(now, RESENT_BYTES_PER_HOUR);
-  const refused = new Map<string, number>();
-
   const release = (userId: string) => {
     let done = false;
     return () => {
@@ -88,29 +94,38 @@ export function syncGate(now: () => Date): SyncGate {
       done = true;
       const next = waiting.get(userId)?.shift();
       if (waiting.get(userId)?.length === 0) waiting.delete(userId);
-      // A waiting sync takes this turn as it is: the count stays.
+      // One that waits takes this turn as it is: the count stays.
       if (next) return next();
       const n = (running.get(userId) ?? 1) - 1;
       if (n <= 0) running.delete(userId);
       else running.set(userId, n);
     };
   };
+  return async (userId) => {
+    const n = running.get(userId) ?? 0;
+    if (n < atOnce) {
+      running.set(userId, n + 1);
+      return release(userId);
+    }
+    const queue = waiting.get(userId) ?? [];
+    if (queue.length >= mayWait) return null;
+    await new Promise<void>((resolve) => {
+      queue.push(resolve);
+      waiting.set(userId, queue);
+    });
+    return release(userId);
+  };
+}
+
+export function syncGate(now: () => Date): SyncGate {
+  const syncs = hourly(now, SYNC_BYTES_PER_HOUR);
+  const reserve = hourly(now, SYNC_RESERVE_PER_HOUR);
+  const writes = hourly(now, RESENT_BYTES_PER_HOUR);
+  const refused = new Map<string, number>();
 
   return {
-    async enter(userId) {
-      const n = running.get(userId) ?? 0;
-      if (n < SYNCS_AT_ONCE) {
-        running.set(userId, n + 1);
-        return release(userId);
-      }
-      const queue = waiting.get(userId) ?? [];
-      if (queue.length >= SYNCS_WAITING) return null;
-      await new Promise<void>((resolve) => {
-        queue.push(resolve);
-        waiting.set(userId, queue);
-      });
-      return release(userId);
-    },
+    enter: turns(SYNCS_AT_ONCE, SYNCS_WAITING),
+    enterWrite: turns(WRITES_AT_ONCE, WRITES_WAITING),
     spend(userId, spaceId, bytes) {
       const key = `${userId}\n${spaceId ?? "-"}`;
       return syncs(key, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(key, bytes));

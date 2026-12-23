@@ -10,6 +10,7 @@ import {
   rosterHash,
   signKeyHash,
   unwrapTeamKeyLink,
+  verifyRosterStep,
   verifyStartingList,
   type SignedRoster,
   type TeamKeyAnchor,
@@ -21,6 +22,12 @@ import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, typ
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
+
+/**
+ * What a team's list says wrong about this user's own keys. `list`: the one that raised it, when no check vouches for the
+ * team's lists: only a list that follows from it can clear it.
+ */
+export type OwnEntryError = SyncError & { list?: { seq: number; h: string } };
 
 /** True when the entry's own signing key vouches for its encryption key: the user's, before an account-key change. */
 function ownFormerKey(entry: { publicKey: string; signPublicKey: string; keySig: string }, userId: string): boolean {
@@ -243,7 +250,7 @@ export class TeamSpace {
    * check for the team by the newest list that opens (`warnIfListedWithOtherKeys`). Persisted (CachedTeams.ownEntryErrors):
    * a server that shows no lists after a restart would make it go otherwise (security review 2026-12-23).
    */
-  ownEntryError: SyncError | null = null;
+  ownEntryError: OwnEntryError | null = null;
   /**
    * The team's key doesn't match the account's anchor (TEAM_KEY_ANCHOR_MISMATCH): a first key offered
    * that was refused (cleared when a key is taken), or the key held here no longer trusted (cleared
@@ -630,7 +637,9 @@ export class TeamSpace {
    * an account-key change, not a swap.
    *
    * The newest such list that holds this user decides, and without one the warning stays as it is (`ownEntryError`,
-   * which a sync doesn't clear): the server can't make it go away by showing nothing (security review 2026-12-23).
+   * which a sync doesn't clear): the server can't make it go away by showing nothing (security review 2026-12-23). Nor by
+   * showing an older list, or a made-up one (whoever has the team key can encrypt one): only a list that follows, step by
+   * signed step, from the one that raised the warning clears it.
    */
   private async warnIfListedWithOtherKeys(
     lists: readonly RosterListDto[],
@@ -643,11 +652,65 @@ export class TeamSpace {
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
       if (!mine) continue;
-      if (whoseEntry(mine, me, former) !== "other") this.ownEntryError = null;
-      else if (this.ownEntryError?.message !== LISTED_WITH_OTHER_KEYS) {
-        this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS, at };
+      if (whoseEntry(mine, me, former) === "other") {
+        if (this.ownEntryError?.message !== LISTED_WITH_OTHER_KEYS) {
+          this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS, at, list: { seq: l.seq, h: await rosterHash(list!) } };
+        }
+      } else if (this.ownEntryError && (await this.followsFrom(this.ownEntryError.list, list!, lists))) {
+        this.ownEntryError = null;
       }
       return;
+    }
+  }
+
+  /** True when `list` is reached from `from` through `lists`, every step signed by an admin of the list before it. */
+  private async followsFrom(from: { seq: number; h: string } | undefined, list: SignedRoster, lists: readonly RosterListDto[]): Promise<boolean> {
+    if (!from) return false;
+    let cur = list;
+    while (cur.body.seq > from.seq) {
+      const before = await this.stepBefore(cur, lists, (v) => this.keys.get(v));
+      if (!before) return false;
+      cur = before;
+    }
+    return cur.body.seq === from.seq && (await rosterHash(cur)) === from.h;
+  }
+
+  /** The list in `lists` just before `cur`, when `cur` is a valid step from it; null otherwise. */
+  private async stepBefore(
+    cur: SignedRoster,
+    lists: readonly RosterListDto[],
+    keyFor: (v: number) => Uint8Array | null | undefined | Promise<Uint8Array | null | undefined>,
+  ): Promise<SignedRoster | null> {
+    const l = lists.find((x) => x.seq === cur.body.seq - 1);
+    const key = l && (await keyFor(l.keyVersion));
+    const curKey = await keyFor(cur.body.keyVersion);
+    const before = l && key ? await openList(this.id, l, key) : null;
+    return before && curKey && (await verifyRosterStep(before, cur, curKey)).ok ? before : null;
+  }
+
+  /**
+   * True when `lists` show that this user was put on the team above `floor`: a list that adds them, from which the newest
+   * list that opens follows. A user who was on the team before has older lists that hold them too, and an honest admin
+   * signed those as well (security review 2026-12-23).
+   */
+  async addedAbove(ctx: ActivateContext, lists: readonly RosterListDto[], floor: number): Promise<boolean> {
+    const newest = await this.openListOf(ctx, lists, "newest");
+    if (!newest) return false;
+    newest.key.fill(0);
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const derived = new Map<number, Uint8Array>();
+    const holdsMe = (l: SignedRoster) => l.body.members.some((m) => m.userId === ctx.userId);
+    try {
+      let cur = newest.list;
+      while (cur.body.seq > floor) {
+        const before = await this.stepBefore(cur, lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null));
+        if (!before) return false;
+        if (holdsMe(cur) && !holdsMe(before)) return true;
+        cur = before;
+      }
+      return false;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
     }
   }
 
@@ -829,6 +892,9 @@ export class TeamSpace {
         return;
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      // However the walk ended, and also a list that isn't the newest any more: the team's key of that time went to the
+      // keys it held.
+      for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);
       if (result.state === "conflict") {
         sc.noteConflict(this.id);
         return this.trustConflict(trust, at(), ctx.userId);
@@ -870,8 +936,6 @@ export class TeamSpace {
         this.lastError = null;
       }
     }
-    // Also a list that isn't the newest any more: the team's key of that time went to the keys it held.
-    if (need) for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);
     const now = rt.current();
     if (!now) {
       this.setWaiting(trust.a, ctx.userId);

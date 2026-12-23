@@ -34,9 +34,11 @@ export type RateLimits = {
   feedbackCreate: RateLimitSpec;
   /** Feedback replies (user replies only; operator routes apply no limit). */
   feedbackMessage: RateLimitSpec;
+  /** Reading a feedback conversation, per account: each answer holds all of it (security review 2026-12-23). */
+  feedbackRead: RateLimitSpec;
 };
 
-/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour. */
+/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour, reading a feedback conversation 60/min per account. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -54,6 +56,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   keyRotationRows: { limit: 400, windowMs: 3_600_000 },
   feedbackCreate: { limit: 10, windowMs: 3_600_000 },
   feedbackMessage: { limit: 60, windowMs: 3_600_000 },
+  feedbackRead: { limit: 60, windowMs: 60_000 },
 };
 
 export const SWEEP_INTERVAL_MS = 60_000;

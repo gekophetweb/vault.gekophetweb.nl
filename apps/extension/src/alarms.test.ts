@@ -279,4 +279,23 @@ describe("auto-lock, sync and clipboard alarms", () => {
     await handleAlarm(s, { name: "other" }, clear);
     expect(clear).toHaveBeenCalledTimes(1);
   });
+
+  it("a clock set back doesn't keep a password on the clipboard: the next sync alarm clears it (security review 2026-12-23)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, clock);
+    await s.setAutoLockMinutes(0);
+    vi.spyOn(s, "syncNow").mockImplementation(() => undefined);
+    const clear = vi.fn(async () => undefined);
+    await scheduleClipboardClear();
+    await handleAlarm(s, { name: "sync" }, clear);
+    expect(clear).not.toHaveBeenCalled();
+    const back = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 60 * MIN);
+    try {
+      await handleAlarm(s, { name: "sync" }, clear);
+    } finally {
+      back.mockRestore();
+    }
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(await alarm("clipboard")).toBeUndefined();
+  });
 });

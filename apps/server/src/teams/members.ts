@@ -14,6 +14,7 @@ import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
 import { emailHash } from "../security/lockout.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
+import { syncBusy } from "../security/sync-gate.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
@@ -38,6 +39,8 @@ export const INVITE_MAILS_PER_ACCOUNT = 50;
 const AUDIT_PAGE = 500;
 /** Signed member lists per page: each is up to 64 KiB, and the chain only grows. */
 export const ROSTER_PAGE = 50;
+/** Bytes of lists in one page (always one list at least). */
+export const ROSTER_PAGE_BYTES = 512 * 1024;
 const normEmail = (e: string): string => e.trim().toLowerCase();
 
 /** Thrown inside a transaction to roll it back and answer with `res`. */
@@ -685,22 +688,43 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const raw = c.req.query("since");
     const since = raw !== undefined && /^\d{1,9}$/.test(raw) ? Number(raw) : null;
     const userId = c.get("userId");
-    const out = await db.orm.transaction(
-      async (t) => {
-        if (!(await teamAccess(t, userId, teamId, clientIp(c)))) return null;
-        if (since === null) return "invalid" as const;
-        return t
-          .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
-          .from(teamRosters)
-          .where(and(eq(teamRosters.teamId, teamId), gt(teamRosters.seq, since)))
-          .orderBy(teamRosters.seq)
-          .limit(ROSTER_PAGE + 1);
-      },
-      { isolationLevel: "repeatable read", accessMode: "read only" },
-    );
-    if (!out) return nf(c);
-    if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
-    return c.json({ rosters: out.slice(0, ROSTER_PAGE), more: out.length > ROSTER_PAGE });
+    // The lists can be big: they take a turn and count like a sync, with a share of their own (security review 2026-12-23).
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      const out = await db.orm.transaction(
+        async (t) => {
+          if (!(await teamAccess(t, userId, teamId, clientIp(c)))) return null;
+          if (since === null) return "invalid" as const;
+          const above = and(eq(teamRosters.teamId, teamId), gt(teamRosters.seq, since));
+          const sizes = await t
+            .select({ seq: teamRosters.seq, bytes: sql<number>`octet_length(${teamRosters.rosterEnc})::int` })
+            .from(teamRosters)
+            .where(above)
+            .orderBy(teamRosters.seq)
+            .limit(ROSTER_PAGE + 1);
+          let n = 0;
+          let bytes = 0;
+          // One at least, whatever its size.
+          while (n < Math.min(sizes.length, ROSTER_PAGE) && (n === 0 || bytes + sizes[n]!.bytes <= ROSTER_PAGE_BYTES)) bytes += sizes[n++]!.bytes;
+          if (n === 0) return { rosters: [], more: false };
+          if (!deps.syncGate!.spend(userId, `${teamId}:rosters`, bytes)) return "busy" as const;
+          const rosters = await t
+            .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
+            .from(teamRosters)
+            .where(and(above, lte(teamRosters.seq, sizes[n - 1]!.seq)))
+            .orderBy(teamRosters.seq);
+          return { rosters, more: sizes.length > n };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      if (!out) return nf(c);
+      if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
+      if (out === "busy") return syncBusy(c);
+      return c.json(out);
+    } finally {
+      done();
+    }
   });
 
   /**

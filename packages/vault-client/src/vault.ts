@@ -383,6 +383,8 @@ export class Vault {
    * lock. One never takes the place of another (security review 2026-12-23).
    */
   private readonly notices = new Map<string, SyncError>();
+  /** What the notices about single rows named so far, by row id: a later one must not take an earlier one's place. */
+  private readonly told = { forkedItems: new Map<string, string>(), forkedFolders: new Map<string, string>(), movedChanged: new Map<string, string>() };
   /** Live rows the server no longer has: normal when another device deleted them, so told apart from `notices`. */
   private purged: SyncError | null = null;
   private consecutiveFailures = 0;
@@ -591,6 +593,7 @@ export class Vault {
   lock(): void {
     this.lockGen++;
     this.notices.clear();
+    for (const names of Object.values(this.told)) names.clear();
     this.purged = null;
     if (this.key) this.retired.push(this.key);
     this.retired.push(...this.previous);
@@ -1226,9 +1229,10 @@ export class Vault {
     this.note("rolled_back", message);
   }
 
-  private note(code: string, message: string): void {
-    this.notices.delete(code); // the newest comes first in `status()`
-    this.notices.set(code, { code, message, at: this.clock().toISOString() });
+  /** `slot`: notices in different slots stand next to each other, also with the same code. */
+  private note(code: string, message: string, slot = code): void {
+    this.notices.delete(slot); // the newest comes first in `status()`
+    this.notices.set(slot, { code, message, at: this.clock().toISOString() });
   }
 
   private async unchangedBase(id: string, errBody: unknown): Promise<number | null> {
@@ -1568,7 +1572,7 @@ export class Vault {
     const { older: olderFolders, forked: forkedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders);
     // Another save with the same count goes in, and this device's stays as a conflict copy: sending it again instead
     // would have two devices replace each other's for good. Made now: once the vault locks, it couldn't be any more.
-    const forks = await this.forkCopies(forkedItems, res.items);
+    const forks = await this.forkCopies(forkedItems);
     for (const h of forkedItems) if (!forks.has(h.id)) unknownItems.push(h);
     const forkedNames = forkedFolders.map((h) => {
       const p = this.plainFolders.get(h.id);
@@ -1654,25 +1658,34 @@ export class Vault {
       this.sendAgain(olderServed, under);
     }
     if (olderFolders.length > 0 && under === this.keyVersion) this.sendFoldersAgain(olderFolders, under);
-    const forkNames: string[] = [];
+    let forkedNow = false;
     for (const [id, copy] of forks) {
       const s = this.srvItems.get(id);
       // Not replaced (served at the same revision), or the user's own edit already goes over it.
       if (!s || s.payloadEnc === copy.held.payloadEnc) continue;
-      if (!copy.write || this.pending.some((p) => p.op === "putItem" && p.id === id)) continue;
+      if (this.pending.some((p) => p.op === "putItem" && p.id === id)) continue;
       const folderId = s.folderId !== null && this.srvFolders.get(s.folderId)?.deletedAt === null ? s.folderId : null;
       this.pending.push({ ...copy.write, body: { ...copy.write.body, folderId } });
-      forkNames.push(copy.name);
+      this.told.forkedItems.set(id, copy.name);
+      forkedNow = true;
     }
-    if (forkNames.length > 0) {
+    if (forkedFolders.length > 0) {
+      forkedFolders.forEach((h, n) => this.told.forkedFolders.set(h.id, forkedNames[n]!));
+      const names = [...this.told.forkedFolders.values()];
       this.note(
         FORKED_SAVE,
-        forkNames.length === 1
-          ? `The server replaced your save of "${shortName(forkNames[0]!)}" by another one made at the same time. Yours is kept as a conflict copy: check which one is right`
-          : `The server replaced your saves of ${forkNames.length} items by others made at the same time. Yours are kept as conflict copies: check which ones are right`,
+        `The server replaced the name of ${names.length === 1 ? `your folder "${shortName(names[0]!)}"` : `${names.length} folders`} by another one saved at the same time`,
+        `${FORKED_SAVE}:folders`,
       );
-    } else if (forkedFolders.length > 0) {
-      this.note(FORKED_SAVE, `The server replaced the name of ${forkedFolders.length === 1 ? `your folder "${shortName(forkedNames[0]!)}"` : `${forkedFolders.length} folders`} by another one saved at the same time`);
+    }
+    if (forkedNow) {
+      const names = [...this.told.forkedItems.values()];
+      this.note(
+        FORKED_SAVE,
+        names.length === 1
+          ? `The server replaced your save of "${shortName(names[0]!)}" by another one made at the same time. Yours is kept as a conflict copy: check which one is right`
+          : `The server replaced your saves of ${names.length} items by others made at the same time. Yours are kept as conflict copies: check which ones are right`,
+      );
     }
     if (brokenItems + brokenFolders > 0) {
       this.note(UNREADABLE_COPY, "The server sent a copy of an item or folder that this device can't open; this device keeps its own");
@@ -1709,7 +1722,9 @@ export class Vault {
     if (changed.length > 0) {
       // A member and the server together can plant a team item under this id: dropping the copy would lose it silently
       // (security review 2026-12-23).
-      const which = changed.length === 1 ? `"${changed[0]!.payload?.name ?? ""}"` : `${changed.length} items`;
+      for (const c of changed) this.told.movedChanged.set(c.id, c.payload?.name ?? "");
+      const names = [...this.told.movedChanged.values()];
+      const which = names.length === 1 ? `"${names[0]!}"` : `${names.length} items`;
       this.note(
         "moved_changed",
         `The server said ${which} moved to a team, but what the team has is different: your own copy was kept. If you moved it yourself, you can delete that copy`,
@@ -2040,22 +2055,22 @@ export class Vault {
 
   /**
    * The conflict copy of each row in `forked`, by item id; an item goes without one when this device can't make it now
-   * (locked). `write` null: both copies are in the trash, so there is nothing to keep.
+   * (locked). Also when both copies are in the trash: that is the server's word, and it can take the one it serves out
+   * of the trash again (security review 2026-12-23).
    */
-  private forkCopies(forked: readonly ItemDto[], served: readonly ItemDto[]): Promise<Map<string, { held: ItemDto; name: string; write: PutItemWrite | null }>> {
+  private forkCopies(forked: readonly ItemDto[]): Promise<Map<string, { held: ItemDto; name: string; write: PutItemWrite }>> {
     return this.usingKey(async () => {
-      const out = new Map<string, { held: ItemDto; name: string; write: PutItemWrite | null }>();
+      const out = new Map<string, { held: ItemDto; name: string; write: PutItemWrite }>();
       const key = this.key;
       const now = this.clock();
       for (const held of key ? forked : []) {
         const mine = await key!.decryptItem(held.id, held.wrappedItemKey, held.payloadEnc).catch(() => null);
         if (!mine) continue;
-        const live = held.deletedAt === null || served.some((s) => s.id === held.id && s.deletedAt === null);
         const id = uuidv7();
         const enc = await key!.encryptItem(id, conflictCopy(mine, held.id, now));
         if (this.key !== key) return new Map();
         const body = { folderId: null, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc, ...keyVersionOf(key!) };
-        out.set(held.id, { held, name: mine.name, write: live ? { op: "putItem", id, body, baseRevision: null, queuedAt: now.toISOString() } : null });
+        out.set(held.id, { held, name: mine.name, write: { op: "putItem", id, body, baseRevision: null, queuedAt: now.toISOString() } });
       }
       return out;
     });

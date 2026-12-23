@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
+import { requireAuth } from "./auth/middleware.js";
 import { authRoutes } from "./auth/routes.js";
 import { keyRotationRoutes } from "./account/key-rotation.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
@@ -39,8 +40,8 @@ export const ACCOUNT_BODY_BYTES = 512 * 1024;
 /**
  * Largest key-rotation commit: the account body plus two hand-over lists for each team the account may alone administer,
  * each as large as a list may be (CommitKeyRotationRequest). With the account limit, the only admin of many large
- * teams couldn't replace a leaked account key (security review 2026-12-21, finding 12). The route needs the session,
- * and the password before anything is written.
+ * teams couldn't replace a leaked account key (security review 2026-12-21, finding 12). The session is
+ * checked before any of it is read, and the password before anything is written.
  */
 export const KEY_ROTATION_COMMIT_BYTES = ACCOUNT_BODY_BYTES + MAX_TEAMS_PER_USER * 2 * 91 * 1024;
 const KEY_ROTATION_COMMIT = /^\/api\/account\/key-rotation\/[^/]+\/commit$/;
@@ -61,6 +62,9 @@ export function createApp(given: AppDeps): Hono {
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
   app.use("/api/auth/*", bodyLimit({ maxSize: AUTH_BODY_BYTES, onError: bodyLimitError }));
+  // Every account route needs a session. First: Hono's body limit reads a body without a stated length to its end, which
+  // anyone could have it hold (security review 2026-12-23).
+  app.use("/api/account/*", requireAuth(deps));
   const accountLimit = bodyLimit({ maxSize: ACCOUNT_BODY_BYTES, onError: bodyLimitError });
   const commitLimit = bodyLimit({ maxSize: KEY_ROTATION_COMMIT_BYTES, onError: bodyLimitError });
   app.use("/api/account/*", (c, next) => (KEY_ROTATION_COMMIT.test(c.req.path) ? commitLimit(c, next) : accountLimit(c, next)));

@@ -552,6 +552,36 @@ Web app, import and the apps:
 - **Android locks at once,** also while a fingerprint prompt is open, and a prompt that can't show because the app just
   left the screen now answers "unavailable" instead of never.
 
+## Security review changes, 2026-12-23, gaps left by the audit above
+
+Vault data:
+
+- **Two saves with the same count are kept apart in the trash too.** With both shown as trashed no conflict copy was made
+  and nothing said, and the server decides what is trashed. A conflict copy of an item you trashed yourself is live.
+- **An account-key change refuses another save with the same count,** of an item or a folder name, not only an older one:
+  re-encrypted it would be the only copy. Both rows are read for it, so an item with a refused edit is compared as well.
+- **Every row a warning is about stays in it:** items and folders replaced in one sync are both told, and a later one is
+  counted with the earlier ones.
+
+Server:
+
+- **Writes to vaults take turns:** two at once per account, all its spaces together, 64 waiting without a database
+  connection (`enterWrite`). A refused write costs as much as one that goes in, and one account could hold every connection.
+- **A small key-change upload gets less time:** 5 s plus its size at 64 KiB/s, 60 s at most. One byte short of a tiny body
+  kept pace for a minute, and two of those held every key change from that network. *Residual:* accounts that really
+  upload megabytes at that speed still can.
+- **Reading a feedback conversation** is limited to 60 a minute per account, and one takes 200 000 characters of its user.
+- **A team's member lists** come in pages of 512 KiB (and 50 lists), take a sync turn and count towards an hourly share of
+  their own (`<team id>:rosters`).
+- **The session is checked before any account upload is read.** Hono reads a body without a stated length to its end first.
+
+Apps:
+
+- **The web editor never changes vault.** An item is only the one in the space its link names; one that goes while it is
+  open says "Item not found". It fell back to any space with that id, so a planted one in a team got what was typed.
+- **Android:** the clipboard's 30 s go by the time since the phone started, and "Open" only opens the first address.
+  **Extension:** the minute alarm clears the clipboard when the clock was set back.
+
 ## Security review changes, 2026-12-23, apps
 
 - **Auto-lock no longer trusts the computer's or phone's clock alone.** Setting the clock back (or a wrong clock being put

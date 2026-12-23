@@ -44,17 +44,24 @@ export const ROTATE_SMALL_BYTES = 8 * 1024 * 1024;
 export const ROTATE_SMALL_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
 /** Key change uploads at once from one network (an IPv4 address or an IPv6 /48), all accounts together. */
 export const ROTATES_PER_NETWORK = 2;
-/** How long a key change body may take to arrive in full (408 after). */
+/** How long a key change body may take to arrive in full (408 after), at most: see rotateReadMs. */
 export const ROTATE_READ_MS = 60_000;
+/** The slowest upload a key change may be, beyond ROTATE_GRACE_MS. */
+export const ROTATE_BYTES_PER_SECOND = 64 * 1024;
 /**
  * A key change body must keep pace (ninth review): after ROTATE_GRACE_MS, at least its share of the bytes it reserved
- * for the time gone by, as if it arrived evenly within ROTATE_READ_MS. A slow trickle holding a big reservation is cut
+ * for the time gone by, as if it arrived evenly within rotateReadMs. A slow trickle holding a big reservation is cut
  * off early.
  */
 export const ROTATE_GRACE_MS = 5_000;
+/**
+ * How long a body of `reserved` bytes may take: a small one gets less. Else a tiny one that never sends its last byte
+ * keeps pace for a minute, and two of them hold every key change from their network (security review 2026-12-23).
+ */
+const rotateReadMs = (reserved: number): number => Math.min(ROTATE_READ_MS, ROTATE_GRACE_MS + (reserved / ROTATE_BYTES_PER_SECOND) * 1000);
 
 /**
- * Reads a key change body, keeping it to its pace (ninth review): "late" when it hasn't arrived after ROTATE_READ_MS,
+ * Reads a key change body, keeping it to its pace (ninth review): "late" when it hasn't arrived after rotateReadMs,
  * or after ROTATE_GRACE_MS has fewer bytes than its even share of `reserved` for the time gone by; "large" when it has
  * more than `reserved`. Not Hono's bodyLimit: that reads a body without a stated length to its end before anything here
  * runs, at whatever pace it comes (security review 2026-12-23). Errors of the stream are thrown.
@@ -66,11 +73,12 @@ async function paced(c: Context, reserved: number): Promise<{ text: string } | "
   const chunks: Uint8Array[] = [];
   let got = 0;
   const start = Date.now();
+  const readMs = rotateReadMs(reserved);
   const behind = () => {
     const gone = Date.now() - start;
-    if (gone >= ROTATE_READ_MS) return true;
+    if (gone >= readMs) return true;
     if (gone < ROTATE_GRACE_MS) return false;
-    return got < (reserved * (gone - ROTATE_GRACE_MS)) / (ROTATE_READ_MS - ROTATE_GRACE_MS);
+    return got < (reserved * (gone - ROTATE_GRACE_MS)) / (readMs - ROTATE_GRACE_MS);
   };
   let next = reader.read();
   try {

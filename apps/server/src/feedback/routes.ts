@@ -52,6 +52,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
   const limits = {
     create: { ...DEFAULT_RATE_LIMITS.feedbackCreate, ...deps.rateLimits?.feedbackCreate },
     message: { ...DEFAULT_RATE_LIMITS.feedbackMessage, ...deps.rateLimits?.feedbackMessage },
+    read: { ...DEFAULT_RATE_LIMITS.feedbackRead, ...deps.rateLimits?.feedbackRead },
   };
   const createLimit = ipRateLimit("feedbackCreate", limits.create, deps.clock);
   const messageLimit = ipRateLimit("feedbackMessage", limits.message, deps.clock);
@@ -59,6 +60,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
   const perAccount = (spec: RateLimitSpec) => rateLimit({ key: (c) => (c as Context<AuthEnv>).get("userId"), ...spec, now: deps.clock });
   const createByAccount = perAccount(limits.create);
   const messageByAccount = perAccount(limits.message);
+  const readByAccount = perAccount(limits.read);
 
   app.use("*", requireAuth(deps));
   app.use(
@@ -181,7 +183,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ count: r?.n ?? 0 });
   });
 
-  app.get("/:id", async (c) => {
+  app.get("/:id", readByAccount, async (c) => {
     const id = idParam(c);
     if (!id) return notFound(c);
     const userId = c.get("userId");
@@ -214,10 +216,10 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (S.isClosed(t.status as S.FeedbackStatus)) return "closed" as const;
       // Every read of the thread, the operator's too, sends all of it: it can't grow for ever.
       const [sent] = await tx
-        .select({ n: count() })
+        .select({ n: count(), chars: sql<string>`coalesce(sum(char_length(${feedbackMessages.body})), 0)` })
         .from(feedbackMessages)
         .where(and(eq(feedbackMessages.threadId, id), eq(feedbackMessages.author, "user")));
-      if ((sent?.n ?? 0) >= S.MAX_FEEDBACK_MESSAGES) return "full" as const;
+      if ((sent?.n ?? 0) >= S.MAX_FEEDBACK_MESSAGES || Number(sent?.chars ?? 0) + b.body.length > S.MAX_FEEDBACK_CHARS) return "full" as const;
       const entry = await addMessage(tx, id, "user", userId, b.body, now);
       const send = await notifyFeedback(deps, tx, { kind: "user_reply", threadId: id, actorId: userId });
       return { entry, send };

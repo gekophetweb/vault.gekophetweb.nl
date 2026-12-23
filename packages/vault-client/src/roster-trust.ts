@@ -127,7 +127,8 @@ export class RosterTrust {
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
    * `trust`: waiting for the check. An admin's hand-over (`handoverStep`) stops the walk before it: `handover`, or
    * `broken` "handover_changed" for this account's own one that changes more than its entry. A trust that names no list
-   * yet is only rooted when the walk gets above `floor`.
+   * yet is only rooted at a list above `floor`: where the walk ends says nothing, as a list from before the user left
+   * may be one this account never saw.
    */
   async adopt(
     lists: readonly RosterListDto[],
@@ -150,7 +151,7 @@ export class RosterTrust {
     const sorted = [...lists].sort((x, y) => x.seq - y.seq);
     if (sorted.some((l, i) => i > 0 && l.seq === sorted[i - 1]!.seq)) return { state: "broken", reason: "duplicate" };
     if (!rooted0) {
-      const rooted = await this.findRoot(sorted, keyFor, trust, conflictIf);
+      const rooted = await this.findRoot(sorted, keyFor, trust, conflictIf, floor);
       if (rooted.state !== "trusted") return rooted;
       this.taken.push(this.cur!);
     }
@@ -178,13 +179,6 @@ export class RosterTrust {
       this.taken.push(next);
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
     }
-    // Rooted on a check that names no list yet: one that gets no further than what the account had verified before it is
-    // the team as it was then (security review 2026-12-23).
-    if (!rooted0 && trust.s === undefined && this.cur!.body.seq <= floor) {
-      this.clear();
-      this.taken = [];
-      return { state: "waiting_check", admin: trust.a };
-    }
     // Another device of this account verified further than the lists served here reach: they are
     // unavailable for now (the team stays on what it trusts, and tries again), not a conflict.
     if (this.cur!.body.seq < s) return { state: "broken", reason: UNAVAILABLE };
@@ -196,6 +190,7 @@ export class RosterTrust {
     keyFor: (v: number) => Promise<Uint8Array | null>,
     trust: TeamTrust,
     conflictIf: (v: number, key: Uint8Array) => Promise<RosterTrustResult>,
+    floor: number,
   ): Promise<RosterTrustResult> {
     if (trust.s !== undefined && trust.h !== undefined) {
       const l = sorted.find((x) => x.seq === trust.s);
@@ -208,9 +203,11 @@ export class RosterTrust {
       this.rootAt(list, trust);
       return { state: "trusted", roster: list };
     }
-    // The starting list (§5.4): the newest one that adds me, signed by the checked admin.
+    // The starting list (§5.4): the newest one that adds me, signed by the checked admin. One the account had verified
+    // before this check, or an older one, added me the time before (security review 2026-12-23).
     for (let i = sorted.length - 1; i >= 0; i--) {
       const l = sorted[i]!;
+      if (l.seq <= floor) break;
       const key = await keyFor(l.keyVersion);
       if (!key) continue;
       const list = await this.open(l, key);

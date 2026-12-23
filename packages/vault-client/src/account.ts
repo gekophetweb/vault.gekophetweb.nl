@@ -54,7 +54,7 @@ import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
@@ -72,7 +72,7 @@ import {
   type CheckSession,
 } from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type VaultStorage } from "./storage.js";
-import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
+import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
@@ -458,7 +458,7 @@ export class VaultAccount {
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
   /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
-  private readonly droppedOwnErrors = new Map<string, SyncError>();
+  private readonly droppedOwnErrors = new Map<string, OwnEntryError>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
@@ -592,7 +592,7 @@ export class VaultAccount {
             ipRestricted: s.ipRestricted,
             vault: s.vault,
             // About this user's own keys first: a later error must not hide it.
-            lastError: s.ownEntryError ? { ...s.ownEntryError } : s.lastError ? { ...s.lastError } : this.backError(s.id),
+            lastError: s.ownEntryError ? { code: s.ownEntryError.code, message: s.ownEntryError.message, at: s.ownEntryError.at } : s.lastError ? { ...s.lastError } : this.backError(s.id),
             removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),
             unverified: !this.known.has(s.id),
             kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
@@ -1476,7 +1476,8 @@ export class VaultAccount {
    * groups after each miss for this member (`ASK_SIZES`, kept across sessions until a pass). `commit()`
    * throws CHECK_REQUIRED until a submit returned true in this unlock (a lock ends the session:
    * VaultLockedError), then reads the newest list again and sends the signed `seq+1` list with the member
-   * added. With it off the check is inert (`noCheck`) and `commit()` sends the unsigned list, as before.
+   * added. DEPARTURE_UNCONFIRMED for someone still in the list: they left and came back before an admin confirmed that
+   * they left (`confirmDepartures`). With it off the check is inert (`noCheck`) and `commit()` sends the unsigned list, as before.
    */
   async confirm(teamId: string, userId: string): Promise<CheckSession & { fingerprint: string; commit(): Promise<void> }> {
     if (!this.signedRosters) {
@@ -1489,7 +1490,15 @@ export class VaultAccount {
     }
     // A team without a signed list can't take the member: say so before the check, not after it.
     const held = this.currentKey(teamId);
-    this.requireList(teamId, held.ref);
+    const listed = this.requireList(teamId, held.ref).body.members;
+    // Someone who left and was invited again before an admin confirmed that they left: added now, no list would show that
+    // they came back, and their device couldn't tell this list from one of before (security review 2026-12-23).
+    if (listed.some((m) => m.userId.toLowerCase() === userId.toLowerCase())) {
+      throw new VaultError(
+        DEPARTURE_UNCONFIRMED,
+        "This person was in the team before and is still in its member list. Confirm their removal under Members first (or remove them there), then invite them again.",
+      );
+    }
     const member = await this.api.memberPublicKey(teamId, userId);
     const pub = fromB64url(member.publicKey);
     const fp = await fingerprint(pub);
@@ -1642,6 +1651,8 @@ export class VaultAccount {
     // Left (or removed) before and invited again: the entry says "dropped" until this check passes. An admin of a signed
     // team can't confirm anyone without it, so asking for an acknowledgement first would leave both sides stuck.
     const back = e?.state === "dropped" && s?.dto.status === "accepted";
+    const trustAtStart = e?.trust;
+    const startedAt = this.clock().toISOString();
     if (!e || e.kind !== "team" || (e.state !== "known" && !back)) throw unknown();
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
@@ -1675,9 +1686,13 @@ export class VaultAccount {
           const returning = back && this.lists.entry(teamId)?.state === "dropped";
           if (returning && !this.spaces.has(teamId)) throw unknown();
           if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
-          // The new trust names no list yet: the confirmation adds one above the newest one verified before.
-          if (before?.s !== undefined) this.lists.addTeamListFloor(teamId, this.spaces.get(teamId)?.confirmed ? before.s - 1 : before.s);
-          if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
+          // The user's other device finished this check meanwhile, and verified a list since: that one stays the start.
+          // Judged by what the user's devices say only, never by the server's word that they are confirmed (security
+          // review 2026-12-23).
+          const elsewhere = before?.s !== undefined && before.h !== undefined && !returning && (back || !trustAtStart || before.at > startedAt);
+          // Else the new trust names no list yet: the confirmation adds one above the newest one verified before.
+          if (before?.s !== undefined && !elsewhere) this.lists.addTeamListFloor(teamId, before.s);
+          if (!this.lists.setTrust(teamId, { a: admin.userId, k, ...(elsewhere ? { s: before!.s!, h: before!.h! } : {}), at })) throw unknown();
           if (returning) await this.takeBack(teamId);
           await this.saveCache();
           this.emit();
@@ -1712,7 +1727,14 @@ export class VaultAccount {
     // Never a list older than the one this account verified (trust.s): the server could withhold the newer ones
     // and have an honest check root the account on a list from before a removal, lowering its mark on every
     // device. A list signed by this user would compare this device's half with itself.
-    if (this.belowVerified(teamId, list.body.seq) || list.body.signer === this.userId) {
+    // After a check that named no list yet, by a user who was on the team before, the lists must also show they were
+    // added again: the ones from before they left are signed by an honest admin too.
+    const floor = this.lists.entry(teamId)?.trust?.s === undefined ? this.lists.teamListFloor(teamId) : 0;
+    if (
+      this.belowVerified(teamId, list.body.seq) ||
+      list.body.signer === this.userId ||
+      (floor > 0 && !(await s.addedAbove(ctx, rosters, floor)))
+    ) {
       found.key.fill(0);
       throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
     }
@@ -1789,7 +1811,9 @@ export class VaultAccount {
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`, or before a new check: `teamListFloor`). */
   private belowVerified(teamId: string, seq: number): boolean {
-    return seq < Math.max(this.lists.entry(teamId)?.trust?.s ?? 0, this.lists.teamListFloor(teamId));
+    const s = this.lists.entry(teamId)?.trust?.s;
+    const floor = this.lists.teamListFloor(teamId);
+    return s === undefined ? floor > 0 && seq <= floor : seq < Math.max(s, floor);
   }
 
   /**
@@ -3390,7 +3414,7 @@ export class VaultAccount {
       ownEntryErrors: [
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),
-      ].map(([teamId, { message, at }]) => ({ teamId, message, at })),
+      ].map(([teamId, { message, at, list }]) => ({ teamId, message, at, ...(list ? { list } : {}) })),
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

@@ -188,7 +188,7 @@ export type CachedTeams = {
   /** Teams closed at an admin's hand-over (TeamSpace.handover) until a check with them, dropped teams included. */
   handovers?: ({ teamId: string } & HandoverMark)[];
   /** What a team's list said wrong about this user's own keys (TeamSpace.ownEntryError), dropped teams included. */
-  ownEntryErrors?: { teamId: string; message: string; at: string }[];
+  ownEntryErrors?: { teamId: string; message: string; at: string; list?: { seq: number; h: string } }[];
   /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */
   checkLevels?: { teamId: string; userId?: string; misses: number }[];
   /**

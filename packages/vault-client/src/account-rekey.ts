@@ -2,6 +2,9 @@ import { ApiError, type ApiClient, type KdfParamsDto, type UserKeysDto } from "@
 import {
   DecryptError,
   VaultError,
+  forkedFolderName,
+  forkedSave,
+  olderFolderName,
   olderSave,
   type ItemPayload,
   createRecoveryMaterial,
@@ -365,6 +368,14 @@ export function rowContent(r: { wrappedItemKey: string; payloadEnc: string } | {
   return "nameEnc" in r ? `f:${r.nameEnc}` : `i:${r.wrappedItemKey}:${r.payloadEnc}`;
 }
 
+/** What `rowContent` made its string of. */
+function contentParts(content: string): { nameEnc: string } | { wrappedItemKey: string; payloadEnc: string } | null {
+  const [kind, first, second, ...more] = content.split(":");
+  if (more.length > 0 || !first) return null;
+  if (kind === "f" && second === undefined) return { nameEnc: first };
+  return kind === "i" && second ? { wrappedItemKey: first, payloadEnc: second } : null;
+}
+
 async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<ReturnType<KeyRotationApi["sync"]>>): Promise<void> {
   const refuse = (what: string) =>
     new VaultError(ROTATION_REFUSED, `The server's copy of your vault ${what}. Nothing was changed. Sync this device and try again.`);
@@ -386,9 +397,21 @@ async function checkHeld(i: RotateAccountKeyInput, held: HeldVault, s: Awaited<R
       throw refuse("doesn't match the one on this device");
     }
     // A newer revision with an older save inside (eighth review): re-encrypted, the rollback would be for good.
-    if (r.count !== undefined && srv.content !== r.content) {
+    if (srv.content === r.content) continue;
+    if (r.count !== undefined) {
       const n = await countOf.get(r.id)!();
       if (olderSave({ editSeq: r.count } as ItemPayload, { editSeq: n } as ItemPayload)) throw refuse("has an older copy of an item than this device");
+    }
+    // Both read here: this device may have no count for a row (an edit of it was refused), and another save with the
+    // same count would replace the held one for good, without a word (security review 2026-12-23).
+    const mine = r.content === undefined ? null : contentParts(r.content);
+    const theirs = contentParts(srv.content);
+    if (mine && theirs && "nameEnc" in mine && "nameEnc" in theirs) {
+      const [h, now] = await Promise.all([mine, theirs].map((x) => crypto.decryptFolderName(r.id, x.nameEnc).catch(() => null)));
+      if (h && now && (olderFolderName(h, now) || forkedFolderName(h, now))) throw refuse("has another name for a folder than this device");
+    } else if (mine && theirs && "payloadEnc" in mine && "payloadEnc" in theirs) {
+      const [h, now] = await Promise.all([mine, theirs].map((x) => crypto.decryptItem(r.id, x.wrappedItemKey, x.payloadEnc).catch(() => null)));
+      if (h && now && (olderSave(h, now) || forkedSave(h, now))) throw refuse("has another save of an item than this device");
     }
   }
   if (held.spaceListVersion > 0) {

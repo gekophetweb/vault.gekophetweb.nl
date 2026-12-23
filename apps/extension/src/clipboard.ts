@@ -10,6 +10,12 @@ export async function scheduleClipboardClear(): Promise<void> {
   await browser.alarms.create(CLIPBOARD_ALARM, { when: Date.now() + CLIPBOARD_CLEAR_MS });
 }
 
+/** True when the clear alarm is further away than it is ever set: the clock was set back since (security review 2026-12-23). */
+export async function clipboardClearLate(): Promise<boolean> {
+  const alarm = await browser.alarms.get(CLIPBOARD_ALARM);
+  return alarm !== undefined && alarm.scheduledTime > Date.now() + CLIPBOARD_CLEAR_MS;
+}
+
 /**
  * At a lock or sign-out: a password copied less than 30 s ago (the clear alarm still pending) goes now, not
  * after the user walked away. Best effort.
