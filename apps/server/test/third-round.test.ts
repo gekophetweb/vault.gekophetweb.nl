@@ -46,7 +46,7 @@ describe("host names in an allowlist", () => {
       ["POST", `/api/items/${uuid()}/move-to-team`, { teamId: team.id, baseRevision: 1, folderId: null, keyVersion: 1, wrappedItemKey: ENC, payloadEnc: ENC }],
     ];
     for (const [method, path, body] of requests) {
-      let answer = (_: string[]): void => undefined;
+      let answer: (addresses: string[]) => void = () => undefined;
       let asked = false;
       hostLookup.clear();
       hostLookup.resolve = () => ((asked = true), new Promise((r) => (answer = r)));
