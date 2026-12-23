@@ -534,6 +534,11 @@ have had the vault open or held the recovery key. The master password stays.
   could serve the discarded one in its place. Saves now count above discarded ones (`CachedVault.discarded`).
 - **A folder in a "conflict" answer is compared too.** A rename answered with an older name, in the trash, was taken as it
   was. The device now keeps its own name and says the server sent an older copy.
+- **An item the server calls moved must have the same content in the team.** Its id and save count were enough, and a
+  team member chooses both: together with the server they could make a personal item disappear without a notice. The
+  personal copy now goes only when the team's has the same content (a move leaves the password history behind). Else it
+  stays and the sync status says so (`moved_changed`). *Residual:* a real move that was edited before or after it, while
+  this device hadn't synced, also leaves the old personal copy here; the user can delete it.
 - **The extension locks before it answers.** Its reads (`state`, `items`, `folders`, `pendingCount`, `regions`) skipped the
   deadline check, so just after a sleep a popup could show items before the late alarm locked. They now check it too,
   without counting as activity.

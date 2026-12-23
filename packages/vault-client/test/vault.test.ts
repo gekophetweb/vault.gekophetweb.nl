@@ -856,7 +856,7 @@ describe("server purges, resets and rollbacks", () => {
     const api = new FakeApi();
     const storage = new MemoryStorage();
     const held = new Set<string>();
-    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (items) => new Set(items.map((i) => i.id).filter((i) => held.has(i))) });
+    const a = await Vault.open({ api, storage, crypto: personalCrypto(accountKey), spaceId: "personal", userId: USER, movedTo: async (items) => new Map(items.filter((i) => held.has(i.id)).map((i) => [i.id, true])) });
     const x = await a.saveItem(null, login("X"), null);
     const y = await a.saveItem(null, login("Y"), null);
     await a.sync();

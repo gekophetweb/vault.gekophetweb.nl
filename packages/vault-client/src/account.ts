@@ -561,7 +561,7 @@ export class VaultAccount {
       crypto: personalCrypto(o.accountKey),
       spaceId: PERSONAL_SPACE,
       userId: o.userId,
-      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Set<string>())),
+      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map<string, boolean>())),
       ...(o.now ? { now: o.now } : {}),
     });
     const account = new VaultAccount(o, dto, keys, sign, personal);
@@ -3042,32 +3042,29 @@ export class VaultAccount {
   // ---- moving items ----
 
   /**
-   * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
-   * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
-   * changes is synced first; one that still has unsynced changes is refused. Its password history goes along only to
-   * a personal vault, never to a team.
-   */
-  /**
    * Of `items` (items the server says moved from the personal vault into a team), the ones an open team of this
-   * account holds after syncing it: only those personal copies go (Vault movedTo). A team whose sync didn't reach the
-   * server confirms nothing, nor a team copy that is an older save than the personal one (eighth review).
+   * account holds after syncing it: true with the same content (only those personal copies go, Vault movedTo), false
+   * with other content. A member picks the id and the save count of what they write, so neither proves a move
+   * (security review 2026-12-23). A team whose sync didn't reach the server confirms nothing, nor a team copy that is
+   * an older save than the personal one (eighth review).
    */
-  async heldInTeams(items: readonly { id: string; editSeq?: number }[]): Promise<ReadonlySet<string>> {
-    const want = new Map(items.map((i) => [i.id, i.editSeq]));
-    const held = new Set<string>();
+  async heldInTeams(items: readonly { id: string; payload?: ItemPayload }[]): Promise<ReadonlyMap<string, boolean>> {
+    // A move to a team leaves the password history behind.
+    const content = ({ passwordHistory: _, editSeq: __, ...rest }: ItemPayload) => JSON.stringify(rest);
+    const want = new Map(items.map((i) => [i.id, i.payload]));
+    const held = new Map<string, boolean>();
     for (const s of [...this.spaces.values()]) {
       const vault = s.vault;
-      if (!vault || held.size === want.size) continue;
+      if (!vault) continue;
       try {
         const before = vault.pullsDone();
         await vault.sync();
         // A stale cache confirms nothing: only a pull that completed just now counts.
         if (vault.pullsDone() === before) continue;
         for (const i of vault.items()) {
-          if (!want.has(i.id)) continue;
-          const seq = want.get(i.id);
-          if (seq !== undefined && olderSave({ editSeq: seq } as ItemPayload, i.payload)) continue;
-          held.add(i.id);
+          if (!want.has(i.id) || held.get(i.id)) continue;
+          const mine = want.get(i.id);
+          held.set(i.id, !mine || (!olderSave(mine, i.payload) && content(mine) === content(i.payload)));
         }
       } catch {
         // Locked, closed or offline: nothing confirmed by this team.
@@ -3076,6 +3073,12 @@ export class VaultAccount {
     return held;
   }
 
+  /**
+   * Moves a personal item into a team: decrypts it, encrypts it under a fresh item key wrapped by
+   * the team key, and moves the row (it keeps its id). Then both spaces sync. An item with local
+   * changes is synced first; one that still has unsynced changes is refused. Its password history goes along only to
+   * a personal vault, never to a team.
+   */
   async moveToTeam(itemId: string, teamId: string, folderId: string | null): Promise<void> {
     const openTeam = () => {
       this.currentKey(teamId);

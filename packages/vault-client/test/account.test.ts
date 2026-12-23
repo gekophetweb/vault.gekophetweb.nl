@@ -6,6 +6,7 @@ import {
   decryptAnyRoster,
   decryptSpaceList,
   decryptTeamItem,
+  encryptTeamItem,
   decryptTeamRoster,
   encryptSignedRoster,
   encryptSpaceList,
@@ -1753,6 +1754,85 @@ describe("VaultAccount", () => {
       const copy = items.find((i) => i.conflictOf === id);
       expect(copy?.payload.notes).toBe("x".repeat(3000));
       expect(a2.personal.rejected().map((r) => r.id)).toEqual([copy!.id]);
+    });
+
+    describe("a teammate and the server together (security review 2026-12-23)", () => {
+      /** A's personal item, on a device in a team with B. `take`: the server drops it and calls it moved. */
+      async function shared() {
+        const w = world();
+        const a = await open(w, A);
+        const b = await open(w, B);
+        const teamId = await a.createTeam("Ops");
+        await join(a, b, B, teamId);
+        const id = await a.personal.saveItem(null, login("Bank", { password: "mine" }), null);
+        await a.sync();
+        const take = () => {
+          const me = w.server.user(A);
+          me.personal.itemRows.delete(id);
+          me.personal.foreignIds.add(id);
+          me.moves.push({ id, revision: ++me.personal.revision });
+        };
+        /** B's client writes a team item under any id, with any save count. */
+        const plant = async (payload: ItemPayload) => {
+          const enc = await encryptTeamItem(await serverKey(w, teamId, B, 1), { teamId, keyVersion: 1 }, id, payload);
+          w.server.team(teamId).space.seedItem({ id, folderId: null, deletedAt: null, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc });
+        };
+        const mine = () => a.personal.items().find((i) => i.id === id)?.payload.password;
+        return { w, a, b, teamId, id, take, plant, mine };
+      }
+
+      it("can't make a personal item go with a team item that only has its id and a high save count", async () => {
+        const { a, take, plant, mine } = await shared();
+        await plant(login("Lunch", { password: "theirs", editSeq: 1000 }));
+        take();
+        await a.sync();
+        expect(mine()).toBe("mine");
+        expect(a.personal.status().lastError?.code).toBe("moved_changed");
+        expect(a.personal.status().lastError?.message).toContain('"Bank"');
+        await a.sync();
+        expect(mine()).toBe("mine");
+      });
+
+      it("nor with the same name and another password", async () => {
+        const { a, take, plant, mine } = await shared();
+        await plant(login("Bank", { password: "theirs", editSeq: 2 }));
+        take();
+        await a.sync();
+        expect(mine()).toBe("mine");
+        expect(a.personal.status().lastError?.code).toBe("moved_changed");
+      });
+
+      it("a real move still takes the copy on another device, also with a password history", async () => {
+        const { w, a, teamId, id } = await shared();
+        await a.personal.saveItem(id, login("Bank", { password: "newer" }), null);
+        await a.sync();
+        const a2 = await open(w, A);
+        await a2.sync();
+        expect(a2.personal.items().find((i) => i.id === id)?.payload.passwordHistory).toHaveLength(1);
+        await a.moveToTeam(id, teamId, null);
+        expect(a.personal.status().lastError).toBeNull();
+        await a2.sync();
+        expect(a2.personal.items()).toEqual([]);
+        expect(a2.personal.status().lastError).toBeNull();
+      });
+
+      it("a real move a teammate edited before this device synced: the copy stays, told, and can be deleted", async () => {
+        const { w, a, b, teamId, id } = await shared();
+        const a2 = await open(w, A);
+        await a2.sync();
+        await a.moveToTeam(id, teamId, null);
+        await b.sync();
+        await b.team(teamId)!.vault.saveItem(id, login("Bank", { password: "changed" }), null);
+        await b.sync();
+        await a2.sync();
+        expect(a2.personal.items().map((i) => i.payload.password)).toEqual(["mine"]);
+        expect(a2.personal.status().lastError?.code).toBe("moved_changed");
+        await a2.personal.deleteItem(id);
+        await a2.sync();
+        await a2.sync();
+        expect(a2.personal.items().filter((i) => i.deletedAt === null)).toEqual([]);
+        expect(a2.team(teamId)!.vault.items().map((i) => i.payload.password)).toEqual(["changed"]);
+      });
     });
 
     it("copyToPersonal saves a team item as a new personal item", async () => {

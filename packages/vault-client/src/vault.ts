@@ -117,9 +117,10 @@ export type VaultOptions = {
   /**
    * Personal vault: of the ids the server says moved into a team, the ones a team of this user really holds now.
    * Only those personal copies go; the rest stay (a server can't make items vanish by calling them moved).
-   * Without it, none go. `editSeq`: the save count of the copy this device holds, which the team's must not be below.
+   * Without it, none go. `payload`: the copy this device holds. True: a team holds that same content; false: only an
+   * item with this id and other content, which any member could have written.
    */
-  movedTo?: (items: readonly { id: string; editSeq?: number }[]) => Promise<ReadonlySet<string>>;
+  movedTo?: (items: readonly { id: string; payload?: ItemPayload }[]) => Promise<ReadonlyMap<string, boolean>>;
   /**
    * Whether writes under key version `v` must wait here (VAULT_KEY_CHANGE_NEEDED): someone else may know that key, so
    * nothing new goes to the server under it. They stay queued, and go out once the vault has its next key.
@@ -270,7 +271,7 @@ export class Vault {
   private readonly userId: string;
   private readonly spaceId: string;
   private readonly clock: () => Date;
-  private readonly movedTo: ((items: readonly { id: string; editSeq?: number }[]) => Promise<ReadonlySet<string>>) | undefined;
+  private readonly movedTo: ((items: readonly { id: string; payload?: ItemPayload }[]) => Promise<ReadonlyMap<string, boolean>>) | undefined;
   private readonly holdWrites: ((v: number) => boolean) | undefined;
   /** Pulls that completed (pullsDone): a caller can tell whether its sync really reached the server. */
   private pulls = 0;
@@ -1631,15 +1632,33 @@ export class Vault {
       };
     }
     const listed = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
-    // The count of the server copy this device held (not of a local edit still queued, which goes its own way).
-    const counted = listed.map((id) => {
-      const p = this.plainItems.get(id);
-      const srv = this.srvItems.get(id);
-      return p && "payload" in p && srv && p.enc === itemVersion(srv) && p.payload.editSeq !== undefined ? { id, editSeq: p.payload.editSeq } : { id };
-    });
-    const held = listed.length > 0 && this.movedTo ? await this.movedTo(counted).catch(() => new Set<string>()) : new Set<string>();
-    const moved = listed.filter((id) => held.has(id));
-    if (moved.length < listed.length) {
+    // The server copies this device held, as they are without any local edit. One that can't be read stays.
+    const copies = await this.usingKey(() => Promise.all(
+      listed.map(async (id) => {
+        const srv = this.srvItems.get(id);
+        if (!srv) return { id, unread: false };
+        const p = this.plainItems.get(id);
+        const payload =
+          p && "payload" in p && p.enc === itemVersion(srv)
+            ? p.payload
+            : await this.key?.decryptItem(id, srv.wrappedItemKey, srv.payloadEnc).catch(() => undefined);
+        return payload ? { id, payload, unread: false } : { id, unread: true };
+      }),
+    ));
+    const none = new Map<string, boolean>();
+    const found = listed.length > 0 && this.movedTo ? await this.movedTo(copies.map(({ unread: _, ...c }) => c)).catch(() => none) : none;
+    const moved = copies.filter((c) => found.get(c.id) === true && !c.unread).map((c) => c.id);
+    const changed = copies.filter((c) => found.get(c.id) === false);
+    if (changed.length > 0) {
+      // A member and the server together can plant a team item under this id: dropping the copy would lose it silently
+      // (security review 2026-12-23).
+      const which = changed.length === 1 ? `"${changed[0]!.payload?.name ?? ""}"` : `${changed.length} items`;
+      this.notice = {
+        code: "moved_changed",
+        message: `The server said ${which} moved to a team, but what the team has is different: your own copy was kept. If you moved it yourself, you can delete that copy`,
+        at: this.clock().toISOString(),
+      };
+    } else if (moved.length < listed.length) {
       this.notice = {
         code: "moved_unconfirmed",
         message: "The server said some items moved to a team, but no team of yours has them: they were kept here",
