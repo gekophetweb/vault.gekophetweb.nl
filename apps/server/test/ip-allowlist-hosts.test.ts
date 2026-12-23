@@ -78,18 +78,11 @@ describe("HostLookup", () => {
     expect(t.asked).toBe(1);
   });
 
-  it("only a few requests wait for DNS at once; the others go on with what is known", async () => {
-    const { l } = make(() => new Promise(() => {}));
-    const waits = Array.from({ length: 6 }, (_, i) => l.addresses(`h${i}.example.com`, 4));
-    const next = await Promise.race([l.addresses("h9.example.com", 4).then(() => "at once"), new Promise((r) => setTimeout(r, 10, "waited"))]);
-    expect(next).toBe("at once");
-    await Promise.all(waits);
-  });
-
-  it("one team's names don't take every place", async () => {
+  it("names that never answer hold up nobody else's", async () => {
     const { l } = make(async (h) => (h.startsWith("slow") ? new Promise(() => {}) : ["203.0.113.10"]));
-    const waits = Array.from({ length: 6 }, (_, i) => l.all([`slow${i}.example.com`], 4, { who: "slow team" }));
-    expect((await l.all([HOST], 4, { who: "other team" }))[0]!.has("203.0.113.10/32")).toBe(true);
+    const waits = Array.from({ length: 30 }, (_, i) => l.all([`slow${i}.example.com`], 4));
+    const next = await Promise.race([l.all([HOST], 4).then((a) => a[0]!.has("203.0.113.10/32")), new Promise((r) => setTimeout(r, 20, "waited"))]);
+    expect(next).toBe(true);
     await Promise.all(waits);
   });
 
@@ -147,7 +140,10 @@ describe("endpoints", () => {
     const s = setup(db);
     const w = await teamWorld(s);
     const req = (u: U, method: string, path: string, ip: string, body?: unknown) => call(s, method, `/api/teams/${w.team.id}${path}`, { ...u.auth, "cf-connecting-ip": ip }, body);
-    const put = (entries: string[], previous?: string[], u: U = w.admin) => req(u, "PUT", "/ip-allowlist", HOME, { entries, ...(previous ? { previous } : {}) });
+    const put = async (entries: string[], previous?: string[], u: U = w.admin) => {
+      const stored = async () => (await db.sql`select ip_allowlist as l from teams where id = ${w.team.id}`)[0]!.l as string[];
+      return req(u, "PUT", "/ip-allowlist", HOME, { entries, previous: previous ?? (await stored()) });
+    };
     const detail = async () => ((await (await req(w.admin, "GET", "/audit", HOME)).json()) as { events: { event: string; detail?: string }[] }).events.find((e) => e.event === "team_ip_allowlist_changed")?.detail;
     return { ...w, req, put, detail };
   };

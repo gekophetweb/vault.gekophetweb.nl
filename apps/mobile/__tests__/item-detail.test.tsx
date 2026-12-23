@@ -62,6 +62,19 @@ describe("item details", () => {
     expect(screen.getByText("NL01")).toBeTruthy();
   });
 
+  it("shows the folder of its own vault when another vault has one with the same id (security review 2026-12-23)", async () => {
+    await setup([MAIL], (fake) => {
+      fake.folders.mockImplementation((choice) =>
+        [
+          { id: "f1", name: "Planted", parentId: null, vault: "team1" },
+          { id: "f1", name: "Real", parentId: null, vault: "personal" },
+        ].filter((f) => choice === "all" || f.vault === choice),
+      );
+    });
+    expect(screen.getByText("Real")).toBeTruthy();
+    expect(screen.queryByText("Planted")).toBeNull();
+  });
+
   it("shows the one-time code with the seconds left", async () => {
     const { fake } = await setup();
     expect(await screen.findByText("123 456")).toBeTruthy();

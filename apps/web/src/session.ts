@@ -155,12 +155,19 @@ const lastUserOf = (raw: string): string | null => {
 };
 /** Set while a rotation's new recovery key isn't saved yet, so a closed tab still leaves the user a warning. */
 export const unsavedRecoveryFlag = (userId: string) => `vault.recoveryUnsaved.${userId}`;
+/** The value of that mark when a recovery set it (a rotation sets "1"). */
+const RECOVERED = "recovery";
 export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
 /** `rotateAccountKey` refused: changes made on this device are still waiting to reach the server. */
 export const PENDING_CHANGES = "pending_changes";
 /** The notice after a rotation that went through while the new recovery key couldn't be shown (see `rotateAccountKey`). */
 export const ROTATED_KEY_UNSEEN =
   "Your vault was re-encrypted, but it closed before you said you saved your new recovery key. Your old recovery key no longer works. If you didn't save the new one, make another under Settings > Security.";
+/** Set when a recovery is sent, until its new recovery key is saved. By email: who the user is isn't known yet. */
+const recoveredFlag = (email: string) => `vault.recoveryUnsaved.email.${email.trim().toLowerCase()}`;
+/** The notice at the next sign-in after a recovery whose new recovery key the user never said they saved. */
+export const RECOVERED_KEY_UNSEEN =
+  "Your master password was reset with your recovery key, but the page closed before you said you saved your new recovery key. The old one may no longer work. If you didn't save the new one, make another under Settings > Security.";
 /** The notice after a rotation whose outcome the server never told. */
 export const ROTATION_UNKNOWN =
   "The server stopped answering while your vault was being re-encrypted, so it isn't clear whether that went through. If your recovery key no longer works, make a new one under Settings > Security.";
@@ -409,7 +416,7 @@ export class Session {
   }
 
   dismissKeyNotice(): void {
-    if (this.keyNote?.includes(ROTATED_KEY_UNSEEN) && this.keyNoteFor) this.markRecoveryUnsaved(false, this.keyNoteFor);
+    if ([ROTATED_KEY_UNSEEN, RECOVERED_KEY_UNSEEN].some((t) => this.keyNote?.includes(t)) && this.keyNoteFor) this.markRecoveryUnsaved(false, this.keyNoteFor);
     this.noteKey(null);
   }
 
@@ -427,16 +434,43 @@ export class Session {
    * At sign-in of `userId`: a note about another user goes; one about this user stays, the stored warning about an
    * unsaved recovery key comes back, and `more` (about a key change found now) is added, not put in their place.
    */
-  private keyNoteAtSignIn(userId: string, more: string | null): void {
+  private keyNoteAtSignIn(userId: string, email: string, more: string | null): void {
     const kept = this.keyNoteFor === userId ? this.keyNote : null;
-    let flagged = false;
     try {
-      flagged = this.deps.local.getItem(unsavedRecoveryFlag(userId)) !== null;
+      // From here on the mark of a recovery is this user's, as that of a rotation.
+      if (this.deps.local.getItem(recoveredFlag(email)) !== null) {
+        this.deps.local.setItem(unsavedRecoveryFlag(userId), RECOVERED);
+        this.deps.local.removeItem(recoveredFlag(email));
+      }
     } catch {
       // Storage unavailable.
     }
-    const parts = [kept ?? (flagged ? ROTATED_KEY_UNSEEN : null), more].filter((x): x is string => !!x);
+    const parts = [kept ?? this.unsavedKeyNote(userId), more].filter((x): x is string => !!x);
     this.setKeyNote(parts.length > 0 ? [...new Set(parts)].join(" ") : null, userId);
+  }
+
+  /** The stored warning about a new recovery key this user never said they saved, or null. */
+  private unsavedKeyNote(userId: string): string | null {
+    try {
+      const mark = this.deps.local.getItem(unsavedRecoveryFlag(userId));
+      return mark === null ? null : mark === RECOVERED ? RECOVERED_KEY_UNSEEN : ROTATED_KEY_UNSEEN;
+    } catch {
+      return null; // Storage unavailable.
+    }
+  }
+
+  private markRecovered(email: string, on: boolean): void {
+    try {
+      if (on) this.deps.local.setItem(recoveredFlag(email), "1");
+      else this.deps.local.removeItem(recoveredFlag(email));
+    } catch {
+      // Storage unavailable: no warning after a closed tab.
+    }
+  }
+
+  /** The user saved the recovery key `finishRecovery` returned. */
+  recoveredKeySaved(email: string): void {
+    this.markRecovered(email, false);
   }
 
   /** The vault closes while a new recovery key isn't saved: it can't be shown again, so the user must know. */
@@ -547,7 +581,7 @@ export class Session {
         // Not when another tab writes this user's cache: that tab signs in again by itself.
         this.foundKeyNote = null;
         const keyIds = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
-        this.keyNoteAtSignIn(res.userId, this.foundKeyNote);
+        this.keyNoteAtSignIn(res.userId, a.email, this.foundKeyNote);
         if (keyIds) {
           await this.deps.storage.putAccount({
             userId: res.userId,
@@ -672,7 +706,7 @@ export class Session {
     if (account) this.retire(account);
   }
 
-  /** Writes waiting to sync in every space, for the lock screen (needs no key). */
+  /** Writes that aren't on the server (waiting to sync, or refused by it) in every space, for the lock screen (needs no key). */
   async pendingCount(): Promise<number> {
     const userId = this.st.userId;
     return userId ? this.pendingOf(userId) : 0;
@@ -680,10 +714,12 @@ export class Session {
 
   private async pendingOf(userId: string): Promise<number> {
     const a = this.openAccountOrNull();
-    if (a) return spacesOf(a).reduce((n, v) => n + v.status().pending, 0);
+    // Refused changes count: signing out deletes them just the same (security review 2026-12-23).
+    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
+    if (a) return spacesOf(a).reduce((n, v) => n + unsynced(v.status()), 0);
     let n = 0;
     for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
     }
     return n;
   }
@@ -736,9 +772,12 @@ export class Session {
     }
   }
 
-  /** After a password change: the cached record must match the server's, or the old password would keep unlocking offline. */
-  async updateAccountCache(m: { kdf: KdfParams; salt: string; wrappedAccountKey: string }): Promise<void> {
-    const userId = this.st.userId;
+  /**
+   * After a password change by `userId`: the cached record must match the server's, or the old password would keep
+   * unlocking offline. The user is the one who asked, not whoever is signed in once the server answers (security
+   * review 2026-12-23): their record would no longer open.
+   */
+  async updateAccountCache(userId: string | null, m: { kdf: KdfParams; salt: string; wrappedAccountKey: string }): Promise<void> {
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
     if (!userId || !rec) return;
     await this.deps.storage.putAccount({ ...rec, kdf: m.kdf, salt: m.salt, wrappedAccountKey: m.wrappedAccountKey });
@@ -922,6 +961,16 @@ export class Session {
    */
   async wipeLocal(userId: string | null): Promise<boolean> {
     if (!userId) return true;
+    if (this.st.userId !== null && this.st.userId !== userId) {
+      // Someone else signed in before the server answered: only what is left of the deleted account goes.
+      try {
+        this.deps.local.removeItem(refreshKey(userId));
+        await this.deps.storage.clear(userId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
     return this.endSession(userId);
   }
 
@@ -1011,6 +1060,8 @@ export class Session {
       };
     }
     const { material, recovery } = r.rewrap;
+    // Before it is sent: the page may close while the answer is on its way, and the new recovery key with it.
+    this.markRecovered(r.email, true);
     try {
       await this.api.recover({
         email: r.email,
@@ -1026,7 +1077,10 @@ export class Session {
       // No answer, or (sending it again after that) "wrong recovery key" because the first one went through and
       // replaced it: the server's salt tells. Else the user would never see the new recovery key.
       const maybeApplied = replyLost(e) || code === "invalid_credentials";
-      if (!maybeApplied || (await materialApplied(this.api, r.email, material.salt, { settled: !replyLost(e) })) !== true) {
+      const applied = maybeApplied ? await materialApplied(this.api, r.email, material.salt, { settled: !replyLost(e) }) : false;
+      if (applied !== true) {
+        // After a lost reply it may still arrive there.
+        if (applied === false && !replyLost(e)) this.markRecovered(r.email, false);
         // After a lost reply the same material is kept, so that sending it again can still be recognized.
         if (!totp && !replyLost(e)) r.rewrap = null;
         throw e;
@@ -1098,11 +1152,8 @@ export class Session {
     } catch {
       refresh = null;
     }
-    try {
-      if (last && this.deps.local.getItem(unsavedRecoveryFlag(last.userId))) this.setKeyNote(ROTATED_KEY_UNSEEN, last.userId);
-    } catch {
-      // Storage unavailable.
-    }
+    const unsaved = last && this.unsavedKeyNote(last.userId);
+    if (unsaved) this.setKeyNote(unsaved, last.userId);
     const rec = last && refresh ? await this.deps.storage.getAccount(last.userId).catch(() => null) : null;
     if (last && refresh && rec) this.set({ phase: "locked", userId: last.userId, email: last.email });
     else this.set({ phase: "anon", userId: null, email: null });

@@ -56,6 +56,10 @@ describe("app.config", () => {
     expect((await load()).plugins).toContain("./plugins/with-flag-secure");
   });
 
+  it("registers the plugin that keeps other apps' screens out of the vault's task", async () => {
+    expect((await load()).plugins).toContain("./plugins/with-own-task");
+  });
+
   it("allows plain http only in development builds", async () => {
     vi.stubEnv("APP_VARIANT", "");
     expect((await load()).extra?.devHttp).toBe(false);

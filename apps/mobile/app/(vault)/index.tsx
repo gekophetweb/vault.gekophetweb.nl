@@ -24,7 +24,7 @@ export default function VaultScreen() {
   const t = useTheme();
   const version = useVaultData();
   const [query, setQuery] = useState("");
-  const [pickedFolder, setPickedFolder] = useState<string | null>(null);
+  const [pickedFolder, setPickedFolder] = useState<{ vault: string; id: string } | null>(null);
   const [folderMenu, setFolderMenu] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -34,12 +34,14 @@ export default function VaultScreen() {
   const folders = useMemo(() => session.folders(choice), [session, choice, version]);
   const outline = useMemo(() => folderOutline(folders), [folders]);
   // A folder that is gone (deleted, another vault chosen) shows everything again.
-  const folder = pickedFolder !== null && folders.some((f) => f.id === pickedFolder) ? pickedFolder : null;
+  const isPicked = (f: { vault: string; id: string | null }) => f.id === pickedFolder?.id && f.vault === pickedFolder?.vault;
+  const folder = folders.some(isPicked) ? pickedFolder : null;
   const list = useMemo(() => buildList(rows, query, folder, folders), [rows, query, folder, folders]);
+  const isSelected = (o: { vault: string; id: string | null }) => (o.id === null ? folder === null : folder !== null && isPicked(o));
   const status = session.syncStatus();
   const showVault = choice === "all" || !session.vaultOptions().some((o) => o.id === choice);
   const multiVault = new Set(folders.map((f) => f.vault)).size > 1;
-  const folderName = folder === null ? "All folders" : (folders.find((f) => f.id === folder)?.name ?? "All folders");
+  const folderName = folder === null ? "All folders" : (folders.find(isPicked)?.name ?? "All folders");
 
   const refresh = async () => {
     setRefreshing(true);
@@ -120,19 +122,19 @@ export default function VaultScreen() {
             </Text>
             <FlatList
               data={[{ id: null as string | null, name: "All folders", depth: 0, vault: "" }, ...outline]}
-              keyExtractor={(o) => o.id ?? "all"}
+              keyExtractor={(o) => (o.id === null ? "all" : `${o.vault}:${o.id}`)}
               renderItem={({ item: o }) => (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={o.name}
-                  accessibilityState={{ selected: o.id === folder }}
+                  accessibilityState={{ selected: isSelected(o) }}
                   onPress={() => {
-                    setPickedFolder(o.id);
+                    setPickedFolder(o.id === null ? null : { vault: o.vault, id: o.id });
                     setFolderMenu(false);
                   }}
-                  style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12 + o.depth * 16, paddingRight: 12 }}
+                  style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12 + Math.min(o.depth, 12) * 16, paddingRight: 12 }}
                 >
-                  <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: o.id === folder ? "700" : "400" }}>{o.name}</Text>
+                  <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: isSelected(o) ? "700" : "400" }}>{o.name}</Text>
                   {multiVault && o.id !== null && (
                     <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{session.vaultOptions().find((v) => v.id === o.vault)?.name ?? ""}</Text>
                   )}

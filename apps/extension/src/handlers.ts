@@ -95,6 +95,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   let teamsAwaitingCheck: PopupState["teamsAwaitingCheck"] = [];
   let teamsAwaitingReconfirm: PopupState["teamsAwaitingReconfirm"] = [];
   let pending = 0;
+  let rejected = 0;
   let lastError: string | null = null;
   const warnings: string[] = [];
   if (account) {
@@ -103,6 +104,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     for (const [id, v] of vaults) {
       const st = v.status();
       pending += st.pending;
+      rejected += st.rejected;
       if (st.warning) warnings.push(`${options.find((o) => o.id === id)?.name ?? "A vault"}: ${st.warning.message}`);
       // The warning is in `lastError` too while nothing else is.
       if (!st.warning || st.lastError?.code !== st.warning.code) lastError ??= st.lastError?.message ?? null;
@@ -151,7 +153,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsAwaitingCheck,
     teamsAwaitingReconfirm,
     deviceUnvouched,
-    status: { pending, lastError, warnings },
+    status: { pending, rejected, lastError, warnings },
   };
 }
 

@@ -8,6 +8,7 @@ import { isAllowedServer } from "./server-url";
 import { AUTO_LOCK_CHOICES, local, session } from "./storage/stores";
 
 import { AUTO_LOCK_ALARM, SYNC_ALARM } from "./alarm-names";
+import { clearTimer, setTimer } from "./timers";
 const SYNC_SOON_MS = 1000;
 /** How far back the computer's clock may go between two looks before it counts as set back (lockDue). */
 const CLOCK_CORRECTION_MS = 30_000;
@@ -474,6 +475,16 @@ export class ExtensionSession {
   }
 
   /**
+   * The hidden page counted down to `deadline`: when that is still the deadline, the auto-lock time has gone by,
+   * also when the computer's clock says otherwise.
+   */
+  lockAtDeadline(deadline: number): Promise<void> {
+    return this.run(async () => {
+      if ((await session.getLockDeadline()) === deadline || (await this.lockDue())) await this.doLock();
+    });
+  }
+
+  /**
    * Whether the stored deadline has passed, or the computer's clock was set back since it was last looked at (each
    * minute, by the sync alarm): the deadline would then be further away than the time the user chose, by hours when a
    * wrong clock is put right (security review 2026-12-23). Small corrections don't count.
@@ -532,6 +543,7 @@ export class ExtensionSession {
     await session.setLockDeadline(deadline);
     if (!live()) return void (await undo());
     await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
+    setTimer(AUTO_LOCK_ALARM, deadline, minutes * 60_000);
     if (!live()) await undo();
   }
 
@@ -545,6 +557,7 @@ export class ExtensionSession {
 
   private async clearDeadline(): Promise<void> {
     await browser.alarms.clear(AUTO_LOCK_ALARM);
+    clearTimer(AUTO_LOCK_ALARM);
     await session.setLockDeadline(null);
   }
 
@@ -563,17 +576,21 @@ export class ExtensionSession {
 
   // ---- sign out ----
 
-  /** Writes that have not synced yet, in every space (needs no key while locked). Sign-out would discard them. */
+  /**
+   * Writes that aren't on the server (waiting to sync, or refused by it), in every space (needs no key while locked).
+   * Sign-out would discard them.
+   */
   async pendingCount(): Promise<number> {
+    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
     const account = this.acct;
     if (account && this.st.phase === "unlocked") {
-      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + v.status().pending, 0);
+      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + unsynced(v.status()), 0);
     }
     const userId = this.st.userId;
     if (!userId) return 0;
     let n = 0;
     for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += (await Vault.peekStatus(this.deps.storage, userId, space)).pending;
+      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
     }
     return n;
   }
@@ -793,7 +810,10 @@ export class ExtensionSession {
   private async rearm(): Promise<void> {
     const deadline = await session.getLockDeadline();
     if (deadline === null) await this.armTimers();
-    else await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
+    else {
+      await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
+      setTimer(AUTO_LOCK_ALARM, deadline, deadline - this.now());
+    }
   }
 
   /** Keeps the keypair upload in the account record for offline unlocks (best effort). */

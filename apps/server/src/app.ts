@@ -3,7 +3,8 @@ import { bodyLimit } from "hono/body-limit";
 import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
-import { requireAuth } from "./auth/middleware.js";
+import { retrying } from "./db/transactions.js";
+import { requireAuth, type AuthEnv } from "./auth/middleware.js";
 import { authRoutes } from "./auth/routes.js";
 import { keyRotationRoutes } from "./account/key-rotation.js";
 import { accountRoutes, recoveryRoutes } from "./account/routes.js";
@@ -16,6 +17,7 @@ import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import { syncGate, type SyncGate } from "./security/sync-gate.js";
+import { accountUploads } from "./security/uploads.js";
 import { ProxyTrust } from "./security/proxy-trust.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
@@ -48,7 +50,7 @@ const KEY_ROTATION_COMMIT = /^\/api\/account\/key-rotation\/[^/]+\/commit$/;
 const bodyLimitError = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
 
 export function createApp(given: AppDeps): Hono {
-  const deps: AppDeps = { ...given, syncGate: given.syncGate ?? syncGate(given.clock) };
+  const deps: AppDeps = { ...given, db: retrying(given.db), syncGate: given.syncGate ?? syncGate(given.clock) };
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));
@@ -62,12 +64,12 @@ export function createApp(given: AppDeps): Hono {
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
   app.use("/api/auth/*", bodyLimit({ maxSize: AUTH_BODY_BYTES, onError: bodyLimitError }));
-  // Every account route needs a session. First: Hono's body limit reads a body without a stated length to its end, which
-  // anyone could have it hold (security review 2026-12-23).
+  // Every account route needs a session: first, so nothing of a body is read for anyone else (security review 2026-12-23).
   app.use("/api/account/*", requireAuth(deps));
-  const accountLimit = bodyLimit({ maxSize: ACCOUNT_BODY_BYTES, onError: bodyLimitError });
-  const commitLimit = bodyLimit({ maxSize: KEY_ROTATION_COMMIT_BYTES, onError: bodyLimitError });
-  app.use("/api/account/*", (c, next) => (KEY_ROTATION_COMMIT.test(c.req.path) ? commitLimit(c, next) : accountLimit(c, next)));
+  const uploads = accountUploads();
+  const accountLimit = uploads(ACCOUNT_BODY_BYTES, bodyLimitError);
+  const commitLimit = uploads(KEY_ROTATION_COMMIT_BYTES, bodyLimitError);
+  app.use("/api/account/*", (c: Context<AuthEnv>, next) => (KEY_ROTATION_COMMIT.test(c.req.path) ? commitLimit(c, next) : accountLimit(c, next)));
 
   app.get("/api/health", async (c) => {
     try {

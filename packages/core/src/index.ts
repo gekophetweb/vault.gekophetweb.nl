@@ -69,6 +69,8 @@ export {
   withPasswordChange,
   nextEditSeq,
   countOf,
+  laterCount,
+  latestCount,
   nextCount,
   MAX_SAVE_COUNT,
   forkedSave,
@@ -174,6 +176,7 @@ export { canonicalJson } from "./canonical-json.js";
 export {
   signRoster,
   rosterHash,
+  rosterIdCanonical,
   verifyRosterStep,
   verifyStartingList,
   encryptSignedRoster,

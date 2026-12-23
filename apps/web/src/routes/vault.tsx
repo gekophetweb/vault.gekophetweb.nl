@@ -126,7 +126,7 @@ export function VaultLayout() {
   const spaces = useSpaces();
   const navigate = useNavigate();
   const location = useLocation();
-  const [params] = useSearchParams();
+  const [urlParams] = useSearchParams();
   const spaceParam = useSpaceParam();
   // The search text stays in memory: a URL would put it in history (and in screen shares).
   const [q, setQ] = useState("");
@@ -150,8 +150,8 @@ export function VaultLayout() {
     return () => document.removeEventListener("keydown", onKey);
   }, [navOpen]);
   useEffect(() => {
-    if (params.get("rejected") === "1") setShowRejected(true);
-  }, [params]);
+    if (urlParams.get("rejected") === "1") setShowRejected(true);
+  }, [urlParams]);
   const itemMatch = useMatch("/vault/item/:id");
   const newMatch = useMatch("/vault/new");
   const trashMatch = useMatch("/vault/trash");
@@ -185,7 +185,15 @@ export function VaultLayout() {
   if (!spaces) return null;
   const all = spaceParam === ALL_SPACES;
   // A team that is gone (left, removed) falls back to the personal vault.
-  const space = (!all && spaces.find((s) => s.id === spaceParam)) || spaces[0]!;
+  const named = all ? null : spaces.find((s) => s.id === spaceParam);
+  const space = named || spaces[0]!;
+  // Links from here must then not name it: an item is only looked up in the space its link names (security review
+  // 2026-12-23), so every item of My vault would read "Item not found".
+  const params = new URLSearchParams(urlParams);
+  if (named === undefined) {
+    params.delete("space");
+    params.delete("folder");
+  }
   const vault = space.vault;
   const shown = all ? spaces : [space];
   const items = shown.flatMap((s) => s.items);
@@ -346,11 +354,17 @@ export function VaultLayout() {
   /** What is wrong with the list of the user's teams, said whatever the sync pill shows. */
   const listError = account?.spaceListError() ?? null;
   const listWarnings = listError && listError.code !== "network" ? [{ id: "list", name: "Your teams", error: listError }] : [];
-  const notices = [...listWarnings, ...keyWarnings, ...copyWarnings].map((x) => (
+  const goneNotice = named === undefined && (
+    <p key="gone" className="notice notice-warn" role="status">
+      The team or vault in this link isn&apos;t available on this device. You&apos;re looking at My vault.
+    </p>
+  );
+  const warnings = [...listWarnings, ...keyWarnings, ...copyWarnings].map((x) => (
     <p key={x.id} className="notice notice-warn" role="alert">
       <strong>{x.name}:</strong> {x.error.message}
     </p>
   ));
+  const notices = goneNotice ? [goneNotice, ...warnings] : warnings;
 
   const createVault = async (name: string) => {
     try {

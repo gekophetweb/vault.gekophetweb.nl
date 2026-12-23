@@ -438,6 +438,14 @@ describe("MobileSession", () => {
     expect(await s.pendingCount()).toBe(0);
   });
 
+  it("counts a change the server refused as unsynced: signing out would drop it (security review 2026-12-23)", async () => {
+    const s = await signedIn(await fakeServer());
+    const vault = s.account()!.personal;
+    const real = vault.status.bind(vault);
+    vi.spyOn(vault, "status").mockImplementation(() => ({ ...real(), pending: 0, rejected: 1 }));
+    expect(await s.pendingCount()).toBe(1);
+  });
+
   it("the server ends the session: the cache with its pending write stays and is pushed after the next sign-in", async () => {
     const server = await fakeServer();
     let armed = false;

@@ -7,8 +7,8 @@ import {
   type ItemDto,
   plainServerMessage,
 } from "@vault/api-client";
-import { VaultError, countOf, forkedFolderName, forkedSave, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
-import { v7 as uuidv7 } from "uuid";
+import { VaultError, countOf, forkedFolderName, forkedSave, laterCount, latestCount, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
+import { v5 as uuidv5, v7 as uuidv7 } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
   PERSONAL_SPACE,
@@ -145,12 +145,12 @@ export const VAULT_KEY_CHANGE_MESSAGE =
 /** The rows of `d` whose counts weren't read yet. */
 const rowsOfDropped = (d: DroppedRow | undefined): (ItemDto | FolderDto)[] => (d?.row ? [d.row, ...(d.more ?? [])] : []);
 
-/** Both: the highest count, and every row (by content) not read yet. */
+/** Both: the latest count, and every row (by content) not read yet. */
 export function mergeDropped(a: DroppedRow | undefined, b: DroppedRow): DroppedRow {
   const enc = (x: ItemDto | FolderDto) => ("payloadEnc" in x ? x.payloadEnc : x.nameEnc);
-  const counts = [a?.count, b.count].filter((c) => c !== undefined);
+  const count = latestCount(a?.count, b.count);
   const [row, ...more] = [...new Map([...rowsOfDropped(a), ...rowsOfDropped(b)].map((x) => [enc(x), x])).values()];
-  return { ...(counts.length > 0 ? { count: Math.max(...counts) } : {}), ...(row ? { row } : {}), ...(more.length > 0 ? { more } : {}) };
+  return { ...(count === undefined ? {} : { count }), ...(row ? { row } : {}), ...(more.length > 0 ? { more } : {}) };
 }
 
 /** Sets `k` to `d`, or removes it when that says nothing. */
@@ -1263,10 +1263,23 @@ export class Vault {
     if (current && current.payloadEnc === body.payloadEnc && current.wrappedItemKey === body.wrappedItemKey) {
       return this.ackItem(w, current);
     }
+    if (current && (await this.sameSave(body, current))) return this.ackItem(w, current);
     if (await this.keyChanged(current, (c, cur) => c.decryptItem(cur.id, cur.wrappedItemKey, cur.payloadEnc))) {
       return this.staleKeyStop(body.keyVersion);
     }
     return this.moveItem(w, body, current && (await this.takesOver(current)) ? current : "unknown");
+  }
+
+  /** Whether `current` holds the very save `body` does, encrypted another time (another device made the same copy). */
+  private sameSave(body: PutItemBody, current: ItemDto): Promise<boolean> {
+    return this.usingKey(async () => {
+      const key = this.key;
+      const opener = key && (this.cryptoFor(body.keyVersion) ?? key);
+      if (!key || !opener) return false;
+      const mine = await opener.decryptItem(current.id, body.wrappedItemKey, body.payloadEnc).catch(() => null);
+      const theirs = await key.decryptItem(current.id, current.wrappedItemKey, current.payloadEnc).catch(() => null);
+      return mine !== null && theirs !== null && JSON.stringify(mine) === JSON.stringify(theirs);
+    });
   }
 
   /**
@@ -1470,7 +1483,9 @@ export class Vault {
     try {
       const held = this.srvItems.get(w.id);
       const dto = w.op === "deleteItem" ? await this.api.deleteItem(w.id) : await this.api.restoreItem(w.id);
-      // Trashing or restoring doesn't change the content: an answer with other content than held isn't taken.
+      if (held && dto.id === w.id && (dto.wrappedItemKey !== held.wrappedItemKey || dto.payloadEnc !== held.payloadEnc)) {
+        return this.ackStateOnly(w, dto, held);
+      }
       return this.ackItem(w, held ? this.asSent(w.id, dto, held) : dto.id === w.id ? dto : this.asSent(w.id, dto, dto));
     } catch (e) {
       if (!verdict(e)) throw e;
@@ -1488,6 +1503,22 @@ export class Vault {
       if (isPermanent(e)) return this.reject(w, serverSaid(e));
       throw e;
     }
+  }
+
+  /**
+   * A trash or restore answered with other content than held: a newer save this device hasn't seen (it sent no revision
+   * to be refused on), or an older one the server put there. Only the trash state is taken. The content stays at the
+   * revision it was held at, and so do edits queued on it: the full pull judges the row, and an edit gets its 409.
+   * Filed under the answered revision, the old content passed for the newest and edits went over a save nobody here
+   * had seen (security review 2026-12-23, third round).
+   */
+  private ackStateOnly(w: PendingWrite, dto: ItemDto, held: ItemDto): Promise<void> {
+    this.notBehind(w, dto, held);
+    this.drop(w);
+    this.srvItems.set(held.id, { ...held, deletedAt: dto.deletedAt });
+    this.forceFull = true;
+    this.rebuildView();
+    return this.ackPersist();
   }
 
   /** A restore of an item the server purged: create it again from the cached ciphertext. */
@@ -1625,7 +1656,9 @@ export class Vault {
     }
     for (const i of res.items) {
       const cur = this.srvItems.get(i.id);
-      if (!cur || i.revision > cur.revision) this.srvItems.set(i.id, i);
+      // At the same revision too: a device could be left with older content under it (ackStateOnly). Rows judged older,
+      // or not at all, get this device's content back below.
+      if (!cur || i.revision >= cur.revision) this.srvItems.set(i.id, i);
     }
     // Rows that can't be judged now keep what this device holds. An item keeps its whole row, so an edit made on it
     // still meets whatever the server has (a 409); a folder name is last-writer-wins and only keeps the name.
@@ -1832,10 +1865,7 @@ export class Vault {
 
   /** The count of a save of a row: above `held`, the copy this device had to drop and the saves discarded here, if any. */
   private countAboveDropped(k: string, held?: number): number {
-    const next = nextCount(held, this.droppedCount(k), this.discarded.get(k)?.count);
-    // Counting started again (nextCount): the old count would be above every later save.
-    for (const m of [this.dropped, this.discarded]) if ((m.get(k)?.count ?? 0) >= next) m.delete(k);
-    return next;
+    return nextCount(held, this.droppedCount(k), this.discarded.get(k)?.count);
   }
 
   /**
@@ -1857,7 +1887,7 @@ export class Vault {
         const srv = k.startsWith("i:") ? this.srvItems.get(id) : this.srvFolders.get(id);
         const now = srv ? this.countHeld(k, srv)?.count : undefined;
         const was = from.get(k)?.count;
-        if (now !== undefined && was !== undefined && now >= was) {
+        if (now !== undefined && was !== undefined && !laterCount(was, now)) {
           from.delete(k);
           changed = true;
         }
@@ -1885,7 +1915,7 @@ export class Vault {
       if (!srv || !view || view.deletedAt !== null) continue;
       // What is shown is the user's own edit (the plaintext is of that one), or it isn't decrypted: nothing to say.
       const held = this.countHeld(k, srv);
-      if (!held || (held.count !== undefined && held.count >= d.count)) continue;
+      if (!held || (held.count !== undefined && !laterCount(d.count, held.count))) continue;
       if (item) items++;
       else folders++;
       const p = item ? this.plainItems.get(id) : this.plainFolders.get(id);
@@ -1946,6 +1976,8 @@ export class Vault {
       return p && "name" in p && p.enc === r.nameEnc ? p.seq : undefined;
     };
     const withCount = (n: number | undefined) => (n === undefined ? {} : { count: n });
+    // The key change refuses a row the server has other content for and says to sync: that sync then asks for every row.
+    this.forceFull = true;
     // Trashed rows too (eighth review): an older copy served in the trash would otherwise become the only copy.
     return [
       ...[...this.srvItems.values()].map((r) => ({
@@ -2066,8 +2098,10 @@ export class Vault {
       for (const held of key ? forked : []) {
         const mine = await key!.decryptItem(held.id, held.wrappedItemKey, held.payloadEnc).catch(() => null);
         if (!mine) continue;
-        const id = uuidv7();
-        const enc = await key!.encryptItem(id, conflictCopy(mine, held.id, now));
+        // The same id and content on every device that held this save: one copy, not one each, which others would then
+        // fork again (security review 2026-12-23, third round). Whoever gets there second finds its own copy (sameSave).
+        const id = uuidv5(`${this.spaceId}:${held.payloadEnc}`, held.id);
+        const enc = await key!.encryptItem(id, conflictCopy(mine, held.id, new Date(held.updatedAt)));
         if (this.key !== key) return new Map();
         const body = { folderId: null, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc, ...keyVersionOf(key!) };
         out.set(held.id, { held, name: mine.name, write: { op: "putItem", id, body, baseRevision: null, queuedAt: now.toISOString() } });

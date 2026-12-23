@@ -7,6 +7,7 @@ import { useOperator } from "./account";
 import { AUTO_LOCK_EVENT, createIdleLock, getAutoLockMinutes, type Phase, type Session } from "./session";
 import { SessionProvider, useSession, useSessionState } from "./session-context";
 import { AuthShell } from "./components/AuthShell";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AdminFeedbackListPage } from "./routes/admin-feedback-list";
 import { AdminFeedbackThreadPage } from "./routes/admin-feedback-thread";
 import { FeedbackListPage } from "./routes/feedback-list";
@@ -180,6 +181,15 @@ export function AppRoutes() {
   useClearCacheOnLeavingUnlocked();
   useIdleLock();
   if (otherTab) return <OtherTabNotice />;
+  // Inside the idle lock, which keeps running while the error screen shows.
+  return (
+    <ErrorBoundary>
+      <PageRoutes />
+    </ErrorBoundary>
+  );
+}
+
+function PageRoutes() {
   return (
     <Routes>
       <Route path="/" element={<Home />} />

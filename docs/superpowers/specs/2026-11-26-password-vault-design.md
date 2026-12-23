@@ -743,3 +743,57 @@ Apps:
   and a setup whose password check was overtaken by one of them isn't stored.
 - **The web app has a new API client for every sign-in**, as the extension does: a late answer for the user before can't
   store their tokens as the next user's, or send their request again as the next user.
+
+## Security review changes, 2026-12-23, third round
+
+From the audit in `docs/audits/2026-12-23-security-audit.md`; the codes are its findings.
+
+Vault data:
+
+- **Trashing or restoring from a device that is behind (M1).** When the answer holds other content than the device has,
+  the device takes only the trash state, keeps its row at the old revision and does a full pull, so its queued edits
+  conflict as usual and become conflict copies.
+- **A save count planted near the maximum no longer wins from later saves (M4).** Counts start again at 1 after the top, so
+  the nearest way round decides which is later (`laterCount`, `latestCount`). *Residual:* a device that is offline while
+  a count wraps around can't tell which save is later.
+- **Two saves with the same count give one conflict copy, not one per device (L1).** The copy's id comes from the item and
+  its content, so every device makes the same one.
+
+Team trust:
+
+- **Member lists only hold lower-case ids (M2).** A list with another spelling is refused, such an entry can't sign, and
+  the next list leaves it out.
+- **A check with an admin is judged by the team's list, not by the clocks (M3).** Confirming a member looks at the current
+  list again just before it is sent (L2).
+- **A stale confirmation gives a warning (L3).** The member sees `never_opened` when they check with that admin.
+  *Residual:* a server can still deliver an old confirmation after a new invite. Closing that needs a protocol change.
+- **A server that keeps withholding a team's lists is reported (L4)** after two such answers in a row.
+- **A removal another admin finished is no longer owed (L5),** and the person's return is still reported.
+
+Server:
+
+- **Host names of allowed networks are looked up outside transactions (M6).** A check that meets an unknown name rolls
+  back, looks it up with no database connection held, and runs again.
+- **Uploads are limited per session, per account and in memory (M7),** and one that is too slow ends with 408. A body
+  without a stated length isn't refused, since a proxy may drop the header: it reserves the largest size allowed.
+- **A request held open over a sign-out no longer goes through (L18):** the session is checked again as the last step of
+  the transaction. Deadlocks are tried again (L19).
+- **`previous` is required when saving the allowed networks (L10).** The form can't be used before the list has loaded.
+
+Apps:
+
+- **An export belongs to one vault (M5).** If that vault can't be exported any more, the export stops and the passwords are
+  cleared. The button, the message and a team's file name say which vault it is. Leaving the page or 15 seconds without
+  an answer ends a plain export (L6).
+- **Late answers only touch the user who asked (L7):** a password change, an account deletion, "Revoke".
+- **Sign-out and "Revoke" count every change that isn't on the server,** in every vault, refused ones included (L8, L15).
+  The extension shows the refused ones.
+- **Folders are walked without recursion and drawn at most 50 levels deep (L9),** in all three apps; deeper ones are
+  listed at that level. The web app has an error screen from which the vault can still be locked.
+- **A recovery left before the new key was saved is said at the next sign-in (L11).** The mark is stored by email address
+  before the request is sent.
+- **A link to a team that is gone says so (L12)** and shows My vault. An item can't move to a team while it has unsaved
+  edits (L13).
+- **The extension's lock and clipboard timers don't follow the clock (L14).** Chrome's alarms do, so the offscreen document
+  counts, with the alarms as the fallback. Firefox has no such document and only uses its alarms.
+- **Android:** no activity has a task affinity (L16), and folders are found by vault and id (L17).

@@ -73,13 +73,14 @@ function folderAndDescendants(folder: string, folders: readonly { id: string; pa
 export function buildList(
   rows: readonly ItemRow[],
   query: string,
-  folder: string | null,
-  folders: readonly { id: string; parentId: string | null }[],
+  folder: { vault: string; id: string } | null,
+  folders: readonly { id: string; parentId: string | null; vault: string }[],
 ): ItemRow[] {
   const q = query.trim().toLowerCase();
-  const inside = folder === null ? null : folderAndDescendants(folder, folders);
+  const inside = folder === null ? null : folderAndDescendants(folder.id, folders.filter((f) => f.vault === folder.vault));
   return rows
-    .filter((r) => (inside === null || (r.folderId !== null && inside.has(r.folderId))) && matches(r, q))
+    // By vault too: a member of a team can give a folder there the id of one elsewhere (security review 2026-12-23).
+    .filter((r) => (inside === null || (r.vault === folder?.vault && r.folderId !== null && inside.has(r.folderId))) && matches(r, q))
     .sort(byFavouriteThenName);
 }
 
@@ -106,18 +107,21 @@ export function folderOutline(folders: readonly FolderRow[]): FolderOption[] {
     const children = new Map<string | null, FolderRow[]>();
     for (const f of mine) {
       const parent = f.parentId !== null && known.has(f.parentId) && f.parentId !== f.id ? f.parentId : null;
-      children.set(parent, [...(children.get(parent) ?? []), f]);
+      const siblings = children.get(parent);
+      if (siblings) siblings.push(f);
+      else children.set(parent, [f]);
     }
     const seen = new Set<string>();
-    const walk = (parent: string | null, depth: number) => {
-      for (const f of (children.get(parent) ?? []).sort(byFolderName)) {
-        if (seen.has(f.id)) continue;
-        seen.add(f.id);
-        out.push({ id: f.id, name: f.name, depth, vault });
-        walk(f.id, depth + 1);
-      }
-    };
-    walk(null, 0);
+    // Without recursion: a team member can nest folders until the stack runs out (security review 2026-12-23).
+    const below = (parent: string | null, depth: number) => (children.get(parent) ?? []).sort(byFolderName).reverse().map((f) => ({ f, depth }));
+    const todo = below(null, 0);
+    for (let next = todo.pop(); next; next = todo.pop()) {
+      const { f, depth } = next;
+      if (seen.has(f.id)) continue;
+      seen.add(f.id);
+      out.push({ id: f.id, name: f.name, depth, vault });
+      for (const c of below(f.id, depth + 1)) todo.push(c);
+    }
     // Folders in a loop have no top folder to start from: they are listed on top level.
     for (const f of mine.sort(byFolderName)) {
       if (!seen.has(f.id)) {

@@ -628,7 +628,7 @@ export const TeamIpAllowlistResponse = z.object({ entries: z.array(z.string()), 
 export const SetTeamIpAllowlistRequest = z.object({
   entries: z.array(z.string().max(MAX_IP_ALLOWLIST_ENTRY)).max(MAX_IP_ALLOWLIST_ENTRIES),
   /** The list as the caller last read it: when the stored one differs (another admin saved meanwhile), 409 conflict. */
-  previous: z.array(z.string().max(MAX_IP_ALLOWLIST_ENTRY)).max(MAX_IP_ALLOWLIST_ENTRIES).optional(),
+  previous: z.array(z.string().max(MAX_IP_ALLOWLIST_ENTRY)).max(MAX_IP_ALLOWLIST_ENTRIES),
 });
 
 /**

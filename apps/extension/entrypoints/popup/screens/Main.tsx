@@ -253,9 +253,10 @@ export function Main({
           {w}
         </p>
       ))}
-      {(state.status.pending > 0 || state.status.lastError) && (
+      {(state.status.pending > 0 || state.status.rejected > 0 || state.status.lastError) && (
         <p className="sync-status" role="status">
           {state.status.pending > 0 && `${state.status.pending} change${state.status.pending === 1 ? "" : "s"} waiting to sync. `}
+          {state.status.rejected > 0 && `${state.status.rejected} change${state.status.rejected === 1 ? "" : "s"} the server refused. `}
           {state.status.lastError}
         </p>
       )}

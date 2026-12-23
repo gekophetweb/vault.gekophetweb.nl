@@ -17,6 +17,7 @@ import {
   sealTeamKey,
   signEncryptionKey,
   signKeyHash,
+  signRoster,
   toB64url,
   verifyRosterStep,
   type RosterMember,
@@ -1559,5 +1560,207 @@ describe("a member who left and is invited again (security review 2026-12-23)", 
     t.space.keyVersion = 2;
     await b.sync();
     expect(b.realTeams().find((x) => x.id === teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+  });
+});
+
+describe("security review 2026-12-23, third round", () => {
+  const floorOf = (acct: VaultAccount, teamId: string) => lists(acct).teamListFloor(teamId);
+
+  /** `team()`, and B's phone next to the laptop `b`. */
+  async function withPhone() {
+    const x = await team();
+    const phone = await openR(x.w, B);
+    await phone.sync();
+    return { ...x, phone };
+  }
+  const passed = async (one: CheckSession, other: CheckSession) => expect(await one.submitQr(other.qr)).toBe(true);
+
+  /** A removes B and invites them again; B accepts on `on`. */
+  async function reinvited(x: { a: VaultAccount; teamId: string }, on: VaultAccount) {
+    await x.a.remove(x.teamId, B);
+    await x.a.invite(x.teamId, EMAIL[B]!);
+    await on.acceptInvite((await on.invites())[0]!.id);
+    await on.sync();
+  }
+
+  it("a check finished on a second device keeps the list the first one verified", async () => {
+    const x = await withPhone();
+    await reinvited(x, x.b);
+    await x.phone.sync();
+    const admin = await x.a.confirm(x.teamId, B);
+    const onPhone = await x.phone.checkWithAdmin(x.teamId);
+    const onLaptop = await x.b.checkWithAdmin(x.teamId);
+    await passed(onLaptop, admin);
+    await passed(admin, onLaptop);
+    await admin.commit();
+    await x.b.sync();
+    if (x.b.rejoinedTeams().length > 0) await x.b.acknowledgeTeam(x.teamId);
+    expect(x.b.team(x.teamId)?.trustState).toBe("trusted");
+    await x.phone.sync();
+    await passed(onPhone, admin);
+    await x.phone.sync();
+    if (x.phone.rejoinedTeams().length > 0) await x.phone.acknowledgeTeam(x.teamId);
+    await x.b.sync();
+    for (const v of [x.b, x.phone]) expect(v.team(x.teamId)?.trustState).toBe("trusted");
+  });
+
+  it("also when that device already knew of the first one's check", async () => {
+    const x = await withPhone();
+    await reinvited(x, x.b);
+    const admin = await x.a.confirm(x.teamId, B);
+    const onLaptop = await x.b.checkWithAdmin(x.teamId);
+    await passed(onLaptop, admin);
+    await x.phone.sync();
+    const onPhone = await x.phone.checkWithAdmin(x.teamId);
+    await passed(admin, onLaptop);
+    await admin.commit();
+    await x.b.sync();
+    if (x.b.rejoinedTeams().length > 0) await x.b.acknowledgeTeam(x.teamId);
+    await x.phone.sync();
+    await passed(onPhone, admin);
+    await x.phone.sync();
+    if (x.phone.rejoinedTeams().length > 0) await x.phone.acknowledgeTeam(x.teamId);
+    await x.b.sync();
+    for (const v of [x.b, x.phone]) expect(v.team(x.teamId)?.trustState).toBe("trusted");
+  });
+
+  it("a check made while the clock was ahead doesn't lower the floor of a new one", async () => {
+    const x = await team();
+    // The first check, as a device with its clock an hour ahead wrote it.
+    const t = lists(x.b).entry(x.teamId)!.trust!;
+    lists(x.b).setTrust(x.teamId, { ...t, at: new Date(Date.now() + 3_600_000).toISOString() });
+    await x.b.sync();
+    await reinvited(x, x.b);
+    const admin = await x.a.confirm(x.teamId, B);
+    const mine = await x.b.checkWithAdmin(x.teamId);
+    await passed(mine, admin);
+    expect(floorOf(x.b, x.teamId)).toBeGreaterThanOrEqual(2);
+    expect(lists(x.b).entry(x.teamId)!.trust!.s).toBeUndefined();
+  });
+
+  it("confirming someone the list already holds by then is refused", async () => {
+    const x = await team();
+    const other = await openR(x.w, A);
+    await other.sync();
+    // A's other device takes B off and has them invited again; this one starts from the list without them.
+    await other.remove(x.teamId, B);
+    await x.a.sync();
+    await x.a.invite(x.teamId, EMAIL[B]!);
+    await x.b.acceptInvite((await x.b.invites())[0]!.id);
+    const late = await x.a.confirm(x.teamId, B);
+    const first = await other.confirm(x.teamId, B);
+    const mine = await x.b.checkWithAdmin(x.teamId);
+    for (const c of [late, first]) await passed(c, mine);
+    await first.commit();
+    // They leave again right after, and are invited once more: the list still has them.
+    await x.b.sync();
+    await x.b.leave(x.teamId);
+    await other.invite(x.teamId, EMAIL[B]!);
+    await x.b.acceptInvite((await x.b.invites())[0]!.id);
+    await x.a.sync();
+    await expect(late.commit()).rejects.toMatchObject({ code: DEPARTURE_UNCONFIRMED });
+  });
+
+  it("a confirmation whose answer was lost is done when tried again", async () => {
+    const { w, a, b, teamId } = await setup();
+    const api = (a as unknown as { api: AccountApi }).api;
+    const real = api.confirmMember.bind(api);
+    let lost = false;
+    api.confirmMember = async (...args) => {
+      const r = await real(...args);
+      if (lost) return r;
+      lost = true;
+      throw new ApiError("network", "offline");
+    };
+    const check = await a.confirm(teamId, B);
+    const mine = await b.checkWithAdmin(teamId);
+    await passed(mine, check);
+    await passed(check, mine);
+    await expect(check.commit()).rejects.toMatchObject({ code: "network" });
+    await check.commit();
+    expect(w.server.team(teamId).members.get(B)!.status).toBe("confirmed");
+    expect(w.server.team(teamId).rosterSeq).toBe(2);
+  });
+
+  it("a second check with an admin whose first one never opened the team says so", async () => {
+    const { a, b, teamId } = await setup();
+    const check = await a.confirm(teamId, B);
+    const mine = await b.checkWithAdmin(teamId);
+    expect(mine.warning).toBeNull();
+    await passed(mine, check);
+    expect((await b.checkWithAdmin(teamId)).warning).toBe("never_opened");
+  });
+
+  it("lists that keep failing with a broken connection are told, while the server answers the rest", async () => {
+    const { w, b, storageB, teamId } = await team();
+    b.close();
+    // Every list is asked for at the unlock too: a server that lets only that request break off.
+    const api: AccountApi = { ...w.server.client(B), teamRosters: async () => { throw new ApiError("network", "reset"); } };
+    const again = await open(w, B, storageB, true, api);
+    // Once is chance, and so is being offline: nothing is said.
+    await again.sync();
+    expect(again.team(teamId)?.lastError?.code).not.toBe("roster_untrusted");
+    await again.sync();
+    expect(again.team(teamId)?.lastError?.code).toBe("roster_untrusted");
+  });
+
+  it("an unfinished removal another admin finished doesn't remove someone they let in again", async () => {
+    const x = await team();
+    const other = await openR(x.w, A);
+    await other.sync();
+    // This device's removal of B stops halfway.
+    const api = (x.a as unknown as { api: AccountApi }).api;
+    const rotate = api.rotateTeam;
+    api.rotateTeam = async () => { throw new ApiError("internal", "x", 500); };
+    await expect(x.a.remove(x.teamId, B)).rejects.toBeDefined();
+    api.rotateTeam = rotate;
+    await other.sync();
+    await other.remove(x.teamId, B);
+    await other.invite(x.teamId, EMAIL[B]!);
+    await x.b.acceptInvite((await x.b.invites())[0]!.id);
+    await x.b.sync();
+    const check = await other.confirm(x.teamId, B);
+    const mine = await x.b.checkWithAdmin(x.teamId);
+    await passed(mine, check);
+    await passed(check, mine);
+    await check.commit();
+    await x.a.sync();
+    await x.a.sync();
+    expect(x.w.server.team(x.teamId).members.get(B)?.status).toBe("confirmed");
+    // Told, not decided: this admin did remove them.
+    expect(x.a.team(x.teamId)?.removedBack).toEqual([B]);
+  });
+
+  describe("a second entry for one person under another spelling of their id", () => {
+    /** The next list as admin B signs it, with B a second time in capitals. */
+    async function doubled() {
+      const x = await team();
+      await x.a.setRole(x.teamId, B, "admin");
+      const t = x.w.server.team(x.teamId);
+      const key = await serverKey(x.w, x.teamId, A, 1);
+      const ref = { teamId: x.teamId, keyVersion: 1 };
+      const cur = (await decryptAnyRoster(key, ref, t.rosters.at(-1)!.rosterEnc)) as SignedRoster;
+      const dto = x.w.server.user(B).keys!;
+      const keys = await openSignKeys(x.w.keys[B]!, { signPublicKey: dto.signPublicKey!, signPrivateKeyEnc: dto.signPrivateKeyEnc! });
+      const pub = fromB64url(dto.publicKey);
+      const twice: RosterMember = { userId: B.toUpperCase(), publicKey: dto.publicKey, signPublicKey: toB64url(keys.publicKey), keySig: signEncryptionKey(keys, B.toUpperCase(), pub), role: "admin" };
+      const sign = async (from: SignedRoster, members: RosterMember[], signer: string) =>
+        signRoster({ teamId: x.teamId, seq: from.body.seq + 1, keyVersion: 1, prevHash: await rosterHash(from), members, signer }, key, keys);
+      return { ...x, key, ref, cur, sign, list: await sign(cur, [...cur.body.members, twice], B) };
+    }
+
+    it("isn't taken", async () => {
+      const { cur, list, key } = await doubled();
+      expect(await verifyRosterStep(cur, list, key)).toEqual({ ok: false, reason: "members" });
+    });
+
+    it("in a list trusted before, can't sign one, and goes with the next list", async () => {
+      const { a, list, key, ref, sign } = await doubled();
+      const byTwice = await sign(list, list.body.members.filter((m) => m.userId === B), B.toUpperCase());
+      expect(await verifyRosterStep(list, byTwice, key)).toEqual({ ok: false, reason: "not_admin" });
+      const keys = (a as unknown as { signKeys(): SignKeys }).signKeys();
+      const next = await nextRoster(list, list.body.members, { userId: A, keys }, key, ref);
+      expect(next.body.members.map((m) => m.userId)).toEqual([A, B]);
+    });
   });
 });

@@ -284,6 +284,7 @@ function ItemEditor({ id }: { id: string | null }) {
   const options = useMemo(() => folderOptions(view?.folders ?? []), [view?.folders]);
   const uid = useId();
   const [moving, setMoving] = useState(false);
+  const [moveBusy, setMoveBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
   const copyBusy = useRef(false); // a double click must make one copy (state lags a render)
@@ -459,7 +460,7 @@ function ItemEditor({ id }: { id: string | null }) {
               Copy to my vault
             </button>
           )}
-          {view.id === PERSONAL && dirty && teams.length > 0 && !moving && (
+          {view.id === PERSONAL && dirty && teams.length > 0 && (
             <span className="hint">Save or discard your changes before moving the item.</span>
           )}
           {copied && (
@@ -472,9 +473,12 @@ function ItemEditor({ id }: { id: string | null }) {
               account={account}
               itemId={item.id}
               teams={teams}
+              blocked={dirty}
+              onBusy={setMoveBusy}
               onCancel={() => setMoving(false)}
               onMoved={(teamId) => {
                 setMoving(false);
+                setMoveBusy(false);
                 session.noteWrite();
                 const moved = spaces.find((s) => s.id === teamId)?.vault.items().find((i) => i.id === item.id) ?? null;
                 if (moved) setStart(moved);
@@ -486,7 +490,7 @@ function ItemEditor({ id }: { id: string | null }) {
       )}
 
       <form onSubmit={save} className="editor" noValidate>
-        <fieldset disabled={inTrash}>
+        <fieldset disabled={inTrash || moveBusy}>
           <div className="field">
             <label htmlFor={`${uid}-name`}>Name</label>
             <input id={`${uid}-name`} value={draft.name} onChange={(e) => set({ name: e.target.value })} maxLength={500} />

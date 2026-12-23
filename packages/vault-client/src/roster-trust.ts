@@ -4,6 +4,7 @@ import {
   decryptAnyRoster,
   fromB64url,
   rosterHash,
+  rosterIdCanonical,
   signKeyHash,
   signRoster,
   toB64url,
@@ -60,6 +61,8 @@ export class RosterTrust {
   private readonly commits = new Map<number, string>();
   /** The lists the last `adopt` took, oldest first. */
   private taken: SignedRoster[] = [];
+  /** Who a step of the last `adopt` took off the list under a new team key (lower-case ids). */
+  private readonly left = new Set<string>();
 
   /**
    * `ownFormer`: the signing keys this account replaced (the space list's former keys), while signing-key rotation is
@@ -79,6 +82,11 @@ export class RosterTrust {
   /** The lists the last `adopt` took, oldest first: each was the team's member list for a while. */
   lastTaken(): readonly SignedRoster[] {
     return this.taken;
+  }
+
+  /** Who the last `adopt` saw taken off the list with a key change: their removal is done, also when they are back since. */
+  lastLeft(): ReadonlySet<string> {
+    return this.left;
   }
 
   /** True when the current list was rooted on this check (same `a`, `k` and `at`). */
@@ -138,6 +146,7 @@ export class RosterTrust {
     floor = 0,
   ): Promise<RosterTrustResult> {
     this.taken = [];
+    this.left.clear();
     // Evidence of two histories needs a key the server can't have made up (R44).
     const vouched = async (v: number, key: Uint8Array) => held(v, key) || (await this.covers(v, key));
     const conflictIf = async (v: number, key: Uint8Array): Promise<RosterTrustResult> =>
@@ -175,6 +184,10 @@ export class RosterTrust {
       const handover = this.handoverStep(cur, next);
       if (handover === "refused") return { state: "handover", admin: next.body.signer };
       if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
+      if (next.body.keyVersion > cur.body.keyVersion) {
+        const still = new Set(next.body.members.map((m) => m.userId.toLowerCase()));
+        for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.add(m.userId.toLowerCase());
+      }
       this.cur = next;
       this.taken.push(next);
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
@@ -304,7 +317,8 @@ async function keyHashIs(signPublicKey: string, k: string): Promise<boolean> {
 /**
  * The list after `current` with `members` (design §5.3), signed by `signer` under the team key `key` of
  * `ref` (the current one, or the next one for a rotation). Throws ROSTER_INVALID unless it passes
- * `verifyRosterStep` against `current` (e.g. the signer isn't an admin there, with this signing key).
+ * `verifyRosterStep` against `current` (e.g. the signer isn't an admin there, with this signing key). An entry under
+ * another spelling of a user id, which a list from before that was refused may hold, isn't carried over.
  */
 export async function nextRoster(
   current: SignedRoster,
@@ -314,7 +328,7 @@ export async function nextRoster(
   ref: TeamRef,
 ): Promise<SignedRoster> {
   const next = await signRoster(
-    { teamId: ref.teamId, seq: current.body.seq + 1, keyVersion: ref.keyVersion, prevHash: await rosterHash(current), members, signer: signer.userId },
+    { teamId: ref.teamId, seq: current.body.seq + 1, keyVersion: ref.keyVersion, prevHash: await rosterHash(current), members: members.filter((m) => rosterIdCanonical(m.userId)), signer: signer.userId },
     key,
     signer.keys,
   );

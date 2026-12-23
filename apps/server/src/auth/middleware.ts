@@ -1,10 +1,12 @@
 import { and, eq, isNull } from "drizzle-orm";
+import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import type { AppDeps } from "../app.js";
 import { sessions, users } from "../db/schema.js";
+import type { Tx } from "../vault/revision.js";
 import { SESSION_TTL_MS, verifyAccessToken } from "./tokens.js";
 
-export type AuthEnv = { Variables: { userId: string; sessionId: string } };
+export type AuthEnv = { Variables: { userId: string; sessionId: string; tokenGen: number } };
 
 const unauthorized = { code: "unauthorized", message: "Authentication required" } as const;
 
@@ -24,8 +26,23 @@ export function requireAuth(deps: AppDeps) {
     if (!row || row.createdAt.getTime() + SESSION_TTL_MS <= now.getTime()) return c.json(unauthorized, 401);
     c.set("userId", claims.userId);
     c.set("sessionId", claims.sessionId);
+    c.set("tokenGen", claims.gen);
     await next();
   });
+}
+
+/**
+ * False once the session of this request was signed out, or its access token ended. requireAuth looked before the body
+ * was read and before any lock was waited for: a write asks again as the last thing in its transaction, or one from a
+ * thief's session still went in after the owner had signed it out (security review 2026-12-23, third round). Without a
+ * lock on the session: a change of credentials holds the user row first and then the session.
+ */
+export async function stillSignedIn(tx: Tx, c: Context<AuthEnv>): Promise<boolean> {
+  const [s] = await tx
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(and(eq(sessions.id, c.get("sessionId")), eq(sessions.tokenGen, c.get("tokenGen")), isNull(sessions.revokedAt)));
+  return !!s;
 }
 
 /**

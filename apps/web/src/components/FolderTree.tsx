@@ -6,6 +6,24 @@ import { canDrop, canMoveFolders, currentDrag, endDrag, startDrag, topFolders, t
 
 export type FolderNode = DecryptedFolder & { children: FolderNode[]; depth: number };
 
+/**
+ * How deep folders are drawn nested. Anyone who can write in a team can nest folders without end, and drawing or
+ * walking those level by level runs the browser out of stack (security review 2026-12-23): deeper ones are listed at
+ * this level, and nothing here walks a tree by recursion.
+ */
+export const MAX_NESTING = 50;
+
+/** Every folder of a tree in screen order; not what is below the folders `skip` picks. */
+export function flatten(nodes: readonly FolderNode[], skip?: (n: FolderNode) => boolean): FolderNode[] {
+  const out: FolderNode[] = [];
+  const todo = [...nodes].reverse();
+  for (let n = todo.pop(); n; n = todo.pop()) {
+    out.push(n);
+    if (!skip?.(n)) for (let i = n.children.length - 1; i >= 0; i--) todo.push(n.children[i]!);
+  }
+  return out;
+}
+
 /** Live folders as a tree, sorted by name. Folders whose parent is gone sit at the top. */
 export function buildTree(folders: readonly DecryptedFolder[]): FolderNode[] {
   const live = folders.filter((f) => f.deletedAt === null);
@@ -13,55 +31,49 @@ export function buildTree(folders: readonly DecryptedFolder[]): FolderNode[] {
   const byParent = new Map<string | null, DecryptedFolder[]>();
   for (const f of live) {
     const p = f.parentId !== null && ids.has(f.parentId) ? f.parentId : null;
-    byParent.set(p, [...(byParent.get(p) ?? []), f]);
+    const siblings = byParent.get(p);
+    if (siblings) siblings.push(f);
+    else byParent.set(p, [f]);
   }
   const byName = (a: DecryptedFolder, b: DecryptedFolder) => compareFolderNames(a.name, b.name);
   const seen = new Set<string>();
   const node = (f: DecryptedFolder, depth: number): FolderNode => {
     seen.add(f.id);
-    return { ...f, depth, children: walk(f.id, depth + 1) };
+    return { ...f, depth, children: [] };
   };
-  const walk = (parent: string | null, depth: number): FolderNode[] =>
-    (byParent.get(parent) ?? [])
-      .filter((f) => !seen.has(f.id))
-      .sort(byName)
-      .map((f) => (seen.has(f.id) ? null : node(f, depth)))
-      .filter((n): n is FolderNode => n !== null);
-  const roots = walk(null, 0);
+  /** The folder with everything below it. */
+  const grow = (f: DecryptedFolder): FolderNode => {
+    const root = node(f, 0);
+    const todo = [root];
+    for (let n = todo.pop(); n; n = todo.pop()) {
+      const depth = n.depth + 1;
+      n.children = (byParent.get(n.id) ?? []).filter((c) => !seen.has(c.id)).sort(byName).map((c) => node(c, depth));
+      for (const c of n.children) todo.push(c);
+    }
+    return root;
+  };
+  const roots = (byParent.get(null) ?? []).map(grow);
   // Folders whose parents form a cycle (possible with concurrent moves) never reach the root:
   // show them at the top level instead of losing them.
   for (const f of [...live].sort(byName)) {
-    if (!seen.has(f.id)) roots.push(node(f, 0));
+    if (!seen.has(f.id)) roots.push(grow(f));
   }
   return roots.sort(byName);
 }
 
 /** The node of a folder in a tree from buildTree, or undefined when it isn't there (deleted, unknown). */
 export function findFolder(nodes: readonly FolderNode[], id: string): FolderNode | undefined {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const below = findFolder(n.children, id);
-    if (below) return below;
-  }
-  return undefined;
+  return flatten(nodes).find((n) => n.id === id);
 }
 
 /** A folder's id and the ids of every folder below it. */
 export function subtreeIds(node: FolderNode): string[] {
-  return [node.id, ...node.children.flatMap(subtreeIds)];
+  return flatten([node]).map((n) => n.id);
 }
 
 /** Flattened, indented options for a "Move to" select. */
 export function folderOptions(folders: readonly DecryptedFolder[]): { id: string; label: string }[] {
-  const out: { id: string; label: string }[] = [];
-  const visit = (nodes: FolderNode[]) => {
-    for (const n of nodes) {
-      out.push({ id: n.id, label: `${"  ".repeat(n.depth)}${n.name}` });
-      visit(n.children);
-    }
-  };
-  visit(buildTree(folders));
-  return out;
+  return flatten(buildTree(folders)).map((n) => ({ id: n.id, label: `${"  ".repeat(Math.min(n.depth, MAX_NESTING))}${n.name}` }));
 }
 
 export const COLLAPSED_FOLDERS_KEY = "vault.collapsedFolders";
@@ -175,14 +187,8 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
   const dndOn = !!onMoveItems || !!onMoveFolders;
 
   /** Folders in screen order (collapsed subfolders left out), for Shift ranges. */
-  const order: string[] = [];
-  const visit = (nodes: FolderNode[]) => {
-    for (const n of nodes) {
-      order.push(n.id);
-      if (!collapsed.has(n.id)) visit(n.children);
-    }
-  };
-  visit(tree);
+  const isCollapsed = (n: FolderNode) => collapsed.has(n.id);
+  const order = flatten(tree, isCollapsed).map((n) => n.id);
   // Folders deleted or hidden meanwhile drop out of the selection.
   const picked = new Set(order.filter((id) => pickedRaw.has(id)));
   const pickedIds = order.filter((id) => picked.has(id));
@@ -357,9 +363,9 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
     return out;
   };
 
-  const render = (nodes: FolderNode[]) => (
+  const render = (nodes: FolderNode[], level = 1) => (
     <ul className="folder-list" role="group">
-      {nodes.map((n) => (
+      {(level < MAX_NESTING ? nodes : flatten(nodes, isCollapsed)).map((n) => (
         <li key={n.id}>
           {editing?.kind === "rename" && editing.id === n.id ? (
             <NameForm
@@ -445,7 +451,7 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
               }}
             />
           )}
-          {n.children.length > 0 && !collapsed.has(n.id) && render(n.children)}
+          {level < MAX_NESTING && n.children.length > 0 && !collapsed.has(n.id) && render(n.children, level + 1)}
         </li>
       ))}
     </ul>

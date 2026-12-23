@@ -1,6 +1,13 @@
-// Chrome/Edge only: a service worker cannot touch the clipboard, this hidden page does.
+// Chrome/Edge only: a service worker cannot touch the clipboard, this hidden page does. It also keeps the timers that
+// must not follow the computer's clock (src/timers.ts).
 import { browser } from "wxt/browser";
 import { CLEAR_CLIPBOARD_MESSAGE } from "../../src/clipboard";
+import { offscreenTimers } from "../../src/offscreen-timers";
+
+const timers = offscreenTimers((m) => {
+  // Wakes the background when it was stopped.
+  void browser.runtime.sendMessage(m).catch(() => undefined);
+});
 
 async function clear(): Promise<void> {
   try {
@@ -21,6 +28,7 @@ async function clear(): Promise<void> {
 
 // Chrome only treats `return true` plus sendResponse as an async reply (a returned Promise is ignored).
 browser.runtime.onMessage.addListener((message: unknown, _sender, sendResponse: (r: boolean) => void) => {
+  timers(message);
   if ((message as { type?: string } | null)?.type !== CLEAR_CLIPBOARD_MESSAGE) return undefined;
   clear().then(
     () => sendResponse(true),
