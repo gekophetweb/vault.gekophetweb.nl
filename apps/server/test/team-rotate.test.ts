@@ -462,6 +462,37 @@ describe("team key rotation", () => {
     expect((await w.rotate(w.admin, body)).status).toBe(200);
   }, 30_000);
 
+  it("a key change upload that keeps sending tiny pieces is cut off early too (security review 2026-12-23)", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    const text = JSON.stringify(body);
+    let drip: ReturnType<typeof setInterval> | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        let at = 0;
+        // A byte every 100 ms: never silent, and far below the pace.
+        drip = setInterval(() => ctl.enqueue(new TextEncoder().encode(text.slice(at, ++at))), 100);
+      },
+      cancel() {
+        clearInterval(drip);
+      },
+    });
+    const started = Date.now();
+    const slow = await Promise.race([
+      w.s.app.request(`/api/teams/${w.team.id}/rotate`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": String(text.length), ...w.admin.auth },
+        body: stream,
+        duplex: "half",
+      } as RequestInit),
+      new Promise<null>((r) => setTimeout(() => r(null), 20_000)),
+    ]);
+    clearInterval(drip);
+    expect(slow?.status).toBe(408);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect((await w.rotate(w.admin, body)).status).toBe(200);
+  }, 30_000);
+
   it("team notes changes are limited per account before anything is read (eighth review)", async () => {
     const s = setup(db, { rateLimits: { teamNotes: { limit: 1, windowMs: 3_600_000 } } });
     const w = await teamWorld(s);

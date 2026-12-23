@@ -92,6 +92,8 @@ export const sessions = pgTable(
     prevRefreshTokenHash: text("prev_refresh_token_hash"),
     /** When the refresh token was last rotated; bounds the grace window for the previous token. */
     rotatedAt: ts("rotated_at"),
+    /** Raised by a change of the account's credentials: only access tokens of this generation are accepted. */
+    tokenGen: integer("token_gen").notNull().default(0),
     createdAt: ts("created_at").notNull().defaultNow(),
     lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
     revokedAt: ts("revoked_at"),

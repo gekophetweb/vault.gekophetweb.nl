@@ -1,6 +1,7 @@
-import { and, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
+import { endOtherAccess } from "../auth/sessions.js";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { audit, auditIn, auditReq, clientIp } from "../audit.js";
@@ -289,10 +290,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             })
             .where(eq(userKeys.userId, userId));
           // Other devices hold the old key: they sign in again (an unlock there also sees the new salt).
-          await tx
-            .update(sessions)
-            .set({ revokedAt: deps.clock() })
-            .where(and(eq(sessions.userId, userId), ne(sessions.id, c.get("sessionId")), isNull(sessions.revokedAt)));
+          await endOtherAccess(tx, userId, c.get("sessionId"), deps.clock());
           await tx.delete(keyRotations).where(eq(keyRotations.id, id));
         });
       } catch (e) {

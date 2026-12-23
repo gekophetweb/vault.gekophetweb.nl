@@ -507,6 +507,20 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-23, server
+
+- **Tokens copied from the device that changes the password.** A password change, 2FA going on or off and an account-key
+  change signed out every *other* session, so a copy of this device's own tokens kept working. The session now has a
+  token generation (`sessions.token_gen`, in the access token as `gen`) that such a change raises: access tokens from
+  before it are refused at once. The app refreshes right after the change, so a copied refresh token is a replaced one:
+  refused, and taken as theft after the 10-second grace. If the copy is refreshed first, in that moment, the
+  device's own next refresh after the grace signs that session out. Tokens from before this version count as generation 0.
+- **The team list counts towards the sync limits.** `GET /api/teams` and the personal sync carry each team's admin notes
+  and signed member list, up to 30 MB, and nothing limited them. Both are now charged for that list before it is built,
+  1 GiB an hour per account in a share of its own, and `GET /api/teams` takes a sync turn (four at once).
+- **A trickle can't hold a key-change upload's place.** The pace was only checked after half a second of silence, so an
+  upload sending tiny pieces kept its reservation for the full minute. It is now checked after every piece.
+
 ## Security review changes, 2026-12-22, fifth round
 
 - **A dropped row keeps its save count.** A server could take a row away first (trashed, then left out of a purge reset;

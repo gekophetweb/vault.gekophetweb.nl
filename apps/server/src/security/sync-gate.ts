@@ -21,7 +21,7 @@ export type SyncGate = {
    */
   enter(userId: string): Promise<(() => void) | null>;
   /**
-   * Charges `bytes` of an answer of space `spaceId` (a team id, or null for the personal vault) to `userId`; false when
+   * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, or "teams" for the team list) to `userId`; false when
    * that would go over SYNC_BYTES_PER_HOUR (nothing is charged, and the answer isn't built).
    */
   spend(userId: string, spaceId: string | null, bytes: number): boolean;

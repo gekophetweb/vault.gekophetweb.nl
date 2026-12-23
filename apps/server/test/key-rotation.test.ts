@@ -12,7 +12,7 @@ import {
   signEncryptionKey,
 } from "@vault/core";
 import { call, confirm, join, makeTeam } from "./helpers/team.js";
-import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, registerAndVerify, setup } from "./helpers/auth.js";
+import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, newUser, refreshed, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { purgeKeyRotations } from "../src/account/key-rotation.js";
 
@@ -612,6 +612,10 @@ describe("account-key rotation", () => {
     expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, body)).status).toBe(204);
     const login = (await (await w.s.post("/api/auth/login", loginBody(material.authKey))).json()) as { accountKeyVersion: number };
     expect(login.accountKeyVersion).toBe(2);
+    // The access token from before the change ended with it.
+    expect((await w.send("GET", "/api/account")).status).toBe(401);
+    const auth = await refreshed(w.s, w.session.refreshToken);
+    const send = (method: string, path: string, b: unknown) => w.send(method, path, b, auth);
 
     const item = { folderId: null, wrappedItemKey: enc("oldkey"), payloadEnc: enc("old"), baseRevision: null };
     const folder = { parentId: null, nameEnc: enc("oldname"), baseRevision: null };
@@ -625,13 +629,13 @@ describe("account-key rotation", () => {
       [`/api/folders/${r.folder}`, folder],
       ["/api/account/space-list", list],
     ] as const) {
-      expect(await code(await w.send("PUT", path, { ...b, accountKeyVersion: 1 }))).toBe("409 account_key_changed");
+      expect(await code(await send("PUT", path, { ...b, accountKeyVersion: 1 }))).toBe("409 account_key_changed");
       // An app from before versions existed.
-      expect(await code(await w.send("PUT", path, b))).toBe("426 upgrade_required");
+      expect(await code(await send("PUT", path, b))).toBe("426 upgrade_required");
     }
     expect(await revision(w.userId)).toBe(before);
-    expect((await w.send("PUT", `/api/items/${uuid()}`, { ...item, accountKeyVersion: 2 })).status).toBe(201);
-    expect((await w.send("PUT", "/api/account/space-list", { ...list, accountKeyVersion: 2 })).status).toBe(200);
+    expect((await send("PUT", `/api/items/${uuid()}`, { ...item, accountKeyVersion: 2 })).status).toBe(201);
+    expect((await send("PUT", "/api/account/space-list", { ...list, accountKeyVersion: 2 })).status).toBe(200);
   });
 
   it("refuses a commit that replaces another key version than the account's", async () => {

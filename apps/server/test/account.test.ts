@@ -8,7 +8,7 @@ import {
   rewrapForNewPassword,
   unlockAccount,
 } from "@vault/core";
-import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, registerAndVerify, setup } from "./helpers/auth.js";
+import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, refreshed, registerAndVerify, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { users } from "../src/db/schema.js";
 import { AccountChanged, lockUnchanged } from "../src/account/account-key.js";
@@ -55,6 +55,26 @@ describe("password change", () => {
     expect(await db.sql`select 1 from audit_log where event = 'password_changed'`).toHaveLength(1);
     const [u] = await db.sql`select wrapped_account_key_recovery as w from users`;
     expect(u!.w).toBe(acct.registration.wrappedAccountKeyRecovery);
+  });
+
+  it("a copied access token stops working at once, and the device's refresh ends a copied refresh token", async () => {
+    const { s, acct, authKey, session, auth } = await withAccount();
+    const { accountKey } = await unlockAccount(PASSWORD, acct.registration.salt, FAST, acct.registration.wrappedAccountKey);
+    const next = await rewrapForNewPassword(accountKey, NEW_PASSWORD, FAST);
+    expect((await get(s, "/api/account", auth)).status).toBe(200);
+    expect((await s.post("/api/account/password", { currentAuthKey: authKey, ...next }, auth)).status).toBe(204);
+    // Whoever copied it from this device: refused, although the session itself lives on.
+    expect((await get(s, "/api/account", auth)).status).toBe(401);
+    // The device refreshes and goes on.
+    const res = await refresh(s, session.refreshToken);
+    expect(res.status).toBe(200);
+    const mine = (await res.json()) as { accessToken: string; refreshToken: string };
+    expect((await get(s, "/api/account", bearer(mine.accessToken))).status).toBe(200);
+    // The copied refresh token gives nothing any more.
+    expect((await refresh(s, session.refreshToken)).status).toBe(409);
+    // A later refresh keeps working under the same generation.
+    const again = (await (await refresh(s, mine.refreshToken)).json()) as { accessToken: string };
+    expect((await get(s, "/api/account", bearer(again.accessToken))).status).toBe(200);
   });
 
   it("wrong current key -> 401 and counted toward the lockout (5 -> 423)", async () => {
@@ -361,7 +381,7 @@ async function withTotp() {
     204,
   );
   a.s.now.t += 30_000; // the enable step is spent; the next code is a fresh step
-  return { ...a, secret };
+  return { ...a, secret, auth: await refreshed(a.s, a.session.refreshToken) };
 }
 const code = (x: { secret: string; s: S }) => codeAt(x.secret, x.s.now.t);
 

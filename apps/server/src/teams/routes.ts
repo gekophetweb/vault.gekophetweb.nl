@@ -1,4 +1,5 @@
-import { syncBusy } from "../security/sync-gate.js";
+import { syncBusy, type SyncGate } from "../security/sync-gate.js";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
@@ -88,7 +89,8 @@ async function paced(c: Context, reserved: number): Promise<string | "late"> {
       if (r.done) break;
       chunks.push(r.value);
       got += r.value.byteLength;
-      if (behind() && Date.now() - start >= ROTATE_READ_MS) {
+      // After every piece too, not only in a silence: a steady trickle of tiny ones never leaves one (security review 2026-12-23).
+      if (behind()) {
         void reader.cancel().catch(() => undefined);
         return "late";
       }
@@ -169,6 +171,26 @@ async function toDto(r: DtoRow, ip: string | undefined): Promise<S.TeamDto> {
     ...(confirmed && r.rosterSeq !== null ? { rosterSeq: r.rosterSeq } : {}),
     ...(blocked ? { ipRestricted: true } : {}),
   };
+}
+
+/** The team list's own share of the sync limits (SyncGate.spend), apart from the personal vault's and each team's. */
+const TEAM_LIST = "teams";
+
+/**
+ * Charges `userId` for their team list, before it is built: with every team's admin notes and signed member list it can
+ * run to 30 MB, and was the one large answer nothing limited (security review 2026-12-23). False when it has to wait.
+ */
+export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userId: string): Promise<boolean> {
+  const chars = (col: AnyPgColumn) => sql`coalesce(octet_length(${col}), 0)`;
+  const [r] = await q
+    .select({
+      n: sql<string>`coalesce(sum(512 + ${chars(teams.nameEnc)} + ${chars(teamMembers.wrappedTeamKey)} + ${chars(teams.rosterEnc)}
+        + case when ${teamMembers.role} = 'admin' and ${teamMembers.status} = 'confirmed' then ${chars(teams.notesEnc)} else 0 end), 0)`,
+    })
+    .from(teamMembers)
+    .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+    .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)));
+  return gate.spend(userId, TEAM_LIST, Number(r?.n ?? 0));
 }
 
 /** My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. */
@@ -432,24 +454,31 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   app.get("/", async (c) => {
     const userId = c.get("userId");
-    const mine = await myTeams(db.orm, userId, clientIp(c));
-    const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
-    const invites = me
-      ? await db.orm
-          .select({
-            id: teamInvites.id,
-            teamId: teamInvites.teamId,
-            inviterEmail: users.email,
-            expiresAt: teamInvites.expiresAt,
-          })
-          .from(teamInvites)
-          .leftJoin(users, eq(users.id, teamInvites.invitedBy))
-          .where(and(eq(teamInvites.email, me.email.trim().toLowerCase()), gt(teamInvites.expiresAt, deps.clock())))
-      : [];
-    return c.json({
-      teams: mine,
-      invites: invites.map((i) => ({ ...i, expiresAt: i.expiresAt.toISOString() })),
-    });
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      if (!(await spendTeamList(db.orm, deps.syncGate!, userId))) return syncBusy(c);
+      const mine = await myTeams(db.orm, userId, clientIp(c));
+      const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
+      const invites = me
+        ? await db.orm
+            .select({
+              id: teamInvites.id,
+              teamId: teamInvites.teamId,
+              inviterEmail: users.email,
+              expiresAt: teamInvites.expiresAt,
+            })
+            .from(teamInvites)
+            .leftJoin(users, eq(users.id, teamInvites.invitedBy))
+            .where(and(eq(teamInvites.email, me.email.trim().toLowerCase()), gt(teamInvites.expiresAt, deps.clock())))
+        : [];
+      return c.json({
+        teams: mine,
+        invites: invites.map((i) => ({ ...i, expiresAt: i.expiresAt.toISOString() })),
+      });
+    } finally {
+      done();
+    }
   });
 
   /**

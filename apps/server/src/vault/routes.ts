@@ -14,7 +14,7 @@ import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
-import { myTeams } from "../teams/routes.js";
+import { myTeams, spendTeamList } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
 import {
@@ -224,6 +224,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           const space: Space = { kind: "personal", userId };
           // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
           if (!deps.syncGate!.spend(userId, null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
+          if (!(await spendTeamList(tx, deps.syncGate!, userId))) return "busy" as const;
           const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,

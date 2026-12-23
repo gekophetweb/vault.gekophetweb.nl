@@ -3,7 +3,7 @@ import { v7 } from "uuid";
 import { createTeamKey, decryptTeamRoster, encryptTeamName, encryptTeamRoster, fromB64url, sealTeamKey, toB64url } from "@vault/core";
 import { newUser, type Setup } from "./auth.js";
 
-export type U = Awaited<ReturnType<typeof newUser>>;
+export type U = Omit<Awaited<ReturnType<typeof newUser>>, "refreshToken">;
 export type Team = { id: string; key: Uint8Array; ref: { teamId: string; keyVersion: number } };
 
 /** One JSON request as `h` (a bearer header). */

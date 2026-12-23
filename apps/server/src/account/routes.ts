@@ -1,5 +1,6 @@
-import { and, desc, eq, gt, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { endOtherAccess } from "../auth/sessions.js";
 import * as S from "@vault/api-client";
 import { KdfParamsError, assertKdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
@@ -184,10 +185,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await db.orm.transaction(async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
-        await tx
-          .update(sessions)
-          .set({ revokedAt: deps.clock() })
-          .where(and(eq(sessions.userId, u.id), ne(sessions.id, c.get("sessionId")), isNull(sessions.revokedAt)));
+        await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
       });
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
