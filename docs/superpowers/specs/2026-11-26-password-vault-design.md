@@ -507,6 +507,17 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-22, fifth round
+
+- **A dropped row keeps its save count.** A server could take a row away first (trashed, then left out of a purge reset;
+  or "not found") and serve an older save of it afterwards: the device had nothing left to compare it with, and said
+  nothing. The cache now keeps the save count of every item and folder the server took away (`dropped`; only the count,
+  the ciphertext goes once the count is read). An older save that comes back is shown, since a restored backup does this
+  too, with the warning `older_copy_returned`, which stays, also after a lock or restart, until the user saves it again
+  (above the dropped count) or deletes it.
+- **Confirming a member and giving access back** check that the caller is an admin before the member's user row is locked.
+- **`TRUSTED_PROXIES` left empty in production** now means nobody's `CF-Connecting-IP` is believed; it was everybody's.
+
 ## Security review changes, 2026-12-22, third round
 
 - **A refused save doesn't make the device forget its copy.** When a save in My vault was answered with a conflict that

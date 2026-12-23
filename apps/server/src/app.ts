@@ -52,7 +52,7 @@ export function createApp(given: AppDeps): Hono {
 
   app.use("*", securityHeaders({ production: deps.config.production }));
   // Read by clientIp: which peers may name the client in cf-connecting-ip.
-  const proxyTrust = new ProxyTrust(deps.config.trustedProxies);
+  const proxyTrust = new ProxyTrust(deps.config.trustedProxies, { required: deps.config.production });
   app.use("*", async (c, next) => {
     c.set("proxyTrust", proxyTrust);
     await next();

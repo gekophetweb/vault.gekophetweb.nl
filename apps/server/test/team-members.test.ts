@@ -132,6 +132,24 @@ describe("team members", () => {
     expect((await call(s, "GET", `/api/teams/${t.id}/members/${admin.userId}/public-key`, bob.auth)).status).toBe(404);
   });
 
+  it("confirm and giving access back turn away a non-admin before locking the member's user row (security review 2026-12-22)", async () => {
+    const s = setup(db);
+    const admin = await newUser(s, "admin@example.com");
+    const outsider = await newUser(s, "outsider@example.com");
+    const t = await makeTeam(s, admin);
+    const bob = await newUser(s, "bob@example.com");
+    await join(s, admin, t.id, bob, "bob@example.com");
+    const body = await confirmBody(s, admin, t, bob.userId, bob.keys.publicKey);
+    // Bob's row is held elsewhere (an account change): a request that wants its lock waits, for 1 s at most here.
+    await db.sql.begin(async (tx) => {
+      await tx`select 1 from users where id = ${bob.userId} for no key update`;
+      const answered = (p: Response | Promise<Response>) =>
+        Promise.race([Promise.resolve(p).then((r) => r.status), new Promise<string>((r) => setTimeout(() => r("waited"), 1000))]);
+      expect(await answered(call(s, "POST", `/api/teams/${t.id}/members/${bob.userId}/confirm`, outsider.auth, body))).toBe(404);
+      expect(await answered(call(s, "DELETE", `/api/teams/${t.id}/members/${bob.userId}/suspend`, outsider.auth))).toBe(404);
+    });
+  });
+
   it("confirm refuses a key that is no longer the member's: they changed it after the admin fetched it (security review 2026-12-21, finding 6)", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");

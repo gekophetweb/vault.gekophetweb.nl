@@ -8,6 +8,8 @@ type Options = {
   /** Host name -> addresses (tests); defaults to the system resolver (Docker's DNS for `cloudflared`). */
   resolve?: (host: string) => Promise<string[]>;
   clock?: () => number;
+  /** Production: with no entries nobody is trusted, instead of everybody. */
+  required?: boolean;
 };
 
 const systemResolve = async (host: string) => (await lookup(host, { all: true })).map((a) => a.address);
@@ -45,17 +47,19 @@ export class ProxyTrust {
   private pending: Promise<void> = Promise.resolve();
   private readonly resolve: (host: string) => Promise<string[]>;
   private readonly clock: () => number;
+  private readonly required: boolean;
 
   constructor(entries: string[], opts: Options = {}) {
     ({ list: this.list, hosts: this.hosts } = staticList(entries));
     this.resolve = opts.resolve ?? systemResolve;
     this.clock = opts.clock ?? Date.now;
+    this.required = opts.required ?? false;
     this.lookUp();
   }
 
-  /** Whether any proxy is configured (unset: the old behaviour, cf-connecting-ip taken as is). */
-  get configured(): boolean {
-    return this.hosts.length > 0 || this.list.rules.length > 0;
+  /** Whether only trusted peers may send cf-connecting-ip: always in production, elsewhere once a proxy is configured. */
+  get enforced(): boolean {
+    return this.required || this.hosts.length > 0 || this.list.rules.length > 0;
   }
 
   trusts(peer: string | undefined): boolean {

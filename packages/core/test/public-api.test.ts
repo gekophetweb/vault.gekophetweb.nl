@@ -37,6 +37,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "checkQrPayload",
   "checkTeamKeyAnchor",
   "compareFolderNames",
+  "countOf",
   "createAccount",
   "createRecoveryMaterial",
   "createSignKeys",
