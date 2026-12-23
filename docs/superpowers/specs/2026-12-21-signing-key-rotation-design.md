@@ -240,6 +240,18 @@ the old one. So:
 - **A check after a new invite can't start at an old list.** The check replaced the stored trust and with it the newest
   verified list, so a server could put a returning member on the team as it was before they left. `team-list-floor:<id>`
   now keeps that `seq`, and the new trust only counts once the lists get above it.
+- **That floor holds for the list the check starts from,** not for where the walk ends (security review 2026-12-23, second
+  round): a list from before the member left, that their device never saw, was enough. The server's word that they are
+  confirmed no longer lowers it: only the account's own devices do, when another one finished the check meanwhile. That one's
+  list is then kept as the start. A second check ("newest list") needs, after a check that named no list, lists that show the
+  member being added above the floor, with every step up to the newest one verified.
+- **An admin first confirms that someone left** (`confirmDepartures`) before confirming them again: `confirm` refuses anyone
+  still in the signed list (`departure_unconfirmed`). The removal changes the team key and takes their new membership with
+  it, so they are invited again after it. Without it no list shows that they came back.
+- **"Listed with other keys" is only cleared by a list that follows from the one that raised it,** each step signed
+  (`ownEntryErrors[].list`): an older or made-up list was enough. *Residual:* a server that shows such a list from the start
+  raises no warning; and a warning without that list (saved by an older version) goes only with a check.
+- **Lists taken before a hand-over are checked for replaced keys too,** however the walk ends.
 - **A team key someone else may know is replaced whatever the server says** (security review 2026-12-23). The hand-over
   and the re-confirm put the new encryption key in the signed list at once, so the list no longer showed that a key
   change was owed, and only the server's `rotationPending` was left. An admin's device now owes one while the team's key

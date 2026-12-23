@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { newItemPayload, type ItemPayload } from "@vault/core";
 import { TEAM_KEY_UNTRUSTED, type SyncError, type VaultAccount } from "@vault/vault-client";
@@ -68,6 +68,24 @@ describe("two teams with an item of the same id", () => {
     await userEvent.click(await screen.findByRole("menuitem", { name: "Move to trash" }));
     await waitFor(() => expect(w.session.account!.team(beta)!.vault.items().find((i) => i.id === id)!.deletedAt).not.toBeNull());
     expect(screen.getByText("planted-user")).toBeTruthy();
+    w.session.dispose();
+  });
+});
+
+describe("an item that goes while it is open", () => {
+  it.each(["its own link", "All items", "All items without a team in the link"])("isn't replaced by another team's with the same id (%s)", async (how) => {
+    const { w, alpha, beta, id } = await planted();
+    // Without a team in the link the first one with the item opens: the planted one goes, and Beta's must not take over.
+    const goes = how.endsWith("in the link") ? alpha : beta;
+    const search = how === "its own link" ? `?space=${beta}` : how === "All items" ? `?space=all&in=${beta}` : "?space=all";
+    renderAt(w.session, `/vault/item/${id}${search}`);
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "NEW-SECRET" } });
+    const space = w.world.team(goes).space;
+    space.itemRows.delete(id);
+    space.purgedRevision = ++space.revision;
+    await act(() => w.session.syncAndWait());
+    expect(await screen.findByText("Item not found")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
     w.session.dispose();
   });
 });

@@ -127,6 +127,69 @@ describe("two saves with the same count", () => {
     expect(a.status().warning?.message).toContain("From A");
   });
 
+  /** Two devices that saved row `id` from the same copy: A's save is on the server, and the server hid it from B. */
+  async function forked() {
+    const api = new FakeApi();
+    const key = generateKey();
+    const a = await personal(api, key);
+    const item = await a.saveItem(null, login("Bank", "P1"), null);
+    const folder = await a.saveFolder(null, "Work", null);
+    const folder2 = await a.saveFolder(null, "Home", null);
+    await a.sync();
+    const b = await personal(api, key);
+    await b.sync();
+    const base = structuredClone({ i: api.itemRows.get(item)!, f: api.folderRows.get(folder)!, g: api.folderRows.get(folder2)! });
+    await a.saveItem(item, login("Bank", "FROM-A"), null);
+    await a.saveFolder(folder, "Work A", null);
+    await a.saveFolder(folder2, "Home A", null);
+    await a.sync();
+    const ofA = structuredClone(api.itemRows.get(item)!);
+    await b.saveItem(item, login("Bank", "FROM-B"), null);
+    await b.saveFolder(folder, "Work B", null);
+    await b.saveFolder(folder2, "Home B", null);
+    api.itemRows.set(item, base.i);
+    api.folderRows.set(folder, base.f);
+    api.folderRows.set(folder2, base.g);
+    await b.sync();
+    const fromB = structuredClone({ i: api.itemRows.get(item)!, f: api.folderRows.get(folder)!, g: api.folderRows.get(folder2)! });
+    return { api, a, item, folder, folder2, ofA, fromB };
+  }
+
+  it("both stay when the server shows both in the trash", async () => {
+    const { api, a, item, ofA, fromB } = await forked();
+    const deletedAt = new Date().toISOString();
+    api.itemRows.set(item, { ...ofA, deletedAt, revision: ++api.revision });
+    await a.sync();
+    api.itemRows.set(item, { ...fromB.i, deletedAt, revision: ++api.revision });
+    await a.sync();
+    expect(a.status().warning?.message).toContain("Bank");
+    api.itemRows.set(item, { ...fromB.i, revision: ++api.revision });
+    await a.sync();
+    expect(passwords(a)).toEqual(["FROM-A", "FROM-B"]);
+  });
+
+  it("an item and folder names replaced in one sync are all told", async () => {
+    const { a } = await forked();
+    await a.sync();
+    const message = a.status().warning?.message;
+    expect(message).toContain('"Bank"');
+    expect(message).toContain("2 folders");
+  });
+
+  it("a later one doesn't take the place of an earlier one", async () => {
+    const { api, a, folder, folder2, item, ofA, fromB } = await forked();
+    const heldF = a.folders();
+    expect(heldF.map((f) => f.name).sort()).toEqual(["Home A", "Work A"]);
+    api.itemRows.set(item, ofA);
+    api.folderRows.set(folder, { ...fromB.f, revision: ++api.revision });
+    api.folderRows.delete(folder2);
+    await a.sync();
+    expect(a.status().warning?.message).toContain('"Work A"');
+    api.folderRows.set(folder2, { ...fromB.g, revision: ++api.revision });
+    await a.sync();
+    expect(a.status().warning?.message).toContain("2 folders");
+  });
+
   it("the same content encrypted again is nothing to tell", async () => {
     const api = new FakeApi();
     const key = generateKey();

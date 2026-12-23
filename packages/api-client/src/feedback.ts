@@ -23,5 +23,7 @@ export const isClosed = (s: FeedbackStatus): boolean => FEEDBACK_CLOSED.includes
 export const MAX_OPEN_FEEDBACK = 20;
 /** Messages of the user in one conversation, the first one included (security review 2026-12-23). */
 export const MAX_FEEDBACK_MESSAGES = 200;
+/** Characters of the user in one conversation: every read of it sends them all. */
+export const MAX_FEEDBACK_CHARS = 200_000;
 export const FEEDBACK_TITLE_MAX = 200;
 export const FEEDBACK_BODY_MAX = 10_000;

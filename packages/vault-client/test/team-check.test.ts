@@ -599,6 +599,12 @@ describe("the safety-number check", () => {
     await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: "unknown_team" });
     await b.acceptInvite((await b.invites())[0]!.id);
     await b.sync();
+    // Still in the signed list: the admin confirms first that they left, which changes the team key and takes them off.
+    await expect(a.confirm(teamId, B)).rejects.toMatchObject({ code: DEPARTURE_UNCONFIRMED });
+    await a.confirmDepartures(teamId, await a.departuresToConfirm(teamId));
+    await a.invite(teamId, EMAIL[B]!);
+    await b.acceptInvite((await b.invites())[0]!.id);
+    await b.sync();
     // Another of the member's devices, that knows the team as left.
     const other = await open(w, B);
     await other.sync();
@@ -1185,6 +1191,36 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     expect(again.team(teamId)?.lastError).toBeNull();
   });
 
+  /** The newest list on the server with B's current keys in B's entry, as list `seq`; its signature is A's over other content. */
+  async function listWithOwnKeys(w: World, teamId: string, seq: number, prevHash?: string): Promise<SignedRoster> {
+    const cur = await (async () => {
+      const top = w.server.team(teamId).rosters.at(-1)!;
+      return (await decryptAnyRoster(await serverKey(w, teamId, A, 1), { teamId, keyVersion: 1 }, top.rosterEnc)) as SignedRoster;
+    })();
+    const mine = w.server.user(B).keys!;
+    const members = cur.body.members.map((m) => (m.userId === B ? { ...m, publicKey: mine.publicKey, signPublicKey: mine.signPublicKey!, keySig: mine.keySig! } : m));
+    return { ...cur, body: { ...cur.body, seq, members, ...(prevHash === undefined ? {} : { prevHash }) } };
+  }
+
+  it("an older list with the user's own keys doesn't clear the warning", async () => {
+    const { w, teamId, again, warning } = await switchedOver(false);
+    const t = w.server.team(teamId);
+    const own = await listWithOwnKeys(w, teamId, 1);
+    // A forged one, too: whoever holds the team key can encrypt any list, but not sign the step to it.
+    const forged = await listWithOwnKeys(w, teamId, 7, "0".repeat(own.body.prevHash?.length ?? 43));
+    const ref = { teamId, keyVersion: 1 };
+    const key = await serverKey(w, teamId, A, 1);
+    const real = t.rosters.splice(0);
+    for (const list of [own, forged]) {
+      const rosterEnc = await encryptSignedRoster(key, ref, list);
+      t.rosters.splice(0, t.rosters.length, ...(list === forged ? real : []), { seq: list.body.seq, keyVersion: 1, rosterEnc, by: A });
+      t.rosterSeq = list.body.seq;
+      t.rosterEnc = rosterEnc;
+      await again.sync();
+      expect(warning(), `seq ${list.body.seq}`).toContain("isn't yours");
+    }
+  });
+
   it("the warning goes once the newest list holds the user's own keys", async () => {
     const { w, teamId, again, warning } = await switchedOver(false);
     const t = w.server.team(teamId);
@@ -1401,6 +1437,88 @@ describe("re-confirming a member's new signing key (signing-key rotation, design
 });
 
 describe("a member who left and is invited again (security review 2026-12-23)", () => {
+  /**
+   * B was on the team, left, and is invited again; A opened the confirmation and B started the check. `unseen`: a list
+   * was made while B was still on the team that B's device never saw. `rewind` puts the server back to before B left.
+   */
+  async function returning(unseen = false) {
+    const { w, a, b, teamId } = await setup();
+    const begin = async () => ({ admin: await a.confirm(teamId, B), member: await b.checkWithAdmin(teamId) });
+    const first = await begin();
+    expect(await first.member.submit(readOut(first.member, first.admin))).toBe(true);
+    expect(await first.admin.submit(readOut(first.admin, first.member))).toBe(true);
+    await first.admin.commit();
+    await b.sync();
+    if (unseen) await a.setRole(teamId, B, "admin");
+    const t = w.server.team(teamId);
+    const old = { name: t.nameEnc, row: { ...t.members.get(B)! }, lists: t.rosters.length };
+    await b.leave(teamId);
+    await a.sync();
+    await a.confirmDepartures(teamId, await a.departuresToConfirm(teamId));
+    await a.invite(teamId, EMAIL[B]!);
+    await b.acceptInvite((await b.invites())[0]!.id);
+    await b.sync();
+    const again = await begin();
+    const rewind = () => {
+      t.rosters = t.rosters.slice(0, old.lists);
+      t.rosterSeq = old.lists;
+      t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+      t.members.set(B, old.row);
+      t.nameEnc = old.name;
+      t.space.keyVersion = 1;
+    };
+    const finish = async () => {
+      expect(await again.member.submit(readOut(again.member, again.admin))).toBe(true);
+      expect(await again.admin.submit(readOut(again.admin, again.member))).toBe(true);
+      await again.admin.commit();
+    };
+    const state = () => b.realTeams().find((x) => x.id === teamId)?.trustState;
+    return { w, a, b, teamId, again, rewind, finish, state };
+  }
+
+  it("can finish a check on a second device after the first one did", async () => {
+    const { w, a, b, teamId, again, finish } = await returning();
+    const other = await open(w, B);
+    await other.sync();
+    const late = await other.checkWithAdmin(teamId);
+    await finish();
+    await b.sync();
+    await other.sync();
+    expect(await late.submit(readOut(late, again.admin))).toBe(true);
+    await other.sync();
+    expect(other.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+    // Also once the lists went on.
+    await a.setRole(teamId, B, "admin");
+    await other.sync();
+    expect(other.team(teamId)?.trustState).toBe("trusted");
+  });
+
+  it("isn't put back when the server calls them a confirmed member during the check", async () => {
+    const { b, again, rewind, state } = await returning();
+    rewind();
+    await b.sync();
+    expect(await again.member.submit(readOut(again.member, again.admin))).toBe(true);
+    await b.sync();
+    expect(state()).not.toBe("trusted");
+  });
+
+  it("isn't put back by a list from before they left that their device never saw", async () => {
+    const { b, rewind, finish, state } = await returning(true);
+    await finish();
+    rewind();
+    await b.sync();
+    expect(state()).not.toBe("trusted");
+  });
+
+  it.each([false, true])("isn't put back by checking again on an old list (one never seen: %s)", async (unseen) => {
+    const { b, teamId, rewind, finish, state } = await returning(unseen);
+    await finish();
+    rewind();
+    await b.sync();
+    await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    expect(state()).not.toBe("trusted");
+  });
+
   it("isn't put back on the team as it was before they left", async () => {
     const { w, a, b, teamId } = await setup();
     const confirm = async () => {

@@ -138,9 +138,15 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /**
    * Runs `fn` in one transaction, answering its Reply. A thrown Reply (conflict, validation,
-   * idempotent no-op ...) rolls everything back, the revision bumps included.
+   * idempotent no-op ...) rolls everything back, the revision bumps included. Waits for the account's turn first
+   * (WRITES_AT_ONCE), before it takes a database connection.
    */
   const run = async (c: Context<AuthEnv>, fn: (tx: Tx) => Promise<Reply>): Promise<Response> => {
+    const done = await deps.syncGate!.enterWrite(c.get("userId"));
+    if (!done) {
+      c.header("Retry-After", "5");
+      return fail(c, 429, "rate_limited", "Too many changes at once");
+    }
     let reply: Reply;
     try {
       reply = await db.orm.transaction(async (tx) => {
@@ -153,6 +159,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Another user created the same id between our ownership check and the insert.
       else if (isUniqueViolation(e)) reply = notFound();
       else throw e;
+    } finally {
+      done();
     }
     return c.json(reply.body as never, reply.status);
   };
@@ -182,7 +190,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       return reply;
     });
-    if (res.status === 429) res.headers.set("Retry-After", "600");
+    if (res.status === 429 && !res.headers.has("Retry-After")) res.headers.set("Retry-After", "600");
     return res;
   };
 

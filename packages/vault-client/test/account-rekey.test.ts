@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import {
+  describe,
+  expect,
+  it,
+  vi } from "vitest";
 import {
   DecryptError,
   createSignKeys,
@@ -27,6 +31,7 @@ import {
   type KdfParams,
   type SignKeys,
   type SignedRoster,
+  openSignKeys,
 } from "@vault/core";
 import { ApiError } from "@vault/api-client";
 import {
@@ -56,6 +61,7 @@ import {
   rotateAccountKey,
   type NextAccountKeys,
 } from "../src/index.js";
+import { personalCrypto } from "../src/space.js";
 import type { SpaceListSync } from "../src/space-list-sync.js";
 import { nextRoster } from "../src/roster-trust.js";
 import { LISTED_WITH_OTHER_KEYS, SENT_TO_OLD_KEY, TEAM_KEY_STILL_KNOWN, TEAM_KEY_UNTRUSTED, type TeamSpace } from "../src/team-space.js";
@@ -243,6 +249,27 @@ describe("rotateAccountKey", () => {
     expect(server.keyRotationCommits).toHaveLength(0);
     // The same in the trash.
     p.itemRows.set(item.id, { ...old, deletedAt: new Date().toISOString(), revision: ++p.revision });
+    await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
+    expect(server.keyRotationCommits).toHaveLength(0);
+    a.close();
+  });
+
+  it("refuses another save with the same count, of an item or a folder name (security review 2026-12-23)", async () => {
+    const { server, oldKey, a } = await seeded();
+    const go = () => rotateAccountKey({ ...input(server, oldKey), held: () => a.heldForRotation() });
+    const p = server.user(A).personal;
+    const crypto = personalCrypto(oldKey);
+    const item = a.personal.items().find((i) => i.payload.name === "Bank")!;
+    const row = structuredClone(p.itemRows.get(item.id)!);
+    const other = await crypto.encryptItem(item.id, { ...item.payload, password: "THE-OTHER" });
+    p.itemRows.set(item.id, { ...row, ...other, revision: ++p.revision });
+    await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
+    p.itemRows.set(item.id, row);
+    const folderId = await a.personal.saveFolder(null, "Work", null);
+    await a.sync();
+    const folder = structuredClone(p.folderRows.get(folderId)!);
+    const { seq } = await crypto.decryptFolderName(folderId, folder.nameEnc);
+    p.folderRows.set(folderId, { ...folder, nameEnc: await crypto.encryptFolderName(folderId, { name: "Other", seq }), revision: ++p.revision });
     await expect(go()).rejects.toMatchObject({ code: ROTATION_REFUSED });
     expect(server.keyRotationCommits).toHaveLength(0);
     a.close();
@@ -1331,6 +1358,27 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     await a4.sync();
     expect((a4 as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(theirs)?.ownEntryError?.message).toBe(SENT_TO_OLD_KEY);
     a4.close();
+  });
+
+  it("a list with the replaced keys is seen too when an admin's hand-over comes right after it", async () => {
+    const { w, theirs, a2, t } = await sentToOld();
+    const ref = { teamId: theirs, keyVersion: 2 };
+    const key = await keyOf(w, theirs, B, 2);
+    const current = (await decryptAnyRoster(key, ref, t.rosters.at(-1)!.rosterEnc)) as SignedRoster;
+    const dto = w.server.user(B).keys!;
+    const old = await openSignKeys(w.keys[B]!, { signPublicKey: dto.signPublicKey!, signPrivateKeyEnc: dto.signPrivateKeyEnc! });
+    const fresh = (await createSignKeys(w.keys[B]!)).keys;
+    const keySig = signEncryptionKey(fresh, B, fromB64url(dto.publicKey));
+    const members = current.body.members.map((m) => (m.userId === B ? { ...m, signPublicKey: toB64url(fresh.publicKey), keySig } : m));
+    const next = await nextRoster(current, members, { userId: B, keys: old }, key, ref);
+    const rosterEnc = await encryptSignedRoster(key, ref, next);
+    t.rosters.push({ seq: next.body.seq, keyVersion: 2, rosterEnc, by: B });
+    t.rosterSeq = next.body.seq;
+    t.rosterEnc = rosterEnc;
+    await a2.sync();
+    expect(a2.teamsAwaitingCheck().map((x) => x.id)).toEqual([theirs]);
+    expect((a2 as unknown as { lists: SpaceListSync }).lists.teamKeyKnown(theirs)).toBe(2);
+    a2.close();
   });
 
   it("a member whose device missed the list with the replaced keys is still told the team's key is known", async () => {

@@ -244,18 +244,17 @@ export function ItemEditorRoute() {
 }
 
 /**
- * The space an item lives in: the one its link names (`inParam` under All items, else `?space=`), when it holds the
- * item. A member of another team can give an item there the same id, so the link comes before any other space that has
- * it (security review 2026-12-23); without a match the item is found wherever it is. A new item goes to the `?space=`
- * team, else to the personal vault.
+ * The space an item lives in: the one its link names (`inParam` under All items, else `?space=`), and no other. A member
+ * of another team can give an item there the same id: falling back to it once the item goes from its own space would put
+ * what the user types into that team (security review 2026-12-23). Under All items a link that names none finds the item
+ * wherever it is. A new item goes to the `?space=` team, else to the personal vault.
  */
 function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string, inParam: string | null): SpaceView | null {
   if (!spaces) return null;
   if (id) {
     const holds = (s: SpaceView) => s.items.some((i) => i.id === id) || s.unsupported.some((u) => u.id === id);
     const named = spaceParam === ALL_SPACES ? inParam : spaceParam;
-    const owner = spaces.find((s) => s.id === named && holds(s)) ?? spaces.find(holds);
-    if (owner) return owner;
+    return (named === null ? spaces.find(holds) : spaces.find((s) => s.id === named)) ?? null;
   }
   return spaces.find((s) => s.id === spaceParam) ?? spaces[0] ?? null;
 }
@@ -265,7 +264,10 @@ function ItemEditor({ id }: { id: string | null }) {
   const spaces = useSpaces();
   const spaceParam = useSpaceParam();
   const [params] = useSearchParams();
-  const view = ownerOf(spaces, id, spaceParam, params.get(ITEM_SPACE));
+  // Settled once the item is found: from then on it is the one in that space, also when the link names none.
+  const [opened, setOpened] = useState<string | null>(null);
+  const view = opened === null ? ownerOf(spaces, id, spaceParam, params.get(ITEM_SPACE)) : (spaces?.find((s) => s.id === opened) ?? null);
+  if (id && view && opened === null) setOpened(view.id);
   const navigate = useNavigate();
   const location = useLocation();
   const item = (id && view?.items.find((i) => i.id === id)) || null;
@@ -286,13 +288,12 @@ function ItemEditor({ id }: { id: string | null }) {
   const [copying, setCopying] = useState(false);
   const copyBusy = useRef(false); // a double click must make one copy (state lags a render)
 
-  if (!view || !spaces) return null;
-  const vault = view.vault;
+  if (!spaces) return null;
   const teams = spaces.flatMap((s) => (s.team ? [s.team] : []));
   const account = session.account;
 
-  if (id && !item) {
-    const unsupported = view.unsupported.find((u) => u.id === id);
+  if (!view || (id && !item)) {
+    const unsupported = view?.unsupported.find((u) => u.id === id);
     return (
       <section className="detail">
         <h2>{unsupported ? "This item can't be opened here" : "Item not found"}</h2>
@@ -308,6 +309,7 @@ function ItemEditor({ id }: { id: string | null }) {
     );
   }
 
+  const vault = view.vault;
   const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const inTrash = item?.deletedAt != null;
