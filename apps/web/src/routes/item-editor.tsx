@@ -12,7 +12,7 @@ import { SecretInput } from "../components/SecretInput";
 import { TotpCode } from "../components/TotpCode";
 import { describeError } from "../errors";
 import { decodeQrImage, totpFromQrText } from "../qr";
-import { PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
+import { ALL_SPACES, ITEM_SPACE, PERSONAL, spaceSearch, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
 
 type Url = ItemPayload["urls"][number];
 type Field = ItemPayload["fields"][number];
@@ -238,17 +238,23 @@ function History({ entries }: { entries: ItemPayload["passwordHistory"] }) {
 
 export function ItemEditorRoute() {
   const { id } = useParams();
-  return <ItemEditor key={id ?? "new"} id={id ?? null} />;
+  const [params] = useSearchParams();
+  const space = params.get(ITEM_SPACE) ?? params.get("space") ?? "";
+  return <ItemEditor key={`${space}:${id ?? "new"}`} id={id ?? null} />;
 }
 
 /**
- * The space an item lives in (ids are unique across spaces, so it is found wherever the list
- * was); a new item goes to the `?space=` team, else to the personal vault.
+ * The space an item lives in: the one its link names (`inParam` under All items, else `?space=`), when it holds the
+ * item. A member of another team can give an item there the same id, so the link comes before any other space that has
+ * it (security review 2026-12-23); without a match the item is found wherever it is. A new item goes to the `?space=`
+ * team, else to the personal vault.
  */
-function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string): SpaceView | null {
+function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string, inParam: string | null): SpaceView | null {
   if (!spaces) return null;
   if (id) {
-    const owner = spaces.find((s) => s.items.some((i) => i.id === id) || s.unsupported.some((u) => u.id === id));
+    const holds = (s: SpaceView) => s.items.some((i) => i.id === id) || s.unsupported.some((u) => u.id === id);
+    const named = spaceParam === ALL_SPACES ? inParam : spaceParam;
+    const owner = spaces.find((s) => s.id === named && holds(s)) ?? spaces.find(holds);
     if (owner) return owner;
   }
   return spaces.find((s) => s.id === spaceParam) ?? spaces[0] ?? null;
@@ -258,10 +264,10 @@ function ItemEditor({ id }: { id: string | null }) {
   const session = useSession();
   const spaces = useSpaces();
   const spaceParam = useSpaceParam();
-  const view = ownerOf(spaces, id, spaceParam);
+  const [params] = useSearchParams();
+  const view = ownerOf(spaces, id, spaceParam, params.get(ITEM_SPACE));
   const navigate = useNavigate();
   const location = useLocation();
-  const [params] = useSearchParams();
   const item = (id && view?.items.find((i) => i.id === id)) || null;
   const filterFolder = params.get("folder");
   const startFolder =

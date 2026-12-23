@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { TEAM_KEY_UNTRUSTED, unfinishedRemoval, type Vault } from "@vault/vault-client";
+import { isTeamWarning, unfinishedRemoval, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -109,19 +109,24 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     }
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
-    for (const t of account.teams()) if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) warnings.push(`${t.name}: ${t.lastError.message}`);
+    for (const t of account.teams()) if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${t.name}: ${t.lastError.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
-    for (const t of account.teams()) if (!t.unverified && t.lastError && t.lastError.code !== TEAM_KEY_UNTRUSTED) lastError ??= t.lastError.message;
+    for (const t of account.teams()) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) lastError ??= t.lastError.message;
     for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
     // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
     // when that applies, otherwise said what to do.
     for (const t of account.mismatchedTeamDetails()) {
       if (t.canCheckAgain) teamsToCheck.push({ id: t.id, name: t.name });
-      else lastError ??= t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
+      else {
+        const message = t.heldKeyMismatch ? HELD_KEY_MISMATCH_MESSAGE : MISMATCH_MESSAGE;
+        if (!warnings.includes(message)) warnings.push(message);
+      }
     }
   }
   // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
-  lastError ??= account?.spaceListError()?.message ?? null;
+  const listError = account?.spaceListError();
+  if (listError?.code === "network") lastError ??= listError.message;
+  else if (listError) warnings.push(listError.message);
   if (account?.signedRosters) {
     // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
     const names = new Map(account.teams().map((t) => [t.id, t.name] as const));

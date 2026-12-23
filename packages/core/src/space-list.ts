@@ -164,6 +164,12 @@ export const TEAM_REKEY_PREFIX = "team-rekey:";
  * one of those versions, whatever the server says (security review 2026-12-23). Same shape as `team-rekey:`.
  */
 export const TEAM_KEY_KNOWN_PREFIX = "team-key-known:";
+/**
+ * `team-list-floor:<id>` = `{"v":N,"at":…}`: the newest member list (`seq`) the account had verified for the team when a
+ * check after a new invite replaced its trust. That check starts at a later list only, or a server could put the member
+ * back on the team as it was before they left (security review 2026-12-23). Same shape as `team-rekey:`.
+ */
+export const TEAM_LIST_FLOOR_PREFIX = "team-list-floor:";
 
 /** The `v` of a `vault-rekey:` (or `team-rekey:`) entry; 0 when it isn't one. */
 export function vaultRekeyVersion(raw: unknown): number {
@@ -394,7 +400,17 @@ function slotAt(s: Slot): string {
   return "entry" in s ? s.entry.at : opaqueAt(s.raw);
 }
 
-function mergeSlot(a: Slot, b: Slot): Slot {
+/** The entries whose `v` only goes up: the highest wins a merge, whichever was written later (security review 2026-12-23). */
+const RISING_PREFIXES = [VAULT_REKEY_PREFIX, TEAM_REKEY_PREFIX, TEAM_KEY_KNOWN_PREFIX, TEAM_LIST_FLOOR_PREFIX];
+
+function mergeSlot(id: string, a: Slot, b: Slot): Slot {
+  const won = laterSlot(a, b);
+  if (!("raw" in a && "raw" in b && "raw" in won) || !RISING_PREFIXES.some((p) => id.startsWith(p))) return won;
+  const v = Math.max(vaultRekeyVersion(a.raw), vaultRekeyVersion(b.raw));
+  return v > vaultRekeyVersion(won.raw) ? { raw: { ...(won.raw as object), v } } : won;
+}
+
+function laterSlot(a: Slot, b: Slot): Slot {
   if ("entry" in a && "entry" in b) return { entry: mergeEntry(a.entry, b.entry) };
   const at = slotAt(a);
   const bt = slotAt(b);
@@ -438,7 +454,7 @@ export function mergeSpaceLists(
       if (t.conflict) trustConflicts.push(id);
       if (t.needsChainCheck) needsChainCheck.push(id);
     }
-    merged.set(id, mine ? mergeSlot(mine, s) : s);
+    merged.set(id, mine ? mergeSlot(id, mine, s) : s);
   }
   const entries: Record<string, SpaceListEntry> = {};
   const opaque: Record<string, unknown> = {};

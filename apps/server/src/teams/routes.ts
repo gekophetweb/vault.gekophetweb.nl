@@ -1,10 +1,11 @@
 import { syncBusy, type SyncGate } from "../security/sync-gate.js";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { and, asc, count, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
+import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
 import { accountTotpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, listDetail } from "../audit.js";
@@ -54,12 +55,13 @@ export const ROTATE_GRACE_MS = 5_000;
 
 /**
  * Reads a key change body, keeping it to its pace (ninth review): "late" when it hasn't arrived after ROTATE_READ_MS,
- * or after ROTATE_GRACE_MS has fewer bytes than its even share of `reserved` for the time gone by. Errors of the
- * stream (the body limit) are thrown.
+ * or after ROTATE_GRACE_MS has fewer bytes than its even share of `reserved` for the time gone by; "large" when it has
+ * more than `reserved`. Not Hono's bodyLimit: that reads a body without a stated length to its end before anything here
+ * runs, at whatever pace it comes (security review 2026-12-23). Errors of the stream are thrown.
  */
-async function paced(c: Context, reserved: number): Promise<string | "late"> {
+async function paced(c: Context, reserved: number): Promise<{ text: string } | "late" | "large"> {
   const body = c.req.raw.body;
-  if (!body) return "";
+  if (!body) return { text: "" };
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let got = 0;
@@ -89,6 +91,10 @@ async function paced(c: Context, reserved: number): Promise<string | "late"> {
       if (r.done) break;
       chunks.push(r.value);
       got += r.value.byteLength;
+      if (got > reserved) {
+        void reader.cancel().catch(() => undefined);
+        return "large";
+      }
       // After every piece too, not only in a silence: a steady trickle of tiny ones never leaves one (security review 2026-12-23).
       if (behind()) {
         void reader.cancel().catch(() => undefined);
@@ -109,7 +115,7 @@ async function paced(c: Context, reserved: number): Promise<string | "late"> {
     all.set(ch, at);
     at += ch.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return { text: new TextDecoder().decode(all) };
 }
 
 type DtoRow = {
@@ -178,31 +184,39 @@ const TEAM_LIST = "teams";
 
 /**
  * Charges `userId` for their team list, before it is built: with every team's admin notes and signed member list it can
- * run to 30 MB, and was the one large answer nothing limited (security review 2026-12-23). False when it has to wait.
+ * run to 30 MB, and was the one large answer nothing limited (security review 2026-12-23). Null when it has to wait.
+ * Each team's notes, which its other admins write, have a share of their own: over it only those stay out (the ids
+ * returned), so nobody can stop the personal sync of someone who shares a team with them.
  */
-export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userId: string): Promise<boolean> {
+export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userId: string): Promise<ReadonlySet<string> | null> {
   const chars = (col: AnyPgColumn) => sql`coalesce(octet_length(${col}), 0)`;
-  const [r] = await q
+  const rows = await q
     .select({
-      n: sql<string>`coalesce(sum(512 + ${chars(teams.nameEnc)} + ${chars(teamMembers.wrappedTeamKey)} + ${chars(teams.rosterEnc)}
-        + case when ${teamMembers.role} = 'admin' and ${teamMembers.status} = 'confirmed' then ${chars(teams.notesEnc)} else 0 end), 0)`,
+      id: teams.id,
+      n: sql<string>`512 + ${chars(teams.nameEnc)} + ${chars(teamMembers.wrappedTeamKey)} + ${chars(teams.rosterEnc)}`,
+      notes: sql<string>`case when ${teamMembers.role} = 'admin' and ${teamMembers.status} = 'confirmed' then ${chars(teams.notesEnc)} else 0 end`,
     })
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)));
-  return gate.spend(userId, TEAM_LIST, Number(r?.n ?? 0));
+  if (!gate.spend(userId, TEAM_LIST, rows.reduce((n, r) => n + Number(r.n), 0))) return null;
+  return new Set(rows.filter((r) => Number(r.notes) > 0 && !gate.spend(userId, `notes:${r.id}`, Number(r.notes))).map((r) => r.id));
 }
 
-/** My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. */
-export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string | undefined): Promise<S.TeamDto[]> {
+/**
+ * My teams (memberships of any status), oldest first: `GET /api/teams` and the personal sync. Without the notes of the
+ * teams in `notesOut` (spendTeamList).
+ */
+export async function myTeams(q: Pick<Tx, "select">, userId: string, ip: string | undefined, notesOut: ReadonlySet<string>): Promise<S.TeamDto[]> {
+  const notesEnc = sql<string | null>`case when ${inArray(teams.id, [...notesOut])} then null else ${teams.notesEnc} end`;
   const rows = await q
-    .select(dtoColumns)
+    .select(notesOut.size > 0 ? { ...dtoColumns, notesEnc } : dtoColumns)
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
     // Not one they are being removed from: their devices drop it now, not only once the key changed.
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)))
     .orderBy(teams.createdAt);
-  return Promise.all(rows.map((r) => toDto(r, ip)));
+  return Promise.all(rows.map(async (r) => ({ ...(await toDto(r, ip)), ...(notesOut.has(r.id) ? { notesLeftOut: true } : {}) })));
 }
 
 /** The caller's view of one team they belong to (any status); null if they do not. */
@@ -298,20 +312,18 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     networksNow.set(net, (networksNow.get(net) ?? 0) + 1);
     let reading: Promise<unknown> | null = null;
     try {
-      return await bodyLimit({ maxSize, onError: tooLarge })(c, async () => {
-        const read = paced(c, maxSize);
-        reading = read;
-        const got = await read;
-        if (got === "late") {
-          // Stop reading: the connection goes, and with it what it would still have buffered.
-          (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
-          c.res = c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
-          return;
-        }
-        // Kept for the handler (Hono reads the body once).
-        (c.req as unknown as { bodyCache: Record<string, unknown> }).bodyCache.text = Promise.resolve(got);
-        await next();
-      });
+      const read = paced(c, maxSize);
+      reading = read;
+      const got = await read;
+      if (got === "large") return tooLarge(c);
+      if (got === "late") {
+        // Stop reading: the connection goes, and with it what it would still have buffered.
+        (c.env as { incoming?: { destroy(): void } } | undefined)?.incoming?.destroy();
+        return c.json({ code: "timeout", message: "The key change took too long to arrive" }, 408);
+      }
+      // Kept for the handler (Hono reads the body once).
+      (c.req as unknown as { bodyCache: Record<string, unknown> }).bodyCache.text = Promise.resolve(got.text);
+      return await next();
     } finally {
       // Given back once the read has ended (or a second after it was cut off, whatever happens to it).
       const read = reading as Promise<unknown> | null;
@@ -457,8 +469,9 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const done = await deps.syncGate!.enter(userId);
     if (!done) return syncBusy(c);
     try {
-      if (!(await spendTeamList(db.orm, deps.syncGate!, userId))) return syncBusy(c);
-      const mine = await myTeams(db.orm, userId, clientIp(c));
+      const notesOut = await spendTeamList(db.orm, deps.syncGate!, userId);
+      if (!notesOut) return syncBusy(c);
+      const mine = await myTeams(db.orm, userId, clientIp(c), notesOut);
       const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, userId));
       const invites = me
         ? await db.orm
@@ -645,16 +658,14 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const valueOf = (stored: string) => parseEntry(stored)?.value ?? stored;
     const before = current.map(valueOf);
     // A typo shows now. A name saved earlier may stay while DNS has no address for it: it lets nobody in.
-    const found = await Promise.all(
-      hosts
-        .filter((h) => !before.includes(h))
-        .map(async (h) => ({ h, ok: (await Promise.all([hostLookup.addresses(h, 4, true), hostLookup.addresses(h, 6, true)])).some((a) => a.size > 0) })),
-    );
-    const missing = found.find((f) => !f.ok);
-    if (missing) return fail(c, 400, "validation", `No IP address found for ${missing.h}. Check the name, or try again in a moment.`);
+    // Outside a transaction, so every name is waited for.
+    const fresh = hosts.filter((h) => !before.includes(h));
+    const [v4, v6] = await Promise.all(([4, 6] as const).map((f) => hostLookup.all(fresh, f, { again: true, who: null })));
+    const missing = fresh.find((_, i) => v4![i]!.size === 0 && v6![i]!.size === 0);
+    if (missing) return fail(c, 400, "validation", `No IP address found for ${missing}. Check the name, or try again in a moment.`);
     const entries = parsed.map((e) => e.text);
     // An admin can't shut themselves (and so, often, every admin) out by mistake.
-    if (!(await ipAllowed(entries, ip))) {
+    if (!(await ipAllowed(entries, ip, true))) {
       return fail(c, 400, "would_lock_out", `The list must include the network you are on now (${ip ?? "unknown"})`);
     }
     const out = await inTx(async (t) => {
@@ -707,13 +718,20 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // Audited in the same transaction, so a failed delete leaves no row (audit_log.team_id has no FK).
       // The admin role is checked again under the team row lock: a demotion or removal that
       // committed while the password was checked wins, and the answer is the unknown-team 404.
+      // And only while the account is as the password was checked against, the calling session included: one changed
+      // meanwhile (a thief shut out) wins too (security review 2026-12-23).
       const deleted = await db.orm.transaction(async (t) => {
+        await lockUnchanged(t, u, c.get("sessionId"));
         const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
         if (locked.length === 0 || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") return false;
         await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
         await t.delete(teams).where(eq(teams.id, teamId));
         return true;
+      }).catch((e: unknown) => {
+        if (e instanceof AccountChanged) return "changed" as const;
+        throw e;
       });
+      if (deleted === "changed") return { res: fail(c, 409, "conflict", ACCOUNT_CHANGED), failed: false };
       return { res: deleted ? c.body(null, 204) : notFound(c), failed: false };
     }, SIGNED_IN);
   });

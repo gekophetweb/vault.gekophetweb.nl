@@ -58,6 +58,8 @@ export class RosterTrust {
   private root: TeamTrust | null = null;
   /** `keyCommit` per key version, of every list verified since the root. */
   private readonly commits = new Map<number, string>();
+  /** The lists the last `adopt` took, oldest first. */
+  private taken: SignedRoster[] = [];
 
   /**
    * `ownFormer`: the signing keys this account replaced (the space list's former keys), while signing-key rotation is
@@ -72,6 +74,11 @@ export class RosterTrust {
   /** The newest list trusted here (null: none yet). */
   current(): SignedRoster | null {
     return this.cur;
+  }
+
+  /** The lists the last `adopt` took, oldest first: each was the team's member list for a while. */
+  lastTaken(): readonly SignedRoster[] {
+    return this.taken;
   }
 
   /** True when the current list was rooted on this check (same `a`, `k` and `at`). */
@@ -119,14 +126,17 @@ export class RosterTrust {
    * `broken` "unavailable" (R44). A gap or a missing key just stops the walk; one that stops
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
    * `trust`: waiting for the check. An admin's hand-over (`handoverStep`) stops the walk before it: `handover`, or
-   * `broken` "handover_changed" for this account's own one that changes more than its entry.
+   * `broken` "handover_changed" for this account's own one that changes more than its entry. A trust that names no list
+   * yet is only rooted when the walk gets above `floor`.
    */
   async adopt(
     lists: readonly RosterListDto[],
     keyFor: (v: number) => Promise<Uint8Array | null>,
     trust: TeamTrust | undefined,
     held: (v: number, key: Uint8Array) => boolean,
+    floor = 0,
   ): Promise<RosterTrustResult> {
+    this.taken = [];
     // Evidence of two histories needs a key the server can't have made up (R44).
     const vouched = async (v: number, key: Uint8Array) => held(v, key) || (await this.covers(v, key));
     const conflictIf = async (v: number, key: Uint8Array): Promise<RosterTrustResult> =>
@@ -142,6 +152,7 @@ export class RosterTrust {
     if (!rooted0) {
       const rooted = await this.findRoot(sorted, keyFor, trust, conflictIf);
       if (rooted.state !== "trusted") return rooted;
+      this.taken.push(this.cur!);
     }
     const s = trust.s ?? 0;
     for (const l of sorted) {
@@ -164,7 +175,15 @@ export class RosterTrust {
       if (handover === "refused") return { state: "handover", admin: next.body.signer };
       if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
       this.cur = next;
+      this.taken.push(next);
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
+    }
+    // Rooted on a check that names no list yet: one that gets no further than what the account had verified before it is
+    // the team as it was then (security review 2026-12-23).
+    if (!rooted0 && trust.s === undefined && this.cur!.body.seq <= floor) {
+      this.clear();
+      this.taken = [];
+      return { state: "waiting_check", admin: trust.a };
     }
     // Another device of this account verified further than the lists served here reach: they are
     // unavailable for now (the team stays on what it trusts, and tries again), not a conflict.

@@ -107,6 +107,8 @@ export function ItemList({
   empty,
   search = "",
   spaceOf,
+  keyOf = (i) => i.id,
+  searchOf = () => search,
   draggable = false,
   actions,
   tree,
@@ -118,7 +120,14 @@ export function ItemList({
   /** The list's search string, kept on item links (space and folder stay selected). */
   search?: string;
   /** With items from several spaces: the name of each item's space, shown on its row. */
-  spaceOf?: (itemId: string) => string | undefined;
+  spaceOf?: (item: DecryptedItem) => string | undefined;
+  /**
+   * What tells the rows apart, and what `actions` and `selectedId` go by: the id, unless items of several spaces are
+   * shown. A member of one team can give an item the id of one in another (security review 2026-12-23).
+   */
+  keyOf?: (item: DecryptedItem) => string;
+  /** The search string of an item's own link, instead of `search`. */
+  searchOf?: (item: DecryptedItem) => string;
   /** Rows can be dragged onto folders (one space only). Shift/Ctrl-click picks several to drag at once. */
   draggable?: boolean;
   actions?: ItemActions;
@@ -138,7 +147,7 @@ export function ItemList({
   const rows = listRows(items, tree, collapsed);
   // In the order shown, so a Shift-click range follows the screen.
   const sorted = rows.flatMap((r) => (r.kind === "item" ? [r.item] : []));
-  const order = sorted.map((i) => i.id);
+  const order = sorted.map(keyOf);
   const [pickedRaw, setPicked] = useState<ReadonlySet<string>>(new Set());
   // Picks that left the list (filtered out, moved away, deleted) don't count.
   const picked = new Set(order.filter((id) => pickedRaw.has(id)));
@@ -258,7 +267,7 @@ export function ItemList({
   };
 
   const menuEntries = (m: Menu): MenuEntry[] => {
-    const targets = sorted.filter((i) => m.ids.includes(i.id));
+    const targets = sorted.filter((i) => m.ids.includes(keyOf(i)));
     if (targets.length === 0) return [];
     const many = targets.length > 1;
     const out: MenuEntry[] = [];
@@ -283,8 +292,9 @@ export function ItemList({
       out.push({ kind: "heading", label: plural(targets.length, "item") + " selected" });
     } else {
       const t = targets[0]!;
-      const href = t.payload.urls.map((u) => webHref(u.url)).find((h): h is string => h !== null);
-      out.push({ kind: "item", label: "Open", onSelect: choose(() => navigate({ pathname: itemPath(t.id), search })) });
+      // Only the address the row shows: another one could be a different site (security review 2026-12-23).
+      const href = t.payload.urls[0] ? webHref(t.payload.urls[0].url) : null;
+      out.push({ kind: "item", label: "Open", onSelect: choose(() => navigate({ pathname: itemPath(t.id), search: searchOf(t) })) });
       if (t.payload.username) out.push({ kind: "item", label: "Copy username", onSelect: choose(() => copy(t.payload.username!, "Username")) });
       if (t.payload.password) out.push({ kind: "item", label: "Copy password", onSelect: choose(() => copy(t.payload.password!, "Password")) });
       if (href) out.push({ kind: "item", label: "Open website", onSelect: choose(() => window.open(href, "_blank", "noopener,noreferrer")) });
@@ -383,37 +393,38 @@ export function ItemList({
             );
           }
           const i = r.item;
+          const key = keyOf(i);
           return (
           <li
-            key={i.id}
-            className={[i.id === selectedId ? "selected" : "", picked.has(i.id) ? "picked" : ""].filter(Boolean).join(" ")}
+            key={key}
+            className={[key === selectedId ? "selected" : "", picked.has(key) ? "picked" : ""].filter(Boolean).join(" ")}
             style={depthStyle(r.depth)}
           >
             <input
               type="checkbox"
               className="item-check"
               aria-label={`Select ${i.payload.name || "Untitled"}`}
-              checked={picked.has(i.id)}
-              onClick={(e) => toggle(i.id, e.shiftKey)}
+              checked={picked.has(key)}
+              onClick={(e) => toggle(key, e.shiftKey)}
               onChange={() => {
                 // Handled in onClick, which knows about Shift.
               }}
             />
             <Link
-              to={{ pathname: itemPath(i.id), search }}
+              to={{ pathname: itemPath(i.id), search: searchOf(i) }}
               className="item-row"
-              aria-current={i.id === selectedId ? "page" : undefined}
-              data-picked={picked.has(i.id) ? "true" : undefined}
-              onClick={(e) => onRowClick(e, i.id)}
+              aria-current={key === selectedId ? "page" : undefined}
+              data-picked={picked.has(key) ? "true" : undefined}
+              onClick={(e) => onRowClick(e, key)}
               onAuxClick={(e) => e.preventDefault()}
-              onContextMenu={(e) => openMenu(e, i.id)}
+              onContextMenu={(e) => openMenu(e, key)}
               draggable={draggable}
               onDragStart={(e) => {
                 if (!draggable) {
                   e.preventDefault();
                   return;
                 }
-                const ids = picked.has(i.id) ? pickedIds : [i.id];
+                const ids = picked.has(key) ? pickedIds : [key];
                 startDrag(e, { kind: "items", ids });
               }}
               onDragEnd={endDrag}
@@ -432,13 +443,13 @@ export function ItemList({
                 </span>
                 <span className="item-sub">{subtitle(i)}</span>
               </span>
-              {spaceOf && <span className="badge badge-space">{spaceOf(i.id) ?? ""}</span>}
+              {spaceOf && <span className="badge badge-space">{spaceOf(i) ?? ""}</span>}
               {i.payload.totp && <span className="tag">2FA</span>}
             </Link>
             {(i.conflictOf || i.localOnly) && (
               <span className="badges">
                 {i.conflictOf && (
-                  <Link className="badge badge-warn" to={itemPath(i.conflictOf)} title="Open the original item">
+                  <Link className="badge badge-warn" to={{ pathname: itemPath(i.conflictOf), search: searchOf(i) }} title="Open the original item">
                     Conflict
                   </Link>
                 )}

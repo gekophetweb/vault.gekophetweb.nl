@@ -27,6 +27,8 @@ export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
+/** How long an account's writes to a team wait after one was refused (SyncGate.writePaused). */
+export const WRITE_PAUSE_MS = 60_000;
 
 export type SyncGate = {
   /**
@@ -42,6 +44,11 @@ export type SyncGate = {
   spend(userId: string, spaceId: string | null, bytes: number): boolean;
   /** Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch; false over RESENT_BYTES_PER_HOUR. */
   spendWrite(userId: string, teamId: string, bytes: number): boolean;
+  /**
+   * True for WRITE_PAUSE_MS after spendWrite refused `userId` for `teamId`: what a write costs is only known once it is
+   * done, so repeating a refused one would make the database do it, and undo it, every time (security review 2026-12-23).
+   */
+  writePaused(userId: string, teamId: string): boolean;
 };
 
 /** At most `perHour` bytes in any hour for each key, added up per minute so many small charges stay cheap to keep. */
@@ -72,6 +79,7 @@ export function syncGate(now: () => Date): SyncGate {
   const syncs = hourly(now, SYNC_BYTES_PER_HOUR);
   const reserve = hourly(now, SYNC_RESERVE_PER_HOUR);
   const writes = hourly(now, RESENT_BYTES_PER_HOUR);
+  const refused = new Map<string, number>();
 
   const release = (userId: string) => {
     let done = false;
@@ -107,7 +115,22 @@ export function syncGate(now: () => Date): SyncGate {
       const key = `${userId}\n${spaceId ?? "-"}`;
       return syncs(key, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(key, bytes));
     },
-    spendWrite: (userId, teamId, bytes) => writes(`${userId}\n${teamId}`, bytes),
+    spendWrite(userId, teamId, bytes) {
+      const key = `${userId}\n${teamId}`;
+      if (writes(key, bytes)) return true;
+      refused.delete(key);
+      while (refused.size >= MAX_SPACES) refused.delete(refused.keys().next().value as string);
+      refused.set(key, now().getTime());
+      return false;
+    },
+    writePaused(userId, teamId) {
+      const key = `${userId}\n${teamId}`;
+      const at = refused.get(key);
+      if (at === undefined) return false;
+      if (now().getTime() - at < WRITE_PAUSE_MS) return true;
+      refused.delete(key);
+      return false;
+    },
   };
 }
 

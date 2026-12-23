@@ -409,3 +409,19 @@ describe("teams", () => {
     expect(Number((await db.sql`select purged_revision from users where id = ${u.userId}`)[0]!.purged_revision)).toBe(0);
   });
 });
+
+it("a password changed while a team delete runs with the old one stops the delete (security review 2026-12-23)", async () => {
+  const s = setup(db);
+  const u = await newUser(s, "admin@example.com");
+  const t = await makeTeam(s, u);
+  let running!: Promise<Response>;
+  await db.sql.begin(async (tx) => {
+    await tx`update users set auth_hash = 'changed' where id = ${u.userId}`;
+    running = Promise.resolve(call(s, "DELETE", `/api/teams/${t.id}`, u.auth, { authKey: u.authKey }));
+    // Long enough for the old password to be checked.
+    await Promise.race([running, new Promise((r) => setTimeout(r, 2_000))]);
+  });
+  const res = await running;
+  expect(res.status).toBe(409);
+  expect(await db.sql`select id from teams`).toHaveLength(1);
+});

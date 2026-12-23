@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ApiError } from "@vault/api-client";
 import { generateKey, newItemPayload } from "@vault/core";
 import { MemoryStorage, VaultAccount } from "@vault/vault-client";
 import { USER_ID, installFastArgon2 } from "../test/fake-server";
@@ -376,6 +377,23 @@ describe("team settings: allowed networks", () => {
     await user.type(block.getByLabelText("IP addresses, ranges and host names, one per line"), "10.0.0.0/8");
     await user.click(block.getByRole("button", { name: "Save" }));
     expect((await block.findByRole("alert")).textContent).toMatch(/must include the network you are on now/);
+    w.session.dispose();
+  });
+
+  it("names the host name that was refused, but no link of the server's (security review 2026-12-23)", async () => {
+    const w = await teamWorld();
+    const teamId = await w.session.account!.createTeam("Ops");
+    const message = "No IP address found for a.example.com. See https://evil.example/help";
+    vi.spyOn(w.session.api, "setTeamIpAllowlist").mockRejectedValue(new ApiError("validation", message, 400, { code: "validation", message }, true));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const block = within(await screen.findByRole("region", { name: "Allowed networks" }));
+    await block.findByText(/Your current IP: 203\.0\.113\.9/);
+    await user.type(block.getByLabelText("IP addresses, ranges and host names, one per line"), "A.example.com # Office");
+    await user.click(block.getByRole("button", { name: "Save" }));
+    const text = (await block.findByRole("alert")).textContent;
+    expect(text).toContain("No IP address found for a.example.com.");
+    expect(text).not.toContain("evil.example");
     w.session.dispose();
   });
 

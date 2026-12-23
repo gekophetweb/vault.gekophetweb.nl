@@ -1,6 +1,9 @@
 import Papa from "papaparse";
 import { ImportError } from "../errors.js";
 
+/** Most columns a CSV may have: every row gets a value for each (security review 2026-12-23). */
+const MAX_COLUMNS = 1_000;
+
 export type CsvTable = { headers: string[]; rows: Record<string, string>[] };
 
 /**
@@ -19,6 +22,7 @@ export function parseCsv(text: string, opts: { delimiter?: string; maxItems?: nu
   if (res.errors.some((e) => e.type === "Quotes")) throw new ImportError("The file is not valid CSV (unbalanced quotes)");
   const [head, ...body] = res.data;
   if (!head) throw new ImportError("The CSV file is empty");
+  if (head.length > MAX_COLUMNS) throw new ImportError(`Too many columns: a CSV can have at most ${MAX_COLUMNS}`);
   const seen = new Map<string, number>();
   const headers = head.map((raw) => {
     const h = raw.trim();
@@ -27,8 +31,12 @@ export function parseCsv(text: string, opts: { delimiter?: string; maxItems?: nu
     seen.set(h, n);
     return n === 1 ? h : `${h} (${n})`;
   });
+  // The rows share one lookup by name: they have the same columns.
+  const names = new Map<string, string>();
+  for (const h of headers) if (h !== "" && !names.has(h.toLowerCase())) names.set(h.toLowerCase(), h);
   const rows = body.map((cells) => {
     const row: Record<string, string> = {};
+    columnNames.set(row, names);
     headers.forEach((h, i) => {
       if (h !== "" && !(h in row)) row[h] = cells[i] ?? "";
     });
@@ -52,10 +60,12 @@ export function sniffDelimiter(text: string): string {
   return best;
 }
 
-/** Case-insensitive column lookup; the first matching name wins. */
+/** The columns of a parsed row by lower-case name. */
+const columnNames = new WeakMap<object, ReadonlyMap<string, string>>();
+
+/** Case-insensitive column lookup in a row of `parseCsv`; the first matching name wins. */
 export function pick(row: Record<string, string>, ...names: string[]): string | undefined {
-  const lower = new Map<string, string>();
-  for (const key of Object.keys(row)) if (!lower.has(key.toLowerCase())) lower.set(key.toLowerCase(), key);
+  const lower = columnNames.get(row) ?? new Map(Object.keys(row).reverse().map((key) => [key.toLowerCase(), key]));
   for (const n of names) {
     const k = lower.get(n);
     if (k !== undefined) return row[k];

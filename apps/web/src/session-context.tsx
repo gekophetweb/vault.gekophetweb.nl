@@ -164,6 +164,9 @@ export function useSpaceParam(): string {
   return params.get("space") || PERSONAL;
 }
 
+/** Under ALL_SPACES: the `?in=` of an item's page, the space whose item it is (ids of two spaces can be the same). */
+export const ITEM_SPACE = "in";
+
 /** The space a one-space page (trash, import, export) works on: `?space=`, else the personal vault. */
 export function useCurrentSpace(): SpaceView | null {
   const spaces = useSpaces();

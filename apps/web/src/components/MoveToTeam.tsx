@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
-import type { TeamView, VaultAccount } from "@vault/vault-client";
+import { isTeamWarning, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { folderOptions } from "./FolderTree";
 
@@ -14,6 +14,16 @@ export function targetNoun(teams: readonly TeamView[]): string {
   const personal = teams.some((t) => t.kind === "personal");
   const team = teams.some((t) => t.kind !== "personal");
   return personal && team ? "vault or team" : personal ? "vault" : "team";
+}
+
+/** What a team says about its key (someone else may read what is saved there), where something is about to go into it. */
+export function TeamKeyWarning({ team }: { team: TeamView | null | undefined }) {
+  if (!team?.lastError || !isTeamWarning(team.lastError)) return null;
+  return (
+    <p className="notice notice-warn" role="alert">
+      <strong>{team.name}:</strong> {team.lastError.message}
+    </p>
+  );
 }
 
 /**
@@ -83,6 +93,7 @@ export function MoveToTeam({
           ))}
         </select>
       </div>
+      <TeamKeyWarning team={team} />
       <div className="field">
         <label htmlFor={`${id}-folder`}>{personal ? "Folder" : "Team folder"}</label>
         <select id={`${id}-folder`} value={folderId} onChange={(e) => setFolderId(e.target.value)}>

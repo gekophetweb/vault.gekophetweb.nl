@@ -73,3 +73,17 @@ describe("sync gate (eighth and ninth review)", () => {
     expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
   });
 });
+
+it("after a refused write the account's writes to that team pause for a minute (security review 2026-12-23)", () => {
+  const now = { t: 0 };
+  const g = syncGate(() => new Date(now.t));
+  expect(g.writePaused("a", "team")).toBe(false);
+  expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR)).toBe(true);
+  expect(g.writePaused("a", "team")).toBe(false);
+  expect(g.spendWrite("a", "team", 1)).toBe(false);
+  expect(g.writePaused("a", "team")).toBe(true);
+  expect(g.writePaused("b", "team")).toBe(false);
+  expect(g.writePaused("a", "other")).toBe(false);
+  now.t += 60_000;
+  expect(g.writePaused("a", "team")).toBe(false);
+});

@@ -1051,6 +1051,52 @@ describe("MobileSession: biometric unlock", () => {
     await s.account()!.personal.idle();
   });
 
+  describe("a fingerprint prompt that never answers (security review 2026-12-23)", () => {
+    /** Unlocked, with the prompt for turning biometrics on open; `answer` ends it. */
+    async function prompting() {
+      let up = 1_000;
+      const server = await fakeServer();
+      const s = await signedIn(server);
+      const kept = env.secrets.setBiometricKey.bind(env.secrets);
+      let answer!: () => void;
+      let stored: Uint8Array | undefined;
+      env.secrets.setBiometricKey = async (userId, key) => {
+        await new Promise<void>((r) => (answer = r));
+        stored = key.slice();
+        await kept(userId, key);
+      };
+      const account = s.account()!;
+      const enabling = s.enableBiometrics();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      return { server, s, account, enabling, answer: () => answer(), stored: () => stored, up: (ms: number) => (up += ms) };
+    }
+
+    it("doesn't hold up a lock; answered later, biometrics are on with the right key", async () => {
+      const { server, s, account, enabling, answer, stored } = await prompting();
+      const locking = s.lock();
+      expect(s.state().phase).toBe("locked");
+      expect(() => account.personal.items()).toThrow();
+      answer();
+      await Promise.all([enabling, locking]);
+      expect(s.state()).toMatchObject({ phase: "locked", biometric: "on" });
+      expect(stored()!.some((b) => b !== 0)).toBe(true);
+      await s.unlockWithBiometrics();
+      expect(s.state().phase).toBe("unlocked");
+      expect(server).toBeDefined();
+    });
+
+    it("doesn't keep the vault open through a sign-out", async () => {
+      const { s, account, enabling, answer } = await prompting();
+      const leaving = s.signOut();
+      expect(s.state().phase).toBe("locked");
+      expect(() => account.personal.items()).toThrow();
+      answer();
+      await Promise.allSettled([enabling, leaving]);
+      expect(s.state()).toMatchObject({ phase: "anon", userId: null });
+      expect(env.secrets.values.size).toBe(0);
+    });
+  });
+
   it("without a strong biometric nothing is offered, and the one offer is not used up", async () => {
     const server = await fakeServer();
     env.secrets.available = false;

@@ -21,5 +21,7 @@ export const isClosed = (s: FeedbackStatus): boolean => FEEDBACK_CLOSED.includes
 
 /** Most open (not closed) threads one user may have. */
 export const MAX_OPEN_FEEDBACK = 20;
+/** Messages of the user in one conversation, the first one included (security review 2026-12-23). */
+export const MAX_FEEDBACK_MESSAGES = 200;
 export const FEEDBACK_TITLE_MAX = 200;
 export const FEEDBACK_BODY_MAX = 10_000;

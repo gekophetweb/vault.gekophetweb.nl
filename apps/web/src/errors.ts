@@ -1,4 +1,4 @@
-import { ApiError, MAX_TEAMS_PER_USER } from "@vault/api-client";
+import { ApiError, MAX_TEAMS_PER_USER, plainServerMessage } from "@vault/api-client";
 import { KdfParamsError, VaultError } from "@vault/core";
 
 /** "2 minutes", "45 seconds", "1 hour". */
@@ -16,8 +16,21 @@ function retryAfter(e: ApiError): number | null {
   return typeof b?.retryAfter === "number" ? b.retryAfter : null;
 }
 
-/** A message for the person in front of the screen: what happened and what to do. */
-export function describeError(e: unknown): string {
+/**
+ * The server's own words as one plain line: without links or addresses, or it could tell the user where to type their
+ * recovery key (security review 2026-12-23). What the user typed (`typed`), say a host name, stays readable.
+ */
+function serverWords(e: ApiError, typed: readonly string[]): string {
+  if (!e.serverBody) return e.message;
+  const own = [...typed].filter((t) => t !== "").sort((a, b) => b.length - a.length);
+  // Private-use characters stand in for them, so nothing the server sends can pass for one.
+  let text = e.message.replace(/[\ue000\ue001]/g, "");
+  own.forEach((t, i) => (text = text.replaceAll(t, `\ue000${i}\ue001`)));
+  return plainServerMessage(text).replace(/\ue000(\d+)\ue001/g, (_, i: string) => own[Number(i)] ?? "");
+}
+
+/** A message for the person in front of the screen: what happened and what to do. `typed`: see serverWords. */
+export function describeError(e: unknown, typed: readonly string[] = []): string {
   if (e instanceof KdfParamsError) {
     return "The server sent encryption settings weaker than this app allows. Sign-in was stopped so your password stays safe.";
   }
@@ -42,10 +55,8 @@ export function describeError(e: unknown): string {
         return "Can't reach the server. Check your connection and try again.";
       case "internal":
         return "The server had a problem. Try again in a moment.";
-      case "validation":
-        return e.message;
       default:
-        return e.message;
+        return serverWords(e, typed);
     }
   }
   if (e instanceof VaultError) {

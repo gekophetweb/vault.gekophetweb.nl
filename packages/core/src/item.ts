@@ -91,6 +91,15 @@ export const olderSave = (held: ItemPayload, served: ItemPayload): boolean => {
   return h !== undefined && (s === undefined || s < h);
 };
 
+/**
+ * True when `served` counts the same as `held` but holds something else: two saves made from the same one, of which a
+ * server accepts only the first. An honest one never replaces the first by the second (security review 2026-12-23).
+ */
+export const forkedSave = (held: ItemPayload, served: ItemPayload): boolean => {
+  const h = countOf(held.editSeq);
+  return h !== undefined && h === countOf(served.editSeq) && JSON.stringify(held) !== JSON.stringify(served);
+};
+
 /** Internal (vector generation only): not exported from index. Changing these locks users out. */
 export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);
 export const itemAad = (itemId: string) => utf8("item:" + itemId);

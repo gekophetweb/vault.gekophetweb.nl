@@ -1290,4 +1290,63 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(r.userKeys.signPublicKey).toBe(before.signPublicKey);
     a.close();
   });
+
+  /** A replaced their account key; the server had B's device make the team's next key for the replaced one (security review 2026-12-23). */
+  async function sentToOld() {
+    const { w, a, b, theirs } = await teams();
+    const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+    const { before } = await change(w, a);
+    a.close();
+    const storage = new MemoryStorage();
+    const a2 = await openR(w, A, storage);
+    await a2.sync();
+    w.server.memberKeyOverride.set(A, before.publicKey);
+    w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+    await b.sync();
+    const t = w.server.team(theirs);
+    expect(t.space.keyVersion).toBe(2);
+    const ref = { teamId: theirs, keyVersion: 2 };
+    const m = t.members.get(A)!;
+    m.wrappedTeamKey = await sealTeamKey(await openTeamKey(old, m.wrappedTeamKey!, ref, A), fromB64url(w.server.user(A).keys!.publicKey), ref, A);
+    return { w, b, theirs, storage, a2, t };
+  }
+
+  it("the warning about a key sent to the replaced account key survives a restart without member lists", async () => {
+    const { w, theirs, storage, a2 } = await sentToOld();
+    await a2.sync();
+    expect(a2.team(theirs)!.lastError?.message).toBe(SENT_TO_OLD_KEY);
+    a2.close();
+    w.server.rostersFail = true;
+    const a3 = await openR(w, A, storage);
+    await a3.sync();
+    expect(a3.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+    // Also when the server leaves the team out of one list, and over another restart.
+    const t = w.server.team(theirs);
+    const mine = t.members.get(A)!;
+    t.members.delete(A);
+    await a3.sync();
+    a3.close();
+    t.members.set(A, mine);
+    const a4 = await openR(w, A, storage);
+    await a4.sync();
+    expect((a4 as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(theirs)?.ownEntryError?.message).toBe(SENT_TO_OLD_KEY);
+    a4.close();
+  });
+
+  it("a member whose device missed the list with the replaced keys is still told the team's key is known", async () => {
+    const { w, b, theirs, a2, t } = await sentToOld();
+    w.server.memberKeyOverride.clear();
+    w.server.signKeyOverride.clear();
+    const adminSide = await b.reconfirm(theirs, A);
+    const memberSide = await a2.showCodeForReconfirm(theirs, B);
+    expect(await memberSide.submit(readOut(memberSide, adminSide))).toBe(true);
+    expect(await adminSide.submit(readOut(adminSide, memberSide))).toBe(true);
+    w.server.rotateGate = () => Promise.reject(new ApiError("internal", "Internal error", 500));
+    await adminSide.commit();
+    t.rotationPending = false;
+    await a2.sync();
+    expect(a2.team(theirs)!.keyVersion).toBe(2);
+    expect(a2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: TEAM_KEY_STILL_KNOWN });
+    a2.close();
+  });
 });

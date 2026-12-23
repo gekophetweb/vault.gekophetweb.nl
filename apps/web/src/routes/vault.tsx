@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { TEAM_KEY_UNTRUSTED, filterItems, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { filterItems, isTeamWarning, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
@@ -12,7 +12,7 @@ import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
 import { StatusPill } from "../components/StatusPill";
 import { describeError, describeSpaceError } from "../errors";
-import { ALL_SPACES, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
+import { ALL_SPACES, ITEM_SPACE, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
 import { confirmLogout } from "./shared";
 import { APP_VERSION } from "../version";
 
@@ -189,7 +189,9 @@ export function VaultLayout() {
   const vault = space.vault;
   const shown = all ? spaces : [space];
   const items = shown.flatMap((s) => s.items);
-  const spaceOfItem = new Map(shown.flatMap((s) => s.items.map((i) => [i.id, s.name] as const)));
+  // By the item itself: two spaces can hold the same id (security review 2026-12-23).
+  const spaceOfItem = new Map(shown.flatMap((s) => s.items.map((i) => [i, s] as const)));
+  const keyOf = (i: DecryptedItem) => (all ? `${spaceOfItem.get(i)?.id ?? ""}:${i.id}` : i.id);
   const rawFolder = params.get("folder");
   // Folders belong to one space: across all spaces only the views that aren't a folder apply.
   const folder = all ? (rawFolder === "fav" || rawFolder === "none" ? rawFolder : "all") : (rawFolder ?? "all");
@@ -222,7 +224,21 @@ export function VaultLayout() {
         : folder === "none"
           ? "No folder"
           : (folderName ?? "Folder");
-  const listSearch = location.search;
+  const listParams = new URLSearchParams(params);
+  listParams.delete(ITEM_SPACE);
+  const listSearch = listParams.size > 0 ? `?${listParams}` : "";
+  /** An item's page names the space it is in. */
+  const searchOf = (i: DecryptedItem) => {
+    const s = spaceOfItem.get(i);
+    if (!all || !s) return listSearch;
+    const next = new URLSearchParams(listParams);
+    next.set(ITEM_SPACE, s.id);
+    return `?${next}`;
+  };
+  const openId = itemMatch?.params.id;
+  const openIn = params.get(ITEM_SPACE);
+  const openItem = openId ? (items.find((i) => i.id === openId && spaceOfItem.get(i)?.id === openIn) ?? items.find((i) => i.id === openId)) : undefined;
+  const openKey = openItem ? keyOf(openItem) : (openId ?? null);
   // Pages of one space (trash, import, export) follow the current space; "All items" means personal.
   const pageSearch = spaceSearch(all ? PERSONAL : space.id);
 
@@ -251,30 +267,29 @@ export function VaultLayout() {
       }
     });
 
-  /** An item and the space it lives in (several spaces are shown under "All spaces"). */
-  const locate = (id: string) => {
-    for (const s of shown) {
-      const it = s.items.find((i) => i.id === id);
-      if (it) return { s, it };
-    }
+  /** The item of a row (`keyOf`) and the space it lives in (several spaces are shown under "All spaces"). */
+  const locate = (key: string) => {
+    for (const [it, s] of spaceOfItem) if (keyOf(it) === key) return { s, it };
     return null;
   };
 
   const itemActions: ItemActions = {
     onFavorite: (ids, favorite) =>
       run(async () => {
-        for (const id of ids) {
-          const at = locate(id);
+        for (const key of ids) {
+          const at = locate(key);
           if (at && at.it.payload.favorite !== favorite) {
-            await at.s.vault.saveItem(id, { ...at.it.payload, favorite }, at.it.folderId);
+            await at.s.vault.saveItem(at.it.id, { ...at.it.payload, favorite }, at.it.folderId);
           }
         }
       }),
     onTrash: (ids) =>
       run(async () => {
-        for (const id of ids) await locate(id)?.s.vault.deleteItem(id);
-        const open = itemMatch?.params.id;
-        if (open && ids.includes(open)) navigate({ pathname: "/vault", search: listSearch });
+        for (const key of ids) {
+          const at = locate(key);
+          await at?.s.vault.deleteItem(at.it.id);
+        }
+        if (openKey && ids.includes(openKey)) navigate({ pathname: "/vault", search: listSearch });
       }),
     // Folders belong to one space, so moving needs one space in view.
     ...(all ? {} : { onMove: moveItems, moveTargets: folderOptions(space.folders) }),
@@ -322,13 +337,16 @@ export function VaultLayout() {
    * What the spaces shown say about the key this device holds for them (someone else may read what is saved there):
    * said here, where items are read and saved, not only on the Teams page (security review 2026-12-22, fourth round).
    */
-  const keyWarnings = shown.flatMap((s) => (s.team?.lastError?.code === TEAM_KEY_UNTRUSTED ? [{ id: s.id, name: s.name, error: s.team.lastError }] : []));
+  const keyWarnings = shown.flatMap((s) => (s.team?.lastError && isTeamWarning(s.team.lastError) ? [{ id: s.id, name: s.name, error: s.team.lastError }] : []));
   /**
    * What any vault says about the copies the server sent (an older one came back): for all of them, whatever is shown,
    * and apart from sync errors, which a server could cause to hide it (security review 2026-12-23).
    */
   const copyWarnings = spaces.flatMap((s) => (s.status.warning ? [{ id: `${s.id}:copy`, name: s.name, error: s.status.warning }] : []));
-  const notices = [...keyWarnings, ...copyWarnings].map((x) => (
+  /** What is wrong with the list of the user's teams, said whatever the sync pill shows. */
+  const listError = account?.spaceListError() ?? null;
+  const listWarnings = listError && listError.code !== "network" ? [{ id: "list", name: "Your teams", error: listError }] : [];
+  const notices = [...listWarnings, ...keyWarnings, ...copyWarnings].map((x) => (
     <p key={x.id} className="notice notice-warn" role="alert">
       <strong>{x.name}:</strong> {x.error.message}
     </p>
@@ -386,7 +404,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} listError={account?.spaceListError() ?? keyWarnings[0]?.error ?? null} warning={copyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={space.status} listError={listError ?? keyWarnings[0]?.error ?? null} warning={copyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>
@@ -526,9 +544,11 @@ export function VaultLayout() {
             <ItemList
               items={matching}
               unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
-              selectedId={itemMatch?.params.id ?? null}
+              selectedId={openKey}
               search={listSearch}
-              spaceOf={all ? (id) => spaceOfItem.get(id) : undefined}
+              spaceOf={all ? (i) => spaceOfItem.get(i)?.name : undefined}
+              keyOf={keyOf}
+              searchOf={searchOf}
               draggable={!all}
               actions={itemActions}
               tree={folderNode ? { folderId: folderNode.id, children: folderNode.children } : undefined}

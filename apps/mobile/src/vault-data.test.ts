@@ -360,6 +360,19 @@ describe("VaultData", () => {
     expect(d.syncStatus().error).toBeNull();
   });
 
+  it("syncStatus: a failing sync doesn't hide what is wrong with a team or the list of teams (security review 2026-12-23)", () => {
+    const p = new FakeVault([], [], { pending: 0, rejected: 0, lastError: { code: "internal", message: "Server error" } });
+    const team = (id: string, code: string) => ({ id, name: id, unverified: false, vault: new FakeVault([]), lastError: { code, message: `about ${code}` } });
+    const acc = new FakeAccount(p, [team("Ops", "roster_untrusted"), team("Dev", "team_trust_conflict"), team("Web", "conflict")]);
+    const listError = (code: string, message: string) => Object.assign(acc, { spaceListError: () => ({ code, message, at: "" }) });
+    listError("space_list_rollback", "An older list came back");
+    const d = setup(acc);
+    expect(d.syncStatus()).toMatchObject({ error: "Server error", warnings: ["Ops: about roster_untrusted", "Dev: about team_trust_conflict", "An older list came back"] });
+    // Not reaching the server is no warning.
+    listError("network", "Network error");
+    expect(d.syncStatus().warnings).toHaveLength(2);
+  });
+
   it("everything is empty while locked", async () => {
     const d = setup(null);
     expect(d.rows("all")).toEqual([]);

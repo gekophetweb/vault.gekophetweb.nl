@@ -251,6 +251,22 @@ describe("handle", () => {
     ]);
   });
 
+  it("a failing sync doesn't hide what is wrong with a team or the list of teams (security review 2026-12-23)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    const a = s.account()!;
+    const at = "2026-12-23T00:00:00.000Z";
+    const team = (id: string, code: string) => ({ id, name: id, unverified: false, kind: "team", role: "member", vault: a.personal, lastError: { code, message: `about ${code}`, at } });
+    vi.spyOn(a, "teams").mockReturnValue([team("Ops", "roster_untrusted"), team("Dev", "team_trust_conflict"), team("Web", "conflict")] as never);
+    const list = vi.spyOn(a, "spaceListError").mockReturnValue({ code: "space_list_rollback", message: "An older list came back", at });
+    vi.spyOn(a.personal, "status").mockReturnValue({ ...a.personal.status(), lastError: { code: "internal", message: "Server error", at }, warning: null });
+    const ask1 = async () => (await ask<PopupState>(s, { type: "state" })).status;
+    expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Ops: about roster_untrusted", "Dev: about team_trust_conflict", "An older list came back"] });
+    // Not reaching the server is no warning.
+    list.mockReturnValue({ code: "network", message: "Network error", at });
+    expect((await ask1()).warnings).toHaveLength(2);
+  });
+
   it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);
@@ -260,20 +276,20 @@ describe("handle", () => {
       .spyOn(s.account()!, "mismatchedTeamDetails")
       .mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: false }]);
     const st = await ask<PopupState>(s, { type: "state" });
-    expect(st.status.lastError).toBe(MISMATCH_MESSAGE);
+    expect(st.status).toMatchObject({ lastError: null, warnings: [MISMATCH_MESSAGE] });
     expect(st.teamsToCheck).toEqual([]);
     expect(st.vaults.map((v) => v.id)).toEqual(["personal"]);
     // A key held here from before the anchor: signing in again would take the server's offer, so no
     // sign-out advice; the reset (on a device that has the right key) keeps that device's key.
     details.mockReturnValue([{ id: "t9", name: null, role: "member", memberCount: 2, canCheckAgain: false, heldKeyMismatch: true }]);
     const held = await ask<PopupState>(s, { type: "state" });
-    expect(held.status.lastError).toBe(HELD_KEY_MISMATCH_MESSAGE);
-    expect(held.status.lastError).not.toMatch(/sign/i);
+    expect(held.status).toMatchObject({ lastError: null, warnings: [HELD_KEY_MISMATCH_MESSAGE] });
+    expect(held.status.warnings.join()).not.toMatch(/sign/i);
     expect(held.teamsToCheck).toEqual([]);
     // One that can be checked again is offered in the popup instead.
     details.mockReturnValue([{ id: "t9", name: "Ops", role: "member", memberCount: 2, canCheckAgain: true, heldKeyMismatch: true }]);
     const st2 = await ask<PopupState>(s, { type: "state" });
-    expect(st2.status.lastError).toBeNull();
+    expect(st2.status).toMatchObject({ lastError: null, warnings: [] });
     expect(st2.teamsToCheck).toEqual([{ id: "t9", name: "Ops" }]);
     details.mockReturnValue([]);
     expect((await ask<PopupState>(s, { type: "state" })).status.lastError).toBeNull();

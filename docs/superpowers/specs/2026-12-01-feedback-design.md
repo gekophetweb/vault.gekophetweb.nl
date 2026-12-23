@@ -212,7 +212,8 @@ entry shows the operator unread count the same way. No websockets or polling loo
 
 - New rate limits in `security/rate-limit.ts`: `feedbackCreate` **10 per hour** per IP, `feedbackMessage`
   **60 per hour** per IP. On top, per user: at most **20 open threads** (status not closed); creating more
-  returns `409 too_many_open`.
+  returns `409 too_many_open`. Since 2026-12-23 both rates also count per account, and a thread takes at most **200
+  messages** of its user (`400 limit`).
 - Length limits: title 200, body 10 000 characters.
 - No separate verified-email check: sign-in already requires a verified address
   (`apps/server/src/auth/routes.ts`), and there is no email-change route.

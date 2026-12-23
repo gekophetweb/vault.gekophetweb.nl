@@ -14,6 +14,7 @@ import {
 import { LinkAccounts } from "../components/LinkAccounts";
 import { MigrationScan } from "../components/MigrationScan";
 import { SecretInput } from "../components/SecretInput";
+import { TeamKeyWarning } from "../components/MoveToTeam";
 import { describeError } from "../errors";
 import {
   TARGET_FIELDS,
@@ -215,6 +216,7 @@ export function ImportPage() {
               ))}
             </select>
             {view.team?.kind === "team" && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
+            <TeamKeyWarning team={view.team} />
           </div>
           <div className="field">
             <label htmlFor="import-format">Format</label>

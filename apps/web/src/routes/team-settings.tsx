@@ -605,11 +605,12 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     if (busy) return;
     setBusy(true);
     setError(null);
+    const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
     try {
-      const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
       show(await session.api.setTeamIpAllowlist(teamId, loaded ? { entries, previous: loaded } : { entries }));
     } catch (err) {
-      setError(describeError(err));
+      // The answer names the line that is wrong: the user's own words, without the comment.
+      setError(describeError(err, entries.flatMap((l) => [l, l.split("#")[0]!.trim(), l.split("#")[0]!.trim().toLowerCase()])));
       // Another admin saved first: show their list, so the next save is a decision about it.
       if (err instanceof ApiError && err.code === "conflict") {
         const now = await session.api.teamIpAllowlist(teamId).catch(() => null);

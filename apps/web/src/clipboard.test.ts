@@ -30,6 +30,25 @@ describe("ClipboardGuard", () => {
     vi.useRealTimers();
   });
 
+  it("clears it on time when the clock is set back meanwhile, also when it has to wait for focus (security review 2026-12-23)", async () => {
+    for (const focused of [true, false]) {
+      const { guard, box, state, win } = setup();
+      await guard.copy("s3cret");
+      await vi.advanceTimersByTimeAsync(10_000);
+      vi.setSystemTime(Date.now() - 3_600_000);
+      state.focused = focused;
+      await vi.advanceTimersByTimeAsync(20_000);
+      if (!focused) {
+        expect(box.value).toBe("s3cret");
+        state.focused = true;
+        win.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(box.value).toBe("");
+      expect(guard.hasPending()).toBe(false);
+    }
+  });
+
   it("clears the clipboard 30 s after a copy", async () => {
     const { guard, box } = setup();
     await guard.copy("s3cret");

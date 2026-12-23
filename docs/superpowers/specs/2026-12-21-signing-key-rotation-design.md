@@ -231,6 +231,15 @@ the old one. So:
   no team key sealed to the new keypair. The change isn't refused for it, as a team the user was removed from looks the same. (A space list it withholds is noticed: a device
   from before the change keeps its teams closed until that list comes, fourth round.) A device behind on the team's key at the change
   can warn once without cause; a re-confirm and the key change after it end it.
+- **The warnings about the user's own entry survive a restart** (security review 2026-12-23): they are saved per team
+  (`CachedTeams.ownEntryErrors`), also for a team the server leaves out for a while, and only a member list that was
+  read clears them. After a restart with the member lists refused, the team says they can't be checked.
+- **Every member list taken is checked for the user's replaced keys,** not only the newest: a team key of that time went to
+  those keys too, and is recorded as known to someone else. In a merge of two space lists the highest version of
+  `team-key-known:`, `team-rekey:` and `vault-rekey:` wins, whichever was written last.
+- **A check after a new invite can't start at an old list.** The check replaced the stored trust and with it the newest
+  verified list, so a server could put a returning member on the team as it was before they left. `team-list-floor:<id>`
+  now keeps that `seq`, and the new trust only counts once the lists get above it.
 - **A team key someone else may know is replaced whatever the server says** (security review 2026-12-23). The hand-over
   and the re-confirm put the new encryption key in the signed list at once, so the list no longer showed that a key
   change was owed, and only the server's `rotationPending` was left. An admin's device now owes one while the team's key

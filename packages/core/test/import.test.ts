@@ -526,3 +526,22 @@ describe("csv headers", () => {
     expect(await parseCsvHeaders('"multi\nline",b\n1,2')).toEqual(["multi\nline", "b"]);
   });
 });
+
+describe("files made to be slow (security review 2026-12-23)", () => {
+  it("refuses a CSV with more than 1000 columns", async () => {
+    const header = (n: number) => `${Array.from({ length: n - 2 }, (_, i) => `h${i}`).join(",")},url,password\nx\n`;
+    await expect(parse("browser-csv", header(1001))).rejects.toThrow(ImportError);
+    await expect(parse("browser-csv", header(1000))).resolves.toBeDefined();
+  });
+
+  it("reads many columns and many web addresses quickly", async () => {
+    const start = performance.now();
+    const names = Array.from({ length: 997 }, (_, i) => `h${i}`).join(",");
+    const wide = await parse("browser-csv", `${names},name,url,password\n` + `${",".repeat(997)}a,https://a.example,p\n`.repeat(2_000));
+    expect(wide.items).toHaveLength(2_000);
+    const urls = Array.from({ length: 120_000 }, (_, i) => `u${i}`).join("\n");
+    const one = await parse("generic-csv", `name,url\na,"${urls}"`, { columnMap: { name: "name", url: "url" } });
+    expect(one.items).toHaveLength(1);
+    expect(performance.now() - start).toBeLessThan(4_000);
+  });
+});
