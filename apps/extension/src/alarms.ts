@@ -16,6 +16,8 @@ export async function handleAlarm(
       await session.lockIfExpired();
       break;
     case SYNC_ALARM:
+      // Every minute: a clock set back is noticed here (lockDue).
+      await session.lockIfExpired();
       session.syncNow();
       break;
     case CLIPBOARD_ALARM:

@@ -62,6 +62,44 @@ describe("auto-lock, sync and clipboard alarms", () => {
     expect(await alarm("sync")).toBeDefined();
   });
 
+  it("a clock set back locks: the stored deadline would be further away than the time chosen (security review 2026-12-23)", async () => {
+    const server = await fakeServer();
+    // Seen by the minute alarm, by use of the popup, and by a background that starts again.
+    for (const seen of ["alarm", "use", "restart"] as const) {
+      clock.t = 1_000_000_000;
+      const storage = freshStorage();
+      const s = await signedIn(server, clock, storage);
+      clock.t += 5 * MIN;
+      await handleAlarm(s, { name: "sync" });
+      expect(s.state().phase).toBe("unlocked");
+      // A small correction, as computers make all the time, changes nothing.
+      clock.t -= 2_000;
+      await handleAlarm(s, { name: "sync" });
+      expect(s.state().phase).toBe("unlocked");
+      clock.t -= 3 * MIN;
+      let now = s;
+      if (seen === "alarm") await handleAlarm(s, { name: "sync" });
+      else if (seen === "use") await s.touch();
+      else {
+        now = setup(server, clock, storage);
+        await now.ready;
+      }
+      expect({ seen, phase: now.state().phase }).toEqual({ seen, phase: "locked" });
+      expect(await session.getUnlocked()).toBeNull();
+      await browser.storage.session.clear();
+      await browser.storage.local.clear();
+    }
+  });
+
+  it("with auto-lock off, a clock set back locks nothing", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server, clock);
+    await s.setAutoLockMinutes(0);
+    clock.t -= 60 * MIN;
+    await handleAlarm(s, { name: "sync" });
+    expect(s.state().phase).toBe("unlocked");
+  });
+
   it("auto-lock alarm locks at the deadline, not before", async () => {
     const server = await fakeServer();
     const s = await signedIn(server, clock);

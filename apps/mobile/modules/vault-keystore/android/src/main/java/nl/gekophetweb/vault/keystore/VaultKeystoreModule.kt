@@ -3,6 +3,7 @@ package nl.gekophetweb.vault.keystore
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -54,6 +55,11 @@ class VaultKeystoreModule : Module() {
 
     Function("available") {
       strongBiometricStatus() == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    // For the auto-lock: time since boot, sleep included, which setting the phone's clock doesn't change.
+    Function("elapsedRealtime") {
+      SystemClock.elapsedRealtime().toDouble()
     }
 
     AsyncFunction("set") { userId: String, keyB64: String, title: String, negative: String, promise: Promise ->

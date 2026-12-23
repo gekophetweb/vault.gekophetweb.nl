@@ -236,7 +236,12 @@ export const session = {
     return (await read<number>("session", "lockDeadline")) ?? null;
   },
   async setLockDeadline(ms: number | null): Promise<void> {
-    if (ms === null) await area.session.remove("lockDeadline");
+    if (ms === null) await area.session.remove(["lockDeadline", "lockClock"]);
     else await area.session.set({ lockDeadline: ms });
   },
+  /** The computer's clock when the deadline was last looked at: earlier than this later on, it was set back. */
+  async getLockClock(): Promise<number | null> {
+    return (await read<number>("session", "lockClock")) ?? null;
+  },
+  setLockClock: (ms: number) => area.session.set({ lockClock: ms }),
 };

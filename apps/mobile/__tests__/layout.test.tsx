@@ -12,6 +12,7 @@ jest.mock("../src/storage", () => ({ FileVaultStorage: jest.fn() }));
 jest.mock("../src/platform/settings", () => ({ FileSettings: jest.fn() }));
 jest.mock("../src/platform/expo-fs", () => ({ ExpoFs: jest.fn(() => ({ documentRoot: "file:///docs" })) }));
 jest.mock("../src/platform/expo-secrets", () => ({ ExpoSecrets: jest.fn() }));
+jest.mock("../src/platform/uptime", () => ({ uptime: () => 4242 }));
 jest.mock("../src/platform/expo-clipboard", () => ({ createClipboardGuard: jest.fn(() => ({ copy: jest.fn(), onForeground: jest.fn(async () => {}), clearNow: jest.fn(async () => {}) })) }));
 jest.mock("expo-device", () => ({ modelName: "Pixel 8" }));
 jest.mock("expo-constants", () => ({ expoConfig: { extra: { devHttp: true } } }));
@@ -57,10 +58,12 @@ it("shows a splash and no screens while loading", async () => {
   expect(await screens({ phase: "loading" })).toBeNull();
 });
 
-it("builds the session once from the device's model and the dev-http flag", async () => {
+it("builds the session once from the device's model, the dev-http flag and the time since boot", async () => {
   await screens({ phase: "anon" });
   const { MobileSession } = jest.requireMock("../src/session");
   expect(MobileSession).toHaveBeenCalledTimes(1);
   expect(MobileSession.mock.calls[0][0]).toMatchObject({ deviceName: "Pixel 8", allowDevHttp: true });
+  // The auto-lock runs on the time since boot, not on the clock anyone can set.
+  expect(MobileSession.mock.calls[0][0].uptime()).toBe(4242);
 });
 

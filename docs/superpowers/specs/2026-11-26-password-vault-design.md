@@ -507,6 +507,18 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-23, apps
+
+- **Auto-lock no longer trusts the computer's or phone's clock alone.** Setting the clock back (or a wrong clock being put
+  right) put the lock off, for hours if it moved that far. Android now measures with the time since boot, sleep included,
+  which can't be set (`elapsedRealtime` in the local `vault-keystore` module). The web app adds up, at every check, the
+  most either the clock or the browser's own timer moved. The extension, whose background stops and starts, keeps a
+  deadline in clock time: it looks every minute, and locks when the clock went back more than 30 seconds since the
+  last look. The 14 days before Android asks for the master password again still run on the phone's clock.
+- **A team's CSV export also defuses formulas inside a value.** Excel splits a CSV on `;` in many countries. A `;`, tab or
+  line break inside a value then starts a cell, whatever the quotes, so a formula after it gets a `'` too. The price: a
+  line in the notes that starts with `-` gets one as well. One's own export is still written exactly as stored.
+
 ## Security review changes, 2026-12-23, server
 
 - **Tokens copied from the device that changes the password.** A password change, 2FA going on or off and an account-key

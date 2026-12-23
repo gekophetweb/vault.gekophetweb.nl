@@ -1602,8 +1602,11 @@ export class VaultAccount {
     const gen = this.lockGen;
     const unknown = () => new VaultError("unknown_team", "Accept the invite to this team first");
     const e = this.lists.entry(teamId);
-    if (e?.state !== "known" || e.kind !== "team") throw unknown();
     const s = this.spaces.get(teamId);
+    // Left (or removed) before and invited again: the entry says "dropped" until this check passes. An admin of a signed
+    // team can't confirm anyone without it, so asking for an acknowledgement first would leave both sides stuck.
+    const back = e?.state === "dropped" && s?.dto.status === "accepted";
+    if (!e || e.kind !== "team" || (e.state !== "known" && !back)) throw unknown();
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
     if (this.teamsAwaitingCheck().some((t) => t.id === teamId)) return this.checkAgain(teamId, mine, gen, "newest");
     // The server names the admin only once one opened this member's confirmation (404 before), and answers 409
@@ -1633,7 +1636,11 @@ export class VaultAccount {
           const before = this.lists.entry(teamId)?.trust;
           // A new check replaces the stored one: written strictly after it, even when this clock is behind.
           const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
+          const returning = back && this.lists.entry(teamId)?.state === "dropped";
+          if (returning && !this.spaces.has(teamId)) throw unknown();
+          if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
+          if (returning) await this.takeBack(teamId);
           await this.saveCache();
           this.emit();
         });
@@ -1723,6 +1730,23 @@ export class VaultAccount {
       this.checkLevels.forTeam(teamId),
     );
     return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, { seq: list.body.seq, h }) });
+  }
+
+  /**
+   * A team dropped before that the user checked with an admin of: the check says more than an acknowledgement would
+   * (`acknowledgeTeam`). Its key still comes only from a list that starts from that check, never below the version it
+   * was dropped at. Inside `exclusive`; the caller saves.
+   */
+  private async takeBack(teamId: string): Promise<void> {
+    this.known.add(teamId);
+    this.keepFloor(teamId);
+    this.tombstones.delete(teamId);
+    const s = this.spaces.get(teamId);
+    if (!s?.rejoin) return;
+    s.rejoin = false;
+    // Confirmed meanwhile: the key offered then can be judged now.
+    s.offer(s.dto, this.clock().toISOString());
+    await this.activate(s);
   }
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
@@ -2893,7 +2917,7 @@ export class VaultAccount {
   /**
    * Accepts an invite: the team then waits for an admin to confirm this user (not in `teams()` yet).
    * The user's other devices trust it too, unless this device dropped it before (then it waits for
-   * an acknowledgement, see `rejoinedTeams`).
+   * an acknowledgement, see `rejoinedTeams`, or for the check with the admin, see `checkWithAdmin`).
    */
   async acceptInvite(inviteId: string): Promise<void> {
     const teamId =

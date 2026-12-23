@@ -144,6 +144,8 @@ const ADMINS = THEIRS;
 const trustOf = (s: MemoryStorage, userId: string, teamId: string) =>
   s.teamsSnapshot(userId)?.spaceList?.entries[teamId]?.trust;
 
+const entryOf = (s: MemoryStorage, userId: string, teamId: string) => s.teamsSnapshot(userId)?.spaceList?.entries[teamId];
+
 /** The trust in the space list the server holds; the team's entry must be there. */
 async function serverTrust(w: World, userId: string, teamId: string) {
   const enc = w.server.user(userId).spaceList!.enc;
@@ -576,6 +578,46 @@ describe("the safety-number check", () => {
     await expect(a.confirm(teamId, B)).rejects.toMatchObject({ code: TEAM_NOT_SIGNED });
     expect(w.server.calls.filter((c) => c.startsWith(`${A} memberPublicKey`))).toEqual([]);
     expect(w.server.team(teamId).members.get(B)!.status).toBe("accepted");
+  });
+
+  it("someone who left and was invited again can check with the admin, and the passed check opens the team (security review 2026-12-23)", async () => {
+    const { w, a, b, storageB, teamId } = await setup();
+    const first = await a.confirm(teamId, B);
+    const mine = await b.checkWithAdmin(teamId);
+    expect(await mine.submit(readOut(mine, first))).toBe(true);
+    expect(await first.submit(readOut(first, mine))).toBe(true);
+    await first.commit();
+    await b.sync();
+    expect(b.team(teamId)).toBeDefined();
+    await b.leave(teamId);
+    await a.sync();
+
+    // Not invited: leaving still means no check here.
+    await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+
+    await a.invite(teamId, EMAIL[B]!);
+    await expect(b.checkWithAdmin(teamId)).rejects.toMatchObject({ code: "unknown_team" });
+    await b.acceptInvite((await b.invites())[0]!.id);
+    await b.sync();
+    // Another of the member's devices, that knows the team as left.
+    const other = await open(w, B);
+    await other.sync();
+
+    const check = await a.confirm(teamId, B);
+    const member = await b.checkWithAdmin(teamId);
+    // Looking at the number alone brings nothing back.
+    expect(entryOf(storageB, B, teamId)?.state).toBe("dropped");
+    expect(await member.submit(readOut(member, check))).toBe(true);
+    expect(await check.submit(readOut(check, member))).toBe(true);
+    await check.commit();
+    await b.sync();
+    expect(b.rejoinedTeams()).toEqual([]);
+    const view = b.team(teamId)!;
+    expect(view.unverified).toBe(false);
+    expect(view.trustState).toBe("trusted");
+    expect(view.keyVersion).toBe(w.server.team(teamId).space.keyVersion);
+    await other.sync();
+    expect(other.team(teamId)?.trustState).toBe("trusted");
   });
 
   it("commit builds on the list this device trusts, not on what the server lists at commit time", async () => {

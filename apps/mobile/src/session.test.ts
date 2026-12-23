@@ -38,7 +38,7 @@ function freshEnv(): Env {
   };
 }
 
-function newSession(o: { fetch?: typeof globalThis.fetch; env?: Env; allowDevHttp?: boolean; now?: () => number } = {}) {
+function newSession(o: { fetch?: typeof globalThis.fetch; env?: Env; allowDevHttp?: boolean; now?: () => number; uptime?: () => number } = {}) {
   const e = o.env ?? env;
   return new MobileSession({
     ...e,
@@ -46,6 +46,7 @@ function newSession(o: { fetch?: typeof globalThis.fetch; env?: Env; allowDevHtt
     allowDevHttp: o.allowDevHttp ?? false,
     ...(o.fetch ? { fetch: o.fetch } : {}),
     ...(o.now ? { now: o.now } : {}),
+    ...(o.uptime ? { uptime: o.uptime } : {}),
   });
 }
 
@@ -1186,6 +1187,22 @@ describe("MobileSession: biometric unlock", () => {
     await s.unlockWithBiometrics();
     expect(s.state().phase).toBe("unlocked");
     await s.account()!.personal.idle();
+  });
+
+  it("setting the phone's clock back doesn't put the auto-lock off: it runs on the time since boot (security review 2026-12-23)", async () => {
+    const server = await fakeServer();
+    let clock = Date.UTC(2026, 11, 1);
+    let up = 5_000_000;
+    const s = newSession({ fetch: server.fetch, now: () => clock, uptime: () => up });
+    await s.ready;
+    await s.signIn("a@example.com", server.password);
+    await s.setAutoLock(5);
+    s.onAppState("background");
+    // Ten minutes away, and the clock set back by about as much before the app comes to the front.
+    up += 600_000;
+    clock += 1_000;
+    s.onAppState("active");
+    await vi.waitFor(() => expect(s.state().phase).toBe("locked"));
   });
 
   it("clock moved back requires the master password", async () => {

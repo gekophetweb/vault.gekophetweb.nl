@@ -120,6 +120,47 @@ describe("plain exports", () => {
     expect(rows.length).toBe(plain.length);
   });
 
+  it("defuseFormula covers a formula that starts a cell only when the file is split on ; (as Excel does in many countries)", () => {
+    expect(defuseFormula("Shop;=cmd()")).toBe("Shop;'=cmd()");
+    expect(defuseFormula("a; +1;-2;b")).toBe("a;' +1;'-2;b");
+    // Then a quote in the middle of a line protects nothing: a new line in the notes starts a row, a quote a cell.
+    expect(defuseFormula("note\n=cmd()\r\n@x")).toBe("note\n'=cmd()\r\n'@x");
+    expect(defuseFormula('a;"=cmd()"')).toBe(`a;'"=cmd()"`);
+    expect(defuseFormula("a\t=cmd()")).toBe("a\t'=cmd()");
+    // Nothing that starts no formula changes.
+    for (const v of ["a;b=c;d-e", "x\ny-z", "user@example.com", "p;", "a;;b"]) expect(defuseFormula(v)).toBe(v);
+  });
+
+  it("a team's CSV read as ;-separated has no cell that starts a formula", () => {
+    const evil = "x;=1+1;\"=2+2\"\n=3+3\r\n\"@y\";\t-4";
+    const base = data.items[0]!;
+    const csv = exportCsv(
+      { ...data, folders: data.folders.map((f) => ({ ...f, name: evil })), items: data.items.map((i) => ({ ...i, payload: { ...i.payload, name: evil, username: evil, password: evil, notes: evil } })) },
+      { defuseFormulas: true },
+    );
+    expect(base).toBeDefined();
+    // A quote only means something at the start of a cell; what follows the closing one is kept as text.
+    const cells: string[] = [];
+    for (let i = 0; i <= csv.length; ) {
+      let cell = "";
+      if (csv[i] === '"') {
+        for (i++; i < csv.length; i++) {
+          if (csv[i] !== '"') cell += csv[i];
+          else if (csv[i + 1] === '"') cell += csv[i++];
+          else {
+            i++;
+            break;
+          }
+        }
+      }
+      while (i < csv.length && !";\r\n".includes(csv[i]!)) cell += csv[i++];
+      cells.push(cell);
+      i++;
+    }
+    expect(cells.length).toBeGreaterThan(10);
+    expect(cells.filter((c) => /^\s*[=+\-@]/.test(c))).toEqual([]);
+  });
+
   it("exportCsv -> generic-csv import keeps every CSV column (and only those)", async () => {
     const r = await IMPORTERS["generic-csv"].parse(exportCsv(data));
     expect(r.warnings).toEqual([]);

@@ -9,6 +9,8 @@ import { AUTO_LOCK_CHOICES, local, session } from "./storage/stores";
 
 import { AUTO_LOCK_ALARM, SYNC_ALARM } from "./alarm-names";
 const SYNC_SOON_MS = 1000;
+/** How far back the computer's clock may go between two looks before it counts as set back (lockDue). */
+const CLOCK_CORRECTION_MS = 30_000;
 
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = {
@@ -467,9 +469,23 @@ export class ExtensionSession {
   /** The auto-lock alarm: locks when the stored deadline has passed (a later `touch` moved it otherwise). */
   lockIfExpired(): Promise<void> {
     return this.run(async () => {
-      const deadline = await session.getLockDeadline();
-      if (deadline !== null && this.now() >= deadline) await this.doLock();
+      if (await this.lockDue()) await this.doLock();
     });
+  }
+
+  /**
+   * Whether the stored deadline has passed, or the computer's clock was set back since it was last looked at (each
+   * minute, by the sync alarm): the deadline would then be further away than the time the user chose, by hours when a
+   * wrong clock is put right (security review 2026-12-23). Small corrections don't count.
+   */
+  private async lockDue(): Promise<boolean> {
+    const deadline = await session.getLockDeadline();
+    if (deadline === null) return false;
+    const seen = await session.getLockClock();
+    const now = this.now();
+    if (now >= deadline || (seen !== null && now < seen - CLOCK_CORRECTION_MS)) return true;
+    await session.setLockClock(now);
+    return false;
   }
 
   // ---- auto-lock ----
@@ -480,8 +496,7 @@ export class ExtensionSession {
    */
   async touch(): Promise<void> {
     if (this.st.phase !== "unlocked") return;
-    const stored = await session.getLockDeadline();
-    if (stored !== null && this.now() >= stored) {
+    if (await this.lockDue()) {
       // Expired but not locked yet (a late alarm): activity must not extend it.
       await this.lockIfExpired();
       return;
@@ -509,6 +524,7 @@ export class ExtensionSession {
       return;
     }
     const deadline = this.now() + minutes * 60_000;
+    await session.setLockClock(this.now());
     await session.setLockDeadline(deadline);
     if (!live()) return void (await undo());
     await browser.alarms.create(AUTO_LOCK_ALARM, { when: deadline });
@@ -671,8 +687,7 @@ export class ExtensionSession {
       this.set({ ...this.st, phase: "locked" });
       return;
     }
-    const deadline = await session.getLockDeadline();
-    if (deadline !== null && this.now() >= deadline) {
+    if (await this.lockDue()) {
       // The deadline passed while the background was stopped.
       unlocked.accountKey.fill(0);
       await this.stopTimers();

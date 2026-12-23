@@ -9,14 +9,27 @@ const quote = (v: string): string => (/[",\r\n]|^\s|\s$/.test(v) ? `"${v.replace
 /** A cell a spreadsheet would read as a formula (OWASP's list): it starts with `=`, `+`, `-`, `@`, a tab or a CR. */
 const FORMULA_START = /^[=+\-@\t\r]/;
 
-/** The value with a leading `'` when it would start a formula, so a spreadsheet shows it as text. */
-export const defuseFormula = (v: string): string => (FORMULA_START.test(v) ? `'${v}` : v);
+/**
+ * The start of a cell with a formula in it, where the file is read with another separator than ours: Excel splits a CSV
+ * on `;` in many countries. A quote in the middle of a line protects nothing then, so a line break inside a value starts
+ * a row, and a quote may open the cell. Spaces and quotes before the formula are counted with it.
+ */
+const FORMULA_INSIDE = /(^|[;\t\r\n])(?=[^\S\t\r\n]*(?:"[^\S\t\r\n]*)*[=+\-@])/g;
+
+/**
+ * The value with a `'` in front of everything a spreadsheet would read as a formula, so it shows as text: at its start,
+ * and after a `;`, tab or line break in it (security review 2026-12-23).
+ */
+export const defuseFormula = (v: string): string => {
+  const inside = v.replace(FORMULA_INSIDE, "$1'");
+  return FORMULA_START.test(inside) ? `'${inside}` : inside;
+};
 
 export type CsvExportOptions = {
   /**
    * Prefix every cell that would start a formula with `'` (see `defuseFormula`). For a team export: its items were
    * written by other members, any of whom could have planted a formula for the admin who opens the file. The values
-   * are then not exact any more (a password starting with `-` gets a `'` in front).
+   * are then not exact any more (a password starting with `-` gets a `'` in front, and so does each line of the notes that starts with one).
    */
   defuseFormulas?: boolean;
 };

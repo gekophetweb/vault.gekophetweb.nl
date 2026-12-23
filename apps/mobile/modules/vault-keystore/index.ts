@@ -13,6 +13,8 @@ export interface VaultKeystoreModule {
   /** Shows the prompt; never rejects for a prompt or key outcome. */
   read(userId: string, title: string, negative: string): Promise<NativeBiometricRead>;
   delete(userId: string): Promise<void>;
+  /** Milliseconds since the phone started, sleep included. Nobody can set it, unlike the clock. */
+  elapsedRealtime(): number;
 }
 
 export default requireNativeModule<VaultKeystoreModule>("VaultKeystore");
