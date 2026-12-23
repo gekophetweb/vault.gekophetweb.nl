@@ -107,10 +107,10 @@ const socketPeer = (c: Context): string | undefined => {
 
 /**
  * Client IP: it keys the rate limits, the lockouts and the team IP allowlists. Only cf-connecting-ip (set by
- * Cloudflare) is used; x-forwarded-for is client-controlled and never used. With TRUSTED_PROXIES set (production:
- * the cloudflared container) the header counts only from those peers: anything else that reaches the app's port
- * directly is taken at its own socket address, so it can't pick an address. Unset, the header is believed from
- * anyone, which holds only while the tunnel is the sole way in. Outside production we fall back to the socket address.
+ * Cloudflare) is used; x-forwarded-for is client-controlled and never used. The header counts only from the peers in
+ * TRUSTED_PROXIES (production: the cloudflared container): anything else that reaches the app's port directly is taken
+ * at its own socket address, so it can't pick an address. Unset in production, nobody's header is believed. Outside
+ * production (dev, tests) an unset list believes it from anyone.
  *
  * An untrusted peer that does send cf-connecting-ip is the client of nobody we know: it is most likely the proxy itself
  * while its host name isn't resolved (yet, or again after a restart gave it a new address). Its own address would then
@@ -120,7 +120,7 @@ const socketPeer = (c: Context): string | undefined => {
 export function clientIp(c: Context): string | undefined {
   const trust = c.get("proxyTrust");
   const cf = c.req.header("cf-connecting-ip")?.trim();
-  if (trust?.configured) {
+  if (trust?.enforced) {
     const peer = socketPeer(c);
     if (!trust.trusts(peer)) return cf ? undefined : peer;
   }

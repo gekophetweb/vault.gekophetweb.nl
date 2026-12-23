@@ -80,9 +80,9 @@ describe("TRUSTED_PROXIES config", () => {
 });
 
 describe("clientIp with TRUSTED_PROXIES (security review)", () => {
-  const app = (trustedProxies: string[]) =>
+  const app = (trustedProxies: string[], production = false) =>
     createApp({
-      config: testConfig({ trustedProxies }),
+      config: testConfig({ trustedProxies, production }),
       db,
       mailer: new MemoryMailer(),
       clock: () => new Date(),
@@ -110,7 +110,20 @@ describe("clientIp with TRUSTED_PROXIES (security review)", () => {
     expect((await login(a, "172.18.0.5", "203.0.113.9")).status).toBe(429);
   });
 
-  it("unset keeps the old behaviour: cf-connecting-ip is taken as is", async () => {
+  it("unset in production, nobody's cf-connecting-ip is believed: a new one each time doesn't dodge the limit", async () => {
+    const a = app([], true);
+    expect((await login(a, "10.9.9.9", "203.0.113.1")).status).toBe(400);
+    expect((await login(a, "10.9.9.9", "203.0.113.2")).status).toBe(400);
+    expect((await login(a, "10.9.9.9", "203.0.113.3")).status).toBe(429);
+  });
+
+  it("0.0.0.0/0 and ::/0 believe every peer (the e2e stack)", async () => {
+    const a = app(["0.0.0.0/0", "::/0"], true);
+    for (let i = 1; i <= 5; i++) expect((await login(a, "172.18.0.5", `203.0.113.${i}`)).status).toBe(400);
+    for (let i = 1; i <= 5; i++) expect((await login(a, "fd00::5", `203.0.114.${i}`)).status).toBe(400);
+  });
+
+  it("unset outside production: cf-connecting-ip is taken as is", async () => {
     const a = app([]);
     for (let i = 1; i <= 5; i++) expect((await login(a, "10.9.9.9", `203.0.113.${i}`)).status).toBe(400);
   });

@@ -192,15 +192,20 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
   const { db } = deps;
   const nf = (c: Context) => fail(c, 404, "not_found", "Not found");
 
+  /** Admin-only gate without a lock: for before the first lock. What is written needs `lockAsAdmin` as well. */
+  const requireAdmin = async (c: Context, t: Tx, userId: string, teamId: string): Promise<void> => {
+    if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
+  };
+
   /**
    * Admin-only gate that also takes the team row lock (and bumps the revision). A member, an
    * outsider and a missing team all answer 404. The cheap unlocked check comes first so outsiders
    * cannot contend for the lock; the locked re-check closes the race with a concurrent demotion.
    */
   const lockAsAdmin = async (c: Context, t: Tx, userId: string, teamId: string): Promise<void> => {
-    if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
+    await requireAdmin(c, t, userId, teamId);
     if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(nf(c));
-    if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
+    await requireAdmin(c, t, userId, teamId);
   };
 
   const inviteLimit = ipRateLimit("invite", { ...DEFAULT_RATE_LIMITS.invite, ...deps.rateLimits?.invite }, deps.clock);
@@ -434,6 +439,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
+      // Before any lock: someone who isn't an admin here can't hold up another user's account changes.
+      await requireAdmin(c, t, userId, teamId);
       // The member's user row first, like every path that takes a user and a team: an account-key change of theirs
       // (which locks it) then lands wholly before or after this, never between the key check below and the write.
       // The key is read by a statement of its own, after the lock: joined to it, a confirm that waited for such a change
@@ -626,7 +633,11 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const out = await inTx(deps, async (t) => {
       // Giving access back counts their teams: under their user row lock, taken first like accept and create do
       // (user row, then team row), so an accept racing this can't take them past the limit.
-      if (!on) await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
+      if (!on) {
+        // An admin only, before any lock (as in confirm).
+        await requireAdmin(c, t, userId, teamId);
+        await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
+      }
       await lockAsAdmin(c, t, userId, teamId);
       const [m] = await t
         .select({ role: teamMembers.role, status: teamMembers.status, suspendedAt: teamMembers.suspendedAt })

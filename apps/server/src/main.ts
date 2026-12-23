@@ -9,8 +9,8 @@ import { startMaintenance } from "./maintenance.js";
 const config = loadConfig(process.env);
 if (config.production && config.trustedProxies.length === 0) {
   console.warn(
-    "TRUSTED_PROXIES is not set: cf-connecting-ip is believed from any peer, so anything that reaches the app port " +
-      "other than the tunnel can pick its address (rate limits, lockouts, team IP allowlists). Set it (docs/deploy.md).",
+    "TRUSTED_PROXIES is not set: cf-connecting-ip is ignored, so visitors behind a proxy all share one rate limit and " +
+      "teams with an IP allowlist can't be opened. Set it to the proxy (docs/deploy.md).",
   );
 }
 const db = createDb(config.databaseUrl);

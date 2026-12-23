@@ -40,7 +40,7 @@ export type Config = {
   requireSignedRosters: boolean;
   /**
    * TRUSTED_PROXIES: the peers (IPs, CIDRs or host names such as `cloudflared`) whose cf-connecting-ip is believed.
-   * Empty: every request's header is (the old behaviour; a warning at start in production).
+   * Empty: nobody's in production (with a warning at start), everybody's elsewhere.
    */
   trustedProxies: string[];
 };
