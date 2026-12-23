@@ -71,9 +71,9 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { PERSONAL_SPACE, type CachedTeams, type HandoverMark, type VaultStorage } from "./storage.js";
+import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
-import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, type SyncError, type VaultApi } from "./vault.js";
+import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -453,6 +453,8 @@ export class VaultAccount {
    * leaving it out of the list once.
    */
   private readonly droppedSigned = new Set<string>();
+  /** What was held of dropped teams and vaults (persisted: CachedTeams.droppedCounts), until they are open here again. */
+  private readonly droppedCounts = new Map<string, [string, DroppedRow][]>();
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
@@ -1052,6 +1054,7 @@ export class VaultAccount {
   /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
   private async dropTeam(teamId: string): Promise<void> {
     const s = this.spaces.get(teamId);
+    if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
@@ -1064,6 +1067,26 @@ export class VaultAccount {
     await this.saveCache();
     if (s) await s.wipe(this.storage, this.userId);
     else await this.storage.removeSpace(this.userId, teamId);
+  }
+
+  /**
+   * Before a team or vault goes from this device: the save counts of its rows stay. A server can leave it out of one list
+   * and serve older saves in it once the user took it back, with nothing left here to compare them with (security review
+   * 2026-12-23). Rows whose count can't be read now (locked) stay as ciphertext only of the user's own vaults.
+   */
+  private async keepCounts(s: TeamSpace): Promise<void> {
+    const own = this.personalIds.has(s.id) || this.lists.entry(s.id)?.kind === "personal";
+    const rows = new Map(this.droppedCounts.get(s.id) ?? []);
+    const add = (k: string, d: DroppedRow) => rows.set(k, mergeDropped(rows.get(k), d));
+    if (s.vault) for (const [k, d] of await s.vault.heldCounts()) add(k, d);
+    else {
+      const slot = await this.storage.load(this.userId, s.id).catch(() => null);
+      for (const [k, d] of slot?.dropped ?? []) add(k, d);
+      for (const i of slot?.items ?? []) add("i:" + i.id, { row: i });
+      for (const f of slot?.folders ?? []) add("f:" + f.id, { row: f });
+    }
+    const kept = [...rows].flatMap(([k, d]): [string, DroppedRow][] => (own ? [[k, d]] : d.count !== undefined ? [[k, { count: d.count }]] : []));
+    if (kept.length > 0) this.droppedCounts.set(s.id, kept);
   }
 
   private async activate(s: TeamSpace): Promise<void> {
@@ -1091,6 +1114,8 @@ export class VaultAccount {
       // A fresh device takes no first team key until another device (or the user) vouched for its view.
       unvouched: () => this.lists.unvouched(),
       vaultRekey: (id) => this.lists.vaultRekey(id),
+      droppedCounts: (id) => this.droppedCounts.get(id),
+      countsTaken: (id) => void this.droppedCounts.delete(id),
       anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
       ...(this.signedRosters
         ? {
@@ -2994,7 +3019,10 @@ export class VaultAccount {
   /** The user's own leave or delete: wiped here, and dropped in the space list. */
   private async forget(teamId: string): Promise<void> {
     await this.exclusive(async () => {
+      const here = this.spaces.has(teamId);
       await this.dropTeam(teamId);
+      // One the user leaves goes altogether; of one the server hid first, the counts stay.
+      if (here) this.droppedCounts.delete(teamId);
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
       this.personalIds.delete(teamId);
       this.lists.set(teamId, { state: "dropped", kind, highestVersion: this.tombstones.get(teamId) ?? 0 });
@@ -3241,6 +3269,7 @@ export class VaultAccount {
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
+      for (const d of cached.droppedCounts ?? []) this.droppedCounts.set(d.teamId, d.rows);
       for (const r of cached.pendingResets ?? []) this.pendingResets.set(r.teamId, r.replaces);
       const mismatched = new Set(cached.anchorMismatch ?? []);
       const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
@@ -3318,6 +3347,7 @@ export class VaultAccount {
       known: [...this.known],
       witnessed: [...this.witnessed],
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
+      ...(this.droppedCounts.size > 0 ? { droppedCounts: [...this.droppedCounts].map(([teamId, rows]) => ({ teamId, rows })) } : {}),
       personal: [...this.personalIds],
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),

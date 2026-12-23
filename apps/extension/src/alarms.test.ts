@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "wxt/browser";
 import { handleAlarm, scheduleClipboardClear, CLIPBOARD_CLEAR_MS } from "./alarms";
+import { newItemPayload } from "@vault/core";
+import { handle } from "./handlers";
+import type { Request } from "./messages";
 import { ExtensionSession } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local, session } from "./storage/stores";
@@ -112,6 +115,26 @@ describe("auto-lock, sync and clipboard alarms", () => {
     expect(s.state().phase).toBe("locked");
     expect(await session.getUnlocked()).toBeNull();
   });
+
+  it.each(["state", "items", "folders", "pendingCount"] as const)(
+    "after the computer slept past the deadline, a '%s' request locks first, whatever the alarm does (security review 2026-12-23)",
+    async (type) => {
+      const server = await fakeServer();
+      const s = await signedIn(server, clock);
+      await s.account()!.personal.saveItem(null, newItemPayload({ name: "Bank", password: "secret-pw" }), null);
+      const ask = () => handle(s, { type, query: "", tabUrl: null, vault: "personal" } as unknown as Request, { id: browser.runtime.id });
+      const deadline = await session.getLockDeadline();
+      clock.t += MIN;
+      await ask();
+      expect(s.state().phase).toBe("unlocked");
+      expect(await session.getLockDeadline()).toBe(deadline); // looking isn't activity
+      clock.t += 10 * 60 * MIN;
+      const res = await ask();
+      expect(s.state().phase).toBe("locked");
+      expect(JSON.stringify(res)).not.toContain("secret-pw");
+      expect(JSON.stringify(res)).not.toContain("Bank");
+    },
+  );
 
   it("never (0) sets no alarm and no deadline", async () => {
     const server = await fakeServer();

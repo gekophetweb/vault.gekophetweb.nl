@@ -62,7 +62,8 @@ export async function moveCacheToNewKey(
   for (const r of cache.rejected) rejected.push(...(await move(r, r.write)));
   if (lost > 0) onLost?.(lost);
   const { dropped, unread } = await countsHeld(cache, oldKey, newKey);
-  const { dropped: _, ...rest } = cache;
+  const discarded = (await countsHeld({ ...cache, items: [], folders: [], dropped: cache.discarded ?? [] }, oldKey, newKey)).dropped;
+  const { dropped: _, discarded: __, ...rest } = cache;
   await storage.save(userId, PERSONAL_SPACE, {
     ...rest,
     revision: 0,
@@ -71,6 +72,7 @@ export async function moveCacheToNewKey(
     pending,
     rejected,
     ...(dropped.length > 0 ? { dropped } : {}),
+    ...(discarded.length > 0 ? { discarded } : {}),
   });
   return { lost, ...(unread && !oldKey ? { unchecked: true as const } : {}) };
 }

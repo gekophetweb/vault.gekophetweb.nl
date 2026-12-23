@@ -496,12 +496,16 @@ export class ExtensionSession {
    */
   async touch(): Promise<void> {
     if (this.st.phase !== "unlocked") return;
-    if (await this.lockDue()) {
-      // Expired but not locked yet (a late alarm): activity must not extend it.
-      await this.lockIfExpired();
-      return;
-    }
+    // Expired but not locked yet (a late alarm): activity must not extend it.
+    if (await this.lockIfLate()) return;
     await this.armTimers();
+  }
+
+  /** Locks when the deadline passed without its alarm. True when it had. Queues nothing otherwise, so a read never waits. */
+  async lockIfLate(): Promise<boolean> {
+    if (this.st.phase !== "unlocked" || !(await this.lockDue())) return false;
+    await this.lockIfExpired();
+    return true;
   }
 
   /**

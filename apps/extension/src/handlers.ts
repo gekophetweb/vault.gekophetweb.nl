@@ -281,7 +281,9 @@ export async function handle(session: ExtensionSession, req: Request, sender: Se
   if (sender.id !== browser.runtime.id || sender.tab) return fail("forbidden", "Not allowed");
   try {
     await session.ready;
-    if (!PASSIVE_REQUESTS.has(req.type)) await session.touch();
+    // A read isn't activity, but it doesn't get items after the deadline either: the alarm can be late (after a sleep).
+    if (PASSIVE_REQUESTS.has(req.type)) await session.lockIfLate();
+    else await session.touch();
     return { ok: true, value: (await run(session, req)) ?? null };
   } catch (e) {
     return failure(e);

@@ -522,6 +522,22 @@ have had the vault open or held the recovery key. The master password stays.
 - **"Listed with other keys" stays until it is put right.** For a member without a check for the team, the next sync
   cleared the warning. Now only a newer member list with the user's own keys does; a server showing no lists doesn't.
 
+## Security review changes, 2026-12-23, older copies and the extension
+
+- **A vault or team the server hides keeps its save counts here.** Leaving it out of one list made the device drop its
+  copy, and once the user took it back nothing could tell an older save in it. The counts now wait on the device
+  (`CachedTeams.droppedCounts`) until it is open here again; an older save then gets the warning `older_copy_returned`.
+  Only counts stay. A personal vault hidden while the device is locked keeps its ciphertext, as the counts can't be read
+  then. One the user leaves or deletes keeps nothing. *Residual:* a team hidden while this device is locked or has it
+  closed is not compared; edits in a hidden vault that weren't synced yet are lost.
+- **A refused save the user discarded can't pass for the current one.** The next save had the same count, so a server
+  could serve the discarded one in its place. Saves now count above discarded ones (`CachedVault.discarded`).
+- **A folder in a "conflict" answer is compared too.** A rename answered with an older name, in the trash, was taken as it
+  was. The device now keeps its own name and says the server sent an older copy.
+- **The extension locks before it answers.** Its reads (`state`, `items`, `folders`, `pendingCount`, `regions`) skipped the
+  deadline check, so just after a sleep a popup could show items before the late alarm locked. They now check it too,
+  without counting as activity.
+
 ## Security review changes, 2026-12-23, server
 
 - **Tokens copied from the device that changes the password.** A password change, 2FA going on or off and an account-key

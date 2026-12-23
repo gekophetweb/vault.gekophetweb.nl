@@ -19,7 +19,7 @@ import {
 } from "@vault/core";
 import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { HandoverMark, VaultStorage } from "./storage.js";
+import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
 
 /** True when the entry's own signing key vouches for its encryption key: the user's, before an account-key change. */
@@ -84,6 +84,10 @@ export type ActivateContext = {
    * a key above version `v` is taken only when it is in `keys`. Its key links prove nothing, nor does a member list.
    */
   vaultRekey?(teamId: string): { v: number; keys: ReadonlySet<string> } | undefined;
+  /** What was held of the team before it was dropped from this device (CachedTeams.droppedCounts). */
+  droppedCounts?(teamId: string): readonly [string, DroppedRow][] | undefined;
+  /** The team's vault is open with them, and saved them. */
+  countsTaken?(teamId: string): void;
 };
 
 /** SyncError code: no other device confirmed this device's view of the account yet; the team waits (closed). */
@@ -440,6 +444,7 @@ export class TeamSpace {
       }
       if (!ctx.stillUnlocked()) return;
       if (!this.vault) {
+        const dropped = ctx.droppedCounts?.(this.id);
         this.vault = await Vault.open({
           api: spaceApi(ctx.api, this.id),
           storage: ctx.storage,
@@ -448,7 +453,9 @@ export class TeamSpace {
           userId: ctx.userId,
           now: ctx.clock,
           holdWrites: (v) => v <= (ctx.vaultRekey?.(this.id)?.v ?? 0),
+          ...(dropped ? { dropped } : {}),
         });
+        if (dropped) ctx.countsTaken?.(this.id);
         this.vaultVersion = version;
         if (!ctx.stillUnlocked()) {
           // Locked while the vault was opening: it must not stay unlocked.

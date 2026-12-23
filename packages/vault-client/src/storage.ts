@@ -70,6 +70,8 @@ export type CachedVault = {
   rejected: RejectedEntry[];
   /** Rows the server took away, by `i:id` / `f:id` (see Vault.dropped). Absent when there are none, and in older caches. */
   dropped?: [string, DroppedRow][];
+  /** Refused saves the user discarded, likewise (see Vault.discarded). */
+  discarded?: [string, DroppedRow][];
 };
 
 /**
@@ -110,6 +112,12 @@ export type CachedTeams = {
    * taken on trust until the user acknowledges it. Absent in caches written before it.
    */
   dropped?: { teamId: string; highestVersion: number }[];
+  /**
+   * The save counts of the rows held in a team or vault dropped from this device (CachedVault.dropped), until it is open
+   * here again: a server that hid it once could serve older saves in it otherwise. Ciphertext only for a personal vault
+   * dropped while locked, whose counts couldn't be read.
+   */
+  droppedCounts?: { teamId: string; rows: [string, DroppedRow][] }[];
   /**
    * Members this device removed from a team (user ids) whose removal no key rotation has covered yet:
    * the team is rotated without them, whatever the server says. Absent in caches written before it.
