@@ -1122,7 +1122,7 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     // Looked at on the unlock's activation, the one that reads the lists (a later sync knows who signed them).
     const again = await openR(w, B, storageB);
     const warning = () => again.realTeams().find((t) => t.id === teamId)?.lastError?.message ?? "";
-    return { w, teamId, again, warning, ownKeys: rot };
+    return { w, storageB, teamId, again, warning, ownKeys: rot };
   }
 
   it("an own entry under a former signing key is not 'listed with other keys'", async () => {
@@ -1150,6 +1150,39 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     w.server.rostersFail = true;
     await again.sync();
     expect(warning()).toContain("isn't yours");
+  });
+
+  it("the warning survives a restart, whatever the server then shows of the lists", async () => {
+    const { w, storageB, teamId, again } = await switchedOver(false);
+    again.close();
+    w.server.rostersFail = true;
+    const refused = await openR(w, B, storageB);
+    await refused.sync();
+    expect(refused.realTeams().find((t) => t.id === teamId)?.lastError?.message).toContain("isn't yours");
+    refused.close();
+    w.server.rostersFail = false;
+    w.server.team(teamId).rosters.splice(0);
+    const empty = await openR(w, B, storageB);
+    await empty.sync();
+    expect(empty.realTeams().find((t) => t.id === teamId)?.lastError?.message).toContain("isn't yours");
+  });
+
+  it("a restart while the server refuses the member lists says so, until it shows them again", async () => {
+    const { w, a, b, storageB, teamId } = await setup();
+    const admin = await a.confirm(teamId, B);
+    const member = await b.checkWithAdmin(teamId);
+    expect(await member.submit(readOut(member, admin))).toBe(true);
+    expect(await admin.submit(readOut(admin, member))).toBe(true);
+    await admin.commit();
+    await b.sync();
+    b.close();
+    w.server.rostersFail = true;
+    const again = await openR(w, B, storageB);
+    await again.sync();
+    expect(again.team(teamId)?.lastError).toMatchObject({ code: "roster_untrusted" });
+    w.server.rostersFail = false;
+    await again.sync();
+    expect(again.team(teamId)?.lastError).toBeNull();
   });
 
   it("the warning goes once the newest list holds the user's own keys", async () => {
@@ -1364,5 +1397,49 @@ describe("re-confirming a member's new signing key (signing-key rotation, design
     expect(off.teamsAwaitingReconfirm()).toEqual([]);
     await expect(off.reconfirm(teamId, B)).rejects.toMatchObject({ code: SIGNED_ROSTERS_OFF });
     expect(reconfirmCalls(w)).toEqual([]);
+  });
+});
+
+describe("a member who left and is invited again (security review 2026-12-23)", () => {
+  it("isn't put back on the team as it was before they left", async () => {
+    const { w, a, b, teamId } = await setup();
+    const confirm = async () => {
+      const admin = await a.confirm(teamId, B);
+      const member = await b.checkWithAdmin(teamId);
+      expect(await member.submit(readOut(member, admin))).toBe(true);
+      expect(await admin.submit(readOut(admin, member))).toBe(true);
+      await admin.commit();
+    };
+    await confirm();
+    await b.sync();
+    const t = w.server.team(teamId);
+    const old = { name: t.nameEnc, row: { ...t.members.get(B)! }, lists: t.rosters.length };
+    await b.leave(teamId);
+    await a.sync();
+    await a.confirmDepartures(teamId, await a.departuresToConfirm(teamId));
+    expect(t.space.keyVersion).toBe(2);
+    await a.invite(teamId, EMAIL[B]!);
+    await b.acceptInvite((await b.invites())[0]!.id);
+    await b.sync();
+    await confirm();
+    const now = { name: t.nameEnc, row: { ...t.members.get(B)! }, rosters: [...t.rosters], seq: t.rosterSeq, enc: t.rosterEnc };
+    // The server shows B the lists and the key from before they left.
+    t.rosters = now.rosters.slice(0, old.lists);
+    t.rosterSeq = old.lists;
+    t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+    t.members.set(B, old.row);
+    t.nameEnc = old.name;
+    t.space.keyVersion = 1;
+    await b.sync();
+    expect(b.realTeams().find((x) => x.id === teamId)?.trustState).not.toBe("trusted");
+    // The real ones open it as usual.
+    t.rosters = now.rosters;
+    t.rosterSeq = now.seq;
+    t.rosterEnc = now.enc;
+    t.members.set(B, now.row);
+    t.nameEnc = now.name;
+    t.space.keyVersion = 2;
+    await b.sync();
+    expect(b.realTeams().find((x) => x.id === teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
   });
 });

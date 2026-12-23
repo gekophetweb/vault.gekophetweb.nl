@@ -80,10 +80,26 @@ describe("HostLookup", () => {
 
   it("only a few requests wait for DNS at once; the others go on with what is known", async () => {
     const { l } = make(() => new Promise(() => {}));
-    const waits = Array.from({ length: 4 }, (_, i) => l.addresses(`h${i}.example.com`, 4));
-    const fifth = await Promise.race([l.addresses("h9.example.com", 4).then(() => "at once"), new Promise((r) => setTimeout(r, 10, "waited"))]);
-    expect(fifth).toBe("at once");
+    const waits = Array.from({ length: 6 }, (_, i) => l.addresses(`h${i}.example.com`, 4));
+    const next = await Promise.race([l.addresses("h9.example.com", 4).then(() => "at once"), new Promise((r) => setTimeout(r, 10, "waited"))]);
+    expect(next).toBe("at once");
     await Promise.all(waits);
+  });
+
+  it("one team's names don't take every place", async () => {
+    const { l } = make(async (h) => (h.startsWith("slow") ? new Promise(() => {}) : ["203.0.113.10"]));
+    const waits = Array.from({ length: 6 }, (_, i) => l.all([`slow${i}.example.com`], 4, { who: "slow team" }));
+    expect((await l.all([HOST], 4, { who: "other team" }))[0]!.has("203.0.113.10/32")).toBe(true);
+    await Promise.all(waits);
+  });
+
+  it("names without an answer make room before ones that have one", async () => {
+    const { l, t } = make(async (h) => { if (h.startsWith("bad")) throw temporary(); return ["203.0.113.10"]; });
+    await l.addresses(HOST, 4);
+    for (let i = 0; i < 2_100; i++) await l.addresses(`bad${i}.example.com`, 4);
+    const before = t.asked;
+    await l.addresses(HOST, 4);
+    expect(t.asked).toBe(before);
   });
 });
 
@@ -107,6 +123,11 @@ describe("ipAllowed", () => {
     expect(await ipAllowed([HOST], "2001:db8::2")).toBe(false);
     expect(await ipAllowed([HOST], "203.0.113.11")).toBe(false);
     expect(await ipAllowed([HOST], undefined)).toBe(false);
+  });
+
+  it("a list of many host names is looked up as a whole, however few requests may wait", async () => {
+    hostLookup.resolve = async (h) => (h === "h9.example.com" ? ["203.0.113.10"] : ["198.51.100.1"]);
+    expect(await ipAllowed(Array.from({ length: 10 }, (_, i) => `h${i}.example.com`), "203.0.113.10")).toBe(true);
   });
 
   it("doesn't look anything up for an address already allowed", async () => {
@@ -166,6 +187,12 @@ describe("endpoints", () => {
     expect(bad.status).toBe(400);
     expect(await bad.json()).toMatchObject({ code: "validation", message: expect.stringContaining("typo.example.com") });
     expect((await w.put([HOME, HOST, "10.0.0.0/8"])).status).toBe(200);
+  });
+
+  it("saves several new names at once", async () => {
+    hostLookup.resolve = async (_h, f) => (f === 4 ? ["198.51.100.7"] : []);
+    const w = await world();
+    expect((await w.put([HOME, ...Array.from({ length: 10 }, (_, i) => `h${i}.example.com`)])).status).toBe(200);
   });
 
   it("limits host names and comment length, and looks nothing up for someone who isn't an admin", async () => {

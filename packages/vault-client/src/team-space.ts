@@ -103,6 +103,8 @@ export type SignedContext = {
   rosters(teamId: string, since: number): Promise<RosterListDto[]>;
   /** The account's check for the team (the space list's `trust`; undefined: none). */
   trust(teamId: string): TeamTrust | undefined;
+  /** The newest list verified before the trust was replaced (SpaceListSync.teamListFloor): a new one starts above it. */
+  listFloor?: (teamId: string) => number;
   /** True while a trust conflict is recorded for the team (TEAM_TRUST_CONFLICT). */
   conflict(teamId: string): boolean;
   /** Records a trust conflict for the team (against the check the space list holds now). */
@@ -238,7 +240,8 @@ export class TeamSpace {
   /**
    * What the team's list says about this user's own keys, when that is wrong: apart from `lastError`, so nothing else that
    * goes wrong or right here hides it. Judged again after every walk that ends trusted (`checkOwnEntry`), and without a
-   * check for the team by the newest list that opens (`warnIfListedWithOtherKeys`).
+   * check for the team by the newest list that opens (`warnIfListedWithOtherKeys`). Persisted (CachedTeams.ownEntryErrors):
+   * a server that shows no lists after a restart would make it go otherwise (security review 2026-12-23).
    */
   ownEntryError: SyncError | null = null;
   /**
@@ -345,7 +348,11 @@ export class TeamSpace {
    * no key, records a newer key as `pending`, and refuses (lastError, nothing changes) a rollback or
    * a replaced sealed key.
    */
-  offer(d: TeamDto, at: string): void {
+  offer(entry: TeamDto, at: string): void {
+    // Admin notes the server left out this time (notesLeftOut): the ones held, under the same key, still count.
+    const kept = entry.notesLeftOut && entry.keyVersion === this.dto.keyVersion ? this.dto.notesEnc : null;
+    const { notesLeftOut: _, ...withNotes } = entry;
+    const d: TeamDto = kept ? { ...withNotes, notesEnc: kept } : entry;
     this.ipRestricted = d.ipRestricted ?? false;
     if (d.status !== "confirmed") {
       this.dto = d;
@@ -644,6 +651,17 @@ export class TeamSpace {
     }
   }
 
+  /** True when `list` holds this user's replaced keys on a team key made since the change; that version is recorded (see checkOwnEntry). */
+  private sentToOldKey(sc: SignedContext, list: SignedRoster): boolean {
+    const mine = list.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
+    const before = sc.versionAtKeyChange?.(this.id) ?? 0;
+    const version = list.body.keyVersion;
+    if (!mine || !sc.me.signPublicKey || before === 0 || version <= before) return false;
+    if (whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) !== "replaced") return false;
+    sc.noteKeyKnown?.(this.id, version);
+    return true;
+  }
+
   /**
    * This user's own entry in the list `now` that this device trusts. A walk accepts any change an admin signed, so
    * whether that entry still holds this user's keys is checked here. False when it holds someone else's: an admin put
@@ -657,10 +675,8 @@ export class TeamSpace {
   private checkOwnEntry(sc: SignedContext, now: SignedRoster, at: string): boolean {
     const mine = now.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
     const whose = mine && sc.me.signPublicKey ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
-    const before = sc.versionAtKeyChange?.(this.id) ?? 0;
     const version = now.body.keyVersion;
-    const sentToOld = whose === "replaced" && before > 0 && version > before;
-    if (sentToOld) sc.noteKeyKnown?.(this.id, version);
+    const sentToOld = this.sentToOldKey(sc, now);
     const stillKnown = whose === "current" && mine?.role === "member" && version <= (sc.keyKnown?.(this.id) ?? 0);
     const message = whose === "other" ? LISTED_WITH_OTHER_KEYS : sentToOld ? SENT_TO_OLD_KEY : stillKnown ? TEAM_KEY_STILL_KNOWN : null;
     if (message === null) this.ownEntryError = null;
@@ -698,7 +714,7 @@ export class TeamSpace {
     const self = await this.selfRoot(ctx, sc, lists, keyFor);
     if (!self) return false;
     rt.rootAt(self.list, trust);
-    if (await this.selfRootReaches(self.list, await rt.adopt(lists, keyFor, trust, this.held), trust)) return true;
+    if (await this.selfRootReaches(self.list, await rt.adopt(lists, keyFor, trust, this.held, sc.listFloor?.(this.id)), trust)) return true;
     rt.clear();
     return false;
   }
@@ -782,14 +798,14 @@ export class TeamSpace {
       try {
         lists = await sc.rosters(this.id, cur ? cur.body.seq : 0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
-        result = await rt.adopt(lists, keyFor, trust, this.held);
+        result = await rt.adopt(lists, keyFor, trust, this.held, sc.listFloor?.(this.id));
         if (mine && !rt.current() && (result.state === "broken" || result.state === "waiting_check")) {
           // The account's own check doesn't root here: a list it signed itself still can (R37), but only when
           // the walk from it reaches what the account verified (R41).
           const self = await this.selfRoot(ctx, sc, lists, keyFor);
           if (self) {
             rt.rootAt(self.list, trust);
-            const walked = await rt.adopt(lists, keyFor, trust, this.held);
+            const walked = await rt.adopt(lists, keyFor, trust, this.held, sc.listFloor?.(this.id));
             if (await this.selfRootReaches(self.list, walked, trust)) result = walked;
             else rt.clear();
           }
@@ -801,8 +817,13 @@ export class TeamSpace {
           this.trustState = this.keys.size > 0 ? "trusted" : "waiting_check";
           if (this.checkAdmin === ctx.userId) this.checkAdmin = undefined;
         }
-        if (d) {
-          const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
+        const code = err instanceof ApiError || err instanceof VaultError ? err.code : "client_error";
+        if (!rt.current() && code !== "network") {
+          // After a restart nothing is checked until a list is read: a server that refuses them all doesn't get to do so
+          // unseen (security review 2026-12-23).
+          const message = `This team's member lists can't be checked now (${code}); they are asked for again on the next sync`;
+          this.lastError = { code: ROSTER_UNTRUSTED, message, at: at() };
+        } else if (d) {
           this.lastError = { code, message: err instanceof Error ? err.message : String(err), at: at() };
         }
         return;
@@ -849,6 +870,8 @@ export class TeamSpace {
         this.lastError = null;
       }
     }
+    // Also a list that isn't the newest any more: the team's key of that time went to the keys it held.
+    if (need) for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);
     const now = rt.current();
     if (!now) {
       this.setWaiting(trust.a, ctx.userId);

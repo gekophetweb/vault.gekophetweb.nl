@@ -53,6 +53,12 @@ export const olderFolderName = (held: FolderName, served: FolderName): boolean =
   return h !== undefined && (s === undefined || s < h);
 };
 
+/** `forkedSave` for a folder name: the same count, another name. */
+export const forkedFolderName = (held: FolderName, served: FolderName): boolean => {
+  const h = countOf(held.seq);
+  return h !== undefined && h === countOf(served.seq) && held.name !== served.name;
+};
+
 /** A folder whose name starts with this is listed after all other folders (the name is shown as is). */
 export const FOLDER_LAST_PREFIX = "~";
 

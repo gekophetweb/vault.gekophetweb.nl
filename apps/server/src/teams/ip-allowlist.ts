@@ -139,8 +139,13 @@ const RETRY_MS = 10_000;
 /** How long the last addresses stay good while DNS gives no answer. */
 const OUTAGE_GRACE_MS = 3_600_000;
 const LOOKUP_TIMEOUT_MS = 2_000;
-/** A waiting request holds a database connection (of 10), so DNS may never hold them all. */
-const MAX_WAITING = 4;
+/**
+ * A waiting request holds a database connection (of 10), so DNS may never hold them all: MAX_WAITING requests wait at
+ * once, for all their names together, and MAX_WAITING_EACH of them for one list, so a team whose names never answer
+ * doesn't take every place (security review 2026-12-23).
+ */
+const MAX_WAITING = 6;
+const MAX_WAITING_EACH = 3;
 const MAX_KNOWN = 2_000;
 const NONE: ReadonlySet<string> = new Set();
 
@@ -157,6 +162,7 @@ export class HostLookup {
   private readonly known = new Map<string, Known>();
   private readonly pending = new Map<string, Promise<void>>();
   private waiting = 0;
+  private readonly waitingFor = new Map<string, number>();
 
   constructor(opts: { resolve?: Resolve; clock?: () => number; timeoutMs?: number } = {}) {
     this.resolve = opts.resolve ?? systemResolve;
@@ -170,11 +176,42 @@ export class HostLookup {
     this.pending.clear();
   }
 
-  /** `host`'s addresses, as normalizeEntry writes them. `again`: ask even if a moment ago there were none. */
-  async addresses(host: string, family: Family, again = false): Promise<ReadonlySet<string>> {
-    const key = `${family} ${host}`;
+  /** `host`'s addresses, as normalizeEntry writes them. */
+  async addresses(host: string, family: Family): Promise<ReadonlySet<string>> {
+    return (await this.all([host], family, { who: host }))[0]!;
+  }
+
+  /**
+   * The addresses of each of `hosts`, waiting once for all that have to be asked. `who`: the list they are on, which
+   * has MAX_WAITING_EACH places; null waits whatever else does (never inside a transaction). `again`: ask even if a
+   * moment ago there were none.
+   */
+  async all(hosts: readonly string[], family: Family, opts: { who: string | null; again?: boolean }): Promise<ReadonlySet<string>[]> {
+    const keys = hosts.map((h) => `${family} ${h}`);
+    const asked = hosts.flatMap((h, i) => this.ask(keys[i]!, h, family, opts.again ?? false) ?? []);
+    if (asked.length > 0) {
+      const { who } = opts;
+      if (who === null) await Promise.all(asked);
+      else if (this.waiting < MAX_WAITING && (this.waitingFor.get(who) ?? 0) < MAX_WAITING_EACH) {
+        this.waiting++;
+        this.waitingFor.set(who, (this.waitingFor.get(who) ?? 0) + 1);
+        try {
+          await Promise.all(asked);
+        } finally {
+          this.waiting--;
+          const left = this.waitingFor.get(who)! - 1;
+          if (left > 0) this.waitingFor.set(who, left);
+          else this.waitingFor.delete(who);
+        }
+      }
+    }
+    return keys.map((k) => this.current(k));
+  }
+
+  /** The lookup running for `key`, started when one is due; null when what is known still counts. */
+  private ask(key: string, host: string, family: Family, again: boolean): Promise<void> | null {
     const k = this.known.get(key);
-    if (k && this.clock() < k.next && !(again && k.addrs.size === 0)) return this.current(key);
+    if (k && this.clock() < k.next && !(again && k.addrs.size === 0)) return null;
     let p = this.pending.get(key);
     if (!p) {
       p = this.lookUp(key, host, family).finally(() => {
@@ -182,15 +219,17 @@ export class HostLookup {
       });
       this.pending.set(key, p);
     }
-    if (this.waiting < MAX_WAITING) {
-      this.waiting++;
-      try {
-        await p;
-      } finally {
-        this.waiting--;
-      }
+    return p;
+  }
+
+  /** Makes room for one more: a name without addresses goes before one that lets somebody in. */
+  private evict(): void {
+    let oldest: string | undefined;
+    for (const [key, k] of this.known) {
+      if (k.addrs.size === 0) return void this.known.delete(key);
+      oldest ??= key;
     }
-    return this.current(key);
+    if (oldest !== undefined) this.known.delete(oldest);
   }
 
   private current(key: string): ReadonlySet<string> {
@@ -217,7 +256,7 @@ export class HostLookup {
     const now = this.clock();
     const old = this.known.get(key);
     this.known.delete(key);
-    if (this.known.size >= MAX_KNOWN) this.known.delete(this.known.keys().next().value as string);
+    if (this.known.size >= MAX_KNOWN) this.evict();
     this.known.set(
       key,
       found
@@ -235,7 +274,7 @@ export const hostLookup = new HostLookup();
  * One BlockList per family: Node's reads an IPv4 address as `::ffff:a.b.c.d` against IPv6 ranges, so in a shared one
  * `::/0` (all IPv6) let every IPv4 address in too (security review 2026-12-23).
  */
-type Matcher = { v4: BlockList; v6: BlockList; hosts: string[] };
+type Matcher = { key: string; v4: BlockList; v6: BlockList; hosts: string[] };
 const matchers = new Map<string, Matcher>();
 const MAX_MATCHERS = 1000;
 
@@ -244,7 +283,7 @@ function matcher(list: readonly string[]): Matcher {
   const key = JSON.stringify(list);
   const hit = matchers.get(key);
   if (hit) return hit;
-  const m: Matcher = { v4: new BlockList(), v6: new BlockList(), hosts: [] };
+  const m: Matcher = { key, v4: new BlockList(), v6: new BlockList(), hosts: [] };
   for (const raw of list) {
     const e = parseEntry(raw);
     if (!e) continue;
@@ -264,9 +303,9 @@ function matcher(list: readonly string[]): Matcher {
 /**
  * Whether `ip` may use a team with this allowlist: always with an empty list; otherwise only a known address inside
  * one of the ranges, or one a host name points to (an unreadable entry is skipped). Host names are only looked up
- * when no range matches.
+ * when no range matches. `wait`: for every name, however many requests already do (never inside a transaction).
  */
-export async function ipAllowed(list: readonly string[], ip: string | undefined): Promise<boolean> {
+export async function ipAllowed(list: readonly string[], ip: string | undefined, wait = false): Promise<boolean> {
   if (list.length === 0) return true;
   if (!ip) return false;
   // A link-local client address may carry its zone id (`fe80::1%eth0`); the address is what is matched.
@@ -277,5 +316,5 @@ export async function ipAllowed(list: readonly string[], ip: string | undefined)
   if (family === 4 ? m.v4.check(addr, "ipv4") : m.v6.check(addr, "ipv6")) return true;
   const self = normalizeEntry(addr);
   if (!self || m.hosts.length === 0) return false;
-  return (await Promise.all(m.hosts.map((h) => hostLookup.addresses(h, family)))).some((a) => a.has(self));
+  return (await hostLookup.all(m.hosts, family, { who: wait ? null : m.key })).some((a) => a.has(self));
 }

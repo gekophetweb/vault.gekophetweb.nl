@@ -507,6 +507,51 @@ have had the vault open or held the recovery key. The master password stays.
   needs a new encrypted format; noted for later. About 30 networks can still keep one address from signing up for a
   day; the owner can sign up the next day.
 
+## Security review changes, 2026-12-23, audit of personal and team vaults
+
+Vault data:
+
+- **Two different saves with the same count are both kept.** Two devices saving offline, or a server mixing histories,
+  can give one item two contents at one save count; the served one replaced the held one unseen. The device takes the
+  served copy, keeps its own as a conflict copy, and says so (`forked_save`). For a folder's name it only says so.
+  *Residual:* a row that was dropped and comes back with the same count but other content isn't seen.
+- **Edits to items that moved to a team aren't lost past the 20th.** The limit on moves per run applied to the queued
+  edits too: the rest were refused and then deleted. An edit lost that way also keeps its save count now.
+- **The counts of discarded saves go along** when a hidden vault leaves the device (`CachedTeams.droppedCounts`).
+- **One warning no longer replaces another.** `VaultStatus.warning` holds every message, newest first.
+
+Server:
+
+- **Feedback has limits per account.** A conversation takes 200 messages of its user (`limit`), as every read sends all of
+  it, and the hourly limits count per account as well as per address.
+- **A key-change upload without a stated length keeps pace too.** Hono's body limit read such a body to its end before the
+  pace was checked. Size and pace are now checked by the same reader.
+- **Team notes have a sync share of their own.** One account's share covered the notes of all its teams, so an admin of
+  one team could stop another member's personal sync. Notes over a team's share now stay out of the answer, marked
+  `notesLeftOut`; the app keeps the ones it holds. Without any it neither shows them as empty, nor saves over them, nor
+  changes the team key until they come.
+- **Deleting a team** checks under the row lock that the account and the session are unchanged since the password was
+  checked (409 otherwise), as the other account changes do.
+- **A refused large team write pauses that account's writes to that team for a minute.** Its cost is only known after the
+  work, so repeating it made the database do and undo it every time.
+
+Web app, import and the apps:
+
+- **An item opens in the space its link names.** A member of one team could give an item the id of one in another team; the
+  first space holding the id was opened, and saves went there. Under "All items" the link also carries `?in=<space>`,
+  and rows, selection and actions go by space and id.
+- **Warnings about a team show where something goes into it:** when moving an item to it, and when importing into it.
+- **No app hides a security warning behind a sync error.** `isTeamWarning` (vault-client) names a team's codes; those, and
+  every problem with the list of teams except "network", are shown next to the sync error.
+- **"Open website"** in the list only opens the address the row shows, not the first usable one.
+- **The server's words are shown without links or addresses** on the web too, and for refused saves
+  (`plainServerMessage`). What the user typed, such as a host name, stays readable.
+- **The clipboard is cleared on time when the clock is set back.**
+- **A crafted import file can't hang the app:** duplicates are found with a set, column names are looked up once per file,
+  and a CSV has at most 1000 columns.
+- **Android locks at once,** also while a fingerprint prompt is open, and a prompt that can't show because the app just
+  left the screen now answers "unavailable" instead of never.
+
 ## Security review changes, 2026-12-23, apps
 
 - **Auto-lock no longer trusts the computer's or phone's clock alone.** Setting the clock back (or a wrong clock being put

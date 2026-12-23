@@ -100,12 +100,13 @@ export type ItemDraft = {
 
 /** Trimmed, non-empty, de-duplicated. URLs are stored as given otherwise. */
 export function cleanUrls(urls: (string | undefined)[] | undefined): string[] {
-  const out: string[] = [];
+  // A Set: one field may hold a file's worth of addresses (security review 2026-12-23).
+  const out = new Set<string>();
   for (const u of urls ?? []) {
     const t = u?.trim();
-    if (t && !out.includes(t)) out.push(t);
+    if (t) out.add(t);
   }
-  return out;
+  return [...out];
 }
 
 export function buildPayload(d: ItemDraft): ItemPayload {

@@ -1,4 +1,4 @@
-import { syncBusy } from "../security/sync-gate.js";
+import { WRITE_PAUSE_MS, syncBusy } from "../security/sync-gate.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
@@ -167,6 +167,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     teamId: string | undefined,
     fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
   ): Promise<Response> => {
+    if (teamId !== undefined && deps.syncGate!.writePaused(c.get("userId"), teamId.toLowerCase())) {
+      c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
+      return fail(c, 429, "rate_limited", "Too many large changes to this team in the last hour");
+    }
     const res = await run(c, async (tx) => {
       const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
@@ -232,8 +236,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (!u) return null;
           const space: Space = { kind: "personal", userId };
           // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
+          const notesOut = await spendTeamList(tx, deps.syncGate!, userId);
+          if (!notesOut) return "busy" as const;
           if (!deps.syncGate!.spend(userId, null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
-          if (!(await spendTeamList(tx, deps.syncGate!, userId))) return "busy" as const;
           const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,
@@ -241,7 +246,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
             reset: d.reset,
             folders: d.folders.map(folderDto),
             items: d.items.map(itemDto),
-            teams: await myTeams(tx, userId, clientIp(c)),
+            teams: await myTeams(tx, userId, clientIp(c), notesOut),
             moved: await movedSince(tx, userId, d.base),
             spaceList: u.spaceListEnc === null ? null : { enc: u.spaceListEnc, revision: u.spaceListRevision },
           };

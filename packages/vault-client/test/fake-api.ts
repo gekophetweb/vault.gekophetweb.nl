@@ -415,6 +415,8 @@ export type FakeTeam = {
   rotationPending: boolean;
   /** Test switch: requests come from outside the team IP allowlist (no sealed key, `ipRestricted`). */
   ipRestricted?: boolean;
+  /** Test switch: this team's notes are over their share of the sync limits (`notesLeftOut`). */
+  notesLeftOut?: boolean;
   notesEnc: string | null;
   /** The roster ciphertext as the clients last wrote it (null: none). */
   rosterEnc: string | null;
@@ -583,7 +585,8 @@ export class FakeServer {
       wrappedTeamKey: confirmed && !t.ipRestricted ? m.wrappedTeamKey : null,
       rotationPending: confirmed ? t.rotationPending : null,
       memberCount: confirmed ? t.members.size : null,
-      notesEnc: confirmed && m.role === "admin" ? t.notesEnc : null,
+      notesEnc: confirmed && m.role === "admin" && !t.notesLeftOut ? t.notesEnc : null,
+      ...(confirmed && m.role === "admin" && t.notesEnc && t.notesLeftOut ? { notesLeftOut: true } : {}),
       rosterEnc: confirmed ? t.rosterEnc : null,
       ...(confirmed && t.rosterSeq !== null ? { rosterSeq: t.rosterSeq } : {}),
       ...(confirmed && t.ipRestricted ? { ipRestricted: true } : {}),

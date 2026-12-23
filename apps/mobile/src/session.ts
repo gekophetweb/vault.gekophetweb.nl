@@ -519,8 +519,13 @@ export class MobileSession {
     }
   }
 
-  /** Locks the account: the key and the decrypted vault are dropped, the access token too. */
+  /**
+   * Locks the account: the key and the decrypted vault are dropped, the access token too. At once, and again when what
+   * runs now is done: an unlock may be on its way, and a fingerprint prompt may never answer (security review
+   * 2026-12-23).
+   */
   lock(): Promise<void> {
+    this.doLock();
     return this.run(async () => this.doLock());
   }
 
@@ -548,8 +553,15 @@ export class MobileSession {
       if (this.st.phase !== "unlocked" || !userId || !this.accountKey) throw new VaultError("locked", "Unlock first");
       // Already on: storing again would replace a working key (and a cancelled prompt would lose it).
       if (this.bio.status() === "on") return;
-      await this.bio.enable(userId, this.accountKey, this.autoLock.hold());
-      if (this.st.phase !== "unlocked" || this.st.userId !== userId) {
+      // A copy: a lock wipes the key while the prompt is still open.
+      const key = this.accountKey.slice();
+      try {
+        await this.bio.enable(userId, key, this.autoLock.hold());
+      } finally {
+        key.fill(0);
+      }
+      // Only locked meanwhile: biometrics are on all the same.
+      if (this.state().phase === "anon" || this.st.userId !== userId) {
         // The server ended the session meanwhile: its key must not stay.
         await this.bio.turnOff(userId);
         throw new VaultError("session_ended", SESSION_ENDED_NOTICE);
@@ -610,6 +622,8 @@ export class MobileSession {
 
   /** Revokes the server session (best effort) and removes everything this phone holds for the user. */
   signOut(): Promise<void> {
+    // Closed at once, as by a lock: what runs now may take long.
+    if (this.st.phase === "unlocked") this.doLock();
     return this.run(() => this.doSignOut());
   }
 

@@ -6,9 +6,9 @@ import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
-import { feedbackThreads, users } from "../db/schema.js";
+import { feedbackMessages, feedbackThreads, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit, type RateLimitSpec } from "../security/rate-limit.js";
 import type { Tx } from "../vault/revision.js";
 import { notifyFeedback } from "./notify.js";
 import { addMessage, threadEntries, userUnread } from "./store.js";
@@ -55,6 +55,10 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
   };
   const createLimit = ipRateLimit("feedbackCreate", limits.create, deps.clock);
   const messageLimit = ipRateLimit("feedbackMessage", limits.message, deps.clock);
+  // Per account as well: one that writes from many addresses gets no more (security review 2026-12-23).
+  const perAccount = (spec: RateLimitSpec) => rateLimit({ key: (c) => (c as Context<AuthEnv>).get("userId"), ...spec, now: deps.clock });
+  const createByAccount = perAccount(limits.create);
+  const messageByAccount = perAccount(limits.message);
 
   app.use("*", requireAuth(deps));
   app.use(
@@ -76,7 +80,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     return UUID.test(id) ? id.toLowerCase() : null;
   };
 
-  app.post("/", createLimit, async (c) => {
+  app.post("/", createLimit, createByAccount, async (c) => {
     const b = await parseBody(c, S.CreateFeedbackRequest);
     const userId = c.get("userId");
     const now = deps.clock();
@@ -193,7 +197,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     return out ? c.json(out) : notFound(c);
   });
 
-  app.post("/:id/messages", messageLimit, async (c) => {
+  app.post("/:id/messages", messageLimit, messageByAccount, async (c) => {
     const id = idParam(c);
     if (!id) return notFound(c);
     const b = await parseBody(c, S.FeedbackReplyRequest);
@@ -208,12 +212,19 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
         .for("update");
       if (!t) return "not_found" as const;
       if (S.isClosed(t.status as S.FeedbackStatus)) return "closed" as const;
+      // Every read of the thread, the operator's too, sends all of it: it can't grow for ever.
+      const [sent] = await tx
+        .select({ n: count() })
+        .from(feedbackMessages)
+        .where(and(eq(feedbackMessages.threadId, id), eq(feedbackMessages.author, "user")));
+      if ((sent?.n ?? 0) >= S.MAX_FEEDBACK_MESSAGES) return "full" as const;
       const entry = await addMessage(tx, id, "user", userId, b.body, now);
       const send = await notifyFeedback(deps, tx, { kind: "user_reply", threadId: id, actorId: userId });
       return { entry, send };
     });
     if (out === "not_found") return notFound(c);
     if (out === "closed") return fail(c, 409, "thread_closed", "This feedback is closed");
+    if (out === "full") return fail(c, 400, "limit", "This conversation is full. Start a new one.");
     await out.send();
     return c.json(out.entry, 201);
   });

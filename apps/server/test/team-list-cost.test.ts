@@ -11,7 +11,7 @@ const PAYLOAD = 60_000;
 
 /** A gate that refuses any answer over `max.bytes`, and every turn while `max.full`. */
 function world() {
-  const max = { bytes: Number.POSITIVE_INFINITY, write: Number.POSITIVE_INFINITY, full: false };
+  const max = { bytes: Number.POSITIVE_INFINITY, write: Number.POSITIVE_INFINITY, full: false, paused: false };
   const writes: { userId: string; spaceId: string; bytes: number }[] = [];
   const spent: { userId: string; spaceId: string | null; bytes: number }[] = [];
   let open = 0;
@@ -26,6 +26,7 @@ function world() {
       spent.push({ userId, spaceId, bytes });
       return true;
     },
+    writePaused: () => max.paused,
     spendWrite: (userId, spaceId, bytes) => {
       if (bytes > max.write) return false;
       writes.push({ userId, spaceId, bytes });
@@ -61,6 +62,13 @@ describe("a write to a team counts what it makes the members fetch (security rev
 
     max.write = Number.POSITIVE_INFINITY;
     writes.length = 0;
+    // While its writes pause nothing is even looked up; the personal vault goes on.
+    max.paused = true;
+    const paused = await call(s, "DELETE", `/api/folders/${uuid()}`, admin.auth, { teamId: team.id });
+    expect(paused.status).toBe(429);
+    expect(paused.headers.get("retry-after")).toBe("60");
+    expect((await call(s, "PUT", `/api/folders/${uuid()}`, admin.auth, { baseRevision: null, parentId: null, nameEnc: enc(8), accountKeyVersion: 1 })).status).toBe(201);
+    max.paused = false;
     expect((await call(s, "DELETE", `/api/items/${ids[0]}`, admin.auth, { teamId: team.id })).status).toBe(200);
     expect((await call(s, "POST", `/api/items/${ids[0]}/restore`, admin.auth, { teamId: team.id })).status).toBe(200);
     expect((await call(s, "DELETE", `/api/folders/${folder}`, admin.auth, { teamId: team.id })).status).toBe(200);
@@ -87,19 +95,33 @@ describe("the team list counts towards the sync limits (security review 2026-12-
       const res = await call(s, "GET", path, admin.auth);
       expect(res.status).toBe(200);
       const size = (await res.text()).length;
-      const list = spent.filter((x) => x.spaceId === "teams");
-      expect(list).toHaveLength(1);
-      expect(list[0]!.userId).toBe(admin.userId);
-      expect(list[0]!.bytes).toBeGreaterThan(NOTES);
-      expect(list[0]!.bytes).toBeGreaterThan(size * 0.9);
+      const list = spent.filter((x) => x.spaceId === "teams" || x.spaceId === `notes:${team.id}`);
+      expect(list).toHaveLength(2);
+      expect(list.every((x) => x.userId === admin.userId)).toBe(true);
+      expect(list.find((x) => x.spaceId !== "teams")!.bytes).toBeGreaterThan(NOTES);
+      expect(list[0]!.bytes + list[1]!.bytes).toBeGreaterThan(size * 0.9);
     }
     // A member doesn't get the notes, and isn't charged for them.
     spent.length = 0;
     expect((await call(s, "GET", "/api/teams", member.auth)).status).toBe(200);
-    expect(spent.find((x) => x.spaceId === "teams")!.bytes).toBeLessThan(NOTES);
+    expect(spent.map((x) => x.spaceId)).toEqual(["teams"]);
+    expect(spent[0]!.bytes).toBeLessThan(NOTES);
 
-    // Over the limit: refused, and the member's small one still goes.
+    // One team's notes over their limit: only those stay out, and say so. The rest of the answer goes.
+    const other = await makeTeam(s, admin);
     max.bytes = NOTES;
+    for (const path of ["/api/teams", "/api/sync"]) {
+      const res = await call(s, "GET", path, admin.auth);
+      expect(res.status).toBe(200);
+      const list = ((await res.json()) as { teams: { id: string; rosterEnc: string | null; notesEnc: string | null; notesLeftOut?: boolean }[] }).teams;
+      expect(list.find((x) => x.id === team.id)).toMatchObject({ notesEnc: null, notesLeftOut: true, rosterEnc: expect.any(String) });
+      expect(list.find((x) => x.id === other.id)).not.toHaveProperty("notesLeftOut");
+    }
+
+    // The list itself over the limit: refused, and the member's smaller one still goes.
+    spent.length = 0;
+    await call(s, "GET", "/api/teams", admin.auth);
+    max.bytes = spent.find((x) => x.spaceId === "teams")!.bytes - 1;
     for (const path of ["/api/teams", "/api/sync"]) {
       const res = await call(s, "GET", path, admin.auth);
       expect({ path, status: res.status }).toEqual({ path, status: 429 });

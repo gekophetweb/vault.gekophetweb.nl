@@ -822,6 +822,33 @@ describe("VaultAccount", () => {
       ]);
     });
 
+    it("notes the server leaves out are kept, and never overwritten by a device that has none (security review 2026-12-23)", async () => {
+      const { w, a, teamId } = await team3();
+      w.server.removeMember(teamId, B);
+      await a.sync();
+      const { removals } = await a.notes(teamId);
+      expect(removals).toHaveLength(1);
+      const t = w.server.team(teamId);
+      t.notesLeftOut = true;
+      await a.sync();
+      expect((await a.notes(teamId)).removals).toEqual(removals);
+      // A device that never had them says so, and neither saves nor changes the key over them.
+      const fresh = await open(w, A);
+      await fresh.sync();
+      await expect(fresh.notes(teamId)).rejects.toMatchObject({ code: "notes_unavailable" });
+      await expect(fresh.saveNotes(teamId, { removals: [] })).rejects.toMatchObject({ code: "notes_unavailable" });
+      const stored = t.notesEnc;
+      w.server.removeMember(teamId, C);
+      await fresh.sync();
+      expect(t.space.keyVersion).toBe(2);
+      expect(t.notesEnc).toBe(stored);
+      t.notesLeftOut = false;
+      await fresh.sync();
+      expect(t.space.keyVersion).toBe(3);
+      // The items B could see are listed under C now, who left later.
+      expect((await fresh.notes(teamId)).removals.map((r) => r.email)).toEqual([EMAIL[C]]);
+    });
+
     it("an edit queued under the old key survives a lock and a reload across the rotation (cached sealed keys)", async () => {
       const { w, a, c, storageC, teamId, one } = await team3();
       const cv = c.team(teamId)!.vault;

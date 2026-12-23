@@ -71,6 +71,7 @@ export {
   countOf,
   nextCount,
   MAX_SAVE_COUNT,
+  forkedSave,
   olderSave,
   type ItemPayload,
   type EncryptedItem,
@@ -82,6 +83,7 @@ export {
   FOLDER_LAST_PREFIX,
   packFolderName,
   unpackFolderName,
+  forkedFolderName,
   olderFolderName,
   type FolderName,
 } from "./folder.js";
@@ -155,6 +157,7 @@ export {
   VAULT_REKEY_PREFIX,
   TEAM_REKEY_PREFIX,
   TEAM_KEY_KNOWN_PREFIX,
+  TEAM_LIST_FLOOR_PREFIX,
   nextVaultRekey,
   vaultRekeyVersion,
 } from "./space-list.js";

@@ -326,6 +326,16 @@ describe("space list anchors", () => {
   });
 });
 
+it.each(["team-key-known:", "team-rekey:", "vault-rekey:", "team-list-floor:"])("merging keeps the highest version of a %s entry, whichever is later", (prefix) => {
+  const id = prefix + "0190a0a0-0000-7000-8000-0000000000a1";
+  const list = (v: number, at: string) => ({ version: 4, entries: {}, opaque: { [id]: { v, at } } });
+  const high = list(7, "2026-12-23T10:00:00.000Z");
+  const late = list(6, "2026-12-23T11:00:00.000Z");
+  const want = { [id]: { v: 7, at: "2026-12-23T11:00:00.000Z" } };
+  expect(mergeSpaceLists(high, late).opaque).toEqual(want);
+  expect(mergeSpaceLists(late, high).opaque).toEqual(want);
+});
+
 describe("mergeAnchors", () => {
   const real = (v: number, h: string, at: string): TeamKeyAnchor => ({ v, h, at });
   const reset = (at: string): TeamKeyAnchor => ({ reset: true, at });

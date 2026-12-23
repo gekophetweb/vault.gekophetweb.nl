@@ -54,6 +54,9 @@ Exact wording, layout of the settings block, error mapping in vault-client.
 - Comments are plaintext on the server, like the addresses; the settings say so. The activity log leaves them out.
 - Host names (max 10 per team) are looked up over DNS only when no range matches, and kept for a minute. "No such name"
   counts at once; without an answer the last addresses stay good for an hour. A lookup takes at most 2 seconds and at
-  most 4 requests wait for one, as each holds a database connection.
+  most 6 requests wait at once, 3 for one list, as each holds a database connection. A request waits once for all names
+  on the list (security review 2026-12-23: single lookups were counted, so a list of five names was never fully
+  checked). Saving a list waits for every new name. When memory is full, names without an answer go first. *Residual:*
+  with every place taken, a name not looked up before counts as "no address" for that request.
 - A name without a dot is refused: it would find other containers on the Docker network.
 - Accepted risk: whoever controls the name's DNS decides which network gets in. They still need an account in the team.

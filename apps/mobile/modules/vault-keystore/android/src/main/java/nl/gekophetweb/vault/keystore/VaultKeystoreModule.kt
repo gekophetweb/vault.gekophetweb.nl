@@ -204,6 +204,12 @@ class VaultKeystoreModule : Module() {
       // onAuthenticationFailed (a finger not recognised): the prompt stays open and counts toward lockout.
     }
     ContextCompat.getMainExecutor(activity).execute {
+      // Once the activity saved its state (the app just left the screen) BiometricPrompt only logs that it can't show and
+      // calls nothing back: the caller would wait for ever (security review 2026-12-23).
+      if (activity.supportFragmentManager.isStateSaved) {
+        worker.execute { onError("unavailable") }
+        return@execute
+      }
       try {
         BiometricPrompt(activity, worker, callback).authenticate(info, BiometricPrompt.CryptoObject(cipher))
       } catch (e: Exception) {

@@ -2,6 +2,7 @@ import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-c
 import {
   VAULT_KEY_PREFIX,
   TEAM_KEY_KNOWN_PREFIX,
+  TEAM_LIST_FLOOR_PREFIX,
   TEAM_REKEY_PREFIX,
   VAULT_REKEY_PREFIX,
   VaultError,
@@ -565,6 +566,18 @@ export class SpaceListSync {
     const mark = TEAM_KEY_KNOWN_PREFIX + id;
     this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], v, this.now()));
     return true;
+  }
+
+  /** The newest member list of the team `id` verified before its trust was replaced (`TEAM_LIST_FLOOR_PREFIX`); 0: none. */
+  teamListFloor(id: string): number {
+    return vaultRekeyVersion(this.list.opaque?.[TEAM_LIST_FLOOR_PREFIX + id]);
+  }
+
+  /** Records that a check of the team may only start at a member list above `seq`. */
+  addTeamListFloor(id: string, seq: number): void {
+    if (seq <= this.teamListFloor(id)) return;
+    const mark = TEAM_LIST_FLOOR_PREFIX + id;
+    this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], seq, this.now()));
   }
 
   /** Records the key (`h`, its teamKeyAnchor) that is about to replace version `v - 1` of the personal vault `id`. */

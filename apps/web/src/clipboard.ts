@@ -28,7 +28,7 @@ export type ClipboardGuardOptions = {
  */
 export class ClipboardGuard {
   private token = 0;
-  private pending: { token: number; deadline: number } | null = null;
+  private pending: { token: number; deadline: number; due: boolean } | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly delayMs: number;
   private readonly now: () => number;
@@ -51,10 +51,12 @@ export class ClipboardGuard {
     const token = ++this.token;
     await cb.writeText(text);
     if (token !== this.token) return; // a newer copy already took over
-    this.pending = { token, deadline: this.now() + this.delayMs };
+    this.pending = { token, deadline: this.now() + this.delayMs, due: false };
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
+      // The time is up, whatever the clock says: it may have been set back (security review 2026-12-23).
+      if (this.pending?.token === token) this.pending.due = true;
       void this.tryClear(false);
     }, this.delayMs);
   }
@@ -72,8 +74,8 @@ export class ClipboardGuard {
   private async tryClear(force: boolean): Promise<void> {
     const p = this.pending;
     if (!p) return;
-    if (!force && this.now() < p.deadline) return;
-    if (force) p.deadline = Math.min(p.deadline, this.now());
+    if (force) p.due = true;
+    if (!p.due && this.now() < p.deadline) return;
     const doc = this.o.doc;
     if (doc && (!doc.hasFocus() || doc.visibilityState !== "visible")) return; // retried on focus
     const cb = this.getClipboard();

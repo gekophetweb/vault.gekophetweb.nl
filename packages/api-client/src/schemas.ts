@@ -52,7 +52,7 @@ export const API_ERROR_CODES = [
    * confirming admin has no signing key yet.
    */
   "no_keys",
-  /** 400: a count limit (teams per user, members per team, open invites) is reached. */
+  /** 400: a count limit (teams per user, members per team, open invites, messages in a feedback thread) is reached. */
   "limit",
   /** 409: the feedback thread is closed and takes no more replies. */
   "thread_closed",
@@ -551,6 +551,11 @@ export const TeamDto = z.object({
   memberCount: z.number().int().nullable(),
   /** Admin-only encrypted notes; null for everyone else. */
   notesEnc: EncString.nullable(),
+  /**
+   * True when this admin has notes that were not sent, because this team's notes used up their share of the sync limits:
+   * `notesEnc` is then null and the ones held stay. Absent otherwise (and on older servers).
+   */
+  notesLeftOut: z.boolean().optional(),
   /**
    * The verified members (user id and public key), encrypted with the team key; null until
    * confirmed, and for a team made before rosters existed. A rotation seals only to these keys.

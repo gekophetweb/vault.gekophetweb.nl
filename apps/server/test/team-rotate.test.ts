@@ -630,3 +630,30 @@ describe("team export audit", () => {
     expect(rows).toEqual([{ event: "export_plain", team_id: null }]);
   });
 });
+
+describe("a key change body without a stated length (security review 2026-12-23)", () => {
+  const send = async (first: Uint8Array, end: boolean) => {
+    const s = setup(db);
+    const w = await teamWorld(s);
+    let stop!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(first);
+        if (end) c.close();
+        stop = () => { try { c.close(); } catch { /* cut off already */ } };
+      },
+    });
+    const init = { method: "POST", headers: { "content-type": "application/json", ...w.admin.auth }, body, duplex: "half" } as RequestInit;
+    const res = await Promise.race([Promise.resolve(s.app.request(`/api/teams/${w.team.id}/rotate`, init)), new Promise<"held">((r) => setTimeout(r, 9_000, "held"))]);
+    stop();
+    return res === "held" ? res : res.status;
+  };
+
+  it("is held to the same pace: a trickle is cut off", async () => {
+    expect(await send(new TextEncoder().encode("{"), false)).toBe(408);
+  });
+
+  it("and to the team's size limit", async () => {
+    expect(await send(new Uint8Array(5 * 1024 * 1024), true)).toBe(413);
+  });
+});

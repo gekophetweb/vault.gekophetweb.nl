@@ -54,7 +54,7 @@ import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
@@ -73,7 +73,7 @@ import {
 } from "./team-check.js";
 import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type TrustState } from "./team-space.js";
-import { VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
+import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -457,6 +457,8 @@ export class VaultAccount {
   private readonly droppedCounts = new Map<string, [string, DroppedRow][]>();
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
+  /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
+  private readonly droppedOwnErrors = new Map<string, SyncError>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
   private readonly lists: SpaceListSync;
   /** The team of each invite `invites()` returned, for `acceptInvite`. */
@@ -1038,6 +1040,8 @@ export class VaultAccount {
         s.seenSigned = this.droppedSigned.has(d.id);
         s.handover = this.droppedHandovers.get(d.id) ?? null;
         this.droppedHandovers.delete(d.id);
+        s.ownEntryError = this.droppedOwnErrors.get(d.id) ?? null;
+        this.droppedOwnErrors.delete(d.id);
       }
       // A status the server lists ("accepted", or an invite) never makes a team known: the server
       // could list a team it made itself. Only this user's own actions do (accepting here, the synced
@@ -1057,6 +1061,7 @@ export class VaultAccount {
     if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
+    if (s?.ownEntryError) this.droppedOwnErrors.set(teamId, s.ownEntryError);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
     this.spaces.delete(teamId);
     this.known.delete(teamId);
@@ -1082,6 +1087,7 @@ export class VaultAccount {
     else {
       const slot = await this.storage.load(this.userId, s.id).catch(() => null);
       for (const [k, d] of slot?.dropped ?? []) add(k, d);
+      for (const [k, d] of slot?.discarded ?? []) add(DISCARDED_PREFIX + k, d);
       for (const i of slot?.items ?? []) add("i:" + i.id, { row: i });
       for (const f of slot?.folders ?? []) add("f:" + f.id, { row: f });
     }
@@ -1091,8 +1097,11 @@ export class VaultAccount {
 
   private async activate(s: TeamSpace): Promise<void> {
     const ctx = this.activateContext();
+    const own = s.ownEntryError;
     if (ctx) await s.activate(ctx);
     this.view = null;
+    // Saved at once: a restart right after must not lose it.
+    if (s.ownEntryError !== own) await this.saveCache();
   }
 
   private activateContext(): ActivateContext | null {
@@ -1123,6 +1132,7 @@ export class VaultAccount {
               me: { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: this.keysDto.signPublicKey ?? "" },
               rosters: async (id: string, since: number) => (await this.api.teamRosters(id, since)).rosters,
               trust: (id: string) => this.teamTrust(id),
+              listFloor: (id: string) => this.lists.teamListFloor(id),
               conflict: (id: string) => this.lists.trustConflicts().includes(id),
               noteConflict: (id: string) => this.lists.noteTrustConflict(id),
               clearConflict: (id: string) => this.lists.clearTrustConflict(id),
@@ -1665,6 +1675,8 @@ export class VaultAccount {
           const returning = back && this.lists.entry(teamId)?.state === "dropped";
           if (returning && !this.spaces.has(teamId)) throw unknown();
           if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
+          // The new trust names no list yet: the confirmation adds one above the newest one verified before.
+          if (before?.s !== undefined) this.lists.addTeamListFloor(teamId, this.spaces.get(teamId)?.confirmed ? before.s - 1 : before.s);
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
           if (returning) await this.takeBack(teamId);
           await this.saveCache();
@@ -1775,10 +1787,9 @@ export class VaultAccount {
     await this.activate(s);
   }
 
-  /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`). */
+  /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`, or before a new check: `teamListFloor`). */
   private belowVerified(teamId: string, seq: number): boolean {
-    const s = this.lists.entry(teamId)?.trust?.s;
-    return s !== undefined && seq < s;
+    return seq < Math.max(this.lists.entry(teamId)?.trust?.s ?? 0, this.lists.teamListFloor(teamId));
   }
 
   /**
@@ -2975,14 +2986,22 @@ export class VaultAccount {
   /** The "passwords to change" list (admins), decrypted. */
   async notes(teamId: string): Promise<TeamNotes> {
     return this.withKey(teamId, async (key, ref) => {
+      this.requireNotes(teamId);
       const notesEnc = this.spaces.get(teamId)?.dto.notesEnc;
       return notesEnc ? await decryptTeamNotes(key, ref, notesEnc) : { removals: [] };
     });
   }
 
+  /** Throws while the server left the notes out and this device holds none: they must not read as empty, nor be replaced. */
+  private requireNotes(teamId: string): void {
+    const s = this.spaces.get(teamId);
+    if (s?.dto.notesLeftOut) throw notesUnavailable();
+  }
+
   /** Saves the "passwords to change" list (admins), e.g. with items ticked off. */
   async saveNotes(teamId: string, notes: TeamNotes): Promise<void> {
     this.requireOwnKey(teamId);
+    this.requireNotes(teamId);
     const { notesEnc, version } = await this.withKey(teamId, async (key, ref, ready) => {
       const notesEnc = await encryptTeamNotes(key, ref, notes);
       ready();
@@ -3282,6 +3301,8 @@ export class VaultAccount {
       for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       const handovers = new Map((cached.handovers ?? []).map(({ teamId, ...mark }) => [teamId, mark]));
       for (const [id, mark] of handovers) if (!held.has(id)) this.droppedHandovers.set(id, mark);
+      const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
+      for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
@@ -3293,6 +3314,7 @@ export class VaultAccount {
         s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
         s.seenSigned = seenSigned.has(d.id);
         s.handover = handovers.get(d.id) ?? null;
+        s.ownEntryError = ownErrors.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
           s.anchorMismatch = true;
@@ -3365,6 +3387,10 @@ export class VaultAccount {
         ...[...this.droppedHandovers].map(([teamId, mark]) => ({ teamId, ...mark })),
         ...[...this.spaces.values()].flatMap((s) => (s.handover ? [{ teamId: s.id, ...s.handover }] : [])),
       ],
+      ownEntryErrors: [
+        ...this.droppedOwnErrors,
+        ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),
+      ].map(([teamId, { message, at }]) => ({ teamId, message, at })),
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

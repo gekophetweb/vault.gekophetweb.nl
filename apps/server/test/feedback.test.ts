@@ -306,3 +306,38 @@ describe("feedback: account deletion", () => {
     expect(e!.n).toBe(0);
   });
 });
+
+describe("feedback: how much one account can write (security review 2026-12-23)", () => {
+  it("a conversation takes 200 messages of its user, then answers limit; an operator's don't count", async () => {
+    const s = setup(db, { rateLimits: BIG });
+    const u = await newUser(s, "a@example.com");
+    const t = await createOk(s, u);
+    const row = (author: "user" | "operator") => ({ threadId: t.id, author, body: "x", createdAt: new Date(s.now.t) });
+    await db.orm.insert(feedbackMessages).values([...Array.from({ length: 198 }, () => row("user")), ...Array.from({ length: 5 }, () => row("operator"))]);
+    const reply = () => call(s, "POST", `/api/feedback/${t.id}/messages`, u.auth, { body: "more" });
+    expect((await reply()).status).toBe(201);
+    const full = await reply();
+    expect(full.status).toBe(400);
+    expect(await code(full)).toBe("limit");
+    expect((await counts()).messages).toBe(205);
+    // Another conversation still works.
+    await createOk(s, u);
+  });
+
+  it("new conversations and replies are limited per account too, whatever address they come from", async () => {
+    const two = { limit: 2, windowMs: 3_600_000 };
+    const s = setup(db, { rateLimits: { feedbackCreate: two, feedbackMessage: two } });
+    const u = await newUser(s, "a@example.com");
+    const from = (i: number) => ({ ...u.auth, "cf-connecting-ip": `198.51.100.${i}` });
+    const body = { type: "bug", title: "t", body: "b" };
+    const made = await Promise.all([1, 2].map((i) => call(s, "POST", "/api/feedback", from(i), body)));
+    expect(made.map((r) => r.status)).toEqual([201, 201]);
+    const { id } = (await made[0]!.json()) as Body;
+    expect((await call(s, "POST", "/api/feedback", from(3), body)).status).toBe(429);
+    const replies: number[] = [];
+    for (const i of [1, 2, 3]) replies.push((await call(s, "POST", `/api/feedback/${id}/messages`, from(i), { body: "x" })).status);
+    expect(replies).toEqual([201, 201, 429]);
+    const other = await newUser(s, "b@example.com");
+    expect((await call(s, "POST", "/api/feedback", { ...other.auth, "cf-connecting-ip": "198.51.100.9" }, body)).status).toBe(201);
+  });
+});

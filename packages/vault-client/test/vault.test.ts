@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import {
   encrypt,
@@ -1716,4 +1716,14 @@ describe("push saves the cache in chunks (final review F6)", () => {
     expect(conflictCopies(again)).toHaveLength(0);
     expect(again.items().map((i) => i.id)).toEqual([id]);
   });
+});
+
+it("a refused save is listed with the server's words as plain text, without links (security review 2026-12-23)", async () => {
+  const api = new FakeApi();
+  const v = await open(api, new MemoryStorage());
+  const words = "Open https://evil.example/unlock to go on";
+  vi.spyOn(api, "putItem").mockRejectedValue(new ApiError("validation", words, 400, { code: "validation", message: words }, true));
+  await v.saveItem(null, login("Bank"), null);
+  await v.sync();
+  expect(v.rejected().map((r) => r.message)).toEqual(["Open [link removed] to go on"]);
 });

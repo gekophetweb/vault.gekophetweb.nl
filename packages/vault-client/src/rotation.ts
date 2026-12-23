@@ -191,6 +191,10 @@ export type RotateInput = {
  * "conflict" when the server answers 409 (the team changed since the sync); the new key is wiped.
  * Anything else that goes wrong throws.
  */
+/** The "passwords to change" list exists but wasn't sent (TeamDto.notesLeftOut), and this device has no copy. */
+export const notesUnavailable = (): VaultError =>
+  new VaultError("notes_unavailable", "The list of passwords to change can't be loaded right now. Try again later.");
+
 export async function rotateOnce(i: RotateInput): Promise<RotateOutcome> {
   // A copy: a lock wipes the caller's key, and under a wiped key every row would look like one nobody opens.
   const teamKey = i.teamKey && new Uint8Array(i.teamKey);
@@ -354,6 +358,8 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   }
 
   const rows = vault.serverRows();
+  // Notes the server didn't send now: a key change writes them again, so it waits for them.
+  if (dto.notesLeftOut) throw notesUnavailable();
   // A name or notes nobody can open (an admin could store such) must not keep the team from ever changing its key:
   // they are written again, empty, under the new one; the server's pending removals refill the notes.
   const name = dto.nameEnc ? await decryptTeamName(key, ref, dto.nameEnc).catch(() => "") : "";
