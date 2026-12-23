@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "@vault/api-client";
 import { generateKey, newItemPayload } from "@vault/core";
 import { MemoryStorage, Vault, personalCrypto, spaceApi, teamCrypto } from "../src/index.js";
 import { FakeApi } from "./fake-api.js";
@@ -138,5 +139,85 @@ describe.each(["personal", "team"] as const)("%s vault: a row taken away and ser
     await v.saveFolder(f, "Newest", null);
     await v.sync();
     expect(code()).toBeNull();
+  });
+
+  /** A reset for a purge that serves the item's first save again, at the revision it had then. */
+  const resetTo = (api: FakeApi, id: string, old: ReturnType<typeof api.itemRows.get>) => {
+    api.itemRows.set(id, structuredClone(old!));
+    api.purgedRevision = ++api.revision;
+  };
+
+  it.each(["server", "user"] as const)("trashed by the %s, then the older save at its own revision: warned, also after a restart", async (by) => {
+    const { api, storage, v, id, old, trash, code } = await setup();
+    if (by === "server") trash();
+    else await v.deleteItem(id);
+    await v.sync();
+    resetTo(api, id, old);
+    await v.sync();
+    expect(code()).toBe(RETURNED);
+    await v.sync();
+    expect(code()).toBe(RETURNED);
+    expect(code(await open(api, new MemoryStorage(storage.all())))).toBe(RETURNED);
+    await v.saveItem(id, login("CHECKED"), null);
+    await v.sync();
+    expect(code()).toBeNull();
+  });
+
+  it("a live item served at its old revision is sent again, without this warning", async () => {
+    const { api, v, id, old, code } = await setup();
+    resetTo(api, id, old);
+    await v.sync();
+    await v.sync();
+    expect(v.items().find((i) => i.id === id)?.payload).toMatchObject({ password: "NEW" });
+    expect(code()).not.toBe(RETURNED);
+  });
+
+  it("dropped twice while locked: the newest save still counts", async () => {
+    const { v, id, drop, serve, trash, code } = await setup();
+    trash();
+    await v.sync();
+    v.lock();
+    drop();
+    await v.sync();
+    serve();
+    await v.sync();
+    drop();
+    await v.sync();
+    serve();
+    await v.sync();
+    await v.unlock(crypto());
+    expect(v.items().find((i) => i.id === id)?.payload).toMatchObject({ password: "OLD" });
+    expect(code()).toBe(RETURNED);
+  });
+
+  it("a sync error doesn't replace the warning", async () => {
+    const { api, v, drop, serve } = await setup();
+    drop();
+    await v.sync();
+    // An ordinary purge is told as before, not as a warning.
+    expect(v.status()).toMatchObject({ lastError: { code: "purged" }, warning: null });
+    serve();
+    await v.sync();
+    expect(v.status().warning?.code).toBe(RETURNED);
+    const down = () => Promise.reject(new ApiError("internal", "Internal error", 500));
+    if (team) api.teamSync = down;
+    else api.sync = down;
+    await v.sync();
+    expect(v.status()).toMatchObject({ lastError: { code: "internal" }, warning: { code: RETURNED } });
+  });
+
+  it("a trashed folder served again under its old name at its old revision", async () => {
+    const { api, v, code } = await setup();
+    const f = await v.saveFolder(null, "Old", null);
+    await v.sync();
+    const old = structuredClone(api.folderRows.get(f)!);
+    await v.saveFolder(f, "New", null);
+    await v.sync();
+    await v.deleteFolder(f);
+    await v.sync();
+    api.folderRows.set(f, old);
+    api.purgedRevision = ++api.revision;
+    await v.sync();
+    expect(code()).toBe(RETURNED);
   });
 });

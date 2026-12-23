@@ -227,7 +227,14 @@ the old one. So:
   still names the user under replaced keys, their devices warn (SENT_TO_OLD_KEY). Not seen: a team whose key the device
   making the change didn't hold, and member lists the server withholds. (A space list it withholds is noticed: a device
   from before the change keeps its teams closed until that list comes, fourth round.) A device behind on the team's key at the change
-  can warn once without cause; a re-confirm ends it.
+  can warn once without cause; a re-confirm and the key change after it end it.
+- **A team key someone else may know is replaced whatever the server says** (security review 2026-12-23). The hand-over
+  and the re-confirm put the new encryption key in the signed list at once, so the list no longer showed that a key
+  change was owed, and only the server's `rotationPending` was left. An admin's device now owes one while the team's key
+  version is not above the newest one someone else may know: `team-rekey:<id>`, or `team-key-known:<id>` = `{ v, at }`
+  in the space list. An admin writes the latter before sending a re-confirm that replaces a member's encryption key; a
+  member writes it when a team key went to their replaced keys. After the re-confirm that member is still warned
+  (TEAM_KEY_STILL_KNOWN) until the team is on a newer key.
 
 ## 7. Open questions
 

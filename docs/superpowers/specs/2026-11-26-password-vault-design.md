@@ -515,6 +515,15 @@ have had the vault open or held the recovery key. The master password stays.
   the ciphertext goes once the count is read). An older save that comes back is shown, since a restored backup does this
   too, with the warning `older_copy_returned`, which stays, also after a lock or restart, until the user saves it again
   (above the dropped count) or deletes it.
+- **...also when it was trashed, and across an account-key change** *(security review 2026-12-23)*. A purge reset could
+  serve a trashed row live again as an older save at its original, lower revision: that was neither compared nor sent
+  again. Its count is now kept like that of a dropped row, so the older save is told. An account-key change empties a
+  device's cache; the counts of everything in it are read with the old key and kept (`moveCacheToNewKey`), so a device
+  that held newer saves than the one that made the change says so. Without the old key they can't be read, and the
+  notice after the key change says that. Rows dropped several times while locked all keep their ciphertext until read.
+- **These warnings are said apart from sync errors** *(security review 2026-12-23)*. `VaultStatus.warning` holds them,
+  so a server can't hide one behind a failing sync. All three apps show it as text with the vault's name, for every
+  vault, whichever one is shown.
 - **Confirming a member and giving access back** check that the caller is an admin before the member's user row is locked.
 - **`TRUSTED_PROXIES` left empty in production** now means nobody's `CF-Connecting-IP` is believed; it was everybody's.
 

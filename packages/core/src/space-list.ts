@@ -157,6 +157,13 @@ export const VAULT_KEY_PREFIX = "vault-key:";
  * account's devices say so (security review 2026-12-22, second round). Same shape as `vault-rekey:`, never read as one.
  */
 export const TEAM_REKEY_PREFIX = "team-rekey:";
+/**
+ * `team-key-known:<id>` = `{"v":N,"at":…}`: the team keys up to version N may be known to whoever had an account key a
+ * member replaced (one was sealed to that member's old keys, or they held it at the change). Written by the member who
+ * finds that out, and by an admin who re-confirms a member's new keys: that admin owes the team a new key while it is on
+ * one of those versions, whatever the server says (security review 2026-12-23). Same shape as `team-rekey:`.
+ */
+export const TEAM_KEY_KNOWN_PREFIX = "team-key-known:";
 
 /** The `v` of a `vault-rekey:` (or `team-rekey:`) entry; 0 when it isn't one. */
 export function vaultRekeyVersion(raw: unknown): number {

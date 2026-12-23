@@ -72,8 +72,11 @@ export type CachedVault = {
   dropped?: [string, DroppedRow][];
 };
 
-/** The highest save count held of a dropped row, and its ciphertext while its count still has to be read. */
-export type DroppedRow = { count?: number; row?: ItemDto | FolderDto };
+/**
+ * The highest save count held of a dropped row, and its ciphertext while its count still has to be read (`more`: of
+ * copies dropped after that one, before any was read).
+ */
+export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (ItemDto | FolderDto)[] };
 
 /**
  * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the

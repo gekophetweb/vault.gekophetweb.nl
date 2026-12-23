@@ -355,13 +355,22 @@ describe("sync", () => {
   it("shows pending, error and rejected counts, and nothing when all is well", async () => {
     const { fake } = await setup();
     expect(screen.queryByTestId("sync-status")).toBeNull();
-    fake.status = { pending: 1, error: null, rejected: 0 };
+    fake.status = { pending: 1, error: null, rejected: 0, warnings: [] };
     await act(() => fake.changed());
     expect(screen.getByText(/1 change waiting to sync\./)).toBeTruthy();
-    fake.status = { pending: 3, error: "Can't reach the server", rejected: 2 };
+    fake.status = { pending: 3, error: "Can't reach the server", rejected: 2, warnings: [] };
     await act(() => fake.changed());
     expect(screen.getByText(/3 changes waiting to sync\./)).toBeTruthy();
     expect(screen.getByText(/Can't reach the server/)).toBeTruthy();
     expect(screen.getByText(/2 changes the server refused\./)).toBeTruthy();
+  });
+
+  it("shows every warning of the vaults, next to a sync error", async () => {
+    const { fake } = await setup();
+    fake.status = { pending: 0, error: "Server error", rejected: 0, warnings: ["Ops: older", "My vault: older too"] };
+    await act(() => fake.changed());
+    expect(screen.getByText("Ops: older")).toBeTruthy();
+    expect(screen.getByText("My vault: older too")).toBeTruthy();
+    expect(screen.getByText(/Server error/)).toBeTruthy();
   });
 });

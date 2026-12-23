@@ -21,6 +21,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "KdfParamsError",
   "MATCH_RANK",
   "MAX_SAVE_COUNT",
+  "TEAM_KEY_KNOWN_PREFIX",
   "TEAM_REKEY_PREFIX",
   "TotpConfigSchema",
   "TotpSecretError",

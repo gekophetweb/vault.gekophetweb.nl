@@ -25,7 +25,12 @@ export type VaultLike = {
     payload: ItemRow["payload"];
   }[];
   folders(): readonly { id: string; name: string; parentId: string | null; deletedAt: string | null }[];
-  status(): { pending: number; rejected: number; lastError: { message: string } | null };
+  status(): {
+    pending: number;
+    rejected: number;
+    lastError: { code?: string; message: string } | null;
+    warning?: { code: string; message: string } | null;
+  };
   deleteItem(id: string): Promise<void>;
   saveItem(
     id: string | null,
@@ -119,7 +124,8 @@ export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
  * `heldKeyMismatch`: this phone holds a key another of the user's devices doesn't trust (MismatchedTeam).
  */
 export type MismatchedTeamRow = { id: string; name: string; hint: string | null; canCheckAgain: boolean; heldKeyMismatch: boolean };
-export type SyncStatus = { pending: number; error: string | null; rejected: number };
+/** `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `error`. */
+export type SyncStatus = { pending: number; error: string | null; rejected: number; warnings: string[] };
 
 /**
  * The vault screens' view of the open account (ported from the extension's handlers.ts): the rows and folders
@@ -398,23 +404,26 @@ export class VaultData {
     let pending = 0;
     let rejected = 0;
     let error: string | null = null;
+    const warnings: string[] = [];
     for (const s of this.spaces().values()) {
       const st = s.vault.status();
       pending += st.pending;
       rejected += st.rejected;
-      error ??= st.lastError?.message ?? null;
+      if (st.warning) warnings.push(`${s.name}: ${st.warning.message}`);
+      // The warning is in `lastError` too while nothing else is.
+      if (!st.warning || st.lastError?.code !== st.warning.code) error ??= st.lastError?.message ?? null;
     }
     // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
     // another of the user's devices trusting a different key).
     for (const t of this.account()?.teams() ?? []) {
-      if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
+      if (!t.unverified && t.lastError?.code === TEAM_KEY_UNTRUSTED) warnings.push(`${t.name}: ${t.lastError.message}`);
     }
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
-    for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError) error ??= t.lastError.message;
+    for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && t.lastError.code !== TEAM_KEY_UNTRUSTED) error ??= t.lastError.message;
     for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);
     // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
     error ??= this.account()?.spaceListError?.()?.message ?? null;
-    return { pending, error, rejected };
+    return { pending, error, rejected, warnings };
   }
 
   /**

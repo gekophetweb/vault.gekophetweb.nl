@@ -1,6 +1,7 @@
 import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-client";
 import {
   VAULT_KEY_PREFIX,
+  TEAM_KEY_KNOWN_PREFIX,
   TEAM_REKEY_PREFIX,
   VAULT_REKEY_PREFIX,
   VaultError,
@@ -548,6 +549,22 @@ export class SpaceListSync {
   /** The key version the team `id` was on at the account's last account-key change (`TEAM_REKEY_PREFIX`); 0: none known. */
   teamRekey(id: string): number {
     return vaultRekeyVersion(this.list.opaque?.[TEAM_REKEY_PREFIX + id]);
+  }
+
+  /**
+   * The newest key version of the team `id` someone else may know: the one it was on at the account's last account-key
+   * change, or a later one recorded here (`TEAM_KEY_KNOWN_PREFIX`); 0: none known.
+   */
+  teamKeyKnown(id: string): number {
+    return Math.max(this.teamRekey(id), vaultRekeyVersion(this.list.opaque?.[TEAM_KEY_KNOWN_PREFIX + id]));
+  }
+
+  /** Records that the team's keys up to version `v` may be known to someone else. False when that was known already. */
+  addTeamKeyKnown(id: string, v: number): boolean {
+    if (v <= this.teamKeyKnown(id)) return false;
+    const mark = TEAM_KEY_KNOWN_PREFIX + id;
+    this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], v, this.now()));
+    return true;
   }
 
   /** Records the key (`h`, its teamKeyAnchor) that is about to replace version `v - 1` of the personal vault `id`. */

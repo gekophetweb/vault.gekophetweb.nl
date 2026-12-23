@@ -1106,6 +1106,8 @@ export class VaultAccount {
               ...(this.ownFormer ? { ownFormer: this.ownFormer } : {}),
               replacedSignKeys: () => this.lists.formerSignKeys(),
               versionAtKeyChange: (id: string) => this.lists.teamRekey(id),
+              keyKnown: (id: string) => this.lists.teamKeyKnown(id),
+              noteKeyKnown: (id: string, version: number) => void this.lists.addTeamKeyKnown(id, version),
             },
           }
         : {}),
@@ -1939,6 +1941,7 @@ export class VaultAccount {
    */
   private async sendReconfirm(teamId: string, userId: string, keys: { signPublicKey: string; publicKey: string; keySig: string }): Promise<void> {
     for (let attempt = 1; ; attempt++) {
+      await this.noteReplacedKeys(teamId, userId, keys.publicKey);
       try {
         await this.withKey(teamId, async (key, ref, ready) => {
           const current = this.requireList(teamId, ref);
@@ -1962,6 +1965,20 @@ export class VaultAccount {
     }
     // The new list is the team's now: pick it up.
     await this.refreshTeams();
+  }
+
+  /**
+   * Whoever had the encryption key a re-confirm replaces may know the team's key: this admin owes the team a new one,
+   * whatever the server says (`teamKeyKnown`). Recorded before the re-confirm is sent: the server could keep its answer.
+   */
+  private async noteReplacedKeys(teamId: string, userId: string, publicKey: string): Promise<void> {
+    const s = this.spaces.get(teamId);
+    const listed = s?.roster?.current()?.body.members.find((m) => m.userId === userId);
+    if (!s || !listed || listed.publicKey === publicKey) return;
+    await this.exclusive(async () => {
+      if (this.lists.addTeamKeyKnown(teamId, s.version)) await this.saveCache();
+    });
+    await this.uploadSpaceList();
   }
 
   /**
@@ -2473,7 +2490,8 @@ export class VaultAccount {
    * A team this user administers, with an open vault, that the server or a removal made here says needs a new key,
    * or whose trusted list still has this user's encryption key from before an account-key change (account-key new
    * keypair design §3.2): whoever had the old account key holds that key, so a key change is owed whatever the
-   * server says.
+   * server says. The same while the team is on a key the space list says such a person may know (`teamKeyKnown`): a
+   * hand-over puts the new encryption key in the list at the change itself, and a re-confirm does so for a member.
    *
    * Accepted risk (voluntary leaves): a member's own leave reaches admins only through the server (`rotationPending`,
    * `pendingRemovals`). A server that hides a departure from the signed list is caught in `rotateWith`
@@ -2484,7 +2502,7 @@ export class VaultAccount {
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
     return (
       this.canRotate(s) &&
-      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || this.teamKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
     );
   }
 
@@ -2492,6 +2510,11 @@ export class VaultAccount {
   private vaultKeyKnown(s: TeamSpace): boolean {
     const rekey = this.lists.vaultRekey(s.id);
     return !!rekey && s.version <= rekey.v;
+  }
+
+  /** True for a team still on a key someone who had this user's, or a re-confirmed member's, old account key may know. */
+  private teamKeyKnown(s: TeamSpace): boolean {
+    return !this.isPersonal(s.id) && s.version > 0 && s.version <= this.lists.teamKeyKnown(s.id);
   }
 
   /** Throws VAULT_KEY_CHANGE_NEEDED for such a vault: nothing new is sent under a key someone else may know. */
