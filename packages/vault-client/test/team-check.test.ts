@@ -1121,17 +1121,53 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     w.server.user(B).keys = rot.dto;
     // Looked at on the unlock's activation, the one that reads the lists (a later sync knows who signed them).
     const again = await openR(w, B, storageB);
-    return (again as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(teamId)!;
+    const warning = () => again.realTeams().find((t) => t.id === teamId)?.lastError?.message ?? "";
+    return { w, teamId, again, warning, ownKeys: rot };
   }
 
   it("an own entry under a former signing key is not 'listed with other keys'", async () => {
-    const space = await switchedOver(true);
-    expect(space.lastError?.message ?? "").not.toContain("isn't yours");
+    const { again, warning } = await switchedOver(true);
+    expect(warning()).not.toContain("isn't yours");
+    await again.sync();
+    expect(warning()).not.toContain("isn't yours");
   });
 
   it("an unknown signing key in the own entry still is", async () => {
-    const space = await switchedOver(false);
-    expect(space.lastError?.message).toContain("isn't yours");
+    const { warning } = await switchedOver(false);
+    expect(warning()).toContain("isn't yours");
+  });
+
+  it("the warning stays on every sync, also when the server stops showing the lists", async () => {
+    const { w, teamId, again, warning } = await switchedOver(false);
+    await again.sync();
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+    const t = w.server.team(teamId);
+    const kept = t.rosters.splice(0);
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+    t.rosters.push(...kept);
+    w.server.rostersFail = true;
+    await again.sync();
+    expect(warning()).toContain("isn't yours");
+  });
+
+  it("the warning goes once the newest list holds the user's own keys", async () => {
+    const { w, teamId, again, warning } = await switchedOver(false);
+    const t = w.server.team(teamId);
+    const ref = { teamId, keyVersion: 1 };
+    const key = await serverKey(w, teamId, A, 1);
+    const cur = (await decryptAnyRoster(key, ref, t.rosters.at(-1)!.rosterEnc)) as SignedRoster;
+    const mine = w.server.user(B).keys!;
+    const signer = { userId: A, keys: await openSignKeys(w.keys[A]!, w.server.user(A).keys as Parameters<typeof openSignKeys>[1]) };
+    const members = cur.body.members.map((m) => (m.userId === B ? { ...m, publicKey: mine.publicKey, signPublicKey: mine.signPublicKey!, keySig: mine.keySig! } : m));
+    const next = await nextRoster(cur, members, signer, key, ref);
+    const rosterEnc = await encryptSignedRoster(key, ref, next);
+    t.rosters.push({ seq: next.body.seq, keyVersion: 1, rosterEnc, by: A });
+    t.rosterSeq = next.body.seq;
+    t.rosterEnc = rosterEnc;
+    await again.sync();
+    expect(warning()).toBe("");
   });
 });
 

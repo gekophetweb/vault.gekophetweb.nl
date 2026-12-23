@@ -223,9 +223,12 @@ the old one. So:
 - **A server can keep showing admins a member's replaced keys** (security review 2026-12-22, second round). The admins'
   devices then can't know about the change, and seal the next team key to the keypair the old key holder has. That can't
   be prevented without the member telling an admin, so the member is told: the account-key change records each team's key
-  version, as held on that device, in the space list (`team-rekey:<id>` = `{ v, at }`), and when the trusted list is on a newer key while it
-  still names the user under replaced keys, their devices warn (SENT_TO_OLD_KEY). Not seen: a team whose key the device
-  making the change didn't hold, and member lists the server withholds. (A space list it withholds is noticed: a device
+  version, as held on that device (or before the team was dropped from it), or as in its anchor in the space list when
+  that is higher, in the space list (`team-rekey:<id>` = `{ v, at }`), and when the trusted list is on a newer key while it
+  still names the user under replaced keys, their devices warn (SENT_TO_OLD_KEY). So hiding a team from
+  the device making the change doesn't avoid the warning (2026-12-23). Not seen: a team that device never held and that
+  has no anchor, and member lists the server withholds. A hidden team still isn't carried over: it gets no hand-over and
+  no team key sealed to the new keypair. The change isn't refused for it, as a team the user was removed from looks the same. (A space list it withholds is noticed: a device
   from before the change keeps its teams closed until that list comes, fourth round.) A device behind on the team's key at the change
   can warn once without cause; a re-confirm and the key change after it end it.
 - **A team key someone else may know is replaced whatever the server says** (security review 2026-12-23). The hand-over

@@ -829,6 +829,7 @@ export class VaultAccount {
       rows: this.personal.heldRows(),
       spaceListVersion: this.lists.acceptedVersion(),
       teamKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
+      droppedTeams: [...this.tombstones].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
     };
   }
 

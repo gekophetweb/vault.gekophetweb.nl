@@ -4,12 +4,11 @@ import { BlockList, isIP } from "node:net";
 /** Most entries one team's allowlist may hold. */
 export const MAX_IP_ENTRIES = 100;
 
-const MAPPED = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i;
-
-/** `::ffff:1.2.3.4` (an IPv4 client on a dual-stack socket) as plain IPv4. */
+/** `::ffff:1.2.3.4` (an IPv4 client on a dual-stack socket; also written `::ffff:102:304`) as plain IPv4. */
 function unmap(ip: string): string {
-  const m = MAPPED.exec(ip);
-  return m ? m[1]! : ip;
+  if (isIP(ip) !== 6 || ip.includes("%")) return ip;
+  const n = v6ToBig(ip);
+  return n >> 32n === 0xffffn ? bigToV4(n & 0xffffffffn) : ip;
 }
 
 function v4ToBig(ip: string): bigint {
@@ -232,7 +231,11 @@ export class HostLookup {
 export const hostLookup = new HostLookup();
 
 /** The ranges and host names of lists checked lately: a team is checked on every request, its list seldom changes. */
-type Matcher = { ranges: BlockList; hosts: string[] };
+/**
+ * One BlockList per family: Node's reads an IPv4 address as `::ffff:a.b.c.d` against IPv6 ranges, so in a shared one
+ * `::/0` (all IPv6) let every IPv4 address in too (security review 2026-12-23).
+ */
+type Matcher = { v4: BlockList; v6: BlockList; hosts: string[] };
 const matchers = new Map<string, Matcher>();
 const MAX_MATCHERS = 1000;
 
@@ -241,7 +244,7 @@ function matcher(list: readonly string[]): Matcher {
   const key = JSON.stringify(list);
   const hit = matchers.get(key);
   if (hit) return hit;
-  const m: Matcher = { ranges: new BlockList(), hosts: [] };
+  const m: Matcher = { v4: new BlockList(), v6: new BlockList(), hosts: [] };
   for (const raw of list) {
     const e = parseEntry(raw);
     if (!e) continue;
@@ -250,7 +253,8 @@ function matcher(list: readonly string[]): Matcher {
       continue;
     }
     const [net, prefix] = e.value.split("/") as [string, string];
-    m.ranges.addSubnet(net, Number(prefix), isIP(net) === 4 ? "ipv4" : "ipv6");
+    if (isIP(net) === 4) m.v4.addSubnet(net, Number(prefix), "ipv4");
+    else m.v6.addSubnet(net, Number(prefix), "ipv6");
   }
   if (matchers.size >= MAX_MATCHERS) matchers.delete(matchers.keys().next().value as string);
   matchers.set(key, m);
@@ -270,7 +274,7 @@ export async function ipAllowed(list: readonly string[], ip: string | undefined)
   const family = isIP(addr);
   if (family !== 4 && family !== 6) return false;
   const m = matcher(list);
-  if (m.ranges.check(addr, family === 4 ? "ipv4" : "ipv6")) return true;
+  if (family === 4 ? m.v4.check(addr, "ipv4") : m.v6.check(addr, "ipv6")) return true;
   const self = normalizeEntry(addr);
   if (!self || m.hosts.length === 0) return false;
   return (await Promise.all(m.hosts.map((h) => hostLookup.addresses(h, family)))).some((a) => a.has(self));

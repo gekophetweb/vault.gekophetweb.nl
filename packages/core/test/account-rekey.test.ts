@@ -112,6 +112,29 @@ describe("account-key rotation helpers", () => {
     expect(list.opaque).toEqual({ "team-rekey:team": { v: 3, at: now }, "vault-rekey:mine": { v: 1, at: now } });
   });
 
+  it("rekeySpaceList marks a known team it isn't told of at the key version of its anchor, never below what it is told", async () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    const now = "2026-01-02T00:00:00.000Z";
+    const anchor = (v: number) => ({ v, h: "A".repeat(43), at });
+    const enc = await encryptSpaceList(oldKey, USER, {
+      version: 1,
+      entries: {
+        hidden: { state: "known", kind: "team", anchor: anchor(4), at },
+        behind: { state: "known", kind: "team", anchor: anchor(5), at },
+        ahead: { state: "known", kind: "team", anchor: anchor(1), at },
+        reset: { state: "known", kind: "team", anchor: { reset: true, at }, at },
+        left: { state: "dropped", kind: "team", highestVersion: 2, anchor: anchor(2), at },
+      },
+    });
+    const teams = new Map([["behind", 3], ["ahead", 6]]);
+    const list = await decryptSpaceList(newKey, USER, await rekeySpaceList(oldKey, newKey, USER, enc, new Map(), now, teams));
+    expect(list.opaque).toEqual({
+      "team-rekey:hidden": { v: 4, at: now },
+      "team-rekey:behind": { v: 5, at: now },
+      "team-rekey:ahead": { v: 6, at: now },
+    });
+  });
+
   it("rekeySpaceList marks a vault taken off the list when the server lists no vault at all", async () => {
     const at = "2026-01-01T00:00:00.000Z";
     const enc = await encryptSpaceList(oldKey, USER, { version: 1, entries: { gone: { state: "dropped", kind: "personal", highestVersion: 2, at } } });

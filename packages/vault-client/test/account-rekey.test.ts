@@ -836,6 +836,33 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       b.close();
     });
 
+    it("a team the server hid during the change: a key sent to the replaced ones is still told", async () => {
+      const { w, a, b, theirs } = await teams();
+      const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);
+      // Left out of the list just before the change, and listed again after it.
+      const hidden = w.server.teams.get(theirs)!;
+      w.server.teams.delete(theirs);
+      await a.sync();
+      expect(a.team(theirs)).toBeUndefined();
+      const { before } = await change(w, a);
+      a.close();
+      w.server.teams.set(theirs, hidden);
+
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      hidden.rotationPending = true;
+      await b.sync();
+      expect(hidden.space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+      const a2 = await openR(w, A);
+      await a2.sync();
+      if (a2.rejoinedTeams().includes(theirs)) await a2.acknowledgeTeam(theirs);
+      await a2.sync();
+      expect(a2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      a2.close();
+      b.close();
+    });
+
     it.each(["none", "withheld"] as const)("a device from before the change, with teams only, waits for the list that says so (list %s)", async (list) => {
       const { w, a, b, theirs } = await teams();
       const storage = new MemoryStorage();

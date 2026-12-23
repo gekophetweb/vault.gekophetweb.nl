@@ -519,6 +519,9 @@ have had the vault open or held the recovery key. The master password stays.
   line break inside a value then starts a cell, whatever the quotes, so a formula after it gets a `'` too. The price: a
   line in the notes that starts with `-` gets one as well. One's own export is still written exactly as stored.
 
+- **"Listed with other keys" stays until it is put right.** For a member without a check for the team, the next sync
+  cleared the warning. Now only a newer member list with the user's own keys does; a server showing no lists doesn't.
+
 ## Security review changes, 2026-12-23, server
 
 - **Tokens copied from the device that changes the password.** A password change, 2FA going on or off and an account-key

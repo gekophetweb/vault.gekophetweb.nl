@@ -28,7 +28,7 @@ Requests from anywhere else are refused for every member, admins included. Goal:
 
 - **Storage:** `teams.ip_allowlist text[] not null default '{}'` (normalized CIDRs; a single address stored as /32 or
   /128). Max 100 entries. New migration.
-- **Matching:** Node `net.BlockList` (`addSubnet`), IPv4-mapped IPv6 normalized. Client IP from existing `clientIp()`
+- **Matching:** Node `net.BlockList` (`addSubnet`), one per family, IPv4-mapped IPv6 normalized. In a shared one `::/0` also let all of IPv4 in, as Node reads IPv4 as mapped IPv6 there (security review 2026-12-23). Client IP from existing `clientIp()`
   (Cloudflare header). No IP known + non-empty list = blocked.
 - **Enforcement:** `teamAccess` / `openSpace` take the client IP; a confirmed member outside the list gets a distinct
   result → `403 { code: "ip_restricted" }`. Non-members still get 404 (existence not revealed — the 403 is only shown

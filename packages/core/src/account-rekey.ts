@@ -53,7 +53,7 @@ export async function rekeyFolderName(
 /**
  * The encrypted space list (padding included, so its length still says nothing new), with each personal vault marked
  * as owing a new key: `keyVersions` holds the vaults' key versions by lowercased id (see `VAULT_REKEY_PREFIX`), and
- * `teamVersions` those of the teams, as this device holds them (`TEAM_REKEY_PREFIX`).
+ * `teamVersions` those of the teams, as this device holds or held them (`TEAM_REKEY_PREFIX`).
  */
 export async function rekeySpaceList(
   oldAccountKey: Uint8Array,

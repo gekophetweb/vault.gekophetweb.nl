@@ -232,8 +232,9 @@ export class TeamSpace {
   /** Why the last key rotation, or opening or verifying the team key, failed; null after a success. */
   lastError: SyncError | null = null;
   /**
-   * What the trusted list says about this user's own keys, when that is wrong (`checkOwnEntry`): apart from `lastError`,
-   * so nothing else that goes wrong or right here hides it. Judged again after every walk that ends trusted.
+   * What the team's list says about this user's own keys, when that is wrong: apart from `lastError`, so nothing else that
+   * goes wrong or right here hides it. Judged again after every walk that ends trusted (`checkOwnEntry`), and without a
+   * check for the team by the newest list that opens (`warnIfListedWithOtherKeys`).
    */
   ownEntryError: SyncError | null = null;
   /**
@@ -582,8 +583,9 @@ export class TeamSpace {
   ): Promise<TeamTrust | undefined> {
     const rt = this.roster!;
     let lists: RosterListDto[] | null = null;
-    // Once the first list holding this user is known to be someone else's, no list of its own comes before it.
-    if (this.firstSigner === undefined || this.firstSigner === ctx.userId) {
+    // Once the first list holding this user is known to be someone else's, no list of its own comes before it. A warning
+    // about the user's own entry is looked at again every time: an admin may have put it right.
+    if (this.firstSigner === undefined || this.firstSigner === ctx.userId || this.ownEntryError !== null) {
       try {
         lists = await sc.rosters(this.id, 0);
       } catch {
@@ -612,6 +614,9 @@ export class TeamSpace {
    * told to tell an admin; this device never trusts such a list (verifyStartingList: not_me). An entry under a signing
    * key this account replaced (`former`), with the encryption key that key vouched for, is the user's own from before
    * an account-key change, not a swap.
+   *
+   * The newest such list that holds this user decides, and without one the warning stays as it is (`ownEntryError`,
+   * which a sync doesn't clear): the server can't make it go away by showing nothing (security review 2026-12-23).
    */
   private async warnIfListedWithOtherKeys(
     lists: readonly RosterListDto[],
@@ -619,14 +624,16 @@ export class TeamSpace {
     former: ReadonlySet<string>,
     at: string,
   ): Promise<void> {
-    for (const l of lists) {
+    for (const l of [...lists].sort((x, y) => y.seq - x.seq)) {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
       const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
-      if (mine && whoseEntry(mine, me, former) === "other") {
-        this.untrusted(LISTED_WITH_OTHER_KEYS, at);
-        return;
+      if (!mine) continue;
+      if (whoseEntry(mine, me, former) !== "other") this.ownEntryError = null;
+      else if (this.ownEntryError?.message !== LISTED_WITH_OTHER_KEYS) {
+        this.ownEntryError = { code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS, at };
       }
+      return;
     }
   }
 
