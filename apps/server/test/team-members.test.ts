@@ -150,6 +150,21 @@ describe("team members", () => {
     });
   });
 
+  it("an admin of another team can't hold up someone who isn't waiting in it (security review 2026-12-23)", async () => {
+    const s = setup(db);
+    const other = await newUser(s, "other@example.com");
+    const mine = await makeTeam(s, other);
+    const bob = await newUser(s, "bob@example.com");
+    const body = await confirmBody(s, other, mine, bob.userId, bob.keys.publicKey);
+    await db.sql.begin(async (tx) => {
+      await tx`select 1 from users where id = ${bob.userId} for no key update`;
+      const answered = (p: Response | Promise<Response>) =>
+        Promise.race([Promise.resolve(p).then((r) => r.status), new Promise<string>((r) => setTimeout(() => r("waited"), 1000))]);
+      expect(await answered(call(s, "POST", `/api/teams/${mine.id}/members/${bob.userId}/confirm`, other.auth, body))).toBe(404);
+      expect(await answered(call(s, "DELETE", `/api/teams/${mine.id}/members/${bob.userId}/suspend`, other.auth))).toBe(404);
+    });
+  });
+
   it("confirm refuses a key that is no longer the member's: they changed it after the admin fetched it (security review 2026-12-21, finding 6)", async () => {
     const s = setup(db);
     const admin = await newUser(s, "admin@example.com");

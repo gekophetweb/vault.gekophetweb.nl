@@ -535,6 +535,20 @@ have had the vault open or held the recovery key. The master password stays.
   1 GiB an hour per account in a share of its own, and `GET /api/teams` takes a sync turn (four at once).
 - **A trickle can't hold a key-change upload's place.** The pace was only checked after half a second of silence, so an
   upload sending tiny pieces kept its reservation for the full minute. It is now checked after every piece.
+- **A few networks taking turns can't hold the email-wide sign-in lock.** Each network's own count started over after 24
+  quiet hours, the email-wide one never did while some try came in every day: six IPv4 addresses, or three IPv6 sites,
+  could keep an owner out of every network they hadn't signed in from. The email-wide counter now runs per week, and a
+  network adds at most 5 tries to it in that week (an IPv6 site 15; `login_email_shares`). Reaching the lock takes ten
+  addresses, or four sites; holding it all week takes dozens. *Residual:* up to nine addresses that stay below it can
+  each go on guessing at their own pace, about one try an hour.
+- **A member can't use up the others' sync limit.** Deleting a folder, or trashing and restoring an item, is a small request
+  that makes every member fetch those rows again. The rows an account's writes to a team touch now count towards 256 MiB an
+  hour per account and team; over it the write is refused (429) and nothing changes. An answer of up to 1 MiB also still
+  goes when a member's hour is used up, from a reserve of 64 MiB. *Residual:* several members together can still do it.
+- **Confirming a member and giving access back** also check, before the member's user row is locked, that they are in
+  that team. Being an admin was enough, and anyone is one of a team they make.
+- **No proxy named in production means no visitor's address is known**, also without a `CF-Connecting-IP` header. The
+  peer's own address was used then: behind another proxy that one address stood for everyone.
 
 ## Security review changes, 2026-12-22, fifth round
 

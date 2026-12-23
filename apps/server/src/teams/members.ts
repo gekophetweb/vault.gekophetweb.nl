@@ -198,6 +198,19 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
   };
 
   /**
+   * For before the lock on `target`'s user row: an admin here, and `target` a member with `status`. Anyone can make a team
+   * of their own, and could otherwise hold up the account changes of someone who isn't in it.
+   */
+  const requireAdminOver = async (c: Context, t: Tx, userId: string, teamId: string, target: string, status: "accepted" | "confirmed"): Promise<void> => {
+    await requireAdmin(c, t, userId, teamId);
+    const [m] = await t
+      .select({ status: teamMembers.status })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+    if (m?.status !== status) throw new Stop(nf(c));
+  };
+
+  /**
    * Admin-only gate that also takes the team row lock (and bumps the revision). A member, an
    * outsider and a missing team all answer 404. The cheap unlocked check comes first so outsiders
    * cannot contend for the lock; the locked re-check closes the race with a concurrent demotion.
@@ -439,8 +452,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const now = deps.clock();
     const out = await inTx(deps, async (t) => {
-      // Before any lock: someone who isn't an admin here can't hold up another user's account changes.
-      await requireAdmin(c, t, userId, teamId);
+      // Before any lock: only an admin the member waits for can hold up that member's account changes.
+      await requireAdminOver(c, t, userId, teamId, target, "accepted");
       // The member's user row first, like every path that takes a user and a team: an account-key change of theirs
       // (which locks it) then lands wholly before or after this, never between the key check below and the write.
       // The key is read by a statement of its own, after the lock: joined to it, a confirm that waited for such a change
@@ -634,8 +647,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       // Giving access back counts their teams: under their user row lock, taken first like accept and create do
       // (user row, then team row), so an accept racing this can't take them past the limit.
       if (!on) {
-        // An admin only, before any lock (as in confirm).
-        await requireAdmin(c, t, userId, teamId);
+        // An admin of their team only, before any lock (as in confirm).
+        await requireAdminOver(c, t, userId, teamId, target, "confirmed");
         await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
       }
       await lockAsAdmin(c, t, userId, teamId);

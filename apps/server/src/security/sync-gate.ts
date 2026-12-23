@@ -10,9 +10,23 @@ import type { Context } from "hono";
 export const SYNCS_AT_ONCE = 4;
 export const SYNCS_WAITING = 64;
 export const SYNC_BYTES_PER_HOUR = 1024 * 1024 * 1024;
+/**
+ * An answer of at most SMALL_SYNC_BYTES still goes when those bytes are used up, from a reserve of its own: whatever used
+ * them, everyday changes keep reaching the account (security review 2026-12-23).
+ */
+export const SMALL_SYNC_BYTES = 1024 * 1024;
+export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
+/**
+ * What the writes of one account to one team may make each of its members fetch again in an hour. A small request can
+ * resend a lot (deleting a folder gives every item in it a new revision, trashing or restoring an item sends it again), so
+ * repeating it would use up every other member's SYNC_BYTES_PER_HOUR for that team (security review 2026-12-23). It
+ * fits a whole team (QUOTA_CHARS) several times.
+ */
+export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 
 export type SyncGate = {
   /**
@@ -22,15 +36,42 @@ export type SyncGate = {
   enter(userId: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, or "teams" for the team list) to `userId`; false when
-   * that would go over SYNC_BYTES_PER_HOUR (nothing is charged, and the answer isn't built).
+   * that would go over SYNC_BYTES_PER_HOUR, and a small one over its reserve too (nothing is charged, and the answer
+   * isn't built).
    */
   spend(userId: string, spaceId: string | null, bytes: number): boolean;
+  /** Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch; false over RESENT_BYTES_PER_HOUR. */
+  spendWrite(userId: string, teamId: string, bytes: number): boolean;
 };
+
+/** At most `perHour` bytes in any hour for each key, added up per minute so many small charges stay cheap to keep. */
+function hourly(now: () => Date, perHour: number): (key: string, bytes: number) => boolean {
+  const spent = new Map<string, [number, number][]>();
+  return (key, bytes) => {
+    const t = now().getTime();
+    const list = (spent.get(key) ?? []).filter(([at]) => at > t - HOUR_MS);
+    const total = list.reduce((n, [, b]) => n + b, 0);
+    spent.delete(key);
+    const fits = total + bytes <= perHour;
+    if (fits && bytes > 0) {
+      const last = list.at(-1);
+      if (last && t - last[0] < MINUTE_MS) last[1] += bytes;
+      else list.push([t, bytes]);
+    }
+    if (list.length > 0) {
+      while (spent.size >= MAX_SPACES) spent.delete(spent.keys().next().value as string);
+      spent.set(key, list);
+    }
+    return fits;
+  };
+}
 
 export function syncGate(now: () => Date): SyncGate {
   const running = new Map<string, number>();
   const waiting = new Map<string, (() => void)[]>();
-  const spent = new Map<string, [number, number][]>();
+  const syncs = hourly(now, SYNC_BYTES_PER_HOUR);
+  const reserve = hourly(now, SYNC_RESERVE_PER_HOUR);
+  const writes = hourly(now, RESENT_BYTES_PER_HOUR);
 
   const release = (userId: string) => {
     let done = false;
@@ -64,21 +105,9 @@ export function syncGate(now: () => Date): SyncGate {
     },
     spend(userId, spaceId, bytes) {
       const key = `${userId}\n${spaceId ?? "-"}`;
-      const t = now().getTime();
-      const list = (spent.get(key) ?? []).filter(([at]) => at > t - HOUR_MS);
-      const total = list.reduce((n, [, b]) => n + b, 0);
-      spent.delete(key);
-      if (total + bytes > SYNC_BYTES_PER_HOUR) {
-        if (list.length > 0) spent.set(key, list);
-        return false;
-      }
-      if (bytes > 0) list.push([t, bytes]);
-      if (list.length > 0) {
-        while (spent.size >= MAX_SPACES) spent.delete(spent.keys().next().value as string);
-        spent.set(key, list);
-      }
-      return true;
+      return syncs(key, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(key, bytes));
     },
+    spendWrite: (userId, teamId, bytes) => writes(`${userId}\n${teamId}`, bytes),
   };
 }
 

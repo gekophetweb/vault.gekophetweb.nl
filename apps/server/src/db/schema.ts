@@ -384,6 +384,17 @@ export const loginKnownNetworks = pgTable("login_known_networks", {
 });
 
 /**
+ * What a network (the HMAC of email + network) already added to the email-wide lockout counter in the week it counts for
+ * (EMAIL_WEEK_MS): kept for the whole week, also when its own counter starts over.
+ */
+export const loginEmailShares = pgTable("login_email_shares", {
+  shareHash: text("share_hash").primaryKey(),
+  counted: integer("counted").notNull(),
+  /** The end of that week; the maintenance job drops the row after it. */
+  expiresAt: ts("expires_at").notNull(),
+});
+
+/**
  * An unfinished account-key rotation: at most one per account (starting another drops it). Its re-encrypted rows
  * wait in key_rotation_rows until the commit swaps them in; the maintenance job drops rotations left over a day.
  */

@@ -46,13 +46,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A finished response; unless `commit`, the write transaction is rolled back (and the revision bump with it). */
 class Reply {
   constructor(
-    readonly status: 200 | 201 | 400 | 401 | 404 | 409 | 426,
+    readonly status: 200 | 201 | 400 | 401 | 404 | 409 | 426 | 429,
     readonly body: unknown,
     /** False rolls the transaction back (errors and idempotent no-ops leave the revision untouched). */
     readonly commit: boolean = status < 300,
   ) {}
 }
-const err = (status: 400 | 401 | 404, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
+const err = (status: 400 | 401 | 404 | 429, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
 const notFound = () => err(404, "not_found", "Not found");
 const invalid = (message: string, field?: "folderId" | "parentId") =>
   new Reply(400, { code: "validation", message, ...(field ? { field } : {}) });
@@ -159,19 +159,28 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /**
    * One write to a space (the personal vault without `teamId`, else that team): first bumps the
-   * space's revision, serializing its writes. A team the caller can't reach answers 404.
+   * space's revision, serializing its writes. A team the caller can't reach answers 404. In a team, the rows it gave that
+   * revision, which every member fetches again, count towards the caller's RESENT_BYTES_PER_HOUR.
    */
-  const write = (
+  const write = async (
     c: Context<AuthEnv>,
     teamId: string | undefined,
     fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
-  ): Promise<Response> =>
-    run(c, async (tx) => {
+  ): Promise<Response> => {
+    const res = await run(c, async (tx) => {
       const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
       if (opened === "not_found") throw notFound();
-      return fn(tx, opened.rev, opened.space, deps.clock());
+      const { rev, space } = opened;
+      const reply = await fn(tx, rev, space, deps.clock());
+      if (space.kind === "team" && reply.commit && !deps.syncGate!.spendWrite(c.get("userId"), space.teamId, await syncCost(tx, space, rev - 1))) {
+        throw err(429, "rate_limited", "Too many large changes to this team in the last hour");
+      }
+      return reply;
     });
+    if (res.status === 429) res.headers.set("Retry-After", "600");
+    return res;
+  };
 
   // ---- audit ----
 

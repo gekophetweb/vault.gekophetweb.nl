@@ -34,7 +34,7 @@ export async function guardedByEmail(
   opts: { emailWide?: boolean } = {},
 ): Promise<Response> {
   const { db, config } = deps;
-  const keys = lockKeys(config.preloginSecret, email.trim().toLowerCase(), clientIp(c));
+  const keys = lockKeys(config.preloginSecret, email.trim().toLowerCase(), clientIp(c), deps.clock());
   const r = await reserveAttempts(db, keys, deps.clock(), opts);
   if ("locked" in r) return lockedResponse(c, r.locked);
   let out: GuardOutcome;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SYNC_BYTES_PER_HOUR, SYNCS_AT_ONCE, SYNCS_WAITING, syncGate } from "../src/security/sync-gate.js";
+import { RESENT_BYTES_PER_HOUR, SMALL_SYNC_BYTES, SYNC_BYTES_PER_HOUR, SYNC_RESERVE_PER_HOUR, SYNCS_AT_ONCE, SYNCS_WAITING, syncGate } from "../src/security/sync-gate.js";
 
 describe("sync gate (eighth and ninth review)", () => {
   it("runs SYNCS_AT_ONCE syncs of an account at once; more wait their turn, up to SYNCS_WAITING", async () => {
@@ -34,7 +34,7 @@ describe("sync gate (eighth and ninth review)", () => {
     expect(gate.spend("u", "team", big)).toBe(false);
     // Small answers that still fit go on; the refused one charged nothing.
     expect(gate.spend("u", "team", SYNC_BYTES_PER_HOUR - fits * big)).toBe(true);
-    expect(gate.spend("u", "team", 1)).toBe(false);
+    expect(gate.spend("u", "team", big)).toBe(false);
     // The personal vault, another team, and another member of that team aren't touched.
     expect(gate.spend("u", null, big)).toBe(true);
     expect(gate.spend("u", "other", big)).toBe(true);
@@ -42,5 +42,34 @@ describe("sync gate (eighth and ninth review)", () => {
     // An hour later it is back.
     now.t += 3_600_001;
     expect(gate.spend("u", "team", big)).toBe(true);
+  });
+
+  it("a small answer still goes when the hour's bytes are used up, from a reserve of its own (security review 2026-12-23)", () => {
+    const now = { t: 0 };
+    const g = syncGate(() => new Date(now.t));
+    expect(g.spend("a", "team", SYNC_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spend("a", "team", SMALL_SYNC_BYTES + 1)).toBe(false);
+    const small = SYNC_RESERVE_PER_HOUR / SMALL_SYNC_BYTES;
+    for (let i = 0; i < small; i++) expect(g.spend("a", "team", SMALL_SYNC_BYTES)).toBe(true);
+    expect(g.spend("a", "team", SMALL_SYNC_BYTES)).toBe(false);
+    now.t += 3_600_001;
+    expect(g.spend("a", "team", SYNC_BYTES_PER_HOUR)).toBe(true);
+  });
+
+  it("what an account's writes make a team's members fetch is limited per account and team, below their sync budget", () => {
+    const now = { t: 0 };
+    const g = syncGate(() => new Date(now.t));
+    expect(RESENT_BYTES_PER_HOUR).toBeLessThan(SYNC_BYTES_PER_HOUR / 2);
+    for (let i = 0; i < 4; i++) {
+      expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
+      now.t += 600_000;
+    }
+    expect(g.spendWrite("a", "team", 1)).toBe(false);
+    expect(g.spendWrite("b", "team", 1)).toBe(true);
+    expect(g.spendWrite("a", "other", 1)).toBe(true);
+    // Apart from what the account itself syncs.
+    expect(g.spend("a", "team", SYNC_BYTES_PER_HOUR)).toBe(true);
+    now.t = 3_600_001;
+    expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
   });
 });

@@ -350,7 +350,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/login", ipRateLimit("login", limits.login, deps.clock), networkRateLimit("login", limits.login, deps.clock), async (c) => {
     const b = await parseBody(c, S.LoginRequest);
     const email = normEmail(b.email);
-    const keys = lockKeys(config.preloginSecret, email, clientIp(c));
+    const keys = lockKeys(config.preloginSecret, email, clientIp(c), deps.clock());
 
     // Before any Argon2 work: refuses while locked, otherwise counts this attempt up front, per
     // email and network and per email. Keyed by email (known or not) so a lock reveals nothing.
