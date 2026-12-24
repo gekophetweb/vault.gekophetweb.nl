@@ -232,6 +232,33 @@ describe("vault, team and feedback uploads", () => {
     expect((await held).status).toBe(429);
   });
 
+  it("of one account can't fill the memory while they are handled", async () => {
+    const app = new Hono<AuthEnv>();
+    app.use("*", async (c, next) => {
+      c.set("userId", c.req.header("x-user")!);
+      c.set("sessionId", c.req.header("x-user")!);
+      await next();
+    });
+    app.use("*", signedInUploads(1000)(900, (c) => c.json({}, 413)));
+    let handled: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (handled = r));
+    app.post("/", async (c) => {
+      if (c.req.header("x-user") === "big") await gate;
+      return c.body(null, 204);
+    });
+    const post = (user: string, size: number) => Promise.resolve(app.request("/", { method: "POST", headers: { "x-user": user }, body: "x".repeat(size) }));
+    // Arrived in full, so nothing of them can be cut off any more.
+    const held = Array.from({ length: 10 }, () => post("big", 100));
+    await pause(100);
+    expect((await post("small", 100)).status).toBe(204);
+    handled();
+    const answers = (await Promise.all(held)).map((r) => r.status);
+    expect(answers).toContain(204);
+    expect(answers).toContain(429);
+    // Alone, one as large as the route allows still goes in.
+    expect((await post("big", 900)).status).toBe(204);
+  });
+
   it("over a slow connection still arrive", async () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");

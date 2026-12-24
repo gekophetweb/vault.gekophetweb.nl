@@ -75,6 +75,16 @@ describe("limitedUrl", () => {
     expect(await as(url, (sql) => attempt(sql`truncate teams`))).toBe("42501");
   });
 
+  it("undoes what the user set for itself, and the groups it was put in", async () => {
+    const first = await limitedUrl(db, TEST_DATABASE_URL);
+    await as(first, (sql) => sql.unsafe(`alter role "${NAME}" set statement_timeout = '1ms'; alter role "${NAME}" in database "${new URL(TEST_DATABASE_URL).pathname.slice(1)}" set lock_timeout = '1ms'`));
+    await db.sql.unsafe(`grant pg_read_server_files, pg_monitor to "${NAME}"`);
+    const url = await limitedUrl(db, TEST_DATABASE_URL);
+    expect([...(await db.sql`select setconfig from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where rolname = ${NAME}`)]).toEqual([]);
+    expect([...(await db.sql`select roleid::regrole::text from pg_auth_members where member = ${NAME}::regrole`)]).toEqual([]);
+    expect(await as(url, (sql) => attempt(sql`select pg_sleep(0.05)`))).toBe("ok");
+  });
+
   it("keeps a login that isn't a superuser: it is limited already, and can't make users", async () => {
     const url = await limitedUrl(db, TEST_DATABASE_URL);
     const sql = postgres(url, { max: 1 });

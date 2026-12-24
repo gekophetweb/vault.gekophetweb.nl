@@ -19,7 +19,13 @@ export async function limitedUrl(db: Pick<Db, "sql">, adminUrl: string): Promise
   await db.sql.begin(async (sql) => {
     const found = await sql`select 1 from pg_roles where rolname = ${role}`;
     if (found.length === 0) await sql.unsafe(`create role ${r}`);
+    // What it set for itself, and groups it was put in, are gone too.
+    const groups = await sql<{ name: string }[]>`
+      select quote_ident(g.rolname) as name from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = (select oid from pg_roles where rolname = ${role})`;
+    for (const g of groups) await sql.unsafe(`revoke ${g.name} from ${r} cascade`);
     await sql.unsafe(`
+      alter role ${r} reset all;
+      alter role ${r} in database ${d} reset all;
       alter role ${r} with login nosuperuser nocreatedb nocreaterole noreplication nobypassrls noinherit password '${password}';
       revoke create, temporary on database ${d} from public;
       revoke create on schema public from public;

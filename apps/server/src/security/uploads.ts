@@ -153,12 +153,14 @@ type Upload = Meter & { owner: string; got: number; reading: boolean };
  *
  * `places`: how many uploads each key may have at once; the last key owns the bytes. Each `max` has its own bytes, so
  * account-key changes, the largest, can't keep the small requests out; with `shared` they are all together. `patient`: a
- * slow one has the full BODY_READ_MS, whatever its size.
+ * slow one has the full BODY_READ_MS, whatever its size. `share`: the part of `budget` one owner may hold with more than
+ * one upload; what has arrived in full can't be cut off any more, so without it a single account's requests that are
+ * being handled could keep everybody else out.
  */
 function limitedUploads<E extends Env>(
   places: (c: Context<E>) => [key: string, limit: number][],
   budget: number,
-  { shared = false, patient = false } = {},
+  { shared = false, patient = false, share = 1 } = {},
 ): Uploads<E> {
   const running = new Map<string, number>();
   const add = (key: string, n: number) => {
@@ -168,11 +170,16 @@ function limitedUploads<E extends Env>(
   };
   const memory = () => {
     const live = new Set<Upload>();
+    const owned = new Map<string, number>();
     let held = 0;
-    const release = (u: Upload) => {
-      held -= u.got;
-      u.got = 0;
+    const count = (u: Upload, n: number) => {
+      u.got += n;
+      held += n;
+      const all = (owned.get(u.owner) ?? 0) + n;
+      if (all > 0) owned.set(u.owner, all);
+      else owned.delete(u.owner);
     };
+    const release = (u: Upload) => count(u, -u.got);
     /** Cuts off the largest unfinished upload of whoever holds the most; false when there is none. */
     const makeRoom = (): boolean => {
       const reading = [...live].filter((u) => u.reading && u.got > 0);
@@ -187,8 +194,12 @@ function limitedUploads<E extends Env>(
       return true;
     };
     const keep = (u: Upload, n: number) => {
-      u.got += n;
-      held += n;
+      count(u, n);
+      const all = owned.get(u.owner)!;
+      if (all > budget * share && all > u.got) {
+        u.reading = false;
+        release(u);
+      }
       while (held > budget && makeRoom());
     };
     return { live, release, keep };
@@ -259,7 +270,7 @@ export const signedInUploads = (budget = UPLOAD_BYTES_IN_FLIGHT): Uploads<AuthEn
       [`a ${c.get("userId")}`, UPLOADS_PER_ACCOUNT],
     ],
     budget,
-    { shared: true, patient: true },
+    { shared: true, patient: true, share: 1 / 4 },
   );
 
 /** For requests nobody is signed in for yet: per network, before any rate limit has seen them. */
