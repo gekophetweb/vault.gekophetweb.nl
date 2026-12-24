@@ -133,7 +133,8 @@ export type StartingListOpts = {
 
 /**
  * §5.4: the list a device starts trusting from, signed by the admin whose safety number was checked.
- * Both lists must have members strictly ascending by userId (no duplicates). When `mustAddMe` is true
+ * Both lists must have members strictly ascending by userId (no duplicates); entries under another spelling of an id,
+ * which a `prev` from before that was refused may hold, are left out of it: they never count. When `mustAddMe` is true
  * the list must add me: a missing `prev` fails as `not_added` (fail closed), as does me already being in `prev`.
  * `mustAddMe` is false for a re-check and for seq 1.
  */
@@ -147,7 +148,7 @@ export async function verifyStartingList(
   const checkedB64 = toB64url(checkedAdmin.signPublicKey);
   if (list.body.signer !== checkedAdmin.userId) return { ok: false, reason: "not_checked_admin" };
 
-  if (!membersCanonical(list.body.members) || (prev && !membersCanonical(prev.body.members))) {
+  if (!membersCanonical(list.body.members) || (prev && !membersCanonical(prev.body.members.filter((m) => rosterIdCanonical(m.userId))))) {
     return { ok: false, reason: "members" };
   }
 

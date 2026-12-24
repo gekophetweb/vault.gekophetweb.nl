@@ -20,11 +20,13 @@ import {
   signRoster,
   toB64url,
   verifyRosterStep,
+  verifyStartingList,
   type RosterMember,
   type SignKeys,
   type SignedRoster,
 } from "@vault/core";
 import {
+  CHECK_OVERTAKEN,
   CHECK_REQUIRED,
   MEMBER_KEY_UNSIGNED,
   MemoryStorage,
@@ -1477,7 +1479,7 @@ describe("a member who left and is invited again (security review 2026-12-23)", 
     return { w, a, b, teamId, again, rewind, finish, state };
   }
 
-  it("can finish a check on a second device after the first one did", async () => {
+  it("is on the team on a second device whose own check the first one overtook", async () => {
     const { w, a, b, teamId, again, finish } = await returning();
     const other = await open(w, B);
     await other.sync();
@@ -1485,7 +1487,7 @@ describe("a member who left and is invited again (security review 2026-12-23)", 
     await finish();
     await b.sync();
     await other.sync();
-    expect(await late.submit(readOut(late, again.admin))).toBe(true);
+    await expect(late.submit(readOut(late, again.admin))).rejects.toMatchObject({ code: CHECK_OVERTAKEN });
     await other.sync();
     expect(other.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
     // Also once the lists went on.
@@ -1597,7 +1599,7 @@ describe("security review 2026-12-23, third round", () => {
     if (x.b.rejoinedTeams().length > 0) await x.b.acknowledgeTeam(x.teamId);
     expect(x.b.team(x.teamId)?.trustState).toBe("trusted");
     await x.phone.sync();
-    await passed(onPhone, admin);
+    await expect(onPhone.submitQr(admin.qr)).rejects.toMatchObject({ code: CHECK_OVERTAKEN });
     await x.phone.sync();
     if (x.phone.rejoinedTeams().length > 0) await x.phone.acknowledgeTeam(x.teamId);
     await x.b.sync();
@@ -1617,7 +1619,7 @@ describe("security review 2026-12-23, third round", () => {
     await x.b.sync();
     if (x.b.rejoinedTeams().length > 0) await x.b.acknowledgeTeam(x.teamId);
     await x.phone.sync();
-    await passed(onPhone, admin);
+    await expect(onPhone.submitQr(admin.qr)).rejects.toMatchObject({ code: CHECK_OVERTAKEN });
     await x.phone.sync();
     if (x.phone.rejoinedTeams().length > 0) await x.phone.acknowledgeTeam(x.teamId);
     await x.b.sync();
@@ -1818,6 +1820,57 @@ describe("security review 2026-12-23, third round", () => {
     });
   });
 
+  it.each([true, false])("L6: a re-invited member isn't put back on the old key by a check on a second device (space list during the check: %s)", async (during) => {
+    const { w, a, b, teamId } = await setup();
+    const phone = await openR(w, B);
+    await phone.sync();
+    const c1 = await a.confirm(teamId, B);
+    const m1 = await b.checkWithAdmin(teamId);
+    await passed(m1, c1);
+    await passed(c1, m1);
+    await c1.commit();
+    await b.sync();
+    const t = w.server.team(teamId);
+    const old = { row: { ...t.members.get(B)! }, lists: t.rosters.length, name: t.nameEnc };
+    await a.remove(teamId, B);
+    await a.invite(teamId, EMAIL[B]!);
+    if (!during) await phone.sync();
+    await phone.acceptInvite((await phone.invites())[0]!.id);
+    const c2 = await a.confirm(teamId, B);
+    const m2 = await phone.checkWithAdmin(teamId);
+    if (during) {
+      await phone.sync();
+      const kept = lists(phone).entry(teamId)?.trust;
+      await expect(m2.submitQr(c2.qr)).rejects.toMatchObject({ code: CHECK_OVERTAKEN });
+      expect(lists(phone).entry(teamId)?.trust).toEqual(kept);
+      // Started again, it works.
+      const m3 = await phone.checkWithAdmin(teamId);
+      await passed(m3, c2);
+    } else await passed(m2, c2);
+    await passed(c2, m2);
+    await c2.commit();
+    const now = { row: t.members.get(B)!, rosters: t.rosters, seq: t.rosterSeq, enc: t.rosterEnc, name: t.nameEnc, v: t.space.keyVersion };
+    // The server shows the phone the team as it was before the removal.
+    t.rosters = t.rosters.slice(0, old.lists);
+    t.rosterSeq = old.lists;
+    t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+    t.members.set(B, old.row);
+    t.nameEnc = old.name;
+    t.space.keyVersion = 1;
+    await phone.sync();
+    if (phone.rejoinedTeams().length > 0) await phone.acknowledgeTeam(teamId);
+    await phone.sync();
+    expect(phone.team(teamId)?.trustState).not.toBe("trusted");
+    t.rosters = now.rosters;
+    t.rosterSeq = now.seq;
+    t.rosterEnc = now.enc;
+    t.members.set(B, now.row);
+    t.nameEnc = now.name;
+    t.space.keyVersion = now.v;
+    await phone.sync();
+    expect(phone.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+  });
+
   describe("a second entry for one person under another spelling of their id", () => {
     /** The next list as admin B signs it, with B a second time in capitals. */
     async function doubled() {
@@ -1848,6 +1901,80 @@ describe("security review 2026-12-23, third round", () => {
       const keys = (a as unknown as { signKeys(): SignKeys }).signKeys();
       const next = await nextRoster(list, list.body.members, { userId: A, keys }, key, ref);
       expect(next.body.members.map((m) => m.userId)).toEqual([A, B]);
+    });
+
+    it("L4: is refused when it is new, instead of left out", async () => {
+      const { a, cur, list, key, ref } = await doubled();
+      const keys = (a as unknown as { signKeys(): SignKeys }).signKeys();
+      await expect(nextRoster(cur, list.body.members, { userId: A, keys }, key, ref)).rejects.toMatchObject({ code: ROSTER_INVALID });
+    });
+
+    it("L4: someone the server names in capitals gets no check and no key", async () => {
+      const { w, a, teamId } = await setup();
+      const dto = w.server.user(B).keys!;
+      const keys = await openSignKeys(w.keys[B]!, { signPublicKey: dto.signPublicKey!, signPrivateKeyEnc: dto.signPrivateKeyEnc! });
+      const api = (a as unknown as { api: AccountApi }).api;
+      const real = api.memberPublicKey.bind(api);
+      api.memberPublicKey = async (t, u) => ({
+        ...(await real(t, u.toLowerCase())),
+        keySig: signEncryptionKey(keys, u, fromB64url(dto.publicKey)),
+      });
+      await expect(a.confirm(teamId, B.toUpperCase())).rejects.toMatchObject({ code: ROSTER_INVALID });
+    });
+
+    it("L5: in the list before, doesn't keep a new member out", async () => {
+      const { w, a, list, key, ref } = await doubled();
+      const C = "0190a0a0-0000-7000-8000-0000000000c3";
+      w.server.addUser(C, "c@example.com");
+      w.keys[C] = generateKey();
+      await openR(w, C);
+      const dto = w.server.user(C).keys!;
+      const c = { userId: C, publicKey: dto.publicKey, signPublicKey: dto.signPublicKey!, keySig: dto.keySig! };
+      const keys = (a as unknown as { signKeys(): SignKeys }).signKeys();
+      const add = await nextRoster(list, [...list.body.members, { ...c, role: "member" }], { userId: A, keys }, key, ref);
+      const opts = { checkedAdmin: { userId: A, signPublicKey: keys.publicKey }, me: c, mustAddMe: true };
+      expect(await verifyStartingList(add, list, key, opts)).toEqual({ ok: true });
+      // Out of order is still refused.
+      const mixed = { ...list, body: { ...list.body, members: [...list.body.members].reverse() } };
+      expect(await verifyStartingList(add, mixed, key, opts)).toEqual({ ok: false, reason: "members" });
+    });
+
+    it("L5: goes with the admin's own hand-over, which their other device takes; anything else is still refused", async () => {
+      const { w, a, list, key, ref } = await doubled();
+      const oldKeys = (a as unknown as { signKeys(): SignKeys }).signKeys();
+      const { keys: newKeys } = await createSignKeys(w.keys[A]!);
+      const pub = w.server.user(A).keys!.publicKey;
+      const mine = { userId: A, publicKey: pub, signPublicKey: toB64url(newKeys.publicKey), keySig: signEncryptionKey(newKeys, A, fromB64url(pub)) };
+      const trust = { a: A, k: await signKeyHash(oldKeys.publicKey), s: list.body.seq, h: await rosterHash(list), at: "2026-01-01T00:00:00.000Z" };
+      const take = async (members: RosterMember[]) => {
+        const next = await nextRoster(list, members, { userId: A, keys: oldKeys }, key, ref);
+        const enc = async (l: SignedRoster) => ({ seq: l.body.seq, keyVersion: 1, rosterEnc: await encryptSignedRoster(key, ref, l) });
+        const rt = new RosterTrust(ref.teamId, mine, () => new Set([toB64url(oldKeys.publicKey)]));
+        return rt.adopt([await enc(list), await enc(next)], async () => key, trust, () => true);
+      };
+      const moved = list.body.members.map((m) => (m.userId === A ? { ...m, ...mine } : m));
+      expect((await take(moved)).state).toBe("trusted");
+      expect((await take(moved.filter((m) => m.userId !== B))).state).toBe("broken");
+      expect((await take(moved.map((m) => (m.userId === B ? { ...m, role: "member" as const } : m)))).state).toBe("broken");
+    });
+
+    it("L5: an admin who is only one by such an entry doesn't count as another who can sign", async () => {
+      const { a, list, cur, sign } = await doubled();
+      const only = (l: SignedRoster) => (a as unknown as { onlyAdminWhoCanSign(l: SignedRoster): Promise<boolean> }).onlyAdminWhoCanSign(l);
+      expect(await only(cur)).toBe(false);
+      const demoted = await sign(list, list.body.members.map((m) => (m.userId === B ? { ...m, role: "member" as const } : m)), A);
+      expect(await only(demoted)).toBe(true);
+    });
+
+    it("L5: one under this user's own id isn't taken for their entry", async () => {
+      const { a, teamId, list } = await doubled();
+      const other = list.body.members.find((m) => m.userId === B)!;
+      const planted = { ...list, body: { ...list.body, members: [{ ...other, userId: A.toUpperCase() }, ...list.body.members] } };
+      const space = (a as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(teamId) as unknown as {
+        checkOwnEntry(sc: unknown, now: SignedRoster, at: string): boolean;
+      };
+      const me = list.body.members.find((m) => m.userId === A)!;
+      expect(space.checkOwnEntry({ me: { userId: A, publicKey: me.publicKey, signPublicKey: me.signPublicKey } }, planted, "x")).toBe(true);
     });
   });
 });

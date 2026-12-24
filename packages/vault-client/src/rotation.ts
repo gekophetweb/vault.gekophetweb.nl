@@ -20,7 +20,7 @@ import {
   type TeamRef,
 } from "@vault/core";
 import type { AccountApi } from "./account.js";
-import { nextRoster } from "./roster-trust.js";
+import { listedEntry, nextRoster } from "./roster-trust.js";
 import type { Vault } from "./vault.js";
 
 export type RotateOutcome = "done" | "conflict";
@@ -286,7 +286,7 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     if (!sameKey(confirmedKey, m.publicKey)) {
       // A member who changed their encryption key (account-key new keypair design §3.4): taken only when their own
       // signing key, the one in the list this device trusts, vouches for it. Never on the server's word.
-      const entry = i.signed?.roster.body.members.find((x) => x.userId.toLowerCase() === m.userId!.toLowerCase());
+      const entry = listedEntry(i.signed?.roster, m.userId);
       const ownEntry = !!entry && entry.userId.toLowerCase() === i.userId.toLowerCase();
       if (i.signed?.rotateSignKey && ownEntry && m.signPublicKey && !sameKey(m.signPublicKey, entry!.signPublicKey)) {
         // This admin's own key change, in a team with another admin (no hand-over): the list still holds the former
