@@ -71,7 +71,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type VaultStorage } from "./storage.js";
+import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -428,7 +428,7 @@ export class VaultAccount {
    * CachedTeams.removedMembers). They make the team owe a rotation even when the server says none is
    * pending, and are never sealed the new key.
    */
-  private readonly removedMembers = new Map<string, Set<string>>();
+  private readonly removedMembers = new Map<string, Map<string, RemovalMark>>();
   /** While a team list the server just sent is applied (ActivateContext.serverAnswered). */
   private serverAnswered = false;
   /** See CachedTeams.removedUnlisted. */
@@ -1189,7 +1189,7 @@ export class VaultAccount {
    * when it is newer than the one recorded and rests on the same check (its `at` stays: the check's time).
    */
   private async recordVerified(id: string, roster: SignedRoster): Promise<void> {
-    await this.removalsDone(id);
+    await this.removalsDone(id, roster);
     await this.owedIfListed(id, roster);
     const t = this.teamTrust(id);
     if (!t || !this.spaces.get(id)?.roster?.rootedOn(t)) return;
@@ -1242,7 +1242,7 @@ export class VaultAccount {
       } else if (!this.owesRotation(s)) return null;
       // Removals this device still remembers go along with a new one: a server that quietly gave one of them access
       // back doesn't get them the new key because someone else is being removed now.
-      const removed = new Set([...(removing ?? []), ...(this.removedMembers.get(teamId) ?? [])]);
+      const removed = new Set([...(removing ?? []), ...(this.removedMembers.get(teamId)?.keys() ?? [])]);
       let outcome: RotateOutcome;
       const ready = this.unlockedSince();
       try {
@@ -2549,12 +2549,33 @@ export class VaultAccount {
    * Removals this device still owed that another admin finished: the lists just taken show the person off the team under
    * a new key. Owed any longer, this device would remove them again, unasked, once somebody let them back in (security
    * review 2026-12-23, third round). Kept as removed, so a list that has them again is told (`owedIfListed`).
+   *
+   * Only a departure in a later list than the one the removal was made from counts (fourth round): an earlier one is of
+   * the time before. And when this device didn't see every list since (after a restart it starts at the one the account
+   * verified last) while the team's key changed, it can't tell whether they left in between and were let back in: the
+   * admin is asked, by the same warning, instead of removing them.
    */
-  private async removalsDone(teamId: string): Promise<void> {
+  private async removalsDone(teamId: string, now: SignedRoster): Promise<void> {
     const owed = this.removedMembers.get(teamId);
-    const left = this.spaces.get(teamId)?.roster?.lastLeft();
-    const done = [...(owed ?? [])].filter((u) => left?.has(u));
-    if (!owed || done.length === 0) return;
+    const trust = this.spaces.get(teamId)?.roster;
+    if (!owed || !trust) return;
+    const { seq, keyVersion } = now.body;
+    const done: string[] = [];
+    let marked = false;
+    for (const [u, mark] of owed) {
+      const leftAt = trust.lastLeft().get(u);
+      const unseen = mark !== null && seq > mark.seq && trust.seenFrom() > mark.seq && keyVersion > mark.keyVersion;
+      if ((leftAt !== undefined && leftAt > (mark?.seq ?? 0)) || unseen) done.push(u);
+      else if (mark === null || seq > mark.seq) {
+        // Still a member up to here.
+        owed.set(u, { seq, keyVersion });
+        marked = true;
+      }
+    }
+    if (done.length === 0) {
+      if (marked) await this.saveCache();
+      return;
+    }
     const unlisted = this.removedUnlisted.get(teamId) ?? new Set<string>();
     for (const u of done) {
       owed.delete(u);
@@ -2598,8 +2619,9 @@ export class VaultAccount {
 
   private rememberRemoval(teamId: string, userIds: Iterable<string>): Promise<void> {
     return this.exclusive(async () => {
-      const set = this.removedMembers.get(teamId) ?? new Set<string>();
-      for (const u of userIds) set.add(u.toLowerCase());
+      const set = this.removedMembers.get(teamId) ?? new Map<string, RemovalMark>();
+      const list = this.spaces.get(teamId)?.roster?.current()?.body;
+      for (const u of userIds) set.set(u.toLowerCase(), list ? { seq: list.seq, keyVersion: list.keyVersion } : null);
       this.removedMembers.set(teamId, set);
       this.view = null;
       await this.saveCache();
@@ -3369,7 +3391,9 @@ export class VaultAccount {
       for (const id of cached.known ?? []) this.known.add(id);
       for (const id of cached.witnessed ?? []) this.witnessed.add(id);
       for (const id of cached.personal ?? []) this.personalIds.add(id);
-      for (const r of cached.removedMembers ?? []) this.removedMembers.set(r.teamId, new Set(r.userIds));
+      for (const r of cached.removedMembers ?? []) {
+        this.removedMembers.set(r.teamId, new Map(r.userIds.map((u, i) => [u, r.marks?.[i] ?? null])));
+      }
       for (const r of cached.removedUnlisted ?? []) this.removedUnlisted.set(r.teamId, new Set(r.userIds));
       for (const r of cached.removedBack ?? []) this.removedBack.set(r.teamId, new Set(r.userIds));
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
@@ -3458,7 +3482,7 @@ export class VaultAccount {
       dropped: [...this.tombstones].map(([teamId, highestVersion]) => ({ teamId, highestVersion })),
       ...(this.droppedCounts.size > 0 ? { droppedCounts: [...this.droppedCounts].map(([teamId, rows]) => ({ teamId, rows })) } : {}),
       personal: [...this.personalIds],
-      removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
+      removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids.keys()], marks: [...ids.values()] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedBack: [...this.removedBack].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       versionFloors: [...this.floors].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),

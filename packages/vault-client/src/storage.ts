@@ -86,6 +86,9 @@ export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (It
  */
 export type HandoverMark = { admin: string; seq: number; at: string; own: string | null };
 
+/** Up to which signed list someone being removed is known to be a member still; null: no signed list then. */
+export type RemovalMark = { seq: number; keyVersion: number } | null;
+
 /**
  * What a VaultAccount remembers of its teams between sessions: the team list as last seen (metadata
  * and ciphertext only) and every sealed team key it has received, per key version. Sealed keys open
@@ -122,7 +125,12 @@ export type CachedTeams = {
    * Members this device removed from a team (user ids) whose removal no key rotation has covered yet:
    * the team is rotated without them, whatever the server says. Absent in caches written before it.
    */
-  removedMembers?: { teamId: string; userIds: string[] }[];
+  removedMembers?: {
+    teamId: string;
+    userIds: string[];
+    /** Per user of `userIds`, up to which list they are known to be a member still. Absent in caches written before it. */
+    marks?: RemovalMark[];
+  }[];
   /**
    * People removed without a key change because the list this device trusted didn't have them (only invited). A later
    * trusted list that has them makes their removal owed (removedMembers): the server can't undo it by having hidden a

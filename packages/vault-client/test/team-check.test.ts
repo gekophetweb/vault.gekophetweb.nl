@@ -1731,6 +1731,93 @@ describe("security review 2026-12-23, third round", () => {
     expect(x.a.team(x.teamId)?.removedBack).toEqual([B]);
   });
 
+  describe("whose removal is done (security review 2026-12-23, fourth round)", () => {
+    const apiOf = (v: VaultAccount) => (v as unknown as { api: AccountApi }).api;
+    const status = (x: Awaited<ReturnType<typeof team>>) => x.w.server.team(x.teamId).members.get(B)?.status;
+    /** This device's removal of B stops halfway. */
+    async function halfway(x: Awaited<ReturnType<typeof team>>) {
+      const rotate = apiOf(x.a).rotateTeam;
+      apiOf(x.a).rotateTeam = async () => { throw new ApiError("internal", "x", 500); };
+      await expect(x.a.remove(x.teamId, B)).rejects.toBeDefined();
+      apiOf(x.a).rotateTeam = rotate;
+    }
+    /** `other` removes B, invites them again and checks with them. */
+    async function backIn(x: Awaited<ReturnType<typeof team>>, other: VaultAccount) {
+      await other.sync();
+      await other.remove(x.teamId, B);
+      await other.invite(x.teamId, EMAIL[B]!);
+      await x.b.acceptInvite((await x.b.invites())[0]!.id);
+      await x.b.sync();
+      const check = await other.confirm(x.teamId, B);
+      const mine = await x.b.checkWithAdmin(x.teamId);
+      await passed(mine, check);
+      await passed(check, mine);
+      await check.commit();
+      await other.sync();
+    }
+    /** The server quietly gives B access back and says no key change is owed. */
+    function quietlyBack(x: Awaited<ReturnType<typeof team>>) {
+      const t = x.w.server.team(x.teamId) as unknown as { rotationPending: boolean };
+      delete (x.w.server.team(x.teamId).members.get(B) as unknown as { suspended?: unknown }).suspended;
+      t.rotationPending = false;
+    }
+
+    it.each([false, true])("L3: someone let in again stays, after a restart (lists out of reach at the unlock: %s)", async (offline) => {
+      const x = await team();
+      const other = await openR(x.w, A);
+      await other.sync();
+      await halfway(x);
+      x.a.close();
+      await backIn(x, other);
+      const real = x.w.server.client(A);
+      let out = offline;
+      const api: AccountApi = { ...real, teamRosters: async (...q) => { if (out) throw new ApiError("network", "offline"); return real.teamRosters(...q); } };
+      const again = await open(x.w, A, x.storageA, true, api);
+      out = false;
+      for (let i = 0; i < 3; i++) await again.sync();
+      expect(status(x)).toBe("confirmed");
+      // The admin decides: this device can't show that they were removed in between.
+      expect(again.team(x.teamId)?.removedBack).toEqual([B]);
+    });
+
+    it("L2: an earlier departure in the same session doesn't count for a new removal", async () => {
+      const x = await team();
+      const other = await openR(x.w, A);
+      await backIn(x, other);
+      await x.a.sync();
+      await halfway(x);
+      quietlyBack(x);
+      for (let i = 0; i < 2; i++) await x.a.sync();
+      expect(status(x)).toBeUndefined();
+    });
+
+    it("an unfinished removal is still finished after a restart", async () => {
+      const x = await team();
+      await halfway(x);
+      quietlyBack(x);
+      x.a.close();
+      const again = await openR(x.w, A, x.storageA);
+      for (let i = 0; i < 2; i++) await again.sync();
+      expect(status(x)).toBeUndefined();
+    });
+
+    it("and after lists without a key change that another device took first", async () => {
+      const x = await team();
+      await x.a.setRole(x.teamId, B, "admin");
+      const other = await openR(x.w, A);
+      await other.sync();
+      await halfway(x);
+      quietlyBack(x);
+      x.a.close();
+      await other.sync();
+      await other.setRole(x.teamId, B, "member");
+      await other.sync();
+      const again = await openR(x.w, A, x.storageA);
+      for (let i = 0; i < 2; i++) await again.sync();
+      expect(status(x)).toBeUndefined();
+    });
+  });
+
   describe("a second entry for one person under another spelling of their id", () => {
     /** The next list as admin B signs it, with B a second time in capitals. */
     async function doubled() {

@@ -61,8 +61,10 @@ export class RosterTrust {
   private readonly commits = new Map<number, string>();
   /** The lists the last `adopt` took, oldest first. */
   private taken: SignedRoster[] = [];
-  /** Who a step of the last `adopt` took off the list under a new team key (lower-case ids). */
-  private readonly left = new Set<string>();
+  /** Who a step of the last `adopt` took off the list under a new team key (lower-case ids), and the `seq` of that list. */
+  private readonly left = new Map<string, number>();
+  /** The `seq` the last `adopt` (or `rootAt`) started from: every step after it was seen here, none before it. */
+  private from = 0;
 
   /**
    * `ownFormer`: the signing keys this account replaced (the space list's former keys), while signing-key rotation is
@@ -84,9 +86,17 @@ export class RosterTrust {
     return this.taken;
   }
 
-  /** Who the last `adopt` saw taken off the list with a key change: their removal is done, also when they are back since. */
-  lastLeft(): ReadonlySet<string> {
+  /**
+   * Who the last `adopt` saw taken off the list with a key change, and in which list: a removal from before that list is
+   * done, also when they are back since.
+   */
+  lastLeft(): ReadonlyMap<string, number> {
     return this.left;
+  }
+
+  /** The `seq` from which the last `adopt` saw every step (see `lastLeft`). */
+  seenFrom(): number {
+    return this.from;
   }
 
   /** True when the current list was rooted on this check (same `a`, `k` and `at`). */
@@ -113,6 +123,7 @@ export class RosterTrust {
     this.clear();
     this.cur = list;
     this.root = trust;
+    this.from = list.body.seq;
     this.commits.set(list.body.keyVersion, list.body.keyCommit);
   }
 
@@ -164,6 +175,7 @@ export class RosterTrust {
       if (rooted.state !== "trusted") return rooted;
       this.taken.push(this.cur!);
     }
+    this.from = this.cur!.body.seq;
     const s = trust.s ?? 0;
     for (const l of sorted) {
       const cur = this.cur!;
@@ -186,7 +198,7 @@ export class RosterTrust {
       if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
       if (next.body.keyVersion > cur.body.keyVersion) {
         const still = new Set(next.body.members.map((m) => m.userId.toLowerCase()));
-        for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.add(m.userId.toLowerCase());
+        for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.set(m.userId.toLowerCase(), next.body.seq);
       }
       this.cur = next;
       this.taken.push(next);

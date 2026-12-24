@@ -51,9 +51,13 @@ export function LoginPage() {
     }, LOGIN_ATTEMPT_TTL_MS);
     return () => clearTimeout(timer);
   }, [needCode]);
+  // Leaving the page ends the sign-in, also one the server hasn't answered yet.
   useEffect(
-    () => () => wipeAttempt(attempt),
-    [],
+    () => () => {
+      wipeAttempt(attempt);
+      session.cancelLogin();
+    },
+    [session],
   );
 
   const submit = async (e: FormEvent) => {
