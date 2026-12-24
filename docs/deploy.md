@@ -111,12 +111,15 @@ contains a migration (see below). Old images can be removed with `docker image p
 backup first when the release contains a migration, rebuilds, and waits until every container is healthy. When
 it does not get there it rolls back to the previous release, unless that release migrated the database: then it
 leaves it as it is and exits with an error, so you can fix forward or restore the backup. It never moves
-backwards, and stops when the checkout has local changes. It prints nothing when there is nothing new, so cron
+backwards, and stops when the checkout has local changes. New code is only installed when its tests passed on GitHub:
+it asks GitHub for the results of the CI jobs `check` and `e2e` (this needs `curl` on the server), waits for the next run while they are
+still running, and exits with an error when they failed or can't be looked up. `--skip-ci-check` installs it anyway. It prints nothing when there is nothing new, so cron
 only reports real updates and failures.
 
 ```sh
 sh docker/update.sh                  # newest release tag
 sh docker/update.sh --branch main    # follow a branch instead
+sh docker/update.sh --skip-ci-check  # by hand: also when the tests did not pass
 sh docker/update.sh --rebuild        # also rebuild without new code, for fresh base images
 ```
 
@@ -256,20 +259,27 @@ Stop the app first so nothing is connected, then drop and recreate the database 
 restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
 sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost, and
 signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
-and are sent after the next sign-in):
+and are sent after the next sign-in).
+
+Fill in the dump in the second block, in both places. The app only starts again when every step worked; when one fails,
+leave it stopped, fix the cause and run the second block again:
 
 ```sh
 docker compose stop app cloudflared
 docker compose exec db sh -c 'ls -l /backups/daily /backups/weekly /backups/manual'    # pick a dump
+```
+
+```sh
 docker compose exec db sh -c '
-  psql -U "$POSTGRES_USER" -d postgres \
+  test -s /backups/daily/<file>.dump &&
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
     -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
     -c "create database \"$POSTGRES_DB\"" &&
   pg_restore --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/daily/<file>.dump &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
     -c "UPDATE users SET sync_epoch = gen_random_uuid()::text;" \
     -c "UPDATE teams SET sync_epoch = gen_random_uuid()::text;" \
-    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"'
+    -c "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;"' &&
 docker compose start app cloudflared
 ```
 

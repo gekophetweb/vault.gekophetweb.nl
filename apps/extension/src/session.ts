@@ -13,6 +13,9 @@ const SYNC_SOON_MS = 1000;
 /** How far back the computer's clock may go between two looks before it counts as set back (lockDue). */
 const CLOCK_CORRECTION_MS = 30_000;
 
+/** The user chose "Start over" while the sign-in was on its way. */
+class LoginCancelled extends Error {}
+
 export type Phase = "loading" | "anon" | "locked" | "unlocked";
 export type SessionState = {
   phase: Phase;
@@ -113,6 +116,8 @@ export class ExtensionSession {
   private signingIn: string | null = null;
   /** Kept after `totp_required` so the code is sent with the same keys (Argon2 runs once). */
   private attempt: LoginAttempt | null = null;
+  /** Bumped at once by "Start over", not queued: a sign-in asked for before it opens nothing any more. */
+  private cancels = 0;
   private readonly listeners = new Set<() => void>();
   private readonly now: () => number;
   /** Every state-changing operation runs here, one after the other (restore first). */
@@ -203,10 +208,11 @@ export class ExtensionSession {
    * `totpRequired` turns true and this resolves: `submitTotp` finishes it.
    */
   signIn(email: string, password: string, answer?: KeyChangeAnswer): Promise<void> {
-    return this.run(() => this.doSignIn(email, password, answer));
+    const turn = this.cancels;
+    return this.run(() => this.doSignIn(email, password, answer, turn));
   }
 
-  private async doSignIn(email: string, password: string, answer?: KeyChangeAnswer): Promise<void> {
+  private async doSignIn(email: string, password: string, answer: KeyChangeAnswer | undefined, turn: number): Promise<void> {
     if (this.st.phase === "unlocked") throw new VaultError("signed_in", "Already signed in");
     this.dropAttempt();
     if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
@@ -215,11 +221,12 @@ export class ExtensionSession {
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
     const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, KDF_MIN);
     this.attempt = { email, authKey, wrapKey, oldWrapKeys, answer, salt: pre.salt, kdf: pre.kdf, at: this.now() };
-    await this.sendAttempt();
+    await this.sendAttempt(turn);
   }
 
   /** Sends the kept attempt again with the 2FA code. */
   submitTotp(code: string): Promise<void> {
+    const turn = this.cancels;
     return this.run(async () => {
       if (!this.attempt) throw new VaultError("no_login", "Sign in again");
       if (this.now() - this.attempt.at > LOGIN_ATTEMPT_TTL_MS) {
@@ -228,14 +235,14 @@ export class ExtensionSession {
         this.set({ ...this.st, totpRequired: false });
         throw new VaultError(LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE);
       }
-      await this.sendAttempt(code);
+      await this.sendAttempt(turn, code);
     });
   }
 
-  private async sendAttempt(totpCode?: string): Promise<void> {
+  private async sendAttempt(turn: number, totpCode?: string): Promise<void> {
     const a = this.attempt!;
     try {
-      await this.completeLogin(a, totpCode);
+      await this.completeLogin(a, turn, totpCode);
     } catch (e) {
       if (e instanceof ApiError && (e.code === "totp_required" || e.code === "totp_invalid")) {
         // The login request itself was refused: the attempt (and its wrapKey) stays for the code.
@@ -245,13 +252,19 @@ export class ExtensionSession {
       }
       this.dropAttempt();
       if (this.st.totpRequired) this.set({ ...this.st, totpRequired: false });
+      // Asked for by the user: nothing to report.
+      if (e instanceof LoginCancelled) return;
       throw e;
     }
     this.attempt = null; // completeLogin wiped its wrapKey
   }
 
-  /** Leaves the 2FA step: the kept attempt is wiped and the sign-in form is back. */
+  /**
+   * Leaves the 2FA step: the kept attempt is wiped and the sign-in form is back. A code already on its way opens nothing
+   * (security review 2026-12-23, fourth round).
+   */
   cancelSignIn(): Promise<void> {
+    this.cancels++;
     return this.run(async () => {
       if (!this.attempt && !this.st.totpRequired) return;
       this.dropAttempt();
@@ -266,7 +279,7 @@ export class ExtensionSession {
   }
 
   /** Sends the attempt and opens the account. Errors before the login response leave the attempt intact. */
-  private async completeLogin(a: LoginAttempt, totpCode?: string): Promise<void> {
+  private async completeLogin(a: LoginAttempt, turn: number, totpCode?: string): Promise<void> {
     const res = await this.api.login({
       email: a.email,
       authKey: a.authKey,
@@ -277,12 +290,16 @@ export class ExtensionSession {
     // From here the server holds a session for us: any failure below must end it again (unless
     // the server already ended it: then `epoch` moved on and its notice stays).
     const epoch = this.epoch;
+    const stillWanted = () => {
+      if (this.cancels !== turn) throw new LoginCancelled();
+    };
     try {
       this.signingIn = res.userId;
       this.accessToken = res.accessToken;
       // Not announced yet: listeners hear "unlocked" once the account is open.
       this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
       await this.tokenWrite(() => local.setRefreshToken(res.userId, res.refreshToken));
+      stillWanted();
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
       // The server never removes a signing key: an answer without the one this device had is refused.
@@ -310,7 +327,9 @@ export class ExtensionSession {
         // One signed-in user per browser profile: drop other users' refresh tokens.
         await this.tokenWrite(() => local.retainRefreshToken(res.userId));
         await local.setLastUser({ userId: res.userId, email: a.email });
+        stillWanted();
         await this.openAccount(res.userId, accountKey, res.keys, accountKeyVersion, true);
+        stillWanted();
         if (notice) this.set({ ...this.st, notice });
       } finally {
         accountKey.fill(0);
