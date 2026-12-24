@@ -308,7 +308,7 @@ describe("import page: target space", () => {
     await user.selectOptions(target, "Hobby");
     expect(screen.queryByText(/will see what you import/)).toBeNull();
     await user.selectOptions(target, "Team: Ops");
-    expect(screen.getByText("Everyone in Ops will see what you import here.")).toBeTruthy();
+    expect(screen.getByText("Everyone in Team: Ops will see what you import here.")).toBeTruthy();
     w.session.dispose();
   });
 

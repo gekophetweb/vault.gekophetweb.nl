@@ -345,12 +345,12 @@ export function VaultLayout() {
    * What the spaces shown say about the key this device holds for them (someone else may read what is saved there):
    * said here, where items are read and saved, not only on the Teams page (security review 2026-12-22, fourth round).
    */
-  const keyWarnings = shown.flatMap((s) => (s.team?.lastError && isTeamWarning(s.team.lastError) ? [{ id: s.id, name: s.name, error: s.team.lastError }] : []));
+  const keyWarnings = shown.flatMap((s) => (s.team?.lastError && isTeamWarning(s.team.lastError) ? [{ id: s.id, name: s.label, error: s.team.lastError }] : []));
   /**
    * What any vault says about the copies the server sent (an older one came back): for all of them, whatever is shown,
    * and apart from sync errors, which a server could cause to hide it (security review 2026-12-23).
    */
-  const copyWarnings = spaces.flatMap((s) => (s.status.warning ? [{ id: `${s.id}:copy`, name: s.name, error: s.status.warning }] : []));
+  const copyWarnings = spaces.flatMap((s) => (s.status.warning ? [{ id: `${s.id}:copy`, name: s.label, error: s.status.warning }] : []));
   /** What is wrong with the list of the user's teams, said whatever the sync pill shows. */
   const listError = account?.spaceListError() ?? null;
   const listWarnings = listError && listError.code !== "network" ? [{ id: "list", name: "Your teams", error: listError }] : [];

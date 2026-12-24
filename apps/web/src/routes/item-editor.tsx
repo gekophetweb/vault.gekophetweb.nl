@@ -355,7 +355,12 @@ function ItemEditor({ id }: { id: string | null }) {
       session.noteWrite();
       setSaved(draft);
       setStart(current(newId));
-      if (!id) navigate({ pathname: itemPath(newId), search: location.search }, { replace: true });
+      if (!id) {
+        // A link to a team that is gone made the item in My vault: kept, that team would be looked in for it.
+        const search = new URLSearchParams(location.search);
+        if (view.id === PERSONAL && spaceParam !== ALL_SPACES) search.delete("space");
+        navigate({ pathname: itemPath(newId), search: search.toString() }, { replace: true });
+      }
     } catch (err) {
       setError(describeError(err));
     } finally {

@@ -335,7 +335,7 @@ describe("VaultData", () => {
     const p = new FakeVault([], [], { pending: 0, rejected: 0, lastError: { code: "internal", message: "Server error" } });
     const t = new FakeVault([], [], { pending: 0, rejected: 0, lastError: older, warning: older });
     const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
-    expect(d.syncStatus()).toEqual({ pending: 0, error: "Server error", rejected: 0, warnings: ["T: The server brought back an older version."] });
+    expect(d.syncStatus()).toEqual({ pending: 0, error: "Server error", rejected: 0, warnings: ["Team: T: The server brought back an older version."] });
   });
 
   it("mismatchedTeams carries heldKeyMismatch", () => {
@@ -348,10 +348,10 @@ describe("VaultData", () => {
     const t = new FakeVault([]);
     const acc = new FakeAccount(new FakeVault([]), [{ id: "t", name: "T", unverified: false, vault: t, lastError: { code: "team_key_untrusted", message } }]);
     const d = setup(acc);
-    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0, warnings: [`T: ${message}`] });
+    expect(d.syncStatus()).toEqual({ pending: 0, error: null, rejected: 0, warnings: [`Team: T: ${message}`] });
     // A vault's own error comes next to it, before other team errors (a failed rotation).
     t.st = { pending: 0, rejected: 0, lastError: { message: "Can't reach the server" } };
-    expect(d.syncStatus()).toMatchObject({ error: "Can't reach the server", warnings: [`T: ${message}`] });
+    expect(d.syncStatus()).toMatchObject({ error: "Can't reach the server", warnings: [`Team: T: ${message}`] });
     t.st = { pending: 0, rejected: 0, lastError: null };
     acc.teamList = acc.teamList.map((x) => ({ ...x, lastError: { code: "conflict", message: "Rotation failed" } }));
     expect(d.syncStatus().error).toBe("Rotation failed");
@@ -369,7 +369,7 @@ describe("VaultData", () => {
     const listError = (code: string, message: string) => Object.assign(acc, { spaceListError: () => ({ code, message, at: "" }) });
     listError("space_list_rollback", "An older list came back");
     const d = setup(acc);
-    expect(d.syncStatus()).toMatchObject({ error: "Server error", warnings: ["Ops: about roster_untrusted", "Dev: about team_trust_conflict", "An older list came back"] });
+    expect(d.syncStatus()).toMatchObject({ error: "Server error", warnings: ["Team: Ops: about roster_untrusted", "Team: Dev: about team_trust_conflict", "An older list came back"] });
     // Not reaching the server is no warning.
     listError("network", "Network error");
     expect(d.syncStatus().warnings).toHaveLength(2);

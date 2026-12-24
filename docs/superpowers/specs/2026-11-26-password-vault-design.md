@@ -840,3 +840,15 @@ round says about reserving a body's stated length.
   (`unsyncedCount`).
 - **An import and a new item stay with the vault they started in (L8).** When it goes, the import stops and a new item can't
   be saved; one that comes back takes nothing over. The import button and the result name the vault.
+
+## Security review changes, 2026-12-24: review of the fourth-round fixes
+
+- **Save counts have an "unclear" order (`countOrder`).** This replaces the M3 rule of the fourth round, which a count planted
+  just below its boundary still got past: any rule that lets counts start again has such an edge. Counts from 2^20 on, which
+  no app reaches by itself, are always above ordinary ones, and start again at 2^20 after the top. Where either of two
+  counts can be the later one (among those, or next to one near the top), the served save goes in and the held one stays as
+  a conflict copy, with a warning. Nothing is sent back over it. An ordinary lower count is still an older save, and refused.
+  *Residual:* for an item with such a count, a server can show an older save again; the newer one is then in the copy. A
+  folder gets no copy, only the warning.
+- **Warnings, the export page, the import hint and the move target say "Team: X" too.**
+- **An item made from a link to a team that is gone opens in My vault once saved.**

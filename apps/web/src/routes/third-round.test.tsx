@@ -65,7 +65,7 @@ describe("export (M5, L6)", () => {
     const { w, download, user } = await teamExport();
     await user.type(screen.getByLabelText("Export password"), STRONG);
     await user.type(screen.getByLabelText("Repeat export password"), STRONG);
-    await user.click(screen.getByRole("button", { name: "Download encrypted export of Ops / Night" }));
+    await user.click(screen.getByRole("button", { name: "Download encrypted export of Team: Ops / Night" }));
     expect((await screen.findByRole("status")).textContent).toContain("Ops / Night");
     expect(download.mock.calls[0]![0]).toMatch(/^vault-export-Ops-Night-\d{4}-\d{2}-\d{2}\.json$/);
     expect((await importEncrypted(download.mock.calls[0]![1] as string, STRONG)).items.map((i) => i.payload.name)).toEqual(["Router"]);

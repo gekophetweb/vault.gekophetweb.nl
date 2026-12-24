@@ -408,14 +408,14 @@ export class VaultData {
       const st = s.vault.status();
       pending += st.pending;
       rejected += st.rejected;
-      if (st.warning) warnings.push(`${s.name}: ${st.warning.message}`);
+      if (st.warning) warnings.push(`${vaultLabel(s.name, s.kind === "team")}: ${st.warning.message}`);
       // The warning is in `lastError` too while nothing else is.
       if (!st.warning || st.lastError?.code !== st.warning.code) error ??= st.lastError?.message ?? null;
     }
     // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
     // another of the user's devices trusting a different key).
     for (const t of this.account()?.teams() ?? []) {
-      if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${t.name}: ${t.lastError.message}`);
+      if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${t.lastError.message}`);
     }
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) error ??= t.lastError.message;

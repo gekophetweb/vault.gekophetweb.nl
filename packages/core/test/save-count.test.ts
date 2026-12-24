@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { newItemPayload } from "../src/item.js";
-import { MAX_SAVE_COUNT, jumpedCount, nextCount, nextEditSeq, olderSave } from "../src/item.js";
-import { olderFolderName, packFolderName, unpackFolderName } from "../src/folder.js";
+import { MAX_SAVE_COUNT, forkedSave, jumpedCount, nextCount, nextEditSeq, olderSave } from "../src/item.js";
+import { forkedFolderName, olderFolderName, packFolderName, unpackFolderName } from "../src/folder.js";
 
 describe("item save count", () => {
   const at = (editSeq?: number) => ({ ...newItemPayload({ name: "x" }), ...(editSeq === undefined ? {} : { editSeq }) });
@@ -59,35 +59,59 @@ describe("save counts at the top (eighth review)", () => {
   it("a member's count just below the top doesn't freeze the count: the next saves count on from a new start (ninth review)", () => {
     const planted = newItemPayload({ name: "m", editSeq: MAX_SAVE_COUNT - 1 });
     const first = nextEditSeq(planted);
-    expect(first).toBe(2 ** 19);
+    expect(first).toBe(2 ** 20);
     const a = newItemPayload({ name: "a", editSeq: first });
     const b = newItemPayload({ name: "b", editSeq: nextEditSeq(a) });
-    // The later honest save is newer than the earlier one: a server serving `a` in place of `b` is caught.
-    expect(olderSave(b, a)).toBe(true);
+    // A server serving `a` in place of `b` is caught: both are kept, and it is told.
+    expect(forkedSave(b, a)).toBe(true);
+    expect(forkedSave(b, { ...b, editSeq: first })).toBe(false);
     expect(nextCount(MAX_SAVE_COUNT)).toBe(1);
   });
 });
 
 describe("a count that started again (security review 2026-12-23, third round)", () => {
-  const of = (editSeq: number) => newItemPayload({ name: "x", editSeq });
+  const of = (editSeq: number) => newItemPayload({ name: `x${editSeq}`, editSeq });
   const top = MAX_SAVE_COUNT - 1;
 
-  it("a save counted from 1 after one at the top is the newer of the two", () => {
-    expect(olderSave(of(top), of(1))).toBe(false);
-    expect(olderSave(of(1), of(top))).toBe(true);
-    expect(olderFolderName({ name: "a", seq: top }, { name: "b", seq: 1 })).toBe(false);
-    expect(olderFolderName({ name: "a", seq: 1 }, { name: "b", seq: top })).toBe(true);
+  it("a save counted from 1 (older apps) and one at the top: either can be the later, so both are kept", () => {
+    for (const [h, s] of [[top, 1], [1, top]] as const) {
+      expect(olderSave(of(h), of(s))).toBe(false);
+      expect(forkedSave(of(h), of(s))).toBe(true);
+      expect(olderFolderName({ name: "a", seq: h }, { name: "b", seq: s })).toBe(false);
+      expect(forkedFolderName({ name: "a", seq: h }, { name: "b", seq: s })).toBe(true);
+    }
   });
 
   it("the next save counts above the newest of its counts, also across the start", () => {
-    expect(nextCount(1, top)).toBe(2);
-    expect(nextCount(top, 1)).toBe(2);
+    expect(nextCount(1, top)).toBe(2 ** 20);
+    expect(nextCount(top, 1)).toBe(2 ** 20);
+    expect(nextCount(2 ** 20 + 4, top)).toBe(2 ** 20 + 5);
     expect(nextCount(3, 9)).toBe(10);
   });
 });
 
+describe("counts no app reaches by itself (review of the fourth round)", () => {
+  const of = (editSeq: number) => newItemPayload({ name: `x${editSeq}`, editSeq });
+
+  it("never older than ordinary ones, whatever was planted", () => {
+    for (const planted of [2 ** 20 - 1, 2 ** 51, MAX_SAVE_COUNT - 2 ** 20 - 1, MAX_SAVE_COUNT - 1]) {
+      const next = nextCount(planted);
+      expect(olderSave(of(1), of(next))).toBe(false);
+      expect(nextCount(next)).toBeGreaterThan(next);
+    }
+  });
+
+  it("among themselves a lower one is another save, not an older one; an ordinary one is still older", () => {
+    expect(olderSave(of(2 ** 51), of(2 ** 20 + 3))).toBe(false);
+    expect(forkedSave(of(2 ** 51), of(2 ** 20 + 3))).toBe(true);
+    expect(olderSave(of(2 ** 51), of(4))).toBe(true);
+    expect(forkedSave(of(2 ** 51), of(4))).toBe(false);
+    expect(forkedFolderName({ name: "a", seq: 2 ** 51 }, { name: "b", seq: 2 ** 20 })).toBe(true);
+  });
+});
+
 describe("a count planted anywhere (security review 2026-12-23, fourth round)", () => {
-  const of = (editSeq: number) => newItemPayload({ name: "x", editSeq });
+  const of = (editSeq: number) => newItemPayload({ name: `x${editSeq}`, editSeq });
 
   it("halfway round: every later save stays newer than the first ones", () => {
     let count = 2 ** 51 - 1;
@@ -100,7 +124,8 @@ describe("a count planted anywhere (security review 2026-12-23, fourth round)", 
 
   it("just below the top: the count starts again above every honest count there was", () => {
     const again = nextCount(MAX_SAVE_COUNT - 1);
-    expect(olderSave(of(again), of(MAX_SAVE_COUNT - 1))).toBe(true);
+    expect(forkedSave(of(again), of(MAX_SAVE_COUNT - 1))).toBe(true);
+    expect(forkedSave(of(MAX_SAVE_COUNT - 1), of(again))).toBe(true);
     for (const old of [1, 5, 10_000]) expect(olderSave(of(old), of(again))).toBe(false);
     expect(olderSave(of(again), of(10_000))).toBe(true);
   });

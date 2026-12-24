@@ -115,8 +115,12 @@ describe("a member's count just below the top", () => {
     await b.sync();
     await a.saveItem(id, login("NEW"), null);
     for (const v of [a, b, a, b]) await v.sync();
-    for (const v of [a, b]) expect(passwords(v)).toEqual(["NEW"]);
-    expect(passwords(await open(api, key).then(async (d) => (await d.sync(), d)))).toEqual(["NEW"]);
+    // What B held stays as a conflict copy: after a count at the top nothing says which save is the later one.
+    for (const v of [a, b, await open(api, key)]) {
+      await v.sync();
+      expect(v.items().find((i) => i.id === id)?.payload.password).toBe("NEW");
+      expect(passwords(v)).toEqual(["NEW", "p0"]);
+    }
   });
 });
 

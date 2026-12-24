@@ -259,7 +259,7 @@ export function ImportPage() {
                 </option>
               ))}
             </select>
-            {view.team?.kind === "team" && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
+            {view.team?.kind === "team" && <p className="hint">Everyone in {view.label} will see what you import here.</p>}
             <TeamKeyWarning team={view.team} />
           </div>
           <div className="field">

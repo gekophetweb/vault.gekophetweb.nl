@@ -151,3 +151,26 @@ describe("the chosen vault stays the chosen one (L8)", () => {
     w.session.dispose();
   });
 });
+
+describe("review of the fourth round", () => {
+  it("export says which one is a team", async () => {
+    const w = await teamWorld();
+    const team = await sharedTeam(w, "My vault", "admin");
+    renderAt(w.session, `/vault/export?space=${team}`);
+    await userEvent.setup().click(await screen.findByRole("radio", { name: "Export this team" }));
+    expect(screen.getByRole("button", { name: "Download encrypted export of Team: My vault" })).toBeTruthy();
+    expect(screen.getByText(/^Every item and folder of Team: My vault\./)).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("a new item from a link to a team that is gone opens in My vault once saved", async () => {
+    const w = await teamWorld();
+    renderAt(w.session, "/vault/new?space=0190a000-0000-7000-8000-00000000dead");
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Name"), "Private");
+    await user.click(screen.getByRole("button", { name: "Save item" }));
+    expect(await screen.findByRole("heading", { name: "Private" })).toBeTruthy();
+    expect(screen.queryByText("Item not found")).toBeNull();
+    w.session.dispose();
+  });
+});

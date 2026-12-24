@@ -85,7 +85,7 @@ const PURGED = "purged";
 /** The notice for a row that came back as an older save than the copy this device had to drop (see Vault.dropped). */
 export const OLDER_COPY_RETURNED = "older_copy_returned";
 
-/** The notice for a save the server replaced by another one with the same count (see `forkedSave`). */
+/** The notice for a save the server replaced by another one that may be the later (see `forkedSave`). */
 export const FORKED_SAVE = "forked_save";
 
 /** Marks the counts of discarded saves (Vault.discarded) among those kept of a space dropped here (`heldCounts`). */
@@ -2058,7 +2058,7 @@ export class Vault {
    * - "unreadable": the same in a team, where it can also be under a new team key this device doesn't have yet. The
    *   held copy stays, and is judged again under that key.
    * - "unknown": this vault is locked, or was during the check. As above.
-   * - "fork": another save with the same count (see `forkedSave`).
+   * - "fork": another save, and the counts don't say which is later (see `forkedSave`).
    * - "jump": it is taken, but its count went up as no app does (see `jumpedCount`): the user is told.
    * - "take": anything else, also when the held copy doesn't open itself, or the served one needs a newer app.
    */

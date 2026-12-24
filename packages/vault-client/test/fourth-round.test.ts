@@ -200,3 +200,84 @@ describe("a folder restored on a device that is behind (L1)", () => {
     }
   });
 });
+
+describe("a count planted at any edge (M3, review of the fix)", () => {
+  const TOP = 2 ** 52;
+  const EDGES = [2 ** 19 - 1, 2 ** 20 - 2, 2 ** 20 - 1, 2 ** 20, 2 ** 21 - 1, 2 ** 51 - 1, TOP - 2 ** 20 - 2, TOP - 2 ** 20 - 1, TOP - 2 ** 20, TOP - 3, TOP - 2, TOP - 1];
+  async function world() {
+    const api = new FakeApi();
+    const key = generateKey();
+    const [a, phone, other] = [await openOwn(api, key), await openOwn(api, key), await openOwn(api, key)];
+    const id = await a.saveItem(null, login("Bank", "OLD"), null);
+    for (const v of [a, phone, other]) await v.sync();
+    /** What any member can do with an app of their own: an ordinary save with a count of their choice. */
+    const plant = async (editSeq: number, password = "OLD") => {
+      api.itemRows.set(id, { ...api.itemRows.get(id)!, ...(await encryptItem(key, id, login("Bank", password, { editSeq }))), revision: ++api.revision });
+    };
+    const save = async (...all: string[]) => {
+      for (const p of all) {
+        await a.saveItem(id, login("Bank", p), null);
+        await a.sync();
+      }
+    };
+    /** Everybody syncs until nothing changes; then the item itself must hold `password` everywhere. */
+    const settles = async (password: string) => {
+      for (let i = 0; i < 3; i++) for (const v of [phone, other, a]) await v.sync();
+      const before = api.revision;
+      for (const v of [phone, other, a]) await v.sync();
+      expect(api.revision).toBe(before);
+      for (const v of [phone, other, a]) expect(v.items().find((i) => i.id === id)?.payload.password).toBe(password);
+    };
+    return { api, a, phone, other, id, plant, save, settles };
+  }
+
+  it.each(EDGES)("%d: the new password wins, on a device that missed it all and on one that saw the plant", async (count) => {
+    const { a, other, plant, save, settles } = await world();
+    await plant(count);
+    await a.sync();
+    await other.sync();
+    await save("N1", "N2", "NEW");
+    await settles("NEW");
+  });
+
+  it("planted twice, with a device that was away in between", async () => {
+    const { a, other, plant, save, settles } = await world();
+    await plant(2 ** 51);
+    await a.sync();
+    await other.sync();
+    await plant(TOP - 1);
+    await a.sync();
+    await save("N1");
+    await plant(2 ** 51 - 3, "N1");
+    await a.sync();
+    await save("NEW");
+    await settles("NEW");
+  });
+
+  it.each([2 ** 51 + 5, TOP - 1])("a server serving the planted copy (%d) again never loses the new password", async (count) => {
+    const { api, a, id, plant, save } = await world();
+    await plant(TOP - 1);
+    await a.sync();
+    await save("NEW");
+    await plant(count);
+    for (let i = 0; i < 3; i++) await a.sync();
+    expect(passwords(a)).toContain("NEW");
+    expect(a.status().warning?.code).toBe("forked_save");
+    expect(api.itemRows.get(id)).toBeTruthy();
+  });
+
+  it("after the count started again, a save each time is no conflict each time", async () => {
+    const { a, other, plant, save, settles } = await world();
+    await plant(TOP - 1);
+    await a.sync();
+    await save("N1");
+    await other.sync();
+    const copies = other.items().length;
+    for (const p of ["N2", "N3", "NEW"]) {
+      await save(p);
+      await other.sync();
+    }
+    await settles("NEW");
+    expect(other.items().length).toBe(copies);
+  });
+});
