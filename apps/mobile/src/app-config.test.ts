@@ -60,6 +60,10 @@ describe("app.config", () => {
     expect((await load()).plugins).toContain("./plugins/with-own-task");
   });
 
+  it("registers the plugin that keeps the app's data out of phone-to-phone transfers", async () => {
+    expect((await load()).plugins).toContain("./plugins/with-no-transfer");
+  });
+
   it("allows plain http only in development builds", async () => {
     vi.stubEnv("APP_VARIANT", "");
     expect((await load()).extra?.devHttp).toBe(false);

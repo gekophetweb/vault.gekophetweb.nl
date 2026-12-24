@@ -5,6 +5,7 @@ import { TotpSecretError } from "../totp/base32.js";
 import { parseTotpInput } from "../totp/otpauth.js";
 import { TotpConfigSchema, type TotpConfig } from "../totp/schema.js";
 import { DEFAULT_IMPORT_LIMITS, type ImportLimits, type ImportResult, type ParseOptions } from "./types.js";
+import { withoutTrailing } from "../trailing.js";
 
 export function resolveLimits(opts?: ParseOptions): ImportLimits {
   return { ...DEFAULT_IMPORT_LIMITS, ...opts?.limits };
@@ -157,7 +158,7 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /** Standard or URL-safe base64, padded or not. Returns undefined on invalid input. */
 export function fromBase64(s: string): Uint8Array | undefined {
-  const clean = s.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+  const clean = withoutTrailing(s, "=").replace(/-/g, "+").replace(/_/g, "/");
   if (clean.length % 4 === 1) return undefined;
   const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
   let acc = 0;
