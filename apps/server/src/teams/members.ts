@@ -5,7 +5,7 @@ import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditIn, auditReq, clientIp, type AuditReq } from "../audit.js";
+import { auditIn, auditReq, clientIp, type AuditReq } from "../audit.js";
 import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInviteMails, teamInvites, teamRosters, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
@@ -895,13 +895,15 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!inviteId) return nf(c);
     const [me] = await db.orm.select({ email: users.email }).from(users).where(eq(users.id, c.get("userId")));
     if (!me) return nf(c);
-    const rows = await db.orm
-      .delete(teamInvites)
-      .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email))))
-      .returning({ id: teamInvites.id, teamId: teamInvites.teamId });
-    if (rows.length === 0) return nf(c);
-    await audit(db, c.get("userId"), "team_invite_declined", auditReq(c, deps.config.preloginSecret), rows[0]!.teamId);
-    return c.body(null, 204);
+    const out = await inTx(deps, c, async (tx) => {
+      const [gone] = await tx
+        .delete(teamInvites)
+        .where(and(eq(teamInvites.id, inviteId), eq(teamInvites.email, normEmail(me.email))))
+        .returning({ teamId: teamInvites.teamId });
+      if (!gone) throw new Stop(nf(c));
+      await auditIn(tx, c.get("userId"), "team_invite_declined", auditReq(c, deps.config.preloginSecret), gone.teamId);
+    });
+    return out instanceof Response ? out : c.body(null, 204);
   });
 
   return app;

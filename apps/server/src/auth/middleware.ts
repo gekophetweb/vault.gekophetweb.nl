@@ -45,6 +45,17 @@ export async function stillSignedIn(tx: Tx, c: Context<AuthEnv>): Promise<boolea
   return !!s;
 }
 
+/** Thrown inside a write transaction to roll it back: its session was signed out meanwhile. The route answers 401. */
+export class SignedOut extends Error {}
+
+/** A write that needs no password: in a transaction that only commits while the session is still signed in. */
+export const signedInTx = <T>(deps: Pick<AppDeps, "db">, c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T> =>
+  deps.db.orm.transaction(async (tx) => {
+    const out = await fn(tx);
+    if (!(await stillSignedIn(tx, c))) throw new SignedOut();
+    return out;
+  });
+
 /**
  * Use after requireAuth. Reads the flag on every request (not from the token), so a revocation
  * takes effect at once. Non-operators get 404, so the operator routes are not discoverable.

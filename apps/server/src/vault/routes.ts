@@ -6,8 +6,8 @@ import type { Context } from "hono";
 import type { z } from "zod";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq, clientIp } from "../audit.js";
-import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
+import { auditIn, auditReq, clientIp } from "../audit.js";
+import { SignedOut, requireAuth, signedInTx, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
 import { folders, items, spaceMoves, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
@@ -109,6 +109,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   for (const path of ["/sync", "/items/*", "/folders/*", "/audit/*"]) app.use(path, ...guard);
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof SignedOut) return fail(c, 401, "unauthorized", "Authentication required");
     if (e instanceof IpRestricted) return ipRestrictedResponse(c);
     console.error("vault route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
@@ -212,15 +213,17 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const { kind, teamId } = await parseBody(c, S.RecordExportRequest);
     const userId = c.get("userId");
     const req = auditReq(c, deps.config.preloginSecret);
-    if (teamId === undefined) {
-      await audit(db, userId, kind === "plain" ? "export_plain" : "export_encrypted", req);
-      return c.body(null, 204);
-    }
-    const team = teamId.toLowerCase();
-    const access = await db.orm.transaction((tx) => teamAccess(tx, userId, team, clientIp(c)));
-    if (access?.role !== "admin") return fail(c, 404, "not_found", "Not found");
-    await audit(db, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
-    return c.body(null, 204);
+    const team = teamId?.toLowerCase();
+    const logged = await signedInTx(deps, c, async (tx) => {
+      if (team === undefined) {
+        await auditIn(tx, userId, kind === "plain" ? "export_plain" : "export_encrypted", req);
+        return true;
+      }
+      if ((await teamAccess(tx, userId, team, clientIp(c)))?.role !== "admin") return false;
+      await auditIn(tx, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
+      return true;
+    });
+    return logged ? c.body(null, 204) : fail(c, 404, "not_found", "Not found");
   });
 
   // ---- sync ----

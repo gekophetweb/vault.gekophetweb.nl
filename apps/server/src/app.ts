@@ -1,5 +1,4 @@
 import { Hono, type Context } from "hono";
-import { bodyLimit } from "hono/body-limit";
 import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
@@ -17,7 +16,7 @@ import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import { syncGate, type SyncGate } from "./security/sync-gate.js";
-import { accountUploads } from "./security/uploads.js";
+import { accountUploads, authUploads } from "./security/uploads.js";
 import { ProxyTrust } from "./security/proxy-trust.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
@@ -63,7 +62,7 @@ export function createApp(given: AppDeps): Hono {
 
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
-  app.use("/api/auth/*", bodyLimit({ maxSize: AUTH_BODY_BYTES, onError: bodyLimitError }));
+  app.use("/api/auth/*", authUploads()(AUTH_BODY_BYTES, bodyLimitError));
   // Every account route needs a session: first, so nothing of a body is read for anyone else (security review 2026-12-23).
   app.use("/api/account/*", requireAuth(deps));
   const uploads = accountUploads();

@@ -5,7 +5,7 @@ import * as S from "@vault/api-client";
 import { KdfParamsError, assertKdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
-import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
+import { SignedOut, requireAuth, signedInTx, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
@@ -17,13 +17,9 @@ import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } fro
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
-import type { Tx } from "../vault/revision.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const normEmail = (e: string): string => e.trim().toLowerCase();
-
-/** Thrown inside a write transaction to roll it back: its session was signed out meanwhile. */
-class SignedOut extends Error {}
 
 /** Thrown inside the account-delete transaction to roll it back. */
 class LastAdmin extends Error {}
@@ -162,14 +158,6 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return u;
   };
 
-  /** A write that needs no password: in a transaction that only commits while the session is still signed in. */
-  const signedInTx = <T>(c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T> =>
-    db.orm.transaction(async (tx) => {
-      const out = await fn(tx);
-      if (!(await stillSignedIn(tx, c))) throw new SignedOut();
-      return out;
-    });
-
   app.get("/", auth, async (c) => {
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
@@ -234,7 +222,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
   app.put("/keys", auth, async (c) => {
     const b = await parseBody(c, S.PutUserKeysRequest);
-    const rows = await signedInTx(c, (tx) =>
+    const rows = await signedInTx(deps, c, (tx) =>
       tx
         .insert(userKeys)
         .values({ userId: c.get("userId"), ...b })
@@ -260,7 +248,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     // Under the user row lock, and only under the current account key: this key is never replaced, so one wrapped
     // under a key that a re-encryption just retired could never be opened again.
-    const rows = await signedInTx(c, async (tx) => {
+    const rows = await signedInTx(deps, c, async (tx) => {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;
@@ -284,7 +272,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
     const userId = c.get("userId");
-    const put = await signedInTx(c, async (tx) => {
+    const put = await signedInTx(deps, c, async (tx) => {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;

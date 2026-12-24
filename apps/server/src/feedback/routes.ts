@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { requireAuth, type AuthEnv } from "../auth/middleware.js";
+import { SignedOut, requireAuth, signedInTx, type AuthEnv } from "../auth/middleware.js";
 import { feedbackMessages, feedbackThreads, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit, type RateLimitSpec } from "../security/rate-limit.js";
@@ -72,6 +72,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
   );
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof SignedOut) return fail(c, 401, "unauthorized", "Authentication required");
     console.error("feedback route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -86,7 +87,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.CreateFeedbackRequest);
     const userId = c.get("userId");
     const now = deps.clock();
-    const out = await db.orm.transaction(async (tx) => {
+    const out = await signedInTx(deps, c, async (tx) => {
       // The user row lock serializes this user's creates, so the open-thread cap cannot be raced.
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
       const [open] = await tx
@@ -205,7 +206,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.FeedbackReplyRequest);
     const userId = c.get("userId");
     const now = deps.clock();
-    const out = await db.orm.transaction(async (tx) => {
+    const out = await signedInTx(deps, c, async (tx) => {
       // Lock the thread row: a status change to closed and this reply cannot interleave.
       const [t] = await tx
         .select({ status: feedbackThreads.status })

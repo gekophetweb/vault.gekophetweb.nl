@@ -26,7 +26,7 @@ export type RateLimits = {
    * A whole vault (64 MiB in ~400 KB batches) is about 170 of them.
    */
   keyRotationRows: RateLimitSpec;
-  /** Account changes, per account: password, recovery key, 2FA, deletion, account-key change (each runs Argon2, mails or audits). */
+  /** Account changes, per session (an account gets ACCOUNT_LIMIT_FACTOR times as many): password, recovery key, 2FA, deletion, account-key change (each runs Argon2, mails or audits). */
   accountChange: RateLimitSpec;
   /** Reported exports, per account (each adds a row to the activity log). */
   exportLog: RateLimitSpec;
@@ -38,7 +38,7 @@ export type RateLimits = {
   feedbackRead: RateLimitSpec;
 };
 
-/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour, reading a feedback conversation 60/min per account. */
+/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour per session, 90 per account): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour, reading a feedback conversation 60/min per account. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -163,20 +163,35 @@ export function networkRateLimit(route: string, spec: RateLimitSpec, now: () => 
   });
 }
 
+/** How many times the limit of one session a whole account gets (see accountRateLimit). */
+export const ACCOUNT_LIMIT_FACTOR = 3;
+
 /**
- * Per signed-in account (after requireAuth): one budget for every account change `route` names, so a stolen session
- * can't keep the server hashing, mailing or auditing for it.
+ * Per signed-in session (after requireAuth): one budget for every account change `route` names, so a stolen session
+ * can't keep the server hashing, mailing or auditing for it. The account has its own, ACCOUNT_LIMIT_FACTOR times as
+ * high: with only that one, a stolen session kept its owner from changing the password for an hour, also after it was
+ * signed out (security review 2026-12-23, fourth round).
  */
 export function accountRateLimit(
   route: string,
   deps: { rateLimits?: Partial<RateLimits> | undefined; clock: () => Date },
 ): MiddlewareHandler {
-  return rateLimit({
+  const spec = { ...DEFAULT_RATE_LIMITS.accountChange, ...deps.rateLimits?.accountChange };
+  const perSession = rateLimit({ key: (c) => `${String(c.get("sessionId"))}|session|${route}`, ...spec, now: deps.clock });
+  const perAccount = rateLimit({
     key: (c) => `${String(c.get("userId"))}|account|${route}`,
-    ...DEFAULT_RATE_LIMITS.accountChange,
-    ...deps.rateLimits?.accountChange,
+    ...spec,
+    limit: spec.limit * ACCOUNT_LIMIT_FACTOR,
     now: deps.clock,
   });
+  // The session first: what it is refused doesn't count for the account.
+  return async (c, next) => {
+    let res: Response | void = undefined;
+    const refused = await perSession(c, async () => {
+      res = await perAccount(c, next);
+    });
+    return refused ?? res;
+  };
 }
 
 export function ipRateLimit(route: string, spec: RateLimitSpec, now: () => Date): MiddlewareHandler {
