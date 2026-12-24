@@ -11,18 +11,18 @@ export type RateLimits = {
   refresh: RateLimitSpec;
   /** Team invites (each may send a mail). */
   invite: RateLimitSpec;
-  /** Team role changes, per account (each signed one adds a member list that is kept). */
+  /** Team role changes, per session (an account gets ACCOUNT_LIMIT_FACTOR times as many, as in all of these up to keyRotationRows; each signed one adds a member list that is kept). */
   roleChange: RateLimitSpec;
-  /** Team key rotations, per account (each is up to a whole team in size). */
+  /** Team key rotations, per session (each is up to a whole team in size). */
   rotate: RateLimitSpec;
-  /** Team notes changes, per account (each body is up to the notes maximum). */
+  /** Team notes changes, per session (each body is up to the notes maximum). */
   teamNotes: RateLimitSpec;
-  /** Team renames and member confirms, per account (tenth review): each makes every member sync, a confirm adds a list for good. */
+  /** Team renames and member confirms, per session (tenth review): each makes every member sync, a confirm adds a list for good. */
   teamChange: RateLimitSpec;
   /** Emptying a team's trash (ninth review): each one makes every member's next team sync a full one. */
   teamEmptyTrash: RateLimitSpec;
   /**
-   * Account-key change uploads, per account (tenth review): each writes up to 512 KiB and totals the rows sent so far.
+   * Account-key change uploads, per session (tenth review): each writes up to 512 KiB and totals the rows sent so far.
    * A whole vault (64 MiB in ~400 KB batches) is about 170 of them.
    */
   keyRotationRows: RateLimitSpec;
@@ -38,7 +38,7 @@ export type RateLimits = {
   feedbackRead: RateLimitSpec;
 };
 
-/** Per client IP (role changes, team key changes, team notes, team renames and confirms, and reported exports per account, 60/hour each; account changes 30/hour per session, 90 per account): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour, reading a feedback conversation 60/min per account. */
+/** Per client IP (role changes, team key changes, team notes, team renames and confirms 60/hour each per session, 180 per account; reported exports 60/hour per account; account changes 30/hour per session, 90 per account): prelogin 30/min, login 10/min, register 5/hour, recover 10/hour, refresh 120/min, team invites 30/hour, new feedback 10/hour, feedback replies 60/hour, reading a feedback conversation 60/min per account. */
 export const DEFAULT_RATE_LIMITS: RateLimits = {
   prelogin: { limit: 30, windowMs: 60_000 },
   login: { limit: 10, windowMs: 60_000 },
@@ -176,13 +176,23 @@ export function accountRateLimit(
   route: string,
   deps: { rateLimits?: Partial<RateLimits> | undefined; clock: () => Date },
 ): MiddlewareHandler {
-  const spec = { ...DEFAULT_RATE_LIMITS.accountChange, ...deps.rateLimits?.accountChange };
-  const perSession = rateLimit({ key: (c) => `${String(c.get("sessionId"))}|session|${route}`, ...spec, now: deps.clock });
+  return sessionRateLimit(route, { ...DEFAULT_RATE_LIMITS.accountChange, ...deps.rateLimits?.accountChange, now: deps.clock });
+}
+
+/**
+ * `opts.limit` per signed-in session, and ACCOUNT_LIMIT_FACTOR times that for its account (see accountRateLimit), for
+ * the requests `route` names. Every limit on what an owner or admin does after a theft is one of these: re-encrypting,
+ * changing a team's key, removing someone (security review 2026-12-24, fifth round).
+ */
+export function sessionRateLimit(
+  route: string,
+  opts: RateLimitSpec & { now: () => Date; refund?: (c: Context) => boolean },
+): MiddlewareHandler {
+  const perSession = rateLimit({ ...opts, key: (c) => `${String(c.get("sessionId"))}|session|${route}` });
   const perAccount = rateLimit({
+    ...opts,
     key: (c) => `${String(c.get("userId"))}|account|${route}`,
-    ...spec,
-    limit: spec.limit * ACCOUNT_LIMIT_FACTOR,
-    now: deps.clock,
+    limit: opts.limit * ACCOUNT_LIMIT_FACTOR,
   });
   // The session first: what it is refused doesn't count for the account.
   return async (c, next) => {

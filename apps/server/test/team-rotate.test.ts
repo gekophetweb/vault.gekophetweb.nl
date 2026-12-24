@@ -275,7 +275,7 @@ describe("team key rotation", () => {
     const w = await world();
     const links = (u: U, since?: number) =>
       call(w.s, "GET", `/api/teams/${w.team.id}/key-links${since === undefined ? "" : `?since=${since}`}`, u.auth);
-    expect(await json<Links>(await links(w.member))).toEqual({ links: [] });
+    expect(await json<Links>(await links(w.member))).toEqual({ links: [], more: false });
     const one = await build(w, w.admin, w.team);
     expect((await w.rotate(w.admin, one.body)).status).toBe(200);
     const [row] = await db.sql`select roster_enc from teams where id = ${w.team.id}`;

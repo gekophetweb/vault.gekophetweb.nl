@@ -131,7 +131,8 @@ const Iso = z.string();
 export const Empty = z.object({});
 export type Empty = z.infer<typeof Empty>;
 
-export const TokenPair = z.object({ accessToken: z.string(), refreshToken: z.string() });
+/** `signOutToken` can only end this session (`POST /api/auth/end-session`). Absent on older servers. */
+export const TokenPair = z.object({ accessToken: z.string(), refreshToken: z.string(), signOutToken: z.string().optional() });
 export type TokenPair = z.infer<typeof TokenPair>;
 
 export const ItemDto = z.object({
@@ -263,6 +264,8 @@ export const LoginRequest = z.object({
 export const LoginResponse = z.object({
   accessToken: z.string(),
   refreshToken: z.string(),
+  /** See TokenPair. */
+  signOutToken: z.string().optional(),
   kdf: KdfParamsDto,
   salt: Salt,
   wrappedAccountKey: EncString,
@@ -274,6 +277,10 @@ export const LoginResponse = z.object({
 
 export const RefreshRequest = z.object({ refreshToken: z.string() });
 export const RefreshResponse = TokenPair;
+
+/** `POST /api/auth/end-session` (no sign-in): ends the session the token is for, also when it is over already. */
+export const EndSessionRequest = z.object({ signOutToken: z.string().max(200) });
+export const EndSessionResponse = Empty;
 
 export const LogoutRequest = Empty;
 export const LogoutResponse = Empty;
@@ -773,10 +780,13 @@ export const ReconfirmMemberRequest = z.object({
 export type ReconfirmMemberRequest = z.infer<typeof ReconfirmMemberRequest>;
 export const ReconfirmMemberResponse = Empty;
 
-/** `GET /api/teams/:id/key-links?since=<v>` (confirmed members): the key links above version `since`, oldest first. */
+/**
+ * `GET /api/teams/:id/key-links?since=<v>` (confirmed members): one page of the key links above version `since`, oldest
+ * first. `more`: there are newer ones, ask again from the last `keyVersion` (the api client does).
+ */
 export const TeamKeyLinkDto = z.object({ keyVersion: z.number().int().positive(), linkEnc: EncString });
 export type TeamKeyLinkDto = z.infer<typeof TeamKeyLinkDto>;
-export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto) });
+export const TeamKeyLinksResponse = z.object({ links: z.array(TeamKeyLinkDto), more: z.boolean().optional() });
 
 export const SetMemberRoleRequest = z
   .object({

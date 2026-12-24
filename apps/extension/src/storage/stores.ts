@@ -50,6 +50,11 @@ async function read<T>(a: "local" | "session", key: string): Promise<T | undefin
 const REFRESH_DISK = "refreshTokensEnc";
 const REFRESH_MEMORY = "refreshTokens";
 const LEGACY_DISK = "refreshTokens";
+/**
+ * The session's sign-out token, per user: it can end that session at the server and do nothing else, so it stays in the
+ * clear, for a sign-out while locked, when the refresh token can't be opened (security review 2026-12-24, fifth round).
+ */
+const SIGN_OUT_DISK = "signOutTokens";
 const REFRESH_INFO = "vault-ext-refresh-v1";
 const refreshAad = (userId: string) => utf8(`ext-refresh:${userId}`);
 
@@ -173,11 +178,20 @@ export const local = {
   async lockRefreshTokens(): Promise<void> {
     await area.session.remove(REFRESH_MEMORY);
   },
+  async getSignOutToken(userId: string): Promise<string | null> {
+    return (await read<Record<string, string>>("local", SIGN_OUT_DISK))?.[userId] ?? null;
+  },
+  /** The token of the session this user has now; undefined (an older server) drops the one of a session before. */
+  async setSignOutToken(userId: string, token: string | undefined): Promise<void> {
+    const { [userId]: _before, ...rest } = (await read<Record<string, string>>("local", SIGN_OUT_DISK)) ?? {};
+    await area.local.set({ [SIGN_OUT_DISK]: token === undefined ? rest : { ...rest, [userId]: token } });
+  },
+  /** Everything of a session goes: the refresh tokens and the sign-out ones. */
   async clearRefreshTokens(): Promise<void> {
     await area.session.remove(REFRESH_MEMORY);
-    await area.local.remove([REFRESH_DISK, LEGACY_DISK]);
+    await area.local.remove([REFRESH_DISK, LEGACY_DISK, SIGN_OUT_DISK]);
   },
-  /** Drops every other user's refresh token (one signed-in user per browser profile). */
+  /** Drops every other user's tokens (one signed-in user per browser profile). */
   async retainRefreshToken(userId: string): Promise<void> {
     const only = async (a: "local" | "session", key: string) => {
       const v = (await read<Record<string, string>>(a, key))?.[userId];
@@ -187,6 +201,7 @@ export const local = {
     await only("session", REFRESH_MEMORY);
     await only("local", REFRESH_DISK);
     await only("local", LEGACY_DISK);
+    await only("local", SIGN_OUT_DISK);
   },
 
   async getAutoLockMinutes(): Promise<number> {

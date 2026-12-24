@@ -164,7 +164,8 @@ without asking for the password again.
   in the web app). Wrong password: same message as the web app.
 - **Lock** (button in the popup, auto-lock, browser closed): the account key and access token leave
   `storage.session`, the `VaultAccount` is locked. **Sign out:** also revokes the session on the server
-  (best effort), removes the refresh token, and wipes this user's cache.
+  (while locked with the session's sign-out token, as the refresh token is sealed then), removes both tokens, and wipes this
+  user's cache. When the server didn't confirm it, the sign-in screen says so.
 - **Auto-lock:** choices 1, 5, 15, 60 minutes and never, default 15, as in the web app. Measured from
   the last use of the extension (popup opened or used, a fill) *(my call: the extension can't see
   activity elsewhere)*, checked with `alarms` and also on every background start (the deadline is

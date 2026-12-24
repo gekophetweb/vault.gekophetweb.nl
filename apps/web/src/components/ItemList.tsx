@@ -83,6 +83,10 @@ export function webHref(url: string): string | null {
   try {
     const u = new URL(withScheme);
     if (u.username !== "" || u.password !== "") return null;
+    // Nor one whose host the row doesn't show: "https:///evil.example" opens evil.example, and the row shows no host at
+    // all (security review 2026-12-24, fifth round). Both parsed, so another spelling of the same host is fine.
+    const shown = urlHost(url);
+    if (new URL(`https://${shown.includes(":") ? `[${shown}]` : shown}`).hostname !== u.hostname) return null;
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
   } catch {
     return null;
@@ -306,7 +310,8 @@ export function ItemList({
       out.push({ kind: "item", label: "Open", onSelect: choose(() => navigate({ pathname: itemPath(t.id), search: searchOf(t) })) });
       if (t.payload.username) out.push({ kind: "item", label: "Copy username", onSelect: choose(() => copy(t.payload.username!, "Username")) });
       if (t.payload.password) out.push({ kind: "item", label: "Copy password", onSelect: choose(() => copy(t.payload.password!, "Password")) });
-      if (href) out.push({ kind: "item", label: "Open website", onSelect: choose(() => window.open(href, "_blank", "noopener,noreferrer")) });
+      // Named by where it goes: in the row, a long user name can push the host out of view.
+      if (href) out.push({ kind: "item", label: `Open ${new URL(href).host}`, onSelect: choose(() => window.open(href, "_blank", "noopener,noreferrer")) });
     }
 
     if (actions) {

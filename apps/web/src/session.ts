@@ -392,8 +392,8 @@ export class Session {
     target?.addEventListener("storage", (e) => {
       const key = (e as StorageEvent).key;
       const now = (e as StorageEvent).newValue;
-      if ((key === LAST_USER_KEY || key === null) && now === null && this.st.userId) {
-        this.signedOutByServer();
+      if ((key === LAST_USER_KEY || key === null) && now === null) {
+        void this.signedOutElsewhere((e as StorageEvent).oldValue);
       } else if (key === LAST_USER_KEY && now !== null && this.st.userId && lastUserOf(now) !== this.st.userId) {
         // Another tab signed in as someone else (eighth review): it removed this user's refresh token, and this tab
         // must not stay open under the old user.
@@ -1473,6 +1473,22 @@ export class Session {
       // Storage unavailable: nothing more to remove.
     }
     this.set({ phase: "anon", userId: null, email: null });
+  }
+
+  /**
+   * Another tab signed out (`before`: the last user it removed) and cleared what this browser held. This tab closes too,
+   * and what it was still writing, a save or a re-encryption's new account record, goes again once that is done
+   * (security review 2026-12-24, fifth round). Not when someone signed in meanwhile: then it is that sign-in's.
+   */
+  private async signedOutElsewhere(before: string | null): Promise<void> {
+    const userId = this.st.userId ?? (before === null ? null : lastUserOf(before));
+    const signIns = this.signIns;
+    this.signedOutByServer();
+    if (!userId || (!this.rotating && !this.releasing)) return;
+    await this.rotating;
+    await this.releasing;
+    if (this.signIns !== signIns || this.lastUser()?.userId === userId) return;
+    await this.deps.storage.clear(userId).catch(() => undefined);
   }
 
   /**

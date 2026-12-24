@@ -192,6 +192,7 @@ named `conflictOf` is an ordinary field.
 ```
 POST /api/auth/prelogin        POST /api/auth/register      POST /api/auth/verify-email
 POST /api/auth/login           POST /api/auth/refresh       POST /api/auth/logout
+POST /api/auth/end-session (the session's sign-out token, no sign-in)
 POST /api/account/password     POST /api/account/2fa        DELETE /api/account
 GET  /api/account/sessions     DELETE /api/account/sessions/:id
 GET  /api/sync
@@ -906,5 +907,39 @@ round says about reserving a body's stated length.
   their device (signed rosters design §5.4). A server that hides from a second device that its user was removed and invited
   again can't put it back on the old team key any more, whenever the space list arrives. A check on two devices still works.
   *Versions:* update the server first. A new app of the admin stops on an older server; an older app of the member is told to
-  update (426). While the admin's app is an older one, the check works as before, without this protection.
+  update (426). While the admin's app is an older one, the check works as before, without this protection. *(Not since the
+  fifth round: the member's app refuses the check until the admin's is updated.)*
   *Residual:* a server that also shows the admin's own device only lists from before the member first joined.
+
+## Security review changes, 2026-12-24, fifth round: login and teams
+
+Report: `docs/audits/2026-12-24-security-audit-5.md`.
+
+Sign-in and sessions:
+
+- **Signing out of a locked extension ends the session at the server.** The refresh token is sealed then, so the request never
+  went out. Sign-in and refresh now also give a sign-out token (`makeSignOutToken`: the session id and an HMAC under a key
+  from `JWT_SECRET`), which `POST /api/auth/end-session` takes without a sign-in and which can do nothing else, so the
+  extension keeps it in the clear. When the server doesn't confirm a sign-out, the sign-in screen says so and points to the
+  device list in the web app. *Residual:* whoever reads the browser profile can sign that session out.
+- **The limits on re-encrypting, team key changes, notes, renames, confirms, role changes and emptying a team's trash are per
+  session,** with three times as much for the account (`sessionRateLimit`), as account changes had since the fourth round. One
+  stolen session used up the owner's.
+- **A sign-out in another tab removes what this tab was still writing** (`signedOutElsewhere`): a re-encryption or a save that
+  was under way could put the account record or a vault back.
+
+Teams:
+
+- **Every check that opens a team is tied to its newest member list** (signed member lists design, §5.4). A server working with
+  a removed member could have an honest check open the team on its old key. A server that doesn't say which list the
+  admin's code is tied to is refused.
+- **A key change gives the new key only to who is in the new list.** An entry under another spelling of an id, from before
+  0.1.32, stops it (`MEMBER_KEY_MISMATCH`) until an admin removes that person.
+- **A team's key links** come in pages of 1000, take a sync turn and have an hourly share of their own (`<team id>:links`).
+  Apps from before this read only the first page.
+
+Apps:
+
+- **The extension names the vault of every row when the chosen team is gone,** as it lists all vaults then.
+- **"Open website" in the web list is now "Open <host>",** and is only there when the row shows that host.
+- **Half a character in a 2FA label or issuer** is written as U+FFFD; it stopped a team's CSV export and Android's edit screen.

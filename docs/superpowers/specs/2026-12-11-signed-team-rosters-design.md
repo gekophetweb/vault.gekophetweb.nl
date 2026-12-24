@@ -183,7 +183,15 @@ Every change to members or roles is a new signed list, made on an admin's device
   `"vault/safety/v4/half-at-list\n" + lowercased admin id + "\n" + lowercased team id + "\n" + seq`, `seq` being the newest list
   the admin's device trusts (the member isn't in it). The server passes `seq` on (`public-key?listSeq=`, then
   `confirming-admin?list=1`); a wrong or missing one gives digits that don't match. After the check the member's device only
-  starts from a list above `seq` that adds them. The other checks (a new account key, a confirmed member) are unchanged.
+  starts from a list above `seq` that adds them.
+  A server that names no list to the member's app is refused (`ADMIN_CANT_CHECK`), since 2026-12-24.
+- **Checks with a confirmed member ("Check with", `checkMember` and `checkAgain`) are tied to the newest list too,** since
+  2026-12-24: the admin's half uses `"vault/safety/v5/half-at-member-list\n"` and the same three values. The member's device
+  walks from the first list that holds the user to the newest one it is served and roots the team there. Shown older lists, it
+  makes other digits. *Found then:* a server working with a removed member showed a second device of a member the team from
+  before the removal, and an honest check opened it on the old key. Both people need an app with this: with an older one on
+  either side the digits never match. The check of a new account key (`reconfirm`) is unchanged: a pass stores no trust in a
+  team on the member's side.
 - **Typed, not clicked.** Each device shows its user **their own code**: the 6 groups of the half made from their own
   key, which they read out. When the check starts, it picks **four groups at random of the other person's code**
   (groups 1–6 of it), and asks its user to type them as the other person reads them out from their own screen; it

@@ -112,15 +112,22 @@ export function parseOtpauthUri(uri: string): TotpConfig {
   return cfg;
 }
 
+/**
+ * encodeURIComponent, with half of a surrogate pair as U+FFFD: it throws on one, and an item another member made with it
+ * stopped a whole team's CSV export (security review 2026-12-24, fifth round). Not toWellFormed: Hermes may lack it.
+ */
+const enc = (s: string): string =>
+  encodeURIComponent(s.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, (m) => (m.length === 2 ? m : "\ufffd")));
+
 export function toOtpauthUri(cfg: TotpConfig): string {
-  const label = encodeURIComponent(cfg.label ?? "");
+  const label = enc(cfg.label ?? "");
   const path = cfg.issuer
-    ? `${encodeURIComponent(cfg.issuer)}:${label}`
+    ? `${enc(cfg.issuer)}:${label}`
     : (cfg.label ?? "").includes(":")
       ? `:${label}`
       : label;
   const q = [`secret=${cfg.secret}`];
-  if (cfg.issuer) q.push(`issuer=${encodeURIComponent(cfg.issuer)}`);
+  if (cfg.issuer) q.push(`issuer=${enc(cfg.issuer)}`);
   q.push(`algorithm=${cfg.algorithm}`, `digits=${cfg.digits}`, `period=${cfg.period}`);
   return `otpauth://totp/${path}?${q.join("&")}`;
 }

@@ -54,6 +54,27 @@ export function parseRefreshToken(jwtSecret: string, token: string): { sessionId
   return { sessionId, hash: hashToken(secret), issued };
 }
 
+/**
+ * A token that ends its session and does nothing else (`POST /api/auth/end-session`): the session id and a tag only this
+ * server can make. An app can keep it in the clear, so a sign-out from its lock screen, where the refresh token is
+ * sealed, still ends the session here (security review 2026-12-24, fifth round). The same one for the session's whole life.
+ */
+export const makeSignOutToken = (jwtSecret: string, sessionId: string): string => `${sessionId}.${signOutTag(jwtSecret, sessionId).toString("base64url")}`;
+
+const signOutTag = (jwtSecret: string, sessionId: string): Buffer => {
+  const key = createHmac("sha256", jwtSecret).update("vault sign-out token v1").digest();
+  return createHmac("sha256", key).update(sessionId.toLowerCase()).digest();
+};
+
+/** The session a sign-out token is for; null for one this server didn't make. */
+export function parseSignOutToken(jwtSecret: string, token: string): string | null {
+  const [sessionId = "", tag = "", ...rest] = token.split(".");
+  if (rest.length > 0 || !UUID.test(sessionId)) return null;
+  const given = Buffer.from(tag, "base64url");
+  const want = signOutTag(jwtSecret, sessionId);
+  return given.length === want.length && timingSafeEqual(given, want) ? sessionId : null;
+}
+
 /** `gen`: the session's token generation (sessions.tokenGen); tokens from before it existed have none, which is 0. */
 export type AccessClaims = { userId: string; sessionId: string; gen: number };
 

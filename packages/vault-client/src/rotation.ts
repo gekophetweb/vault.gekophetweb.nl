@@ -9,6 +9,7 @@ import {
   fromB64url,
   rekeyTeamFolderName,
   rekeyTeamItem,
+  rosterIdCanonical,
   rotateTeam,
   toB64url,
   verifyEncryptionKey,
@@ -241,7 +242,10 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const ref: TeamRef = { teamId, keyVersion: fromVersion };
   let verified: Map<string, string>;
   if (i.signed) {
-    verified = new Map(i.signed.roster.body.members.map((m) => [m.userId.toLowerCase(), m.publicKey]));
+    // Not an entry under another spelling of an id, which a list from before 0.1.32 may hold: the next list drops it, so
+    // whoever it names would get the new key without being in a list. The key change stops on them instead (security
+    // review 2026-12-24, fifth round).
+    verified = new Map(i.signed.roster.body.members.flatMap((m) => (rosterIdCanonical(m.userId) ? [[m.userId, m.publicKey] as const] : [])));
   } else if (i.personal) {
     verified = new Map([[i.userId.toLowerCase(), i.selfPublicKey]]);
   } else {
@@ -412,6 +416,11 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     const newRef: TeamRef = { teamId, keyVersion: body.keyVersion };
     try {
       const list = await nextRoster(i.signed.roster, entries, i.signed.signer, teamKey, newRef);
+      // Whoever gets the key is in the list, and the other way round.
+      const inList = new Set(list.body.members.map((m) => m.userId));
+      if (inList.size !== next.size || [...next].some((id) => !inList.has(id))) {
+        throw new VaultError(MEMBER_KEY_MISMATCH, "The new member list doesn't match who gets the new key — rotation stopped");
+      }
       body.rosterEnc = await encryptSignedRoster(teamKey, newRef, list);
       signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: [...i.signed.removeUserIds] } : {}) };
     } catch (e) {

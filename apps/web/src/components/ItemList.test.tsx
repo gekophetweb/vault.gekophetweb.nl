@@ -206,7 +206,7 @@ describe("ItemList selection and context menu", () => {
     renderWith([it2]);
     fireEvent.contextMenu(row("Bank"));
     const labels = within(screen.getByRole("menu")).getAllByRole("menuitem").map((b) => b.textContent);
-    expect(labels).toEqual(["Open", "Copy password", "Open website"]);
+    expect(labels).toEqual(["Open", "Copy password", "Open bank.example"]);
   });
 
   it("acts on the whole selection when the clicked row is in it", () => {
@@ -299,5 +299,21 @@ describe("webHref", () => {
     expect(webHref("https://bank.example@evil.example/")).toBeNull();
     expect(webHref("bank.example:pw@evil.example")).toBeNull();
     expect(webHref("https:\\\\evil.example")).toBeNull();
+  });
+
+  it("refuses an address that opens another host than the row shows (security review 2026-12-24, fifth round)", () => {
+    // The row shows no host for the first, and "https" for the others.
+    expect(webHref("https:///evil.example/login")).toBeNull();
+    expect(webHref("https:/evil.example")).toBeNull();
+    expect(webHref("https:evil.example")).toBeNull();
+    expect(webHref("https:////evil.example")).toBeNull();
+  });
+
+  it("opens the same host written another way", () => {
+    expect(webHref("HTTPS://Bank.Example:443/a")).toBe("https://bank.example/a");
+    expect(webHref("https://bücher.example/")).toBe("https://xn--bcher-kva.example/");
+    expect(webHref("http://[::1]:8080/x")).toBe("http://[::1]:8080/x");
+    expect(webHref("http://192.168.1.1/")).toBe("http://192.168.1.1/");
+    expect(webHref("bank.example.")).toBe("https://bank.example./");
   });
 });
