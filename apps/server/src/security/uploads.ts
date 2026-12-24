@@ -18,8 +18,11 @@ export const BODY_GRACE_MS = 5_000;
  */
 const readMs = (reserved: number): number => Math.min(BODY_READ_MS, BODY_GRACE_MS + (reserved / BODY_BYTES_PER_SECOND) * 1000);
 
-/** Asked for every piece of a body before it is kept: `take` false refuses it. `cut` (set here) ends the read from outside. */
-export type Meter = { take: (bytes: number) => boolean; cut?: () => void };
+/**
+ * Asked for every piece of a body before it is kept: `take` false refuses it. `cut` (set here) ends the read from outside.
+ * `patient`: only BODY_READ_MS counts, not the pace.
+ */
+export type Meter = { take: (bytes: number) => boolean; cut?: () => void; patient?: boolean };
 
 /**
  * Reads a body, keeping it to its pace (ninth review): "late" when it hasn't arrived after readMs,
@@ -45,11 +48,11 @@ export async function paced(c: Context, reserved: number, meter?: Meter): Promis
     };
   }
   const start = Date.now();
-  const limit = readMs(reserved);
+  const limit = meter?.patient ? BODY_READ_MS : readMs(reserved);
   const behind = () => {
     const gone = Date.now() - start;
     if (gone >= limit) return true;
-    if (gone < BODY_GRACE_MS) return false;
+    if (meter?.patient || gone < BODY_GRACE_MS) return false;
     return got < (reserved * (gone - BODY_GRACE_MS)) / (limit - BODY_GRACE_MS);
   };
   let next = reader.read();
@@ -127,8 +130,17 @@ export const ACCOUNT_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
 export const AUTH_UPLOADS_PER_NETWORK = 32;
 /** Bytes of them the server holds at once, all networks together. */
 export const AUTH_BYTES_IN_FLIGHT = 16 * 1024 * 1024;
+/**
+ * Vault, team, invite and feedback requests with a body at once of one session. Apps send one save at a time for each
+ * space, so at most one for the personal vault and each team.
+ */
+export const UPLOADS_PER_SESSION = 32;
+/** The same of one account. */
+export const UPLOADS_PER_ACCOUNT = 96;
+/** Bytes of them the server holds at once, all accounts and all these routes together. */
+export const UPLOAD_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
 
-type Uploads<E extends Env> = (max: number, tooLarge: (c: Context) => Response) => MiddlewareHandler<E>;
+export type Uploads<E extends Env> = (max: number, tooLarge: (c: Context) => Response) => MiddlewareHandler<E>;
 type Upload = Meter & { owner: string; got: number; reading: boolean };
 
 /**
@@ -140,16 +152,21 @@ type Upload = Meter & { owner: string; got: number; reading: boolean };
  * without a body takes none. When `budget` is full, the owner holding the most gives way, not whoever comes next.
  *
  * `places`: how many uploads each key may have at once; the last key owns the bytes. Each `max` has its own bytes, so
- * account-key changes, the largest, can't keep the small requests out.
+ * account-key changes, the largest, can't keep the small requests out; with `shared` they are all together. `patient`: a
+ * slow one has the full BODY_READ_MS, whatever its size.
  */
-function limitedUploads<E extends Env>(places: (c: Context<E>) => [key: string, limit: number][], budget: number): Uploads<E> {
+function limitedUploads<E extends Env>(
+  places: (c: Context<E>) => [key: string, limit: number][],
+  budget: number,
+  { shared = false, patient = false } = {},
+): Uploads<E> {
   const running = new Map<string, number>();
   const add = (key: string, n: number) => {
     const next = (running.get(key) ?? 0) + n;
     if (next > 0) running.set(key, next);
     else running.delete(key);
   };
-  return (max, tooLarge) => {
+  const memory = () => {
     const live = new Set<Upload>();
     let held = 0;
     const release = (u: Upload) => {
@@ -169,6 +186,16 @@ function limitedUploads<E extends Env>(places: (c: Context<E>) => [key: string, 
       largest.cut?.();
       return true;
     };
+    const keep = (u: Upload, n: number) => {
+      u.got += n;
+      held += n;
+      while (held > budget && makeRoom());
+    };
+    return { live, release, keep };
+  };
+  const together = shared ? memory() : null;
+  return (max, tooLarge) => {
+    const { live, release, keep } = together ?? memory();
     return async (c, next) => {
       if (!c.req.raw.body) return next();
       const declared = Number(c.req.header("content-length") ?? NaN);
@@ -179,15 +206,14 @@ function limitedUploads<E extends Env>(places: (c: Context<E>) => [key: string, 
         owner: keys.at(-1)![0],
         got: 0,
         reading: true,
+        patient,
         take(n) {
           if (!live.has(u)) {
             if (keys.some(([key, limit]) => (running.get(key) ?? 0) >= limit)) return false;
             live.add(u);
             for (const [key] of keys) add(key, 1);
           }
-          u.got += n;
-          held += n;
-          while (held > budget && makeRoom());
+          keep(u, n);
           return u.reading;
         },
       };
@@ -223,6 +249,17 @@ export const accountUploads = (budget = ACCOUNT_BYTES_IN_FLIGHT): Uploads<AuthEn
       [`a ${c.get("userId")}`, ACCOUNT_UPLOADS_PER_ACCOUNT],
     ],
     budget,
+  );
+
+/** For the vault, team, invite and feedback routes, after requireAuth. */
+export const signedInUploads = (budget = UPLOAD_BYTES_IN_FLIGHT): Uploads<AuthEnv> =>
+  limitedUploads(
+    (c) => [
+      [`s ${c.get("sessionId")}`, UPLOADS_PER_SESSION],
+      [`a ${c.get("userId")}`, UPLOADS_PER_ACCOUNT],
+    ],
+    budget,
+    { shared: true, patient: true },
   );
 
 /** For requests nobody is signed in for yet: per network, before any rate limit has seen them. */

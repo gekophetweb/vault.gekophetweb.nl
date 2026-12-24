@@ -1,6 +1,5 @@
 import { WRITE_PAUSE_MS, syncBusy } from "../security/sync-gate.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
-import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import type { z } from "zod";
@@ -108,10 +107,7 @@ async function usage(tx: Tx, space: Space): Promise<{ count: number; used: numbe
 export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   const { db } = deps;
   const app = new Hono<AuthEnv>();
-  const guard = [requireAuth(deps), bodyLimit({
-    maxSize: MAX_BODY_BYTES,
-    onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
-  })] as const;
+  const guard = [requireAuth(deps), deps.uploads!(MAX_BODY_BYTES, (c) => c.json({ code: "validation", message: "Request body too large" }, 413))] as const;
   for (const path of ["/sync", "/items/*", "/folders/*", "/audit/*"]) app.use(path, ...guard);
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);

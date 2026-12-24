@@ -1,6 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
@@ -57,10 +56,7 @@ export function feedbackAdminRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.use("*", requireOperator(deps));
   app.use(
     "*",
-    bodyLimit({
-      maxSize: MAX_BODY_BYTES,
-      onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
-    }),
+    deps.uploads!(MAX_BODY_BYTES, (c) => c.json({ code: "validation", message: "Request body too large" }, 413)),
   );
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);

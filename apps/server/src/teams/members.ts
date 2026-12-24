@@ -2,7 +2,6 @@ import { and, count, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, sql 
 import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { bodyLimit } from "hono/body-limit";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, clientIp, type AuditReq } from "../audit.js";
@@ -181,10 +180,7 @@ function middleware(deps: AppDeps, app: Hono<AuthEnv>, tag: string): void {
   app.use(
     "*",
     requireAuth(deps),
-    bodyLimit({
-      maxSize: MAX_BODY_BYTES,
-      onError: (c) => c.json({ code: "validation", message: "Request body too large" }, 413),
-    }),
+    deps.uploads!(MAX_BODY_BYTES, (c) => c.json({ code: "validation", message: "Request body too large" }, 413)),
   );
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);

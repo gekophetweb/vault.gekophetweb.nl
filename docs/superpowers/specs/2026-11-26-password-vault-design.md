@@ -809,6 +809,10 @@ round says about reserving a body's stated length.
   a small request still goes in. *Residual:* someone with a copy of a session's own token can still take that session's
   four places; signing out, or another session, works.
 - **The sign-in, sign-up and recovery routes read bodies the same way (L15):** 32 at once per network and 16 MiB in all.
+- **Item saves and the other signed-in routes read bodies the same way** (vault, teams, invites, feedback): 32 at once per
+  session, 96 per account, and 64 MiB in all for these routes together. They used Hono's limit, which caps one body but not
+  how many. A slow one has the full 60 s, whatever its size. A refused save (429) stays queued in the app and goes
+  with a later sync.
 - **Every write without a password ends with the session check (L13),** through one helper (`signedInTx`): feedback, the
   operator's answers, declining an invite and recording an export were missing.
 - **Account changes are limited per session, 30 an hour, and per account, 90 (L14).** A stolen session no longer uses up the

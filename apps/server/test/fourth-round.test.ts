@@ -4,7 +4,7 @@ import { rewrapForNewPassword } from "@vault/core";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AuthEnv } from "../src/auth/middleware.js";
-import { ACCOUNT_UPLOADS_PER_ACCOUNT, ACCOUNT_UPLOADS_PER_SESSION, AUTH_UPLOADS_PER_NETWORK, accountUploads } from "../src/security/uploads.js";
+import { ACCOUNT_UPLOADS_PER_ACCOUNT, ACCOUNT_UPLOADS_PER_SESSION, AUTH_UPLOADS_PER_NETWORK, UPLOADS_PER_ACCOUNT, UPLOADS_PER_SESSION, accountUploads, signedInUploads } from "../src/security/uploads.js";
 import { FAST, bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { call, makeTeam } from "./helpers/team.js";
@@ -82,6 +82,22 @@ describe("uploads", () => {
     expect(res.status).toBe(400);
   });
 
+  it("of connections that are gone give their places back at once", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const { url, send } = await listen(s);
+    for (const [path, places] of [["/api/items/", UPLOADS_PER_SESSION], ["/api/account/space-list", ACCOUNT_UPLOADS_PER_SESSION]] as const) {
+      const target = path.endsWith("/") ? path + crypto.randomUUID() : path;
+      const put = async () => (await fetch(url + target, { method: "PUT", headers: { ...u.auth, "content-type": "application/json" }, body: "{}" })).status;
+      const held = Array.from({ length: places }, () => send(head("PUT", target, { ...u.auth, "Content-Length": "60000" }) + "{"));
+      await pause(400);
+      expect([path, await put()]).toEqual([path, 429]);
+      for (const k of held) k.destroy();
+      await pause(400);
+      expect([path, await put()]).toEqual([path, 400]);
+    }
+  });
+
   it("don't keep a request without a body out", async () => {
     const s = setup(db);
     const u = await newUser(s, "a@example.com");
@@ -153,6 +169,77 @@ describe("uploads", () => {
     for (const r of await Promise.all(held)) expect(r.status).toBe(408);
     expect(Date.now() - started).toBeLessThan(9_000);
     expect((await s.post("/api/auth/prelogin", { email: "a@example.com" }, from("203.0.113.5"))).status).toBe(200);
+  }, 15_000);
+});
+
+describe("vault, team and feedback uploads", () => {
+  const paths: [string, string][] = [
+    ["PUT", `/api/items/${crypto.randomUUID()}`],
+    ["PUT", `/api/folders/${crypto.randomUUID()}`],
+    ["POST", "/api/audit/export"],
+    ["POST", "/api/teams"],
+    ["POST", `/api/teams/${crypto.randomUUID()}/invites`],
+    ["POST", `/api/team-invites/${crypto.randomUUID()}/accept`],
+    ["POST", "/api/feedback"],
+  ];
+
+  it("that never end are few per session and per account, on all these routes together", async () => {
+    const s = setup(db, { rateLimits: { register: many, login: many, feedbackCreate: many } });
+    const u = await newUser(s, "a@example.com");
+    const other = await newUser(s, "b@example.com");
+    const held: { w: ReturnType<typeof waiting>; res: Promise<Response> }[] = [];
+    const hold = async (auth: Record<string, string>, n: number) => {
+      for (let i = 0; i < n; i++) {
+        const [method, path] = paths[i % paths.length]!;
+        const w = waiting("{", "}");
+        held.push({ w, res: Promise.resolve(s.app.request(path, streamed(w.body, method, auth))) });
+      }
+      await pause(300);
+    };
+    // Reaches the route, which refuses the empty body: not kept out.
+    const status = async (auth: Record<string, string>, [method, path]: [string, string]) =>
+      ((await Promise.race([s.app.request(path, { method, headers: { "content-type": "application/json", ...auth }, body: "{}" }), pause(3_000)])) as Response | undefined)?.status;
+    await hold(u.auth, UPLOADS_PER_SESSION);
+    for (const p of paths) expect([p[1], await status(u.auth, p)]).toEqual([p[1], 429]);
+    // Reading, and signing in elsewhere, go on.
+    expect((await call(s, "GET", "/api/sync", u.auth)).status).toBe(200);
+    const second = await signIn(s, u.authKey, "a@example.com");
+    expect(await status(second, paths[0]!)).toBe(400);
+    for (let n = UPLOADS_PER_SESSION; n < UPLOADS_PER_ACCOUNT; n += UPLOADS_PER_SESSION) await hold(await signIn(s, u.authKey, "a@example.com"), UPLOADS_PER_SESSION);
+    expect(await status(second, paths[0]!)).toBe(429);
+    expect(await status(other.auth, paths[0]!)).toBe(400);
+    for (const h of held) h.w.finish();
+    for (const h of held) expect((await h.res).status).not.toBe(429);
+    expect(await status(second, paths[0]!)).toBe(400);
+  }, 20_000);
+
+  it("share one memory limit, whatever the size a route allows", async () => {
+    const app = new Hono<AuthEnv>();
+    app.use("*", async (c, next) => {
+      c.set("userId", c.req.header("x-user")!);
+      c.set("sessionId", c.req.header("x-user")!);
+      await next();
+    });
+    const uploads = signedInUploads(1000);
+    app.use("/large", uploads(900, (c) => c.json({}, 413)));
+    app.use("/small", uploads(300, (c) => c.json({}, 413)));
+    app.post("*", (c) => c.body(null, 204));
+    const large = waiting("x".repeat(850));
+    const held = Promise.resolve(app.request("/large", streamed(large.body, "POST", { "x-user": "big" })));
+    await pause(50);
+    expect((await app.request("/small", { method: "POST", headers: { "x-user": "small" }, body: "y".repeat(301) })).status).toBe(413);
+    expect((await app.request("/small", { method: "POST", headers: { "x-user": "small" }, body: "y".repeat(200) })).status).toBe(204);
+    expect((await held).status).toBe(429);
+  });
+
+  it("over a slow connection still arrive", async () => {
+    const s = setup(db);
+    const u = await newUser(s, "a@example.com");
+    const w = waiting('{"type":"bug","title":"slow",', '"body":"b"}');
+    const res = Promise.resolve(s.app.request("/api/feedback", streamed(w.body, "POST", { ...u.auth, "content-length": "40" })));
+    await pause(7_500);
+    w.finish();
+    expect((await res).status).toBe(201);
   }, 15_000);
 });
 
