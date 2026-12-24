@@ -813,3 +813,18 @@ round says about reserving a body's stated length.
   operator's answers, declining an invite and recording an export were missing.
 - **Account changes are limited per session, 30 an hour, and per account, 90 (L14).** A stolen session no longer uses up the
   owner's.
+
+## Security review changes, 2026-12-24, fourth round: vault data
+
+- **The server says when a team's key changed (M2).** A `409 conflict` on a team write names the team's `keyVersion`, and
+  a client only waits for a new key when that differs from the one it wrote under. A row it can't open no longer means
+  that: any member can write one, and it stopped everything a colleague saved. Only for a server that names no version is
+  it still judged the old way.
+- **A conflict copy whose id is taken gets a random one (M2).** The id follows from the item, so a member can put something
+  unreadable there first, or take it in a vault of their own.
+- **Save counts are compared as plain numbers, except near the top (M3).** This replaces "the nearest way round" of the third
+  round. Only a count below 2^20 comes after one within 2^20 of the top. After the top, counts go on at 2^19 instead of 1,
+  so an offline device's honest count stays below them. A count that rises by more than 2^20 at once is taken, with the
+  warning `count_jumped`. *Residual:* a member who writes several such counts while a device that holds one of them is
+  offline can still have that device take a later save for an older one.
+- **Trashing or restoring a folder on a device that is behind takes only the trash state (L1),** as for items.

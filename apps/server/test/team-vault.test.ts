@@ -227,13 +227,15 @@ describe("team items: key version", () => {
     await db.sql`update teams set key_version = 2 where id = ${team.id}`;
     const stale = await A.put(id, await teamItem(team, id, { baseRevision: v1.revision }));
     expect(stale.status).toBe(409);
-    expect((await json<{ current: Dto }>(stale)).current).toMatchObject({ id, revision: v1.revision });
+    expect(await json(stale)).toMatchObject({ keyVersion: 2, current: { id, revision: v1.revision } });
     const fresh = uuid();
     const r = await A.put(fresh, await teamItem(team, fresh));
     expect(r.status).toBe(409);
-    const body = await json<{ code: string; current?: Dto }>(r);
+    const body = await json<{ code: string; current?: Dto; keyVersion?: number }>(r);
     expect(body.code).toBe("conflict");
     expect(body.current).toBeUndefined();
+    // Named, so a client doesn't have to guess a key change from a row it can't open.
+    expect(body.keyVersion).toBe(2);
     // A newer version than the team's is just as wrong.
     expect((await A.put(uuid(), await teamItem(team, uuid(), { keyVersion: 3 }))).status).toBe(409);
   });

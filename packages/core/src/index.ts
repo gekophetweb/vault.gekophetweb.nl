@@ -69,6 +69,7 @@ export {
   withPasswordChange,
   nextEditSeq,
   countOf,
+  jumpedCount,
   laterCount,
   latestCount,
   nextCount,

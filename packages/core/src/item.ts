@@ -68,14 +68,31 @@ export const MAX_SAVE_COUNT = 2 ** 52;
 /** A save count as it counts: undefined when missing or at or above MAX_SAVE_COUNT. */
 export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n < MAX_SAVE_COUNT ? n : undefined);
 
+/** How near the top and the bottom counts are taken as started again (laterCount), and the largest step taken as honest. */
+const COUNT_WINDOW = 2 ** 20;
+/** Where counts go on after the top (nextCount): above what honest saves reach, and still in the window at the bottom. */
+const COUNT_RESTART = 2 ** 19;
+
 /**
- * Whether count `a` is of a later save than `b`. Counts start again at 1 after the top (nextCount), so the nearest way
- * round decides: 1 comes after MAX_SAVE_COUNT - 1. Compared as plain numbers, a count planted just below the top won
- * from every later save, and honest devices sent the old password back (security review 2026-12-23, third round).
+ * Whether count `a` is of a later save than `b`: the higher one, except that counts start again after the top
+ * (nextCount), so one near the bottom comes after one near the top. Only there: when the nearest way round decided
+ * everywhere, a count planted halfway made devices send the old password back (security review 2026-12-23, fourth round).
  */
 export const laterCount = (a: number, b: number): boolean => {
-  const ahead = (a - b + MAX_SAVE_COUNT) % MAX_SAVE_COUNT;
-  return ahead > 0 && ahead < MAX_SAVE_COUNT / 2;
+  const top = MAX_SAVE_COUNT - COUNT_WINDOW;
+  if (a < COUNT_WINDOW && b >= top) return true;
+  if (b < COUNT_WINDOW && a >= top) return false;
+  return a > b;
+};
+
+/**
+ * Whether count `to`, in place of `from` (undefined: no count), is a step no app makes: a save adds one. Somebody set
+ * it by hand, and everything saved before it counts as older from then on.
+ */
+export const jumpedCount = (from: number | undefined, to: number | undefined): boolean => {
+  const f = countOf(from) ?? 0;
+  const t = countOf(to);
+  return t !== undefined && laterCount(t, f) && t - f > COUNT_WINDOW;
 };
 
 /** The latest of `counts` (laterCount), leaving out what is no count; undefined when none is. */
@@ -84,12 +101,13 @@ export const latestCount = (...counts: (number | undefined)[]): number | undefin
 
 /**
  * The count of the next save after the latest of `counts` (none counted: the first). A save that would reach
- * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again at 1 (ninth review): capped, every
- * later save would have had the same count, and a server could swap them unnoticed.
+ * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again (ninth review): capped, every later
+ * save would have had the same count, and a server could swap them unnoticed. It starts at COUNT_RESTART, not at 1, so
+ * a device that was offline all along doesn't take it for older than the honest saves it holds.
  */
 export const nextCount = (...counts: (number | undefined)[]): number => {
   const next = (latestCount(...counts) ?? 0) + 1;
-  return next < MAX_SAVE_COUNT ? next : 1;
+  return next < MAX_SAVE_COUNT ? next : COUNT_RESTART;
 };
 
 /** The save count of the next save built on `prev` (none: the first). */

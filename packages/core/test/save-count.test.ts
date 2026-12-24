@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { newItemPayload } from "../src/item.js";
-import { MAX_SAVE_COUNT, nextCount, nextEditSeq, olderSave } from "../src/item.js";
+import { MAX_SAVE_COUNT, jumpedCount, nextCount, nextEditSeq, olderSave } from "../src/item.js";
 import { olderFolderName, packFolderName, unpackFolderName } from "../src/folder.js";
 
 describe("item save count", () => {
@@ -56,10 +56,10 @@ describe("save counts at the top (eighth review)", () => {
     expect(nextCount(Number.MAX_SAFE_INTEGER, 7)).toBe(8);
   });
 
-  it("a member's count just below the top doesn't freeze the count: the next saves count again from 1 (ninth review)", () => {
+  it("a member's count just below the top doesn't freeze the count: the next saves count on from a new start (ninth review)", () => {
     const planted = newItemPayload({ name: "m", editSeq: MAX_SAVE_COUNT - 1 });
     const first = nextEditSeq(planted);
-    expect(first).toBe(1);
+    expect(first).toBe(2 ** 19);
     const a = newItemPayload({ name: "a", editSeq: first });
     const b = newItemPayload({ name: "b", editSeq: nextEditSeq(a) });
     // The later honest save is newer than the earlier one: a server serving `a` in place of `b` is caught.
@@ -83,5 +83,34 @@ describe("a count that started again (security review 2026-12-23, third round)",
     expect(nextCount(1, top)).toBe(2);
     expect(nextCount(top, 1)).toBe(2);
     expect(nextCount(3, 9)).toBe(10);
+  });
+});
+
+describe("a count planted anywhere (security review 2026-12-23, fourth round)", () => {
+  const of = (editSeq: number) => newItemPayload({ name: "x", editSeq });
+
+  it("halfway round: every later save stays newer than the first ones", () => {
+    let count = 2 ** 51 - 1;
+    for (let n = 0; n < 3; n++) {
+      count = nextCount(count);
+      expect(olderSave(of(count), of(1))).toBe(true);
+      expect(olderSave(of(1), of(count))).toBe(false);
+    }
+  });
+
+  it("just below the top: the count starts again above every honest count there was", () => {
+    const again = nextCount(MAX_SAVE_COUNT - 1);
+    expect(olderSave(of(again), of(MAX_SAVE_COUNT - 1))).toBe(true);
+    for (const old of [1, 5, 10_000]) expect(olderSave(of(old), of(again))).toBe(false);
+    expect(olderSave(of(again), of(10_000))).toBe(true);
+  });
+
+  it("a jump no honest app makes is told apart from many saves at once", () => {
+    expect(jumpedCount(1, 2 ** 51 - 1)).toBe(true);
+    expect(jumpedCount(undefined, 2 ** 51 - 1)).toBe(true);
+    expect(jumpedCount(1, 10_000)).toBe(false);
+    expect(jumpedCount(2 ** 51, 2 ** 51 + 3)).toBe(false);
+    expect(jumpedCount(5, 1)).toBe(false);
+    expect(jumpedCount(MAX_SAVE_COUNT - 1, nextCount(MAX_SAVE_COUNT - 1))).toBe(false);
   });
 });

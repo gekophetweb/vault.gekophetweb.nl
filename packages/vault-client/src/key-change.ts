@@ -1,5 +1,5 @@
 import { ApiError, type FolderDto, type ItemDto } from "@vault/api-client";
-import { VaultError, assertKdfParams, countOf, deriveLoginKeys, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
+import { VaultError, assertKdfParams, countOf, deriveLoginKeys, latestCount, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
 import type { AccountApi } from "./account.js";
 import { personalCrypto } from "./space.js";
 import { PERSONAL_SPACE, type CachedVault, type DroppedRow, type PendingWrite, type VaultStorage } from "./storage.js";
@@ -87,7 +87,8 @@ async function countsHeld(
   const counts = new Map<string, number>();
   let unread = false;
   const note = (k: string, count: number | undefined) => {
-    if (count !== undefined) counts.set(k, Math.max(count, counts.get(k) ?? 0));
+    const latest = latestCount(count, counts.get(k));
+    if (latest !== undefined) counts.set(k, latest);
   };
   const read = async (k: string, row: ItemDto | FolderDto) => {
     for (const c of cryptos) {

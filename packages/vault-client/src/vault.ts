@@ -1,5 +1,6 @@
 import {
   ApiError,
+  ConflictKeyVersion,
   FolderConflictBody,
   ItemConflictBody,
   type ApiClient,
@@ -7,7 +8,7 @@ import {
   type ItemDto,
   plainServerMessage,
 } from "@vault/api-client";
-import { VaultError, countOf, forkedFolderName, forkedSave, laterCount, latestCount, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
+import { VaultError, countOf, forkedFolderName, forkedSave, jumpedCount, laterCount, latestCount, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
 import { v5 as uuidv5, v7 as uuidv7 } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
@@ -22,6 +23,9 @@ import {
   type RejectedEntry,
   type VaultStorage,
 } from "./storage.js";
+
+/** Whether `id` is one forkCopies made: it follows from the row it copies. Every other id is random (v7). */
+const copyId = (id: string): boolean => id[14] === "5";
 
 /** The part of the api client the vault needs (lets tests pass an in-memory fake). */
 export type VaultApi = Pick<
@@ -72,6 +76,8 @@ const folderVersion = (dto: FolderDto) => `${dto.parentId ?? ""}~${dto.nameEnc}`
 
 /** The notice for a team row served in a form this device can't open while it holds one it can (see `judge`). */
 const UNREADABLE_COPY = "unreadable_copy";
+/** The notice for a row whose save count went up by more than apps ever add (jumpedCount). */
+const COUNT_JUMPED = "count_jumped";
 
 /** The notice for live rows the server no longer has. */
 const PURGED = "purged";
@@ -85,9 +91,9 @@ export const FORKED_SAVE = "forked_save";
 /** Marks the counts of discarded saves (Vault.discarded) among those kept of a space dropped here (`heldCounts`). */
 export const DISCARDED_PREFIX = "discarded:";
 
-type Verdict = "take" | "fork" | "older" | "unreadable" | "unknown";
+type Verdict = "take" | "jump" | "fork" | "older" | "unreadable" | "unknown";
 /** The held rows, by what to do with the served copy of each. */
-type Judged<T> = { older: T[]; forked: T[]; unknown: T[]; unreadable: number };
+type Judged<T> = { older: T[]; forked: T[]; jumped: T[]; unknown: T[]; unreadable: number };
 
 export type SyncError = { code: string; message: string; at: string };
 
@@ -384,7 +390,7 @@ export class Vault {
    */
   private readonly notices = new Map<string, SyncError>();
   /** What the notices about single rows named so far, by row id: a later one must not take an earlier one's place. */
-  private readonly told = { forkedItems: new Map<string, string>(), forkedFolders: new Map<string, string>(), movedChanged: new Map<string, string>() };
+  private readonly told = { forkedItems: new Map<string, string>(), forkedFolders: new Map<string, string>(), movedChanged: new Map<string, string>(), jumped: new Map<string, string>() };
   /** Live rows the server no longer has: normal when another device deleted them, so told apart from `notices`. */
   private purged: SyncError | null = null;
   private consecutiveFailures = 0;
@@ -1111,7 +1117,8 @@ export class Vault {
           }
           // A team that answers 404 to a create too is one this user can't write to any more (removed, or being
           // removed): a copy under a new id would get the same answer, over and over. It waits, refused.
-          if (this.spaceId !== PERSONAL_SPACE) return this.reject(w, NO_TEAM_ACCESS_MESSAGE);
+          // A conflict copy's id is the exception, once: any member can work it out and take it in a vault of their own.
+          if (this.spaceId !== PERSONAL_SPACE) return copyId(w.id) ? this.moveItem(w, body, null) : this.reject(w, NO_TEAM_ACCESS_MESSAGE);
           // The id is not ours (any more). In the personal vault, an update of a row we had means it
           // moved into a team: the edit lost to that move, so it becomes a conflict copy. A create
           // over someone else's id just keeps the item under a new id.
@@ -1264,9 +1271,11 @@ export class Vault {
       return this.ackItem(w, current);
     }
     if (current && (await this.sameSave(body, current))) return this.ackItem(w, current);
-    if (await this.keyChanged(current, (c, cur) => c.decryptItem(cur.id, cur.wrappedItemKey, cur.payloadEnc))) {
-      return this.staleKeyStop(body.keyVersion);
-    }
+    const opens = (c: SpaceCrypto, cur: ItemDto) => c.decryptItem(cur.id, cur.wrappedItemKey, cur.payloadEnc);
+    if (await this.keyChanged(body.keyVersion, errBody, current, opens)) return this.staleKeyStop(body.keyVersion);
+    // Something this device can't open took the id of a conflict copy, which any member can work out: the copy goes
+    // under an id nobody can (security review 2026-12-23, fourth round).
+    if (current && copyId(w.id) && (await this.unreadable(current, opens))) return this.moveItem(w, body, null);
     return this.moveItem(w, body, current && (await this.takesOver(current)) ? current : "unknown");
   }
 
@@ -1292,7 +1301,7 @@ export class Vault {
     if (!held || current.revision < held.revision) return true;
     const verdict = await this.usingKey(() => this.judgeItem(held, current));
     if (verdict === "older") this.noteRollback(1);
-    return verdict === "take";
+    return verdict === "take" || verdict === "jump";
   }
 
   /**
@@ -1307,17 +1316,26 @@ export class Vault {
   }
 
   /**
-   * Whether a team write's 409 means the team's key changed: the server answers a stale keyVersion
-   * with 409, without `current` for a new id, and with a `current` encrypted under the new key
-   * (which this crypto can't open) for an existing one. Always false in the personal vault, and
-   * while locked (the write then waits for the key anyway).
+   * Whether a team write's 409 means the team's key changed: the server names the team's key version in it. That this
+   * device can't open `current` says nothing: any member can write a row nobody can open, and that stopped everything
+   * a colleague saved (security review 2026-12-23, fourth round). Only an older server, which names no version, is
+   * still judged by that: it answers a stale one without `current` for a new id, and else with one under the new key.
+   * Always false in the personal vault.
    */
   private keyChanged<T extends ItemDto | FolderDto>(
+    sent: number | undefined,
+    errBody: unknown,
     current: T | undefined,
     open: (c: SpaceCrypto, cur: T) => Promise<unknown>,
   ): Promise<boolean> {
     if (this.keyVersion === null) return Promise.resolve(false);
-    if (!current) return Promise.resolve(true);
+    const said = ConflictKeyVersion.safeParse(errBody);
+    if (said.success && said.data.keyVersion !== undefined) return Promise.resolve(said.data.keyVersion !== sent);
+    return current ? this.unreadable(current, open) : Promise.resolve(true);
+  }
+
+  /** Whether this device's key doesn't open `current`; false while locked (the write then waits for the key anyway). */
+  private unreadable<T extends ItemDto | FolderDto>(current: T, open: (c: SpaceCrypto, cur: T) => Promise<unknown>): Promise<boolean> {
     return this.usingKey(async () => {
       const key = this.key;
       if (!key) return false;
@@ -1432,7 +1450,7 @@ export class Vault {
           if (current && current.nameEnc === body.nameEnc && current.parentId === body.parentId) {
             return this.ackFolder(w, current); // our own write; its response was lost
           }
-          if (await this.keyChanged(current, (c, cur) => c.decryptFolderName(cur.id, cur.nameEnc))) {
+          if (await this.keyChanged(body.keyVersion, e.body, current, (c, cur) => c.decryptFolderName(cur.id, cur.nameEnc))) {
             return this.staleKeyStop(body.keyVersion);
           }
           if (!current) {
@@ -1484,7 +1502,9 @@ export class Vault {
       const held = this.srvItems.get(w.id);
       const dto = w.op === "deleteItem" ? await this.api.deleteItem(w.id) : await this.api.restoreItem(w.id);
       if (held && dto.id === w.id && (dto.wrappedItemKey !== held.wrappedItemKey || dto.payloadEnc !== held.payloadEnc)) {
-        return this.ackStateOnly(w, dto, held);
+        this.notBehind(w, dto, held);
+        this.srvItems.set(held.id, { ...held, deletedAt: dto.deletedAt });
+        return this.ackStateOnly(w);
       }
       return this.ackItem(w, held ? this.asSent(w.id, dto, held) : dto.id === w.id ? dto : this.asSent(w.id, dto, dto));
     } catch (e) {
@@ -1510,12 +1530,11 @@ export class Vault {
    * to be refused on), or an older one the server put there. Only the trash state is taken. The content stays at the
    * revision it was held at, and so do edits queued on it: the full pull judges the row, and an edit gets its 409.
    * Filed under the answered revision, the old content passed for the newest and edits went over a save nobody here
-   * had seen (security review 2026-12-23, third round).
+   * had seen (security review 2026-12-23, third round). Folders the same (fourth round): a rename queued on it gets a
+   * count above the one it replaces, instead of being undone as the older of the two.
    */
-  private ackStateOnly(w: PendingWrite, dto: ItemDto, held: ItemDto): Promise<void> {
-    this.notBehind(w, dto, held);
+  private ackStateOnly(w: PendingWrite): Promise<void> {
     this.drop(w);
-    this.srvItems.set(held.id, { ...held, deletedAt: dto.deletedAt });
     this.forceFull = true;
     this.rebuildView();
     return this.ackPersist();
@@ -1556,6 +1575,11 @@ export class Vault {
         w.op === "deleteFolder" ? await this.api.deleteFolder(w.id) : await this.api.restoreFolder(w.id);
       // The name and place stay what this device holds: a trash or restore changes neither (eighth review).
       const held = this.srvFolders.get(w.id);
+      if (held && dto.id === w.id && (dto.nameEnc !== held.nameEnc || dto.parentId !== held.parentId)) {
+        this.notBehind(w, dto, held);
+        this.srvFolders.set(held.id, { ...held, deletedAt: dto.deletedAt });
+        return this.ackStateOnly(w);
+      }
       return this.ackFolder(w, held ? this.folderAsSent(w.id, dto, held) : dto.id === w.id ? dto : this.folderAsSent(w.id, dto, dto));
     } catch (e) {
       if (!verdict(e)) throw e;
@@ -1599,8 +1623,8 @@ export class Vault {
     // A newer revision with an older save inside (editSeq): the server rolled the item back. This device's copy is
     // sent again, built on the served revision, so the newer content wins back on the server too. Checked before
     // anything here changes, and only for rows both held and served live under the same key.
-    const { older: olderServed, forked: forkedItems, unknown: unknownItems, unreadable: brokenItems } = await this.judgeItems(res.items);
-    const { older: olderFolders, forked: forkedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders);
+    const { older: olderServed, forked: forkedItems, jumped: jumpedItems, unknown: unknownItems, unreadable: brokenItems } = await this.judgeItems(res.items);
+    const { older: olderFolders, forked: forkedFolders, jumped: jumpedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders);
     // Another save with the same count goes in, and this device's stays as a conflict copy: sending it again instead
     // would have two devices replace each other's for good. Made now: once the vault locks, it couldn't be any more.
     const forks = await this.forkCopies(forkedItems);
@@ -1609,6 +1633,16 @@ export class Vault {
       const p = this.plainFolders.get(h.id);
       return p && "name" in p && p.enc === h.nameEnc ? p.name : "";
     });
+    const jumpedNames = [
+      ...jumpedItems.map((h) => {
+        const p = this.plainItems.get(h.id);
+        return ["i:" + h.id, p && "payload" in p ? p.payload.name : ""] as const;
+      }),
+      ...jumpedFolders.map((h) => {
+        const p = this.plainFolders.get(h.id);
+        return ["f:" + h.id, p && "name" in p ? p.name : ""] as const;
+      }),
+    ];
     if (under !== this.keyVersion) {
       // The team key changed (or the vault locked) while this was on its way: rows an older key opens could be a
       // server's, served at the last moment. Nothing of it counts; the next pull asks for everything again.
@@ -1722,6 +1756,14 @@ export class Vault {
     }
     if (brokenItems + brokenFolders > 0) {
       this.note(UNREADABLE_COPY, "The server sent a copy of an item or folder that this device can't open; this device keeps its own");
+    }
+    if (jumpedNames.length > 0) {
+      for (const [k, name] of jumpedNames) this.told.jumped.set(k, name);
+      const names = [...this.told.jumped.values()];
+      this.note(
+        COUNT_JUMPED,
+        `The version number of ${names.length === 1 ? `"${shortName(names[0]!)}"` : `${names.length} items or folders`} jumped far ahead, which this app never does: someone may have changed it with another app. Check that what it holds is right`,
+      );
     }
     if (olderServed.length + olderFolders.length > 0) this.noteRollback(olderServed.length + olderFolders.length);
     if (droppedLive > 0) {
@@ -2017,9 +2059,10 @@ export class Vault {
    *   held copy stays, and is judged again under that key.
    * - "unknown": this vault is locked, or was during the check. As above.
    * - "fork": another save with the same count (see `forkedSave`).
+   * - "jump": it is taken, but its count went up as no app does (see `jumpedCount`): the user is told.
    * - "take": anything else, also when the held copy doesn't open itself, or the served one needs a newer app.
    */
-  private async judge<T>(open: (key: SpaceCrypto, which: "held" | "served") => Promise<T>, older: (held: T, served: T) => boolean, forked: (held: T, served: T) => boolean): Promise<Verdict> {
+  private async judge<T>(open: (key: SpaceCrypto, which: "held" | "served") => Promise<T>, older: (held: T, served: T) => boolean, forked: (held: T, served: T) => boolean, count: (row: T) => number | undefined): Promise<Verdict> {
     const key = this.key;
     const gen = this.lockGen;
     if (!key) return "unknown";
@@ -2031,14 +2074,18 @@ export class Vault {
     const [held, served] = await Promise.all([read("held"), read("served")]);
     if (this.lockGen !== gen || this.key !== key) return "unknown";
     if (!("plain" in held)) return "take";
-    if ("plain" in served) return older(held.plain, served.plain) ? "older" : forked(held.plain, served.plain) ? "fork" : "take";
+    if ("plain" in served) {
+      if (older(held.plain, served.plain)) return "older";
+      if (forked(held.plain, served.plain)) return "fork";
+      return jumpedCount(count(held.plain), count(served.plain)) ? "jump" : "take";
+    }
     if (served.code === "unsupported_payload") return "take";
     return this.keyVersion === null ? "older" : "unreadable";
   }
 
   private judgeItem(held: ItemDto, served: ItemDto): Promise<Verdict> {
     const row = { held, served };
-    return this.judge((key, which) => key.decryptItem(row[which].id, row[which].wrappedItemKey, row[which].payloadEnc), olderSave, forkedSave);
+    return this.judge((key, which) => key.decryptItem(row[which].id, row[which].wrappedItemKey, row[which].payloadEnc), olderSave, forkedSave, (p) => p.editSeq);
   }
 
   /**
@@ -2063,7 +2110,7 @@ export class Vault {
       (held, served) => held.nameEnc !== served.nameEnc,
       (held, served) => {
         const row = { held, served };
-        return this.judge((key, which) => key.decryptFolderName(row[which].id, row[which].nameEnc), olderFolderName, forkedFolderName);
+        return this.judge((key, which) => key.decryptFolderName(row[which].id, row[which].nameEnc), olderFolderName, forkedFolderName, (n) => n.seq);
       },
     );
   }
@@ -2081,7 +2128,7 @@ export class Vault {
     return this.usingKey(async () => {
       const verdicts = await Promise.all(pairs.map(([h, s]) => judge(h, s)));
       const having = (...v: Verdict[]) => pairs.flatMap(([h], n) => (v.includes(verdicts[n]!) ? [h] : []));
-      return { older: having("older"), forked: having("fork"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length };
+      return { older: having("older"), forked: having("fork"), jumped: having("jump"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length };
     });
   }
 

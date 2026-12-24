@@ -56,8 +56,14 @@ const err = (status: 400 | 401 | 404 | 429, code: S.ApiErrorCode, message: strin
 const notFound = () => err(404, "not_found", "Not found");
 const invalid = (message: string, field?: "folderId" | "parentId") =>
   new Reply(400, { code: "validation", message, ...(field ? { field } : {}) });
-const conflict = (current?: S.ItemDto | S.FolderDto) =>
-  new Reply(409, { code: "conflict", message: "The server has a different version", ...(current ? { current } : {}) });
+/** For a team it names the key version: a client can't tell from a row it can't open whether the key changed (M2). */
+const conflict = (space: Space, current?: S.ItemDto | S.FolderDto) =>
+  new Reply(409, {
+    code: "conflict",
+    message: "The server has a different version",
+    ...(space.kind === "team" ? { keyVersion: space.keyVersion } : {}),
+    ...(current ? { current } : {}),
+  });
 /** A team write encrypted under another key version than the team's: the client must sync and redo it. */
 const staleKey = (space: Space, keyVersion: number | undefined): boolean =>
   space.kind === "team" && keyVersion !== space.keyVersion;
@@ -292,11 +298,11 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       requireAccountKey(space, b.accountKeyVersion);
       const cur = await getItem(tx, space, id);
       if (cur) {
-        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(itemDto(cur));
-        if (staleKey(space, b.keyVersion)) return conflict(itemDto(cur));
+        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(space, itemDto(cur));
+        if (staleKey(space, b.keyVersion)) return conflict(space, itemDto(cur));
       } else {
         if (b.baseRevision !== null) return notFound();
-        if (staleKey(space, b.keyVersion)) return conflict();
+        if (staleKey(space, b.keyVersion)) return conflict(space);
       }
       const use = await usage(tx, space);
       if (!cur && use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
@@ -397,10 +403,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           .from(spaceMoves)
           .where(and(eq(spaceMoves.itemId, id), eq(spaceMoves.userId, userId)))
           .limit(1);
-        return gone ? conflict() : notFound();
+        return gone ? conflict(mine.space) : notFound();
       }
-      if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(itemDto(cur));
-      if (staleKey(team.space, b.keyVersion)) return conflict();
+      if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(mine.space, itemDto(cur));
+      if (staleKey(team.space, b.keyVersion)) return conflict(team.space);
       const use = await usage(tx, team.space);
       if (use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
       if (use.used + b.payloadEnc.length + b.wrappedItemKey.length > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
@@ -444,11 +450,11 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       requireAccountKey(space, b.accountKeyVersion);
       const cur = await getFolder(tx, space, id);
       if (cur) {
-        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(folderDto(cur));
-        if (staleKey(space, b.keyVersion)) return conflict(folderDto(cur));
+        if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(space, folderDto(cur));
+        if (staleKey(space, b.keyVersion)) return conflict(space, folderDto(cur));
       } else {
         if (b.baseRevision !== null) return notFound();
-        if (staleKey(space, b.keyVersion)) return conflict();
+        if (staleKey(space, b.keyVersion)) return conflict(space);
         const [n] = await tx.select({ n: count() }).from(folders).where(foldersOf(space));
         if ((n?.n ?? 0) >= MAX_FOLDERS_PER_USER) return invalid("Folder limit reached");
       }

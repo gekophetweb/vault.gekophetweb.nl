@@ -497,6 +497,9 @@ export const MoveItemToTeamRequest = z.object({
 });
 export const MoveItemToTeamResponse = ItemDto;
 
+/** A `409 conflict` on a team write names the team's current key version (servers from before 2026-12-24 don't). */
+export const ConflictKeyVersion = z.object({ keyVersion: z.number().int().positive().optional() });
+
 /** Body of a `409 conflict` on a PUT: the server's current copy. */
 export const ItemConflictBody = z.object({
   code: z.literal("conflict"),
