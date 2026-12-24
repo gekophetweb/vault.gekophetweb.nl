@@ -1,4 +1,7 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
+import { versionCode } from "./plugins/version-code";
+
+const version = "0.1.36";
 
 // APP_VARIANT=development is set for development builds (eas.json "development", or by hand for
 // `expo run:android`). Only those may talk plain http to a local dev server; release builds never do.
@@ -8,13 +11,14 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: "Vault",
   slug: "vault",
-  version: "0.1.36",
+  version,
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "vault",
   userInterfaceStyle: "automatic",
   android: {
     package: "nl.gekophetweb.vault",
+    versionCode: versionCode(version),
     // The cache is ciphertext, but the vault must not leave the phone through Android backups either.
     // Android 12 and later also need the rules of plugins/with-no-transfer.
     allowBackup: false,

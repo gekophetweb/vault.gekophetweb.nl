@@ -213,6 +213,9 @@ vaultReleaseKeyAlias=vault
 vaultReleaseKeyPassword=...
 ```
 
+The version code comes from the version in `app.config.ts` (0.1.36 is 1036), so raising the version is enough and Android
+refuses an older build over a newer one. The APKs up to 0.1.36 in `releases/` have code 1. EAS keeps its own count (`eas.json`).
+
 Add `-PreactNativeArchitectures=arm64-v8a` to build for 64-bit phones only (about 50 MB). With all four processor
 types the APK is over 150 MB, more than the 100 MB GitHub accepts for a file.
 

@@ -1,6 +1,8 @@
 import type { ConfigContext } from "expo/config";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { versionCode } from "../plugins/version-code";
+
 const context = { config: {} } as ConfigContext;
 
 async function load() {
@@ -18,6 +20,19 @@ describe("app.config", () => {
     expect(config.android?.package).toBe("nl.gekophetweb.vault");
     expect(config.android?.allowBackup).toBe(false);
     expect(config.android?.permissions).toEqual(["CAMERA", "USE_BIOMETRIC"]);
+  });
+
+  it("has a version code that goes up with the version, so Android refuses an older build", async () => {
+    const config = await load();
+    const [major, minor, patch] = config.version!.split(".").map(Number) as [number, number, number];
+    expect(config.android?.versionCode).toBe(major * 1_000_000 + minor * 1_000 + patch);
+    expect(config.version).toBe((await import("../package.json")).default.version);
+    expect(versionCode("0.1.36")).toBe(1036);
+    const order = ["0.1.36", "0.1.37", "0.1.100", "0.2.0", "1.0.0", "1.0.1"].map(versionCode);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(new Set(order).size).toBe(order.length);
+    // Not a code that would come out lower than, or equal to, another version's.
+    for (const bad of ["0.1", "0.1.1000", "0.1.36-beta", "v0.1.36", "0.0.0", "2101.0.0"]) expect(() => versionCode(bad)).toThrow(bad);
   });
 
   it("blocks permissions that libraries would otherwise merge in", async () => {
