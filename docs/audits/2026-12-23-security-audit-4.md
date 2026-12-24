@@ -4,16 +4,17 @@
 - **Code:** `develop` at `54c72c6` (0.1.32)
 - **Method:** six agents audited separate areas in parallel; the main session then checked every finding against the code
   and ran the reproductions again
-- **Status (2026-12-24):** every numbered finding is fixed. 0.1.36 is released.
+- **Status (2026-12-24):** every numbered finding is fixed.
   - In 0.1.33: M1 and L13 to L15 (`2f89d4d`), M2, M3 and L1 (`cd8aa46`), M4, L7 and L8 (`767cb19`), and a review of these
     fixes that completed M3 and M4 (`b6a0b6d`).
   - In 0.1.34: L2 and L3 (`92b97c4`), L9 to L11 (`c3a88e4`), L4, L5 and most of L6 (`7571b60`), L12 (`c9afe44`),
     L16 (`95eb9fe`) and L17 (`ad8979d`).
   - In 0.1.35: "Start over" in the extension, part of L9 (`ec32aef`), `update.sh` (`f2f2b7a`) and the restore steps (`72e9bbe`).
   - In 0.1.36: the rest of L6 (`3165978`).
-  - After 0.1.36: the database user, the Android version code, the old Firefox files and the dependencies.
-  - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand. Of the
-    other observations, the access test table is open.
+  - In 0.1.37: the database user, the Android version code, the old Firefox files and the dependencies.
+  - In 0.1.38: the signature check in `update.sh` and the limit on item saves.
+  - In 0.1.39: a review of these last fixes, the access test table, and the build and test tools.
+  - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand.
 
 ## Summary
 
@@ -320,6 +321,8 @@ The findings and suggested fixes above are as written before the fixes.
 - **Item saves up to 256 KB:** read under the same kind of limit as account requests, together with the team, invite and
   feedback routes: 32 at once per session, 96 per account, 64 MiB in all. *Measured:* 1,152 unfinished saves of 250 KB from
   12 accounts held 264 MB before and 67 MB after, and another account's save still got through.
+  A review found that only unfinished uploads could be cut off: saves of one account that had arrived and were being handled
+  could still fill the 64 MiB and get everybody else refused. *Reproduced.* One account now holds at most a quarter of it.
 - **`docker/update.sh`:** looks up the CI results before it installs anything. Since the release after 0.1.37 it
   also only takes tags signed with a key in `/etc/vault/allowed_signers` (`docs/deploy.md`, "Signed releases"). Tried with
   missing, forged, altered and renamed tags. *What remains:* `--branch` has no signature to check.
@@ -328,11 +331,16 @@ The findings and suggested fixes above are as written before the fixes.
   every start (`docs/deploy.md`, "Database user"). The superuser's login was also readable from the healthcheck's process, so
   the server now has its own user in the container. *What remains:* the backup container uses the superuser, and whoever takes
   over the server can still read and change every row, as the server itself does.
+  A review found that a start left two things in place: settings the user had made for itself (a time limit of 1 ms on every
+  query would have outlived a restart) and groups it had been put in. *Reproduced.* Both are now cleared on every start.
 - **Android release:** the version code follows the version (0.1.36 is 1036). APKs up to 0.1.36 have code 1.
 - **Old Firefox files:** the signed 0.1.0, 0.1.18, 0.1.21 and 0.1.26 are removed. They stay in the Git history.
 - **Dependencies:** Hono is 4.13.28, and the Android project's `glob` and `minimatch` (test tools, not in the app) are set to
-  patched versions. `pnpm audit --prod` reports nothing in either project. Without `--prod`, advisories remain in build and test
-  tools: `domutils`, `esbuild` and `minimatch` in the main project, `parse5` in the Android one.
+  patched versions. The build and test tools followed: `domutils`, `esbuild` and `minimatch` in the main project, `parse5` in the
+  Android one, set to patched versions under `pnpm.overrides`. `pnpm audit` reports nothing in either project, also
+  without `--prod`. The extension builds are the same files as before.
+- **Access test table:** `team-access-matrix.test.ts` now has a row for every team route, and a test that fails when a new
+  one has none. No gap was found.
 
 ## Suggested order
 

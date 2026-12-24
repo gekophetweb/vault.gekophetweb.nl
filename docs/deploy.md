@@ -389,7 +389,7 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 every start the `app` container first migrates with that login and makes the user `<database>_app` (`vault_app`), or puts
 its rights right again. The server then runs with that user only: it can read and change the rows of the app's tables, but
 can't make or drop tables, read files or run programs in the `db` container, or see the migration history. Its password is
-new on every start and is stored nowhere. There is nothing to set in `.env`, also after an update or a restore.
+new on every start and is stored nowhere, and settings or groups the user got in the meantime are cleared. There is nothing to set in `.env`, also after an update or a restore.
 
 - The server runs as `node` in its container. The start step, the healthcheck and `docker compose exec app` run as root:
   their environment holds the superuser's login, and the server's user can't read it there.

@@ -58,6 +58,9 @@ const folderBody = async (t: Team, id: string, baseRevision: number | null) => (
   keyVersion: 1,
 });
 
+/** A confirmed member who isn't the caller: aimed at themselves, some calls answer 400 before the team is looked at. */
+const other = (w: World, u: U): string => (u.userId === w.member.userId ? w.admin : w.member).userId;
+
 const ROWS: Row[] = [
   { name: "team sync", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/sync`, u.auth) },
   { name: "team sync (delta)", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/sync?since=0`, u.auth) },
@@ -209,6 +212,25 @@ const ROWS: Row[] = [
         keyVersion: 1,
       }),
   },
+  { name: "member lists", adminOnly: false, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/rosters?since=0`, u.auth) },
+  { name: "member lists (no since)", adminOnly: false, memberStatus: 400, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/rosters`, u.auth) },
+  {
+    name: "reconfirm",
+    adminOnly: true,
+    adminStatus: 204,
+    run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/members/${other(w, u)}/reconfirm`, u.auth, { rosterSeq: 1, keyVersion: 1, rosterEnc: enc() }),
+  },
+  { name: "suspend", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/members/${other(w, u)}/suspend`, u.auth) },
+  { name: "give access back", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}/members/${other(w, u)}/suspend`, u.auth) },
+  { name: "empty trash", adminOnly: true, adminStatus: 200, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/empty-trash`, u.auth) },
+  { name: "allowed networks", adminOnly: true, adminStatus: 200, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/ip-allowlist`, u.auth) },
+  {
+    name: "change allowed networks",
+    adminOnly: true,
+    adminStatus: 200,
+    run: (w, u, t) => call(w.s, "PUT", `/api/teams/${t}/ip-allowlist`, u.auth, { entries: [], previous: [] }),
+  },
+  { name: "record a team export", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "POST", "/api/audit/export", u.auth, { kind: "plain", teamId: t }) },
   { name: "delete team", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}`, u.auth, { authKey: u.authKey }) },
 ];
 
@@ -297,6 +319,30 @@ describe("team access matrix", () => {
       if (row.namesRows) await sameNotFound(`${row.name} (teamId B)`, await row.run(w, b, teamB.id), await row.run(w, b, uuid()));
     }
     expect(await snapshot()).toEqual(before);
+  });
+
+  it("only the accepted member sees who confirms them", async () => {
+    const w = await world();
+    const ask = (u: U, t: string) => call(w.s, "GET", `/api/teams/${t}/confirming-admin?list=1`, u.auth);
+    const everyone: [string, U][] = [...actors(w, true), ["admin", w.admin]];
+    // Before an admin opened the check, the accepted member gets the 404 too.
+    for (const [who, u] of everyone) await sameNotFound(who, await ask(u, w.team.id), await ask(u, uuid()));
+    expect((await call(w.s, "GET", `/api/teams/${w.team.id}/members/${w.accepted.userId}/public-key`, w.admin.auth)).status).toBe(200);
+    for (const [who, u] of everyone) if (who !== "accepted") await sameNotFound(who, await ask(u, w.team.id), await ask(u, uuid()));
+    // This admin has no signing key yet, which only the accepted member is told.
+    expect([200, 409]).toContain((await ask(w.accepted, w.team.id)).status);
+  });
+
+  it("has a row for every team route", async () => {
+    const w = await world({ rateLimits: { register: { limit: 100, windowMs: 3_600_000 } } });
+    const asked: string[] = [];
+    const s = { ...w.s, app: { request: (path: string, init: RequestInit) => (asked.push(`${init.method} ${path.split("?")[0]}`), w.s.app.request(path, init)) } } as unknown as Setup;
+    for (const row of ROWS) await row.run({ ...w, s }, w.outsider, uuid());
+    const routes = [...new Set(w.s.app.routes.filter((r) => r.method !== "ALL" && r.path.startsWith("/api/teams/:id")).map((r) => `${r.method} ${r.path}`))];
+    expect(routes.length).toBeGreaterThan(20);
+    const missing = routes.filter((r) => !asked.some((a) => new RegExp(`^${r.replace(/:\w+/g, "[^/]+")}$`).test(a)));
+    // Its own test above: its positive control is the accepted member.
+    expect(missing).toEqual(["GET /api/teams/:id/confirming-admin"]);
   });
 
   it("a team-scoped call on another user's personal item id is the same 404", async () => {
