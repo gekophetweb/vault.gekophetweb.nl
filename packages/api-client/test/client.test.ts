@@ -700,11 +700,19 @@ describe("signed team rosters", () => {
     expect(fetchMock.mock.calls[0]![1]?.method).toBe("GET");
   });
 
+  it("memberPublicKey names the admin's newest list, when there is one", async () => {
+    const { client, fetchMock } = setup(() => json(200, { publicKey: PUB, listSeq: 4 }));
+    expect(await client.memberPublicKey(TEAM, USER, 4)).toEqual({ publicKey: PUB, listSeq: 4 });
+    await client.memberPublicKey(TEAM, USER);
+    const url = `https://vault.test/api/teams/${TEAM}/members/${USER}/public-key`;
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([`${url}?listSeq=4`, url]);
+  });
+
   it("confirmingAdmin GETs /confirming-admin", async () => {
-    const body = { userId: USER, email: "a@b.c", signPublicKey: PUB };
+    const body = { userId: USER, email: "a@b.c", signPublicKey: PUB, listSeq: 4 };
     const { client, fetchMock } = setup(() => json(200, body));
     expect(await client.confirmingAdmin(TEAM)).toEqual(body);
-    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/confirming-admin`);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`https://vault.test/api/teams/${TEAM}/confirming-admin?list=1`);
   });
 
   it("teamAdmins GETs /admins", async () => {

@@ -361,8 +361,8 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", `/api/team-invites/${enc(inviteId)}/accept`, {}, S.AcceptInviteResponse, true),
     declineInvite: (inviteId: string): Promise<Out<typeof S.DeclineInviteResponse>> =>
       call("DELETE", `/api/team-invites/${enc(inviteId)}`, undefined, S.DeclineInviteResponse, true),
-    memberPublicKey: (id: string, userId: string): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key`, undefined, S.MemberPublicKeyResponse, true),
+    memberPublicKey: (id: string, userId: string, listSeq?: number): Promise<Out<typeof S.MemberPublicKeyResponse>> =>
+      call("GET", `/api/teams/${enc(id)}/members/${enc(userId)}/public-key${listSeq === undefined ? "" : `?listSeq=${listSeq}`}`, undefined, S.MemberPublicKeyResponse, true),
     /** Every signed member list above `since`: the server sends them in pages. */
     teamRosters: async (id: string, since: number): Promise<Out<typeof S.TeamRostersResponse>> => {
       const rosters: Out<typeof S.TeamRostersResponse>["rosters"] = [];
@@ -376,7 +376,7 @@ export function createApiClient(opts: ApiClientOptions) {
       }
     },
     confirmingAdmin: (id: string): Promise<Out<typeof S.ConfirmingAdminResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/confirming-admin`, undefined, S.ConfirmingAdminResponse, true),
+      call("GET", `/api/teams/${enc(id)}/confirming-admin?list=1`, undefined, S.ConfirmingAdminResponse, true),
     teamAdmins: (id: string): Promise<Out<typeof S.TeamAdminsResponse>> =>
       call("GET", `/api/teams/${enc(id)}/admins`, undefined, S.TeamAdminsResponse, true),
     confirmMember: (

@@ -184,6 +184,8 @@ export const teamMembers = pgTable(
     confirmedAt: ts("confirmed_at"),
     /** The admin who last fetched this accepted member's public key to confirm them. */
     confirmingAdminId: uuid("confirming_admin_id").references(() => users.id, { onDelete: "set null" }),
+    /** The newest member list that admin's device held then, which their code in the check is tied to (null: an older app). */
+    confirmingListSeq: integer("confirming_list_seq"),
     /**
      * Set while an admin is removing this confirmed member: they can read and write nothing of the team any more, so
      * they can't get in the way of the key change that removes them. Until then they are still in the signed list.

@@ -60,6 +60,7 @@ import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
   ADMIN_CANT_CHECK,
+  SERVER_OUTDATED,
   CHECK_OVERTAKEN,
   CHECK_REQUIRED,
   CONFIRM_NOT_STARTED,
@@ -1520,13 +1521,17 @@ export class VaultAccount {
     }
     // A team without a signed list can't take the member: say so before the check, not after it.
     const held = this.currentKey(teamId);
-    const listed = this.requireList(teamId, held.ref).body.members;
+    const { members: listed, seq: listSeq } = this.requireList(teamId, held.ref).body;
     // Someone who left and was invited again before an admin confirmed that they left: added now, no list would show that
     // they came back, and their device couldn't tell this list from one of before (security review 2026-12-23).
     if (listed.some((m) => m.userId.toLowerCase() === userId.toLowerCase())) {
       throw departureUnconfirmed();
     }
-    const member = await this.api.memberPublicKey(teamId, userId);
+    const member = await this.api.memberPublicKey(teamId, userId, listSeq);
+    // Never the code without the list instead: the server could then pick that itself, and hide how new the list is.
+    if (member.listSeq !== listSeq) {
+      throw new VaultError(SERVER_OUTDATED, "The server is too old for this check. Update the server, then try again.");
+    }
     const pub = fromB64url(member.publicKey);
     const fp = await fingerprint(pub);
     const { signPublicKey, keySig } = member;
@@ -1537,7 +1542,8 @@ export class VaultAccount {
     const gen = this.lockGen;
     let passed = false;
     const check = await startCheck(
-      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey) },
+      // This admin's code also says which list is the newest here: the member starts from one above it (see `checkWithAdmin`).
+      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey), list: { teamId, seq: listSeq } },
       { userId, key: theirs },
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
@@ -1716,7 +1722,8 @@ export class VaultAccount {
     const k = await signKeyHash(adminKey);
     const check = await startCheck(
       { userId: this.userId, key: mine },
-      { userId: admin.userId, key: adminKey },
+      // The number of the list is the server's word until the digits match: they are made from the one the admin's device holds.
+      { userId: admin.userId, key: adminKey, ...(admin.listSeq === undefined ? {} : { list: { teamId, seq: admin.listSeq } }) },
       async () => {
         await this.exclusive(async () => {
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
@@ -1735,6 +1742,9 @@ export class VaultAccount {
           if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
           // The new trust names no list yet: the confirmation adds one above the newest one verified before.
           if (before?.s !== undefined) this.lists.addTeamListFloor(teamId, before.s);
+          // Nor one up to the list the admin held, which this user isn't in (`confirm`): so a list from an earlier
+          // membership never counts, also when this device hasn't heard of that yet (L6).
+          if (admin.listSeq !== undefined) this.lists.addTeamListFloor(teamId, admin.listSeq);
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
           if (returning) await this.takeBack(teamId);
           await this.saveCache();

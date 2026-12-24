@@ -1,0 +1,1 @@
+ALTER TABLE "team_members" ADD COLUMN "confirming_list_seq" integer;

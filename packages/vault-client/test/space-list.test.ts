@@ -155,6 +155,7 @@ async function serverMadeTeam(w: World, userId: string): Promise<string> {
     rosterSeq: null,
     rosters: [],
     confirmingAdmins: new Map(),
+    confirmingLists: new Map(),
     keyLinks: new Map(),
     pendingRemovals: [],
     members: new Map([

@@ -709,10 +709,17 @@ export const RevokeInviteResponse = Empty;
 export const AcceptInviteResponse = Empty;
 export const DeclineInviteResponse = Empty;
 
+/** The number of a member list as a query parameter names it (`GET .../public-key?listSeq=`); fits the database's integer. */
+export const ListSeqQuery = z.string().regex(/^[1-9]\d{0,9}$/).transform(Number).refine((n) => n <= 2147483647);
+/**
+ * `GET /api/teams/:id/members/:userId/public-key?listSeq=<seq>` (admin). `listSeq` is the newest list this admin's device
+ * trusts, which its code in the safety-number check is tied to; the server passes it on to the member and answers it here.
+ */
 export const MemberPublicKeyResponse = z.object({
   publicKey: z.string(),
   signPublicKey: B64url32.optional(),
   keySig: B64url64.optional(),
+  listSeq: RosterSeq.optional(),
 });
 
 /** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
@@ -721,8 +728,11 @@ export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
 /** One page, oldest first. `more`: there are newer lists, ask again from the last `seq` (the api client does). */
 export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto), more: z.boolean().optional() });
 
-/** `GET /api/teams/:id/confirming-admin` (accepted member): the admin who will confirm me, to check safety numbers with. */
-export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32 });
+/** `GET /api/teams/:id/confirming-admin` (accepted member): the admin who will confirm me, to check safety numbers with.
+ * `listSeq`: the member list that admin's code is tied to (none from an older app of theirs). `?list=1` says this app can use
+ * it; without that, 426 `upgrade_required` when there is one. A wrong or missing number gives digits that don't match.
+ */
+export const ConfirmingAdminResponse = z.object({ userId: Uuid, email: z.string(), signPublicKey: B64url32, listSeq: RosterSeq.optional() });
 export type ConfirmingAdminResponse = z.infer<typeof ConfirmingAdminResponse>;
 
 /**
