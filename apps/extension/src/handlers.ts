@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { isTeamWarning, unfinishedRemoval, type Vault } from "@vault/vault-client";
+import { isTeamWarning, unfinishedRemoval, vaultLabel, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -98,6 +98,11 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   let rejected = 0;
   let lastError: string | null = null;
   const warnings: string[] = [];
+  /** Teams say they are one here too: a warning about a team named "My vault" isn't about the user's own. */
+  const label = (id: string): string => {
+    const o = options.find((x) => x.id === id);
+    return o ? vaultLabel(o.name, o.kind === "team") : "A vault";
+  };
   if (account) {
     for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: t.name });
     for (const id of account.rejoinedTeams()) if (!teamsToConfirm.some((t) => t.id === id)) teamsToConfirm.push({ id, name: null });
@@ -105,13 +110,13 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       const st = v.status();
       pending += st.pending;
       rejected += st.rejected;
-      if (st.warning) warnings.push(`${options.find((o) => o.id === id)?.name ?? "A vault"}: ${st.warning.message}`);
+      if (st.warning) warnings.push(`${label(id)}: ${st.warning.message}`);
       // The warning is in `lastError` too while nothing else is.
       if (!st.warning || st.lastError?.code !== st.warning.code) lastError ??= st.lastError?.message ?? null;
     }
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
-    for (const t of account.teams()) if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${t.name}: ${t.lastError.message}`);
+    for (const t of account.teams()) if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${label(t.id)}: ${t.lastError.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of account.teams()) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) lastError ??= t.lastError.message;
     for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
@@ -165,10 +170,11 @@ async function items(session: ExtensionSession, query: string, tabUrl: string | 
   const chosen = choice !== "all" && vaults.has(choice) ? [choice] : options.map((o) => o.id);
   const rows: ItemRow[] = [];
   for (const id of chosen) {
-    const name = options.find((o) => o.id === id)!.name;
+    const { name, kind } = options.find((o) => o.id === id)!;
+    const team = kind === "team";
     for (const i of vaults.get(id)!.items()) {
       if (i.deletedAt !== null) continue;
-      rows.push({ id: i.id, vault: id, vaultName: name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
+      rows.push({ id: i.id, vault: id, vaultName: vaultLabel(name, team), team, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
     }
   }
   return buildItemsView(rows, query, tabUrl);

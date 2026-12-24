@@ -1,6 +1,6 @@
 import { decrypt, encrypt, type EncString } from "./crypto/aead.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
-import { countOf, laterCount } from "./item.js";
+import { countOrder } from "./item.js";
 
 /** Internal (vector generation only): not exported from index. Changing it locks users out. */
 export const folderAad = (folderId: string) => utf8("folder:" + folderId);
@@ -47,17 +47,11 @@ export function unpackFolderName(plain: string): FolderName {
 }
 
 /** True when `served` is an older save of a folder name than `held`: `held` counted, `served` uncounted or counted before it. */
-export const olderFolderName = (held: FolderName, served: FolderName): boolean => {
-  const h = countOf(held.seq);
-  const s = countOf(served.seq);
-  return h !== undefined && (s === undefined || laterCount(h, s));
-};
+export const olderFolderName = (held: FolderName, served: FolderName): boolean => countOrder(held.seq, served.seq) === "older";
 
-/** `forkedSave` for a folder name: the same count, another name. */
-export const forkedFolderName = (held: FolderName, served: FolderName): boolean => {
-  const h = countOf(held.seq);
-  return h !== undefined && h === countOf(served.seq) && held.name !== served.name;
-};
+/** `forkedSave` for a folder name: the counts don't say which is later, and the names differ. */
+export const forkedFolderName = (held: FolderName, served: FolderName): boolean =>
+  ["same", "unclear"].includes(countOrder(held.seq, served.seq)) && held.name !== served.name;
 
 /** A folder whose name starts with this is listed after all other folders (the name is shown as is). */
 export const FOLDER_LAST_PREFIX = "~";

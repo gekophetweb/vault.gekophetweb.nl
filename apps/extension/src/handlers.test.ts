@@ -127,7 +127,7 @@ describe("handle", () => {
     expect(st.vaults).toEqual([{ id: "personal", name: "My vault", kind: "main" }, { id: "t1", name: "Team One", kind: "team" }]);
     expect(st.teamsToConfirm).toEqual([]);
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team One" }]);
+    expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team: Team One", team: true }]);
   });
 
   it("spaces carry kind and are ordered: My vault, personal vaults by name, teams", async () => {
@@ -261,7 +261,7 @@ describe("handle", () => {
     const list = vi.spyOn(a, "spaceListError").mockReturnValue({ code: "space_list_rollback", message: "An older list came back", at });
     vi.spyOn(a.personal, "status").mockReturnValue({ ...a.personal.status(), lastError: { code: "internal", message: "Server error", at }, warning: null });
     const ask1 = async () => (await ask<PopupState>(s, { type: "state" })).status;
-    expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Ops: about roster_untrusted", "Dev: about team_trust_conflict", "An older list came back"] });
+    expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Team: Ops: about roster_untrusted", "Team: Dev: about team_trust_conflict", "An older list came back"] });
     // Not reaching the server is no warning.
     list.mockReturnValue({ code: "network", message: "Network error", at });
     expect((await ask1()).warnings).toHaveLength(2);
@@ -302,7 +302,7 @@ describe("handle", () => {
     const acct = s.account()!;
     const view = { id: "t1", name: "Ops", unverified: false, kind: "team", vault: acct.personal, lastError: { code: "team_key_untrusted", message, at: "2026-12-10T00:00:00.000Z" } };
     vi.spyOn(acct, "teams").mockReturnValue([view] as never);
-    expect((await ask<PopupState>(s, { type: "state" })).status).toEqual({ pending: 0, rejected: 0, lastError: null, warnings: [`Ops: ${message}`] });
+    expect((await ask<PopupState>(s, { type: "state" })).status).toEqual({ pending: 0, rejected: 0, lastError: null, warnings: [`Team: Ops: ${message}`] });
   });
 
   it("status lists what every vault warns about, next to another vault's sync error", async () => {
@@ -318,7 +318,7 @@ describe("handle", () => {
       pending: 0,
       rejected: 0,
       lastError: "Server error",
-      warnings: ["Ops: The server brought back an older version."],
+      warnings: ["Team: Ops: The server brought back an older version."],
     });
   });
 
@@ -391,7 +391,7 @@ describe("handle", () => {
     ]);
     await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Mine" }) });
     let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team One"]]);
+    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team: Team One"]]);
     const broadcast = vi.spyOn(browser.runtime, "sendMessage").mockResolvedValue(undefined);
     await ask(s, { type: "setVaultChoice", choice: "personal" });
     expect(await local.getVaultChoice()).toBe("personal");

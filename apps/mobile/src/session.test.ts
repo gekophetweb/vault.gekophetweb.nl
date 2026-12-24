@@ -438,6 +438,16 @@ describe("MobileSession", () => {
     expect(await s.pendingCount()).toBe(0);
   });
 
+  it("counts the changes of a team that is closed here (security review 2026-12-23, fourth round)", async () => {
+    const team = "0190a000-0000-7000-8000-0000000000e1";
+    const s = await signedIn(await fakeServer());
+    const { storage } = env;
+    const mine = (await storage.load(USER_ID, "personal"))!;
+    await storage.save(USER_ID, team, { ...mine, spaceId: team, pending: [{ op: "deleteItem", id: team, baseRevision: 1, queuedAt: "2026-12-23T00:00:00.000Z" }] });
+    expect(s.account()!.teams()).toEqual([]);
+    expect(await s.pendingCount()).toBe(1);
+  });
+
   it("counts a change the server refused as unsynced: signing out would drop it (security review 2026-12-23)", async () => {
     const s = await signedIn(await fakeServer());
     const vault = s.account()!.personal;

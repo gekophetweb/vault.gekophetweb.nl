@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
-import { isTeamWarning, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { isTeamWarning, vaultLabel, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { folderOptions } from "./FolderTree";
 
@@ -21,7 +21,7 @@ export function TeamKeyWarning({ team }: { team: TeamView | null | undefined }) 
   if (!team?.lastError || !isTeamWarning(team.lastError)) return null;
   return (
     <p className="notice notice-warn" role="alert">
-      <strong>{team.name}:</strong> {team.lastError.message}
+      <strong>{vaultLabel(team.name, team.kind === "team")}:</strong> {team.lastError.message}
     </p>
   );
 }
@@ -96,7 +96,7 @@ export function MoveToTeam({
         >
           {teams.map((t) => (
             <option key={t.id} value={t.id}>
-              {t.name}
+              {vaultLabel(t.name, t.kind === "team")}
             </option>
           ))}
         </select>

@@ -12,7 +12,8 @@ function asItem(r: ItemRow): DecryptedItem {
 }
 
 /**
- * Suggestions (matching items, strongest first, favourites first among equals, then by name) and the
+ * Suggestions (matching items: the user's own before those of teams, then strongest first, favourites first among
+ * equals, then by name; the match and the star of a team's item are its members' to set, and would put it first) and the
  * full list (favourites first, then by name). `rows` are live items of the chosen vaults; `query`
  * filters both. Only web pages get suggestions.
  */
@@ -23,7 +24,7 @@ export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: 
   const shown = filterItems([...rowOf.keys()], query).map((i) => rowOf.get(i)!);
   const suggested = shown
     .filter((r) => r.match !== null)
-    .sort((a, b) => MATCH_RANK[b.match!] - MATCH_RANK[a.match!] || byFavouriteThenName(a, b));
+    .sort((a, b) => Number(a.team) - Number(b.team) || MATCH_RANK[b.match!] - MATCH_RANK[a.match!] || byFavouriteThenName(a, b));
   return { suggested, items: [...shown].sort(byFavouriteThenName) };
 }
 

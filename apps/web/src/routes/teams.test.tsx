@@ -322,13 +322,13 @@ describe("teams whose key doesn't match the anchor", () => {
     const path = { "the vault": "/vault", "a new item": "/vault/new", import: "/vault/import" }[page]!;
     const view = renderAt(w.session, `${path}?space=${id}`);
     const alerts = await screen.findAllByRole("alert");
-    expect(alerts.some((x) => x.textContent === `Ops: ${message}`)).toBe(true);
+    expect(alerts.some((x) => x.textContent === `Team: Ops: ${message}`)).toBe(true);
     expect(screen.getByText("Problem with your teams")).toBeTruthy();
     expect(screen.queryByText("Synced")).toBeNull();
     view.unmount();
     renderAt(w.session, path);
     await screen.findByText("Synced");
-    expect(screen.queryByText(`Ops: ${message}`)).toBeNull();
+    expect(screen.queryByText(`Team: Ops: ${message}`)).toBeNull();
     w.session.dispose();
   });
 
@@ -349,7 +349,7 @@ describe("teams whose key doesn't match the anchor", () => {
     vi.spyOn(vault, "status").mockImplementation(() => status);
     renderAt(w.session, path);
     const alerts = await screen.findAllByRole("alert");
-    expect(alerts.some((x) => x.textContent === "Ops: The server brought back an older version.")).toBe(true);
+    expect(alerts.some((x) => x.textContent === "Team: Ops: The server brought back an older version.")).toBe(true);
     expect(screen.queryByText("Synced")).toBeNull();
     w.session.dispose();
   });
@@ -377,7 +377,7 @@ describe("item actions", () => {
     expect(screen.queryByRole("button", { name: "Copy to my vault" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Move to team…" }));
     expect(screen.getByText(MOVE_WARNING)).toBeTruthy();
-    await user.selectOptions(screen.getByLabelText("Team"), "Ops");
+    await user.selectOptions(screen.getByLabelText("Team"), "Team: Ops");
     await user.click(screen.getByRole("button", { name: "Move to team" }));
     await waitFor(() => expect(w.session.account!.team(ops)!.vault.items().map((i) => i.id)).toEqual([id]));
     await waitFor(() => expect(w.session.account!.personal.items().map((i) => i.id)).not.toContain(id));
@@ -420,7 +420,7 @@ describe("item actions", () => {
     await user.selectOptions(target, "Hobby");
     expect(screen.getByText(MOVE_WARNING_VAULT)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Move to vault" })).toBeTruthy();
-    await user.selectOptions(target, "Ops");
+    await user.selectOptions(target, "Team: Ops");
     expect(screen.getByText(MOVE_WARNING)).toBeTruthy();
     expect(screen.getByLabelText("Team folder")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Move to team" })).toBeTruthy();

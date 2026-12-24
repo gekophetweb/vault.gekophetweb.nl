@@ -27,7 +27,7 @@ import {
   type ImportOutcome,
   type ImportProgress,
 } from "../import-flow";
-import { useSession, useSpaceParam, useSpaces } from "../session-context";
+import { PERSONAL, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
 import { rowProblems, runLink, suggestRows, type LinkRow } from "../totp-link";
 
 const VAULT_EXPORT = "vault-export";
@@ -53,8 +53,9 @@ export function ImportPage() {
   const session = useSession();
   const spaces = useSpaces();
   const [target, setTarget] = useState(useSpaceParam());
-  // The space the import writes into; a team that is gone falls back to the personal vault.
-  const view = spaces ? (spaces.find((s) => s.id === target) ?? spaces[0] ?? null) : null;
+  // The space the import writes into, settled when the file is chosen. One that goes stops the import, instead of turning
+  // it into one of My vault, and one that comes back takes nothing over (security review 2026-12-23, fourth round).
+  const [into, setInto] = useState<SpaceView | null>(null);
   const [format, setFormat] = useState<FormatChoice>(VAULT_EXPORT);
   const [stage, setStage] = useState<Stage>({ s: "pick" });
   const [error, setError] = useState<string | null>(null);
@@ -64,11 +65,37 @@ export function ImportPage() {
   const abort = useRef<AbortController | null>(null);
   // Leaving the page stops the import; what is already created stays.
   useEffect(() => () => abort.current?.abort(), []);
+  /** The file being read: a read that isn't it any more (the vault went, the user went back) shows nothing. */
+  const job = useRef<object | null>(null);
+  const live = spaces?.find((s) => s.id === (into?.id ?? target)) ?? null;
+  // Once it saves, what is saved stays where it is, whatever happens to the vault: the result still names it.
+  const saves = stage.s === "running" || stage.s === "linking" || stage.s === "syncing" || stage.s === "done";
+  const view = live ?? (saves ? into : null);
+  const gone = spaces !== null && view === null;
+  const label = useRef("The vault in this link");
+  if (view) label.current = view.label;
+  useEffect(() => {
+    if (!gone) return;
+    job.current = null;
+    setInto(null);
+    setTarget(PERSONAL);
+    setExportPw("");
+    setBusy(false);
+    setStage({ s: "pick" });
+    setError(`${label.current} isn't available on this device any more, so nothing was imported. Choose again where to import.`);
+  }, [gone]);
   if (!view) return null;
 
-  const parse = async (input: string | Uint8Array, columnMap?: Record<string, keyof GenericColumns>) => {
+  /** Starts reading a file for the vault that is chosen now. */
+  const begin = (): object => {
+    setInto(view);
+    return (job.current = {});
+  };
+
+  const parse = async (mine: object | null, input: string | Uint8Array, columnMap?: Record<string, keyof GenericColumns>) => {
     if (format === VAULT_EXPORT) throw new Error("not a parser");
     const result = await IMPORTERS[format].parse(input, columnMap ? { columnMap } : undefined);
+    if (job.current !== mine) return;
     if (format === "google-authenticator") {
       setStage({ s: "link", rows: suggestRows(result.items.map((i) => i.payload), view.items), warnings: result.warnings });
     } else {
@@ -76,15 +103,23 @@ export function ImportPage() {
     }
   };
 
+  /** Reading failed: the vault can be chosen again too. */
+  const failed = (mine: object, err: unknown) => {
+    if (job.current !== mine) return;
+    setInto(null);
+    setError(describeError(err));
+  };
+
   const fromLinks = async (links: string[]) => {
     setError(null);
     setBusy(true);
+    const mine = begin();
     try {
-      await parse(links.join("\n"));
+      await parse(mine, links.join("\n"));
     } catch (err) {
-      setError(describeError(err));
+      failed(mine, err);
     } finally {
-      setBusy(false);
+      if (job.current === mine) setBusy(false);
     }
   };
 
@@ -93,8 +128,10 @@ export function ImportPage() {
     if (!f) return;
     setError(null);
     setBusy(true);
+    const mine = begin();
     try {
       const input = await readImportFile(format, f);
+      if (job.current !== mine) return;
       if (typeof input === "string" && (format === VAULT_EXPORT || isVaultExport(input))) {
         // Throws ImportError for a file that isn't one, or whose KDF settings are out of range.
         const { kdf } = inspectEncryptedExport(input);
@@ -102,16 +139,17 @@ export function ImportPage() {
         setStage({ s: "password", text: input, memoryKiB: kdf.memoryKiB });
       } else if (format === "generic-csv" && typeof input === "string") {
         const headers = await parseCsvHeaders(input);
+        if (job.current !== mine) return;
         setStage({ s: "map", text: input, headers, map: guessColumnMap(headers) });
       } else if (format === VAULT_EXPORT) {
         throw new Error("That is not a vault export file.");
       } else {
-        await parse(input);
+        await parse(mine, input);
       }
     } catch (err) {
-      setError(describeError(err));
+      failed(mine, err);
     } finally {
-      setBusy(false);
+      if (job.current === mine) setBusy(false);
       e.target.value = ""; // the same file can be chosen again
     }
   };
@@ -121,16 +159,19 @@ export function ImportPage() {
     if (busy) return;
     setError(null);
     setBusy(true);
+    const mine = job.current;
     try {
       const data = await importEncrypted(text, exportPw);
+      if (job.current !== mine) return;
       setExportPw("");
       setStage({ s: "preview", result: exportDataToImport(data) });
     } catch (err) {
+      if (job.current !== mine) return;
       setError(
         err instanceof DecryptError ? "Wrong export password, or the file was changed after it was exported." : describeError(err),
       );
     } finally {
-      setBusy(false);
+      if (job.current === mine) setBusy(false);
     }
   };
 
@@ -151,7 +192,7 @@ export function ImportPage() {
       });
     } catch (err) {
       outcome = { ...outcome, cancelled: true };
-      setError(`${describeError(err)} It stopped after ${plural(outcome.items, "item")}; they stay in your vault.`);
+      setError(`${describeError(err)} It stopped after ${plural(outcome.items, "item")}; they stay in ${view.label}.`);
     } finally {
       abort.current = null;
     }
@@ -191,6 +232,9 @@ export function ImportPage() {
   };
 
   const reset = () => {
+    job.current = null;
+    setInto(null);
+    setBusy(false);
     setStage({ s: "pick" });
     setError(null);
     setExportPw("");
@@ -208,14 +252,14 @@ export function ImportPage() {
         <div>
           <div className="field">
             <label htmlFor="import-target">Import into</label>
-            <select id="import-target" value={view.id} onChange={(e) => setTarget(e.target.value)}>
+            <select id="import-target" value={view.id} disabled={busy} onChange={(e) => setTarget(e.target.value)}>
               {(spaces ?? []).map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name}
+                  {s.label}
                 </option>
               ))}
             </select>
-            {view.team?.kind === "team" && <p className="hint">Everyone in {view.name} will see what you import here.</p>}
+            {view.team?.kind === "team" && <p className="hint">Everyone in {view.label} will see what you import here.</p>}
             <TeamKeyWarning team={view.team} />
           </div>
           <div className="field">
@@ -258,12 +302,13 @@ export function ImportPage() {
             e.preventDefault();
             setError(null);
             setBusy(true);
+            const mine = job.current;
             try {
-              await parse(stage.text, stage.map);
+              await parse(mine, stage.text, stage.map);
             } catch (err) {
-              setError(describeError(err));
+              if (job.current === mine) setError(describeError(err));
             } finally {
-              setBusy(false);
+              if (job.current === mine) setBusy(false);
             }
           }}
         >
@@ -369,7 +414,7 @@ export function ImportPage() {
               }
               onClick={() => start(stage.result)}
             >
-              Import
+              Import into {view.label}
             </button>
             <button type="button" className="btn btn-quiet" onClick={reset}>
               Cancel
@@ -420,7 +465,7 @@ export function ImportPage() {
                   disabled={blocked || quota !== null || fresh.length + linked === 0}
                   onClick={() => startLink(rows)}
                 >
-                  Import
+                  Import into {view.label}
                 </button>
                 <button type="button" className="btn btn-quiet" onClick={reset}>
                   Cancel
@@ -460,10 +505,10 @@ export function ImportPage() {
         <div>
           <p className="notice" role="status">
             {stage.outcome.linked !== undefined
-              ? `Added ${plural(stage.outcome.linked, "two-factor code")} to existing items and created ${plural(stage.outcome.items, "new item")}.`
+              ? `Added ${plural(stage.outcome.linked, "two-factor code")} to existing items and created ${plural(stage.outcome.items, "new item")} in ${view.label}.`
               : stage.outcome.cancelled
-              ? `Import stopped. ${stage.outcome.items} of ${plural(stage.outcome.totalItems, "item")} were imported and stay in your vault.`
-              : `Imported ${plural(stage.outcome.items, "item")} and ${plural(stage.outcome.folders, "folder")}.`}
+              ? `Import stopped. ${stage.outcome.items} of ${plural(stage.outcome.totalItems, "item")} were imported and stay in ${view.label}.`
+              : `Imported ${plural(stage.outcome.items, "item")} and ${plural(stage.outcome.folders, "folder")} into ${view.label}.`}
           </p>
           <p role="status">
             {stage.unsynced

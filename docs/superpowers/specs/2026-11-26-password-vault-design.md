@@ -813,3 +813,42 @@ round says about reserving a body's stated length.
   operator's answers, declining an invite and recording an export were missing.
 - **Account changes are limited per session, 30 an hour, and per account, 90 (L14).** A stolen session no longer uses up the
   owner's.
+
+## Security review changes, 2026-12-24, fourth round: vault data
+
+- **The server says when a team's key changed (M2).** A `409 conflict` on a team write names the team's `keyVersion`, and
+  a client only waits for a new key when that differs from the one it wrote under. A row it can't open no longer means
+  that: any member can write one, and it stopped everything a colleague saved. Only for a server that names no version is
+  it still judged the old way.
+- **A conflict copy whose id is taken gets a random one (M2).** The id follows from the item, so a member can put something
+  unreadable there first, or take it in a vault of their own.
+- **Save counts are compared as plain numbers, except near the top (M3).** This replaces "the nearest way round" of the third
+  round. Only a count below 2^20 comes after one within 2^20 of the top. After the top, counts go on at 2^19 instead of 1,
+  so an offline device's honest count stays below them. A count that rises by more than 2^20 at once is taken, with the
+  warning `count_jumped`. *Residual:* a member who writes several such counts while a device that holds one of them is
+  offline can still have that device take a later save for an older one.
+- **Trashing or restoring a folder on a device that is behind takes only the trash state (L1),** as for items.
+
+## Security review changes, 2026-12-24, fourth round: which vault
+
+- **A team is always shown as "Team: X" (M4),** through `vaultLabel`, because its admin can name it "My vault". Rows carry
+  the label already, so a screen can't forget it. Editing an item says which vault it is in, and for a team that everyone
+  in it can see it.
+- **The extension suggests the user's own items before those of teams (M4),** also when a team's item matches the address
+  more exactly: the match rule and the star of a team's item are set by its members.
+- **Signing out counts the unsynced changes of every space on the device (L7),** also of a team that is closed there
+  (`unsyncedCount`).
+- **An import and a new item stay with the vault they started in (L8).** When it goes, the import stops and a new item can't
+  be saved; one that comes back takes nothing over. The import button and the result name the vault.
+
+## Security review changes, 2026-12-24: review of the fourth-round fixes
+
+- **Save counts have an "unclear" order (`countOrder`).** This replaces the M3 rule of the fourth round, which a count planted
+  just below its boundary still got past: any rule that lets counts start again has such an edge. Counts from 2^20 on, which
+  no app reaches by itself, are always above ordinary ones, and start again at 2^20 after the top. Where either of two
+  counts can be the later one (among those, or next to one near the top), the served save goes in and the held one stays as
+  a conflict copy, with a warning. Nothing is sent back over it. An ordinary lower count is still an older save, and refused.
+  *Residual:* for an item with such a count, a server can show an older save again; the newer one is then in the copy. A
+  folder gets no copy, only the warning.
+- **Warnings, the export page, the import hint and the move target say "Team: X" too.**
+- **An item made from a link to a team that is gone opens in My vault once saved.**

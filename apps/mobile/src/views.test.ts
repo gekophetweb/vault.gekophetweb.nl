@@ -10,6 +10,7 @@ function row(over: Partial<{ name: string; favorite: boolean; username: string; 
     id,
     vault: "personal",
     vaultName: "My vault",
+    team: false,
     folderId: over.folderId ?? null,
     revision: 1,
     version: "v",

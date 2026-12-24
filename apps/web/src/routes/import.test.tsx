@@ -37,7 +37,7 @@ describe("import page", () => {
     expect(screen.getByRole("list", { name: "Warnings" })).toBeTruthy();
     expect(saveFolder).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 15000 })).toBeTruthy();
 
     expect(saveFolder).toHaveBeenCalledTimes(2);
@@ -137,7 +137,7 @@ describe("import page", () => {
     await user.type(pw, "export pass 123");
     await user.click(screen.getByRole("button", { name: "Open file" }));
     expect(await screen.findByText(/1 item, 1 folder, 0 warnings/)).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     expect(await screen.findByText(/imported 1 item and 1 folder/i, {}, { timeout: 5000 })).toBeTruthy();
 
     const item = vault(session).items().find((i) => i.payload.name === "Savings")!;
@@ -163,7 +163,7 @@ describe("import page", () => {
     await user.selectOptions(screen.getByLabelText("Column Secret"), "password");
     await user.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByText(/\d+ items?, \d+ folders?/)).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     await screen.findByText(/^Imported [0-9]+ items?/, {}, { timeout: 5000 });
     const cafe = session.vault!.items().find((i) => i.payload.name.startsWith("Café"))!;
     expect(cafe.payload.password).toBe("p@ss,word");
@@ -179,7 +179,7 @@ describe("import page", () => {
     await user.upload(screen.getByLabelText("File"), file("{not json", "x.json"));
     const alert = await screen.findByRole("alert");
     expect(within(alert).getByText(/.+/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Import" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Import into / })).toBeNull();
     session.dispose();
   });
 });
@@ -221,7 +221,7 @@ describe("import scale and limits", () => {
     const alert = await screen.findByRole("alert", {}, { timeout: 5000 });
     expect(alert.textContent).toMatch(/10,000 items/);
     expect(alert.textContent).toMatch(/9,999/);
-    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /^Import into / }) as HTMLButtonElement).disabled).toBe(true);
     session.dispose();
   });
 
@@ -255,7 +255,7 @@ describe("import scale and limits", () => {
     renderAt(session, "/vault/import");
     await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
     await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
-    const button = await screen.findByRole("button", { name: "Import" });
+    const button = await screen.findByRole("button", { name: /^Import into / });
     server.state.offline = true;
     await user.click(button);
     expect(await screen.findByText(/saved on this device; not yet uploaded/)).toBeTruthy();
@@ -271,7 +271,7 @@ describe("import scale and limits", () => {
     renderAt(session, "/vault/import");
     await user.selectOptions(await screen.findByLabelText("Format"), "bitwarden-json");
     await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
-    await user.click(await screen.findByRole("button", { name: "Import" }, { timeout: 5000 }));
+    await user.click(await screen.findByRole("button", { name: /^Import into / }, { timeout: 5000 }));
     expect(await screen.findByText(/\d+ imported, \d+ rejected by the server/, {}, { timeout: 5000 })).toBeTruthy();
     const n = session.vault!.rejected().length;
     expect(n).toBeGreaterThan(0);
@@ -303,12 +303,12 @@ describe("import page: target space", () => {
     const user = userEvent.setup();
     renderAt(w.session, "/vault/import");
     const target = (await screen.findByLabelText("Import into")) as HTMLSelectElement;
-    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Hobby", "Ops"]);
+    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Hobby", "Team: Ops"]);
     expect(screen.queryByText(/will see what you import/)).toBeNull();
     await user.selectOptions(target, "Hobby");
     expect(screen.queryByText(/will see what you import/)).toBeNull();
-    await user.selectOptions(target, "Ops");
-    expect(screen.getByText("Everyone in Ops will see what you import here.")).toBeTruthy();
+    await user.selectOptions(target, "Team: Ops");
+    expect(screen.getByText("Everyone in Team: Ops will see what you import here.")).toBeTruthy();
     w.session.dispose();
   });
 
@@ -318,12 +318,12 @@ describe("import page: target space", () => {
     const user = userEvent.setup();
     renderAt(w.session, "/vault/import");
     const target = (await screen.findByLabelText("Import into")) as HTMLSelectElement;
-    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Ops"]);
-    await user.selectOptions(target, "Ops");
+    expect([...target.options].map((o) => o.textContent)).toEqual(["My vault", "Team: Ops"]);
+    await user.selectOptions(target, "Team: Ops");
     await user.selectOptions(screen.getByLabelText("Format"), "bitwarden-json");
     await user.upload(screen.getByLabelText("File"), file(bitwardenJson, "bitwarden.json"));
     await screen.findByText(/\d+ items?, 2 folders, \d+ warnings?/, {}, { timeout: 5000 });
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     expect(await screen.findByText(/imported \d+ items? and 2 folders/i, {}, { timeout: 5000 })).toBeTruthy();
     const team = w.session.account!.team(teamId)!.vault;
     expect(team.items().map((i) => i.payload.name)).toContain("Café ☕");
@@ -352,7 +352,7 @@ describe("import page: target space", () => {
     // The HOTP entry is reported, not offered.
     expect(screen.getByRole("list", { name: "Warnings" }).textContent).toMatch(/HOTP/);
 
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     expect(await screen.findByText(/Added 1 two-factor code to existing items and created 1 new item/, {}, { timeout: 5000 })).toBeTruthy();
     const items = vault.items().filter((i) => i.deletedAt === null);
     expect(items).toHaveLength(2);
@@ -378,10 +378,10 @@ describe("import page: target space", () => {
     const mail = [...picked.options].find((o) => o.textContent?.startsWith("Mail"))!;
     await user.selectOptions(picked, mail.value);
     expect(screen.getByRole("alert").textContent).toMatch(/already has a two-factor code/);
-    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /^Import into / }) as HTMLButtonElement).disabled).toBe(true);
     await user.click(screen.getByLabelText("Replace the two-factor code it has now"));
-    expect((screen.getByRole("button", { name: "Import" }) as HTMLButtonElement).disabled).toBe(false);
-    await user.click(screen.getByRole("button", { name: "Import" }));
+    expect((screen.getByRole("button", { name: /^Import into / }) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(screen.getByRole("button", { name: /^Import into / }));
     expect(await screen.findByText(/Added 1 two-factor code/, {}, { timeout: 5000 })).toBeTruthy();
     expect(vault.items().find((i) => i.payload.name === "Mail")!.payload.totp?.secret).toBe("GEZDGNBVGY3TQOJQ");
     session.dispose();

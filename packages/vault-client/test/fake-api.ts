@@ -85,6 +85,8 @@ export class FakeApi implements VaultApi {
 
   /** Every call made, in order, as "method id?" strings. */
   readonly calls: string[] = [];
+  /** When true a team's 409 doesn't name the key version, like servers from before the fourth review. */
+  silentOnKey = false;
   /** When true every call throws a network error. */
   offline = false;
   /** When set, calls succeed until this many more have been made, then the api goes offline. */
@@ -149,11 +151,15 @@ export class FakeApi implements VaultApi {
     throw this.verdict("validation", message, 400, field ? { field } : {});
   }
   private conflict(current: ItemDto | FolderDto): never {
-    throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
+    throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current), ...this.keySaid() });
   }
   /** A 409 without `current` (the server's answer to a stale keyVersion on a new id). */
   private conflictNoCurrent(): never {
-    throw this.verdict("conflict", "The server has a different version", 409);
+    throw this.verdict("conflict", "The server has a different version", 409, this.keySaid());
+  }
+  /** A team's 409 names its current key version (servers from before the fourth review don't). */
+  private keySaid(): { keyVersion?: number } {
+    return this.teamId === null || this.silentOnKey ? {} : { keyVersion: this.keyVersion };
   }
   /** Records the space a write named; a write naming another space sees nothing here (404). */
   private space(call: string, b: SpaceBody | undefined): void {

@@ -69,13 +69,41 @@ export const MAX_SAVE_COUNT = 2 ** 52;
 export const countOf = (n: number | undefined): number | undefined => (n !== undefined && n < MAX_SAVE_COUNT ? n : undefined);
 
 /**
- * Whether count `a` is of a later save than `b`. Counts start again at 1 after the top (nextCount), so the nearest way
- * round decides: 1 comes after MAX_SAVE_COUNT - 1. Compared as plain numbers, a count planted just below the top won
- * from every later save, and honest devices sent the old password back (security review 2026-12-23, third round).
+ * More saves than one row ever gets: a count from here on was set by hand (or follows from one that was), and so was a
+ * larger step at once. Such counts are always later than ordinary ones, and start again here after the top (nextCount).
  */
-export const laterCount = (a: number, b: number): boolean => {
-  const ahead = (a - b + MAX_SAVE_COUNT) % MAX_SAVE_COUNT;
-  return ahead > 0 && ahead < MAX_SAVE_COUNT / 2;
+const ORDINARY_COUNTS = 2 ** 20;
+
+/** Whether count `a` is above `b`. For which of two saves is the older one, see `countOrder`. */
+export const laterCount = (a: number, b: number): boolean => a > b;
+
+/**
+ * What a served count says next to the held one. Counts go up by one, so a lower one is an older save; but any member
+ * can set a count, up to the top, after which there is no higher one. Wherever counts then start again, somebody can
+ * plant one right before it, so that a device takes the newest save for an older one and sends its own back over it
+ * (security review 2026-12-23, fourth round). So where either can be the later save, it is "unclear", and
+ * both must be kept: among counts no app reaches by itself, and next to one near the top (older apps start again at 1).
+ */
+export const countOrder = (held: number | undefined, served: number | undefined): "older" | "unclear" | "same" | "later" => {
+  const h = countOf(held);
+  const s = countOf(served);
+  if (h === undefined) return "later";
+  if (s === undefined) return "older";
+  if (s === h) return "same";
+  const nearTop = MAX_SAVE_COUNT - ORDINARY_COUNTS;
+  // The other way round: a copy planted before the counts started again, served once more.
+  if (s > h) return s - h > ORDINARY_COUNTS && (h >= ORDINARY_COUNTS || s >= nearTop) ? "unclear" : "later";
+  return s >= ORDINARY_COUNTS || h >= nearTop ? "unclear" : "older";
+};
+
+/**
+ * Whether count `to`, in place of `from` (undefined: no count), is a step no app makes: a save adds one. Somebody set
+ * it by hand, and everything saved before it counts as older from then on.
+ */
+export const jumpedCount = (from: number | undefined, to: number | undefined): boolean => {
+  const f = countOf(from) ?? 0;
+  const t = countOf(to);
+  return t !== undefined && laterCount(t, f) && t - f > ORDINARY_COUNTS;
 };
 
 /** The latest of `counts` (laterCount), leaving out what is no count; undefined when none is. */
@@ -84,12 +112,15 @@ export const latestCount = (...counts: (number | undefined)[]): number | undefin
 
 /**
  * The count of the next save after the latest of `counts` (none counted: the first). A save that would reach
- * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again at 1 (ninth review): capped, every
- * later save would have had the same count, and a server could swap them unnoticed.
+ * MAX_SAVE_COUNT (only after a member wrote a count just below it) starts again (ninth review): capped, every later
+ * save would have had the same count, and a server could swap them unnoticed. It starts at ORDINARY_COUNTS, or above
+ * those of `counts` that already did, so no device takes it for older than an ordinary save it holds.
  */
 export const nextCount = (...counts: (number | undefined)[]): number => {
   const next = (latestCount(...counts) ?? 0) + 1;
-  return next < MAX_SAVE_COUNT ? next : 1;
+  if (next < MAX_SAVE_COUNT) return next;
+  const again = counts.map(countOf).filter((n) => n !== undefined && n < MAX_SAVE_COUNT - ORDINARY_COUNTS);
+  return Math.max(ORDINARY_COUNTS, (latestCount(...again) ?? 0) + 1);
 };
 
 /** The save count of the next save built on `prev` (none: the first). */
@@ -99,20 +130,16 @@ export const nextEditSeq = (prev: ItemPayload | null): number => nextCount(prev?
  * True when `served` is an older save of the item than `held`: `held` counted, and `served` counted before it or not
  * at all (a copy from before the count is older than any counted save: every app writing now counts).
  */
-export const olderSave = (held: ItemPayload, served: ItemPayload): boolean => {
-  const h = countOf(held.editSeq);
-  const s = countOf(served.editSeq);
-  return h !== undefined && (s === undefined || laterCount(h, s));
-};
+export const olderSave = (held: ItemPayload, served: ItemPayload): boolean => countOrder(held.editSeq, served.editSeq) === "older";
 
 /**
- * True when `served` counts the same as `held` but holds something else: two saves made from the same one, of which a
- * server accepts only the first. An honest one never replaces the first by the second (security review 2026-12-23).
+ * True when the counts don't say which of two saves is the later one: they are the same (both made from the same save,
+ * of which a server accepts only the first, so an honest one never replaces the first by the second; security review
+ * 2026-12-23), or their order is unclear (countOrder). Two that hold the same are no fork.
  */
-export const forkedSave = (held: ItemPayload, served: ItemPayload): boolean => {
-  const h = countOf(held.editSeq);
-  return h !== undefined && h === countOf(served.editSeq) && JSON.stringify(held) !== JSON.stringify(served);
-};
+export const forkedSave = (held: ItemPayload, served: ItemPayload): boolean =>
+  ["same", "unclear"].includes(countOrder(held.editSeq, served.editSeq)) &&
+  JSON.stringify({ ...held, editSeq: 0 }) !== JSON.stringify({ ...served, editSeq: 0 });
 
 /** Internal (vector generation only): not exported from index. Changing these locks users out. */
 export const itemKeyAad = (itemId: string) => utf8("item-key:" + itemId);

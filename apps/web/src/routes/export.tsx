@@ -118,7 +118,7 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         download(file("json"), text, "application/json");
         setPw("");
         setPw2("");
-        setDone(`Export downloaded: ${view.name}. You need the export password to open it again; it can't be recovered.`);
+        setDone(`Export downloaded: ${view.label}. You need the export password to open it again; it can't be recovered.`);
         void record("encrypted");
       } else {
         setBusy("keys");
@@ -141,7 +141,7 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         // A team's items come from every member: a formula one of them planted mustn't run for the admin.
         else download(file("csv"), exportCsv(data, { defuseFormulas: teamId !== undefined }), "text/csv");
         setMaster("");
-        setDone(`Export downloaded: ${view.name}. It is not encrypted: store it safely and delete it when you are done.`);
+        setDone(`Export downloaded: ${view.label}. It is not encrypted: store it safely and delete it when you are done.`);
         void record("plain");
       }
     } catch (err) {
@@ -174,14 +174,14 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
               My vault
             </label>
             <label className="check">
-              <input type="radio" name={`${id}-what`} checked={what.id === adminTeam.id} onChange={() => changeWhat({ id: adminTeam.id, name: adminTeam.name })} />
+              <input type="radio" name={`${id}-what`} checked={what.id === adminTeam.id} onChange={() => changeWhat({ id: adminTeam.id, name: adminTeam.label })} />
               {adminTeam.team?.kind === "personal" ? "Export this vault" : "Export this team"}
             </label>
             {what.id === adminTeam.id &&
               (adminTeam.team?.kind === "personal" ? (
-                <p className="hint">Every item and folder of {adminTeam.name}.</p>
+                <p className="hint">Every item and folder of {adminTeam.label}.</p>
               ) : (
-                <p className="hint">Every item and folder of {adminTeam.name}. The export is recorded on the team&apos;s activity log.</p>
+                <p className="hint">Every item and folder of {adminTeam.label}. The export is recorded on the team&apos;s activity log.</p>
               ))}
           </fieldset>
         )}
@@ -254,11 +254,11 @@ export function ExportPage({ download = downloadFile }: { download?: Download })
         <div className="actions">
           {kind === "encrypted" ? (
             <button type="submit" className="btn btn-primary" disabled={!canEncrypt || busy !== null}>
-              {busy ? "Encrypting…" : `Download encrypted export of ${view.name}`}
+              {busy ? "Encrypting…" : `Download encrypted export of ${view.label}`}
             </button>
           ) : (
             <button type="submit" className="btn btn-primary danger-solid" disabled={!canPlain || busy !== null}>
-              {busy ? "Checking…" : `Download unencrypted file of ${view.name}`}
+              {busy ? "Checking…" : `Download unencrypted file of ${view.label}`}
             </button>
           )}
         </div>

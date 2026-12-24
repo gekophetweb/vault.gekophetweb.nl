@@ -93,6 +93,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "importEncrypted",
   "inspectEncryptedExport",
   "isWebUrl",
+  "jumpedCount",
   "laterCount",
   "latestCount",
   "matchItem",
