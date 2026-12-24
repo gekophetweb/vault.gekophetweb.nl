@@ -1,7 +1,7 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
 import { versionCode } from "./plugins/version-code";
 
-const version = "0.1.36";
+const version = "0.1.37";
 
 // APP_VARIANT=development is set for development builds (eas.json "development", or by hand for
 // `expo run:android`). Only those may talk plain http to a local dev server; release builds never do.
