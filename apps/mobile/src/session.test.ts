@@ -7,7 +7,7 @@ import { CONFLICT_FIELD, KEY_WENT_BACK, Vault, VaultAccount } from "@vault/vault
 import { BIOMETRIC_LOCKOUT_NOTICE, BIOMETRIC_PROMPT, BIOMETRICS_CHANGED_NOTICE, PASSWORD_EVERY_MS } from "./biometric-unlock";
 import { formFromRow, newItemDefaults } from "./item-form";
 import { DEFAULT_SETTINGS, FileSettings } from "./platform/settings";
-import { MobileSession, NetworkError, SESSION_ENDED_NOTICE, WrongPasswordError } from "./session";
+import { MobileSession, NetworkError, SESSION_ENDED_NOTICE, SIGN_OUT_UNSURE_NOTICE, WrongPasswordError } from "./session";
 import { rotateSignKeyFromEnv } from "./rotate-sign-key";
 import { FileVaultStorage } from "./storage";
 import { FakeSecrets } from "./test/fake-secrets";
@@ -420,8 +420,22 @@ describe("MobileSession", () => {
     server.state.offline = true;
     await s.signOut();
     expect(s.state().phase).toBe("anon");
+    // Said on the sign-in screen: the session may still be open (security review 2026-12-24, sixth round).
+    expect(s.state().notice).toBe(SIGN_OUT_UNSURE_NOTICE);
     expect(env.secrets.values.size).toBe(0);
     expect(await env.storage.getAccount(USER_ID)).toBeNull();
+  });
+
+  it("a sign-out of a session that was over already says nothing", async () => {
+    const server = await fakeServer();
+    const over = () => new Response(JSON.stringify({ code: "unauthorized", message: "Unknown session" }), { status: 401 });
+    let ended = false;
+    const fetch = (async (input, init) =>
+      ended && /\/api\/auth\/(logout|refresh)$/.test(String(input)) ? over() : server.fetch(input, init)) as typeof globalThis.fetch;
+    const s = await signedIn(server, fetch);
+    ended = true;
+    await s.signOut();
+    expect(s.state()).toMatchObject({ phase: "anon", notice: null });
   });
 
   it("counts unsynced changes, unlocked and locked, and the sign-out then drops them", async () => {

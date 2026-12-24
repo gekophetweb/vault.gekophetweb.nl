@@ -251,9 +251,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (!u) return null;
           const space: Space = { kind: "personal", userId };
           // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
-          const notesOut = await spendTeamList(tx, deps.syncGate!, userId);
+          const notesOut = await spendTeamList(tx, deps.syncGate!, userId, c.get("sessionId"));
           if (!notesOut) return "busy" as const;
-          if (!deps.syncGate!.spend(userId, null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
           const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,

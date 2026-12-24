@@ -48,6 +48,7 @@ import { nextRoster } from "../src/roster-trust.js";
 import { SpaceListSync } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
+import { newestList } from "./newest-list.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
 const B = "0190a0a0-0000-7000-8000-0000000000b2";
@@ -872,7 +873,7 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
 
   /** What the admin reads out from their device holding `adminKey`: their half of the number with B, tied to the newest list. */
   const adminHalf = async (w: World, teamId: string, adminKey: Uint8Array) =>
-    (await safetyNumber({ userId: B, key: signPub(w, B) }, { userId: A, key: adminKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } })).slice(0, 6);
+    (await safetyNumber({ userId: B, key: signPub(w, B) }, { userId: A, key: adminKey, list: await newestList(w.server, teamId, B, w.keys[B]!) })).slice(0, 6);
 
   it("a member's device stops at an admin's hand-over and waits for a check with them", async () => {
     const { w, b, storageB, teamId } = await team();
