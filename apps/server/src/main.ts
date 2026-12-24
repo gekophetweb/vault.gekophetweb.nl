@@ -18,11 +18,14 @@ const mailer = new SmtpMailer(config.smtpUrl, config.mailFrom);
 
 // Apply pending migrations before taking traffic (dev and prod alike). Drizzle records what ran.
 // A short-lived quiet connection: only the migrations silence Postgres NOTICEs.
-const migrationDb = createDb(config.databaseUrl, { max: 1, quiet: true });
-try {
-  await migrate(migrationDb, config.migrationsDir);
-} finally {
-  await migrationDb.sql.end({ timeout: 5 });
+// In the production image start.sh did it already, with a login this process doesn't have.
+if (!config.databasePrepared) {
+  const migrationDb = createDb(config.databaseUrl, { max: 1, quiet: true });
+  try {
+    await migrate(migrationDb, config.migrationsDir);
+  } finally {
+    await migrationDb.sql.end({ timeout: 5 });
+  }
 }
 
 const app = createApp({ config, db, mailer, clock: () => new Date(), webDistDir: config.webDistDir });

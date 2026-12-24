@@ -35,7 +35,8 @@ dump_to() {
   stamp=$(date +%Y%m%d-%H%M%S)
   final="$dir/vault-$stamp.dump"
   tmp="$dir/.vault-$stamp.tmp"
-  if ! pg_dump -Fc --no-owner -f "$tmp"; then
+  # No rights in it either: they name the app's database user, which a new server doesn't have yet (the app sets them).
+  if ! pg_dump -Fc --no-owner --no-privileges -f "$tmp"; then
     rm -f -- "$tmp"
     log "pg_dump FAILED" >&2
     return 1
