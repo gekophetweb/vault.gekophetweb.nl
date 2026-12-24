@@ -43,6 +43,7 @@ import {
   type SignKeys,
   type SignedRoster,
   type SpaceList,
+  rosterIdCanonical,
   type TeamKeyAnchor,
   type TeamRef,
   type TeamTrust,
@@ -50,7 +51,7 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
-import { RosterTrust, nextRoster, type RosterListDto } from "./roster-trust.js";
+import { RosterTrust, listedEntry, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
@@ -59,6 +60,7 @@ import { personalCrypto, spaceApi } from "./space.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
   ADMIN_CANT_CHECK,
+  CHECK_OVERTAKEN,
   CHECK_REQUIRED,
   CONFIRM_NOT_STARTED,
   CheckLevels,
@@ -1512,6 +1514,10 @@ export class VaultAccount {
         commit: () => this.confirmUnsigned(teamId, userId, pub),
       });
     }
+    // The member list holds an id in one spelling only, so this one could never be in it.
+    if (!rosterIdCanonical(userId)) {
+      throw new VaultError(ROSTER_INVALID, "The server gave this member's id in a form the member list can't hold. They were not confirmed.");
+    }
     // A team without a signed list can't take the member: say so before the check, not after it.
     const held = this.currentKey(teamId);
     const listed = this.requireList(teamId, held.ref).body.members;
@@ -1684,7 +1690,8 @@ export class VaultAccount {
     // Left (or removed) before and invited again: the entry says "dropped" until this check passes. An admin of a signed
     // team can't confirm anyone without it, so asking for an acknowledgement first would leave both sides stuck.
     const back = e?.state === "dropped" && s?.dto.status === "accepted";
-    const trustAtStart = e?.trust;
+    const checkOf = (t: TeamTrust | undefined) => JSON.stringify(t ? [t.a, t.k, t.s, t.h, t.at] : null);
+    const trustAtStart = checkOf(e?.trust);
     const floorAtStart = this.lists.teamListFloor(teamId);
     if (!e || e.kind !== "team" || (e.state !== "known" && !back)) throw unknown();
     if (s?.confirmed && this.signedTeam(s) && !e.trust) return this.checkAgain(teamId, mine, gen, "first_with_me");
@@ -1714,23 +1721,21 @@ export class VaultAccount {
         await this.exclusive(async () => {
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
           const before = this.lists.entry(teamId)?.trust;
+          // What the account holds about this team came in while the check ran: another device finished a check, or this
+          // one only now hears of an earlier membership. Which one it was can't be told from here, and guessing wrong
+          // puts a re-invited member back on the old team key, so nothing is kept (security review 2026-12-23, fourth
+          // round).
+          if (checkOf(before) !== trustAtStart || this.lists.teamListFloor(teamId) !== floorAtStart) {
+            throw new VaultError(CHECK_OVERTAKEN, "Something changed for this team on another of your devices during the check. Close this check. If the team still asks for one, start again.");
+          }
           // A new check replaces the stored one: written strictly after it, even when this clock is behind.
           const at = before ? this.nowAfter(before.at) : this.clock().toISOString();
           const returning = back && this.lists.entry(teamId)?.state === "dropped";
           if (returning && !this.spaces.has(teamId)) throw unknown();
           if (returning) this.lists.set(teamId, { state: "known", kind: "team" });
-          // The user's other device finished this check meanwhile, and verified a list since: that one stays the start.
-          // Judged by what the user's devices say only, never by the server's word that they are confirmed (security
-          // review 2026-12-23).
-          // A new check after an earlier one leaves a floor (below), so a floor that rose meanwhile, with a list above it,
-          // is such a check. Never by the time of a check: a clock that is off, or a second device that started a moment
-          // later, gave the wrong answer both ways (third round).
-          const floor = this.lists.teamListFloor(teamId);
-          const elsewhere =
-            before?.s !== undefined && before.h !== undefined && !returning && before.s > floor && (trustAtStart?.s === undefined || floor > floorAtStart);
-          // Else the new trust names no list yet: the confirmation adds one above the newest one verified before.
-          if (before?.s !== undefined && !elsewhere) this.lists.addTeamListFloor(teamId, before.s);
-          if (!this.lists.setTrust(teamId, { a: admin.userId, k, ...(elsewhere ? { s: before!.s!, h: before!.h! } : {}), at })) throw unknown();
+          // The new trust names no list yet: the confirmation adds one above the newest one verified before.
+          if (before?.s !== undefined) this.lists.addTeamListFloor(teamId, before.s);
+          if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
           if (returning) await this.takeBack(teamId);
           await this.saveCache();
           this.emit();
@@ -2126,7 +2131,7 @@ export class VaultAccount {
         continue;
       }
       if (s.trustState !== "trusted") continue;
-      const own = s.roster?.current()?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
+      const own = listedEntry(s.roster?.current(), this.userId);
       // Under a key this account never had, it isn't waiting: someone else is in its place (LISTED_WITH_OTHER_KEYS).
       const listed = own ? canonicalKey(own.signPublicKey) : null;
       if (listed !== null && listed !== mine && former.has(listed)) out.push(s.id);
@@ -2261,7 +2266,7 @@ export class VaultAccount {
    */
   private async onlyAdminWhoCanSign(list: SignedRoster): Promise<boolean> {
     const me = this.userId.toLowerCase();
-    const admins = list.body.members.filter((m) => m.role === "admin");
+    const admins = list.body.members.filter((m) => m.role === "admin" && rosterIdCanonical(m.userId));
     if (!admins.some((m) => m.userId.toLowerCase() === me)) return false;
     const others = admins.filter((m) => m.userId.toLowerCase() !== me);
     if (others.length === 0) return true;
@@ -2713,7 +2718,7 @@ export class VaultAccount {
   private listedWithFormerKey(s: TeamSpace): boolean {
     // The list as trusted here, without `signedList`'s checks: a device behind on the list owes nothing it can see yet.
     const list = s.roster?.current() ?? null;
-    const mine = list?.body.members.find((m) => m.userId.toLowerCase() === this.userId.toLowerCase());
+    const mine = listedEntry(list, this.userId);
     return !!mine && mine.publicKey !== this.keysDto.publicKey;
   }
 

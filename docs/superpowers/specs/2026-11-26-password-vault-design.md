@@ -865,3 +865,14 @@ round says about reserving a body's stated length.
   meanwhile alone.
 - **A re-encryption that changed nothing puts the warning about an earlier unsaved recovery key back (L10).**
 - **Signing out during a re-encryption leaves no account record or cache (L11):** what it still wrote is removed again.
+
+## Security review changes, 2026-12-24, fourth round: team trust
+
+- **An id under another spelling is refused when it is new (L4).** `confirm` stops before the check, and `nextRoster` only
+  leaves out such entries when the list before already held them.
+- **Such an entry in an older list no longer counts (L5):** not when a new member's starting list or an admin's own
+  hand-over is compared with the list before, not as an admin who can sign, and not as this user's own entry
+  (`listedEntry`).
+- **A check stops when what the account holds about the team changed while it ran (L6),** `CHECK_OVERTAKEN`: nothing is
+  kept and the user starts again. This replaces the third round's guess at which of two checks was meant. A second device
+  whose check was overtaken by the first one gets the team from the space list, without a check of its own.

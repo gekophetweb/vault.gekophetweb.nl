@@ -37,6 +37,8 @@ export type CheckSession = {
 
 /** `VaultError` code: confirming a member before the safety-number check with them passed. */
 export const CHECK_REQUIRED = "check_required";
+/** A check that ended because another device of this account changed what it holds about the team meanwhile. */
+export const CHECK_OVERTAKEN = "check_overtaken";
 /** `VaultError` code: a member's check with an admin before any admin opened their confirmation (R40b). */
 export const CONFIRM_NOT_STARTED = "confirm_not_started";
 /** `VaultError` code: the admin confirming this member has no signing key yet (their app is old or not unlocked). */

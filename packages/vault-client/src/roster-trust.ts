@@ -276,13 +276,16 @@ export class RosterTrust {
   /**
    * True when `next` is `cur` with only this user's own entry moved to this device's keys: the same key version and
    * commit, the same members and roles in the same order, every other entry unchanged, and this user's entry holding
-   * this device's encryption key (its signing key is checked by the caller; `keySig` by `verifyRosterStep`).
+   * this device's encryption key (its signing key is checked by the caller; `keySig` by `verifyRosterStep`). Entries
+   * of `cur` under another spelling of an id don't count: `nextRoster` leaves them out.
    */
   private onlyOwnEntryChanged(cur: SignedRoster, next: SignedRoster): boolean {
     const a = cur.body;
     const b = next.body;
-    if (a.keyVersion !== b.keyVersion || a.keyCommit !== b.keyCommit || a.members.length !== b.members.length) return false;
-    return a.members.every((x, i) => {
+    if (a.keyVersion !== b.keyVersion || a.keyCommit !== b.keyCommit) return false;
+    const before = a.members.filter((m) => rosterIdCanonical(m.userId));
+    if (before.length !== b.members.length) return false;
+    return before.every((x, i) => {
       const y = b.members[i]!;
       if (x.userId !== y.userId || x.role !== y.role) return false;
       if (x.userId !== this.me.userId) return x.publicKey === y.publicKey && x.signPublicKey === y.signPublicKey && x.keySig === y.keySig;
@@ -294,6 +297,12 @@ export class RosterTrust {
   private open(l: RosterListDto, key: Uint8Array): Promise<SignedRoster | null> {
     return openList(this.teamId, l, key);
   }
+}
+
+/** The entry of `userId` in `list`: never one under another spelling of the id, which someone else may have put there. */
+export function listedEntry(list: SignedRoster | null | undefined, userId: string): RosterMember | undefined {
+  const id = userId.toLowerCase();
+  return list?.body.members.find((m) => m.userId === id);
 }
 
 /** The signed list `l` holds, opened with `key` (null: it doesn't open, isn't signed, or doesn't match `l`). */
@@ -330,7 +339,8 @@ async function keyHashIs(signPublicKey: string, k: string): Promise<boolean> {
  * The list after `current` with `members` (design §5.3), signed by `signer` under the team key `key` of
  * `ref` (the current one, or the next one for a rotation). Throws ROSTER_INVALID unless it passes
  * `verifyRosterStep` against `current` (e.g. the signer isn't an admin there, with this signing key). An entry under
- * another spelling of a user id, which a list from before that was refused may hold, isn't carried over.
+ * another spelling of a user id, which a list from before that was refused may hold, isn't carried over; a new one is
+ * refused, as whoever it names would get the team key without being in the list.
  */
 export async function nextRoster(
   current: SignedRoster,
@@ -339,8 +349,9 @@ export async function nextRoster(
   key: Uint8Array,
   ref: TeamRef,
 ): Promise<SignedRoster> {
+  const dropped = new Set(current.body.members.flatMap((m) => (rosterIdCanonical(m.userId) ? [] : [m.userId])));
   const next = await signRoster(
-    { teamId: ref.teamId, seq: current.body.seq + 1, keyVersion: ref.keyVersion, prevHash: await rosterHash(current), members: members.filter((m) => rosterIdCanonical(m.userId)), signer: signer.userId },
+    { teamId: ref.teamId, seq: current.body.seq + 1, keyVersion: ref.keyVersion, prevHash: await rosterHash(current), members: members.filter((m) => !dropped.has(m.userId)), signer: signer.userId },
     key,
     signer.keys,
   );

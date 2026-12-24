@@ -18,7 +18,7 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
+import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, listedEntry, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -654,7 +654,7 @@ export class TeamSpace {
     for (const l of [...lists].sort((x, y) => y.seq - x.seq)) {
       const key = this.keys.get(l.keyVersion);
       const list = key ? await openList(this.id, l, key) : null;
-      const mine = list?.body.members.find((m) => m.userId.toLowerCase() === me.userId.toLowerCase());
+      const mine = listedEntry(list, me.userId);
       if (!mine) continue;
       if (whoseEntry(mine, me, former) === "other") {
         if (this.ownEntryError?.message !== LISTED_WITH_OTHER_KEYS) {
@@ -720,7 +720,7 @@ export class TeamSpace {
 
   /** True when `list` holds this user's replaced keys on a team key made since the change; that version is recorded (see checkOwnEntry). */
   private sentToOldKey(sc: SignedContext, list: SignedRoster): boolean {
-    const mine = list.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
+    const mine = listedEntry(list, sc.me.userId);
     const before = sc.versionAtKeyChange?.(this.id) ?? 0;
     const version = list.body.keyVersion;
     if (!mine || !sc.me.signPublicKey || before === 0 || version <= before) return false;
@@ -740,7 +740,7 @@ export class TeamSpace {
    * (TEAM_KEY_STILL_KNOWN; security review 2026-12-23).
    */
   private checkOwnEntry(sc: SignedContext, now: SignedRoster, at: string): boolean {
-    const mine = now.body.members.find((m) => m.userId.toLowerCase() === sc.me.userId.toLowerCase());
+    const mine = listedEntry(now, sc.me.userId);
     const whose = mine && sc.me.signPublicKey ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
     const version = now.body.keyVersion;
     const sentToOld = this.sentToOldKey(sc, now);
@@ -921,7 +921,7 @@ export class TeamSpace {
         const newest = await this.openListOf(ctx, lists, "newest");
         newest?.key.fill(0);
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
-        const own = newest?.list.body.members.find((m) => m.userId.toLowerCase() === ctx.userId.toLowerCase());
+        const own = listedEntry(newest?.list, ctx.userId);
         this.handover = { ...mark, own: canonicalKey(own?.signPublicKey) };
         return;
       }
