@@ -3,13 +3,16 @@
 #
 #   sh docker/update.sh                  update to the newest release tag (does nothing when already there)
 #   sh docker/update.sh --branch main    follow a branch instead of release tags
+#   sh docker/update.sh --skip-ci-check  also install code whose tests did not pass on GitHub (by hand, in a hurry)
 #   sh docker/update.sh --rebuild        also rebuild and pull fresh images when the code did not change
 #
 # What it does, in order:
 #   1. Takes a lock, so two runs never overlap.
 #   2. Fetches origin and picks the target: the newest tag (version order), or origin/<branch>.
 #      It never moves backwards and stops when the checkout has local changes to tracked files
-#      or has diverged from the target.
+#      or has diverged from the target. New code is only taken when its tests passed on GitHub (the
+#      CI jobs in CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and
+#      waits for the next run while they are still running.
 #   3. Takes a manual backup (`backup.sh once`) when the update contains a database migration.
 #   4. Checks out the target and runs `docker compose up -d --build --wait`.
 #   5. On failure without a migration, goes back to the previous commit and rebuilds that. With a
@@ -34,6 +37,9 @@ cd "$(dirname "$0")/.."
 
 BRANCH=""
 REBUILD=0
+CI_CHECK=1
+# The jobs of .github/workflows/ci.yml that must have passed.
+CI_JOBS="check e2e"
 WAIT_TIMEOUT="${UPDATE_WAIT_TIMEOUT:-300}"
 
 while [ $# -gt 0 ]; do
@@ -47,8 +53,12 @@ while [ $# -gt 0 ]; do
       REBUILD=1
       shift
       ;;
+    --skip-ci-check)
+      CI_CHECK=0
+      shift
+      ;;
     -h | --help)
-      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -62,6 +72,21 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') update: $*"; }
 fail() {
   log "FAILED: $*" >&2
   exit 1
+}
+
+# The outcome of the CI job $2 for commit $1, as GitHub Actions (app 15368) reported it: passed, running, failed,
+# missing or unknown. A public repository needs no login for this.
+ci_result() {
+  json=$(curl -fsS --max-time 30 -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$CI_REPO/commits/$1/check-runs?check_name=$2&app_id=15368&per_page=100") || { echo unknown; return; }
+  found=$(printf '%s' "$json" | grep -o '"conclusion": *[^,} ]*' | sed 's/.*: *//; s/"//g')
+  case "$found" in
+    "") echo missing ;;
+    *failure* | *timed_out* | *action_required* | *startup_failure*) echo failed ;;
+    *null*) echo running ;;
+    *success*) echo passed ;;
+    *) echo failed ;; # cancelled, skipped: nothing passed
+  esac
 }
 
 # --- 1. Lock -------------------------------------------------------------------------------
@@ -111,6 +136,27 @@ fi
 
 if [ "$CODE_CHANGED" -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
   exit 0 # nothing to do, stay quiet for cron
+fi
+
+# Tested before it runs here: a tag can be set on any commit (security review 2026-12-23, fourth round).
+if [ "$CODE_CHANGED" -eq 1 ] && [ "$CI_CHECK" -eq 1 ]; then
+  by_hand="look at it on GitHub, or run this with --skip-ci-check"
+  # As configured, before any insteadOf rule.
+  CI_REPO=$(git config --get remote.origin.url | sed -n 's#^\(https://\([^/@]*@\)\{0,1\}github\.com/\|\(ssh://\)\{0,1\}git@github\.com[:/]\)\([A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*\)$#\4#p' | sed 's/\.git$//')
+  [ -n "$CI_REPO" ] || fail "origin is not a GitHub repository, so the CI result of $TARGET_NAME can't be looked up; $by_hand"
+  command -v curl >/dev/null 2>&1 || fail "curl not found: it is needed to look up the CI result of $TARGET_NAME; $by_hand"
+  for job in $CI_JOBS; do
+    case "$(ci_result "$TARGET" "$job")" in
+      passed) ;;
+      running)
+        log "the CI job '$job' of $TARGET_NAME is still running; not updating yet"
+        exit 0
+        ;;
+      failed) fail "the CI job '$job' of $TARGET_NAME did not pass; not updating ($by_hand)" ;;
+      missing) fail "GitHub has no result of the CI job '$job' for $TARGET_NAME; not updating ($by_hand)" ;;
+      *) fail "could not get the CI result of $TARGET_NAME from GitHub; not updating ($by_hand)" ;;
+    esac
+  done
 fi
 
 # --- 3. Backup before a migration ----------------------------------------------------------
