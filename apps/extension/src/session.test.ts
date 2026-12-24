@@ -76,6 +76,46 @@ describe("ExtensionSession", () => {
     expect(s.state().phase).toBe("anon");
   });
 
+  // Security review 2026-12-23, fourth round (L9): the vault opened after all, for whoever sat there by then.
+  it.each(["the sign-in", "the vault opening"])("starting over while %s is still running opens nothing", async (what) => {
+    const server = await fakeServer({ totp: "123456" });
+    const storage = freshStorage();
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const reached = vi.fn();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const res = await server.fetch(input, init);
+      if (what === "the sign-in" && pathOf(input) === "/api/auth/login" && res.status === 200) {
+        reached();
+        await held;
+      }
+      return res;
+    };
+    if (what === "the vault opening") {
+      const put = storage.putAccount.bind(storage);
+      vi.spyOn(storage, "putAccount").mockImplementation(async (r) => (reached(), await held, put(r)));
+    }
+    const s = newSession(fetch, storage);
+    await s.ready;
+    await s.signIn(EMAIL, server.password);
+    const phases: string[] = [];
+    s.subscribe(() => phases.push(s.state().phase));
+    const code = s.submitTotp("123456");
+    await vi.waitFor(() => expect(reached).toHaveBeenCalled());
+    const over = s.cancelSignIn();
+    release();
+    await Promise.all([code, over]);
+    expect(phases).not.toContain("unlocked");
+    expect(s.state()).toMatchObject({ phase: "anon", userId: null, totpRequired: false });
+    expect(s.account()).toBeNull();
+    expect(await local.getRefreshToken(USER_ID)).toBeNull();
+    expect(server.state.requests.map((r) => r.path)).toContain("/api/auth/logout");
+    // The next sign-in works as usual.
+    await s.signIn(EMAIL, server.password);
+    await s.submitTotp("123456");
+    expect(s.state().phase).toBe("unlocked");
+  });
+
   it("a 2FA step left open past 5 minutes takes no code: the password is asked again", async () => {
     const server = await fakeServer({ totp: "123456" });
     let now = 1_000_000;
