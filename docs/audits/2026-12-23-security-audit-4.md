@@ -4,12 +4,13 @@
 - **Code:** `develop` at `54c72c6` (0.1.32)
 - **Method:** six agents audited separate areas in parallel; the main session then checked every finding against the code
   and ran the reproductions again
-- **Status (2026-12-24):** every numbered finding is fixed, except a part of L6 (see "What was fixed"). Not released yet.
+- **Status (2026-12-24):** every numbered finding is fixed. 0.1.35 is released, without the rest of L6.
   - In 0.1.33: M1 and L13 to L15 (`2f89d4d`), M2, M3 and L1 (`cd8aa46`), M4, L7 and L8 (`767cb19`), and a review of these
     fixes that completed M3 and M4 (`b6a0b6d`).
   - In 0.1.34: L2 and L3 (`92b97c4`), L9 to L11 (`c3a88e4`), L4, L5 and most of L6 (`7571b60`), L12 (`c9afe44`),
     L16 (`95eb9fe`) and L17 (`ad8979d`).
-  - After 0.1.34: "Start over" in the extension, part of L9 (`ec32aef`), `update.sh` (`f2f2b7a`) and the restore steps (`72e9bbe`).
+  - In 0.1.35: "Start over" in the extension, part of L9 (`ec32aef`), `update.sh` (`f2f2b7a`) and the restore steps (`72e9bbe`).
+  - After 0.1.35: the rest of L6 (`3165978`).
   - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand. Of the
     other observations, only `update.sh` and the restore steps are done.
 
@@ -307,11 +308,10 @@ The findings and suggested fixes above are as written before the fixes.
   sign-ins, so nobody's session is replaced there. In the extension "Start over" during a slow 2FA code still opened the vault: fixed.
 - **L10:** as suggested. **L11:** the re-encryption checks before each write, and removes what it wrote if the user signed out.
 - **L4, L5:** as suggested. For L5 such an entry also no longer counts as an admin who can sign, or as the user's own entry.
-- **L6, partly:** as suggested: a check during which the stored one changed keeps nothing. **Still open:** a server that holds
-  the space list back until just after the check passed. The older check then loses the merge, its list number is lost, and
-  the old lists and key are taken. *Reproduced.* The second device can't tell an earlier membership from a check the first
-  device just finished. Raising the floor to the lost number closes it, but locks out a member who really did finish the
-  check on two devices at once, until they are invited again.
+- **L6:** first as suggested: a check during which the stored one changed keeps nothing (`7571b60`). That left a server that
+  holds the space list back until after the check, or for good. *Reproduced both.* Now the admin's code in the check is tied to
+  the newest member list on the admin's device, and the member's device only starts from a later one that adds them. Someone
+  who finishes the check on two devices isn't locked out. Needs the new version on the server and in both people's apps.
 - **L12:** as suggested; paths in the CSV are cut at 1,000 characters. The same slow pattern was in the matching of web addresses
   (`url-match.ts`), which any team member can write: 200,000 slashes took 22 seconds. Fixed too.
 - **L16:** as suggested, tried with a real upgrade of a throwaway volume from PostgreSQL 17 to 19.
@@ -325,7 +325,7 @@ The findings and suggested fixes above are as written before the fixes.
 2. **M2 and M3**, with L1 (done): team members can cause these on an honest server, and all three apps share the code.
 3. **M4, L7 and L8** (done): passwords that end up in the wrong place or are lost.
 4. **L2, L3 and L9 to L11** (done): L3 and L9 to L11 can happen without an attacker.
-5. **L4 and L5** (done), **L6** (partly): the late space list needs a choice.
+5. **L4, L5 and L6** (done).
 6. **L12, L16 and L17** (done).
 
 Each fix should come with a regression test for the variant found here. Because so many findings come from the previous round of

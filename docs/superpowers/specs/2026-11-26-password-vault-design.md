@@ -897,3 +897,9 @@ round says about reserving a body's stated length.
 - **"Start over" in the extension's 2FA step holds while a code is on its way (L9):** the late answer opens nothing, and its
   server session ends. The Android app doesn't offer it then. In both apps sign-ins run one after the other, so a late one
   can't take another user's place.
+- **The check with an admin also proves how new the team's list is (L6):** the admin's code is tied to the newest member list on
+  their device (signed rosters design §5.4). A server that hides from a second device that its user was removed and invited
+  again can't put it back on the old team key any more, whenever the space list arrives. A check on two devices still works.
+  *Versions:* update the server first. A new app of the admin stops on an older server; an older app of the member is told to
+  update (426). While the admin's app is an older one, the check works as before, without this protection.
+  *Residual:* a server that also shows the admin's own device only lists from before the member first joined.

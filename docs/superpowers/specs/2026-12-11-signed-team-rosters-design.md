@@ -179,6 +179,11 @@ Every change to members or roles is a new signed list, made on an admin's device
   a device's own QR, or its user's other device's, passed its own check, and any QR reader showed the half to type.)* *(v1 was one hash of both keys; v2, from the
   sixth security review, had unsalted halves in key byte order. Changed again in the seventh review, 2026-12-15: see
   the seventh-round section.)*
+- **The admin's half also names their newest list** *(2026-12-24, fourth audit, L6)*: while confirming a member, its salt is
+  `"vault/safety/v4/half-at-list\n" + lowercased admin id + "\n" + lowercased team id + "\n" + seq`, `seq` being the newest list
+  the admin's device trusts (the member isn't in it). The server passes `seq` on (`public-key?listSeq=`, then
+  `confirming-admin?list=1`); a wrong or missing one gives digits that don't match. After the check the member's device only
+  starts from a list above `seq` that adds them. The other checks (a new account key, a confirmed member) are unchanged.
 - **Typed, not clicked.** Each device shows its user **their own code**: the 6 groups of the half made from their own
   key, which they read out. When the check starts, it picks **four groups at random of the other person's code**
   (groups 1–6 of it), and asks its user to type them as the other person reads them out from their own screen; it
