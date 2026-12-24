@@ -768,7 +768,8 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
 
     // The check, on A's new signing key: B's device takes the lists and the key from then on.
     const member = await b.checkWithAdmin(teamId);
-    const theirs = (await safetyNumber({ userId: B, key: b.signKeys().publicKey }, { userId: A, key: a2.signKeys().publicKey })).slice(0, 6);
+    const list = { teamId, seq: w.server.team(teamId).rosterSeq!, member: true };
+    const theirs = (await safetyNumber({ userId: B, key: b.signKeys().publicKey }, { userId: A, key: a2.signKeys().publicKey, list })).slice(0, 6);
     expect(await member.submit(member.ask.map((i) => theirs[i]!))).toBe(true);
     await b.sync();
     expect(b.team(teamId)?.trustState).toBe("trusted");
@@ -1140,9 +1141,9 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     // A's device waited on B's hand-over: a check with B on the newest list (which holds A's new keys) opens the team.
     await a2.sync();
     const check = await a2.checkWithAdmin(teamId);
-    // B reads out their half of the number with A.
+    // B reads out their half of the number with A, tied to the newest list.
     const mine = { userId: A, key: a2.signKeys().publicKey };
-    const admin = { userId: B, key: b2.signKeys().publicKey };
+    const admin = { userId: B, key: b2.signKeys().publicKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } };
     const h = halfIndex(admin, mine);
     const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
     expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);
@@ -1193,7 +1194,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(a2.teamsAwaitingCheck().find((t) => t.id === teamId)).toMatchObject({ trustState: "waiting_check", admin: B });
     const check = await a2.checkWithAdmin(teamId);
     const mine = { userId: A, key: a2.signKeys().publicKey };
-    const admin = { userId: B, key: b2.signKeys().publicKey };
+    const admin = { userId: B, key: b2.signKeys().publicKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } };
     const h = halfIndex(admin, mine);
     const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
     expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);

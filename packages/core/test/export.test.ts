@@ -89,6 +89,13 @@ describe("encrypted export", () => {
 });
 
 describe("plain exports", () => {
+  it("one item with half a character in its 2FA label doesn't stop the CSV (security review 2026-12-24, fifth round)", () => {
+    const totp = { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1" as const, digits: 6 as const, period: 30, label: "a\ud800b", issuer: "Bank" };
+    const item = { ...data.items[0]!, payload: { ...data.items[0]!.payload, totp } };
+    const csv = exportCsv({ folders: [], items: [item, data.items[0]!] });
+    expect(csv).toContain("otpauth://totp/Bank:a%EF%BF%BDb?secret=JBSWY3DPEHPK3PXP");
+  });
+
   it("exportPlainJson is the ExportData as JSON", () => {
     expect(JSON.parse(exportPlainJson(data))).toEqual(JSON.parse(JSON.stringify(data)));
   });

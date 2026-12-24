@@ -3,6 +3,8 @@ import { utf8 } from "./crypto/encoding.js";
 const LABEL = "vault/safety/v3/half";
 /** A half tied to a team's member list (`SafetyParty.list`). */
 const LIST_LABEL = "vault/safety/v4/half-at-list";
+/** The same for someone the list already holds (`list.member`): never the digits of a confirmation, also at the same number. */
+const MEMBER_LIST_LABEL = "vault/safety/v5/half-at-member-list";
 const GROUPS = 12;
 const HALF = GROUPS / 2;
 /** PBKDF2 rounds per half: each key a server tries costs this much, on top of matching the digits. */
@@ -19,9 +21,10 @@ const compareBytes = (a: Uint8Array, b: Uint8Array): number => {
 /**
  * One side of a safety number: whose signing key it is, and the key. `list`: the newest member list of the team that
  * person's device holds, which their half then also vouches for: a device that was told another one computes other
- * digits, so what the two people read to each other also says how new the team's list is.
+ * digits, so what the two people read to each other also says how new the team's list is. `member`: the check is with
+ * someone already in that list, not with someone being confirmed.
  */
-export type SafetyParty = { userId: string; key: Uint8Array; list?: { teamId: string; seq: number } };
+export type SafetyParty = { userId: string; key: Uint8Array; list?: { teamId: string; seq: number; member?: boolean } };
 
 const owner = (p: SafetyParty) => p.userId.toLowerCase();
 
@@ -31,7 +34,7 @@ const owner = (p: SafetyParty) => p.userId.toLowerCase();
  * `list` the salt holds the team and the list's number too.
  */
 async function half(p: SafetyParty): Promise<string[]> {
-  const salt = p.list ? `${LIST_LABEL}\n${owner(p)}\n${p.list.teamId.toLowerCase()}\n${p.list.seq}` : `${LABEL}\n${owner(p)}`;
+  const salt = p.list ? `${p.list.member ? MEMBER_LIST_LABEL : LIST_LABEL}\n${owner(p)}\n${p.list.teamId.toLowerCase()}\n${p.list.seq}` : `${LABEL}\n${owner(p)}`;
   const base = await globalThis.crypto.subtle.importKey("raw", new Uint8Array(p.key), "PBKDF2", false, ["deriveBits"]);
   const bits = await globalThis.crypto.subtle.deriveBits(
     { name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(utf8(salt)), iterations: SAFETY_ROUNDS },

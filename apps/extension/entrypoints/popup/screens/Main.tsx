@@ -200,7 +200,8 @@ export function Main({
     );
   }
 
-  const showVault = state.vaultChoice === "all";
+  // A chosen vault that is gone lists every vault, as "all" does: then each row says whose it is.
+  const showVault = !state.vaults.some((v) => v.id === state.vaultChoice);
   const chosenPersonal = state.vaults.find((v) => v.id === state.vaultChoice && v.kind === "personal");
   const rows = (list: Row[], suggested: boolean) => list.map((row) => rowOf(row, suggested));
   const rowOf = (row: Row, suggested: boolean) => (

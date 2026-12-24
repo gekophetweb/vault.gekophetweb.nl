@@ -157,6 +157,12 @@ describe("otpauth", () => {
     expect(toOtpauthUri(bare)).not.toContain("issuer");
     expect(parseOtpauthUri(toOtpauthUri(bare))).toEqual(bare);
   });
+
+  it("writes half a surrogate pair as U+FFFD, and whole ones as they are", () => {
+    const c = { secret: "JBSWY3DPEHPK3PXP", algorithm: "SHA1" as const, digits: 6 as const, period: 30 };
+    const back = parseOtpauthUri(toOtpauthUri({ ...c, issuer: "\udc00\ud83d\ude00", label: "x\ud800\ud83d\ude00\ud800" }));
+    expect(back).toEqual({ ...c, issuer: "\ufffd\ud83d\ude00", label: "x\ufffd\ud83d\ude00\ufffd" });
+  });
 });
 
 describe("parseTotpInput", () => {

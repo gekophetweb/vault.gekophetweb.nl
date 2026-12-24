@@ -47,7 +47,7 @@ export type SyncGate = {
   enterWrite(userId: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
-   * "<team id>:rosters" for its member lists) to `userId`; false when
+   * "<team id>:rosters" for its member lists, "<team id>:links" for its key links) to `userId`; false when
    * that would go over SYNC_BYTES_PER_HOUR, and a small one over its reserve too (nothing is charged, and the answer
    * isn't built).
    */

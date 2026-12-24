@@ -105,6 +105,14 @@ describe("payloadFromValues and formFromRow", () => {
     expect(formFromRow(row)).toMatchObject({ name: "Old", folderId: "f", vault: "personal", favorite: true });
   });
 
+  it("opens an item whose 2FA label or issuer has half a character, and keeps it as it is (security review 2026-12-24, fifth round)", () => {
+    const totp = { ...base.totp!, label: "me\ud800", issuer: "\udc00Bank" };
+    const broken = { ...row, payload: { ...base, totp } };
+    const v = formFromRow(broken);
+    expect(v.totp).toContain("otpauth://totp/");
+    expect(payloadFromValues(v, broken.payload).totp).toEqual(totp);
+  });
+
   it("a new item has no history and no fields", () => {
     expect(payloadFromValues(filled({ password: "x" }))).toMatchObject({ name: "Bank", password: "x", fields: [], passwordHistory: [], urls: [] });
   });

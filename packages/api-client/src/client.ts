@@ -238,6 +238,9 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", "/api/auth/login", b, S.LoginResponse, false),
     refresh: (b: In<typeof S.RefreshRequest>): Promise<Out<typeof S.RefreshResponse>> =>
       call("POST", "/api/auth/refresh", b, S.RefreshResponse, false),
+    /** Ends the session `signOutToken` came with, without a sign-in. */
+    endSession: (b: In<typeof S.EndSessionRequest>): Promise<Out<typeof S.EndSessionResponse>> =>
+      call("POST", "/api/auth/end-session", b, S.EndSessionResponse, false),
     logout: (): Promise<Out<typeof S.LogoutResponse>> =>
       call("POST", "/api/auth/logout", {}, S.LogoutResponse, true),
     recoverChallenge: (
@@ -408,9 +411,18 @@ export function createApiClient(opts: ApiClientOptions) {
     /** Deletes the team's trash for good (admin). */
     emptyTeamTrash: (id: string): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
       call("POST", `/api/teams/${enc(id)}/empty-trash`, {}, S.EmptyTeamTrashResponse, true),
-    /** The key chain links above `since` (oldest first), to check a newly sealed team key. */
-    teamKeyLinks: (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> =>
-      call("GET", `/api/teams/${enc(id)}/key-links?since=${since}`, undefined, S.TeamKeyLinksResponse, true),
+    /** Every key chain link above `since` (oldest first), to check a newly sealed team key: the server sends them in pages. */
+    teamKeyLinks: async (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> => {
+      const links: Out<typeof S.TeamKeyLinksResponse>["links"] = [];
+      for (let from = since; ; ) {
+        const page = await call("GET", `/api/teams/${enc(id)}/key-links?since=${from}`, undefined, S.TeamKeyLinksResponse, true);
+        links.push(...page.links);
+        const last = page.links.at(-1)?.keyVersion;
+        // A page that doesn't move forward ends it, whatever the server claims.
+        if (!page.more || last === undefined || last <= from) return { links };
+        from = last;
+      }
+    },
     /** The team's events, newest first; `before` is the id of the last event of the page before. */
     teamAudit: (id: string, before?: string): Promise<Out<typeof S.TeamAuditResponse>> =>
       call("GET", `/api/teams/${enc(id)}/audit${before ? `?before=${enc(before)}` : ""}`, undefined, S.TeamAuditResponse, true),

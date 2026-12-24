@@ -1097,6 +1097,26 @@ export class TeamSpace {
   }
 
   /**
+   * The newest list of `lists` that opens here, when it follows from `first` by steps a device would take (`walk`, an
+   * empty RosterTrust of this team); null otherwise.
+   */
+  async newestFrom(ctx: ActivateContext, lists: readonly RosterListDto[], first: SignedRoster, walk: RosterTrust): Promise<SignedRoster | null> {
+    const newest = await this.openListOf(ctx, lists, "newest");
+    if (!newest) return null;
+    newest.key.fill(0);
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const derived = new Map<number, Uint8Array>();
+    const from: TeamTrust = { a: first.body.signer, k: "", at: "" };
+    try {
+      walk.rootAt(first, from);
+      const got = await walk.adopt(lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null), from, () => false);
+      return got.state === "trusted" && got.roster.body.seq === newest.list.body.seq ? got.roster : null;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
    * Who signed the first of `lists` holding each member (user id -> signer), opened with the keys held here (older
    * versions through the key links from the current one). Nothing is verified: it is shown only (R38).
    */

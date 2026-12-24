@@ -104,10 +104,10 @@ describe("Open website", () => {
     renderAt(w.session, `/vault?space=${t}`);
     fireEvent.contextMenu(await screen.findByText("Odd"));
     await screen.findByRole("menuitem", { name: "Open" });
-    expect(screen.queryByRole("menuitem", { name: "Open website" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /^Open ./ })).toBeNull();
     await userEvent.keyboard("{Escape}");
     fireEvent.contextMenu(screen.getByText("Fine"));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Open website" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Open shop.example" }));
     expect(open.mock.calls.map((c) => c[0])).toEqual(["https://shop.example/a"]);
     open.mockRestore();
     w.session.dispose();

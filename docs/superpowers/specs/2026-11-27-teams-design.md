@@ -275,7 +275,7 @@ DELETE /api/teams/:id/invites/:inviteId   cancel an invite (admin)
 POST   /api/team-invites/:id/accept       accept, by invite id (logged in; email must match)
 DELETE /api/team-invites/:id              decline an invite (the invitee)
 GET    /api/teams/:id/sync                one team's space (members only)
-GET    /api/teams/:id/key-links?since=v   the key chain above version v (confirmed members only)
+GET    /api/teams/:id/key-links?since=v   the key chain above version v (confirmed members only), in pages
 GET    /api/teams/:id/members             members with role and status; for admins also the confirmed
                                           members' public keys (needed to re-seal the key on rotation)
                                           and the pending removals

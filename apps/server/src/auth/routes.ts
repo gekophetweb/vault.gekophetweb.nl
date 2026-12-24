@@ -23,8 +23,10 @@ import {
   SESSION_TTL_MS,
   hashToken,
   makeRefreshToken,
+  makeSignOutToken,
   newToken,
   parseRefreshToken,
+  parseSignOutToken,
   signAccessToken,
 } from "./tokens.js";
 
@@ -429,6 +431,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({
       accessToken: await signAccessToken(config, now, { userId: u.id, sessionId, gen: 0 }),
       refreshToken: refresh.token,
+      signOutToken: makeSignOutToken(config.jwtSecret, sessionId),
       kdf: u.kdfParams as KdfParams,
       salt: u.kdfSalt,
       wrappedAccountKey: u.wrappedAccountKey,
@@ -471,6 +474,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       return c.json({
         accessToken: await signAccessToken(config, now, { userId: cur.userId, sessionId, gen: rotated[0]!.gen }),
         refreshToken: next.token,
+        signOutToken: makeSignOutToken(config.jwtSecret, sessionId),
       });
     }
 
@@ -491,6 +495,20 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)));
     await audit(db, cur.userId, "session_revoked", auditReq(c, config.preloginSecret));
     return denied();
+  });
+
+  /** Ends the session its sign-out token names (makeSignOutToken): nothing else, so no sign-in is needed. */
+  app.post("/end-session", ipRateLimit("end-session", limits.refresh, deps.clock), async (c) => {
+    const { signOutToken } = await parseBody(c, S.EndSessionRequest);
+    const sessionId = parseSignOutToken(config.jwtSecret, signOutToken);
+    if (!sessionId) return fail(c, 401, "unauthorized", "Unknown session");
+    const [ended] = await db.orm
+      .update(sessions)
+      .set({ revokedAt: deps.clock() })
+      .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)))
+      .returning({ userId: sessions.userId });
+    if (ended) await audit(db, ended.userId, "session_revoked", auditReq(c, config.preloginSecret));
+    return c.body(null, 204);
   });
 
   app.post("/logout", requireAuth(deps), async (c) => {

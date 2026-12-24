@@ -1670,7 +1670,9 @@ progress {
 .context-menu {
   position: fixed;
   z-index: 50;
+  width: max-content;
   min-width: 12rem;
+  max-width: min(26rem, calc(100vw - 1rem));
   max-height: calc(100vh - 1rem);
   overflow-y: auto;
   display: grid;
@@ -1683,7 +1685,8 @@ progress {
 .context-menu button {
   font: inherit;
   text-align: left;
-  white-space: nowrap;
+  /* A long website host wraps: cut off, it could read like another site. */
+  overflow-wrap: anywhere;
   background: none;
   border: 0;
   border-radius: 4px;

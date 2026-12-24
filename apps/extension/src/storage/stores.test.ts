@@ -82,6 +82,23 @@ describe("local store", () => {
     expect(await local.hasRefreshToken("A")).toBe(false);
   });
 
+  it("the sign-out token stays readable while locked, for one user, until the refresh tokens are cleared", async () => {
+    expect(await local.getSignOutToken("A")).toBeNull();
+    await local.setSignOutToken("A", "ta");
+    await local.setSignOutToken("B", "tb");
+    await local.lockRefreshTokens();
+    expect(await local.getSignOutToken("A")).toBe("ta");
+    await local.retainRefreshToken("B");
+    expect(await local.getSignOutToken("A")).toBeNull();
+    expect(await local.getSignOutToken("B")).toBe("tb");
+    // A sign-in at a server that gives none: the one of the session before is no use.
+    await local.setSignOutToken("B", undefined);
+    expect(await local.getSignOutToken("B")).toBeNull();
+    await local.setSignOutToken("B", "tb");
+    await local.clearRefreshTokens();
+    expect(await browser.storage.local.get()).toEqual({});
+  });
+
   it("auto-lock defaults to 15, accepts the choices and falls back for anything else", async () => {
     expect(await local.getAutoLockMinutes()).toBe(15);
     for (const m of [1, 5, 15, 60, 0]) {
