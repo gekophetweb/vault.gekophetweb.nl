@@ -113,13 +113,14 @@ it does not get there it rolls back to the previous release, unless that release
 leaves it as it is and exits with an error, so you can fix forward or restore the backup. It never moves
 backwards, and stops when the checkout has local changes. New code is only installed when its tests passed on GitHub:
 it asks GitHub for the results of the CI jobs `check` and `e2e` (this needs `curl` on the server), waits for the next run while they are
-still running, and exits with an error when they failed or can't be looked up. `--skip-ci-check` installs it anyway. It prints nothing when there is nothing new, so cron
+still running, and exits with an error when they failed or can't be looked up. `--skip-ci-check` installs it anyway. A release tag must also be signed (see "Signed releases"). It prints nothing when there is nothing new, so cron
 only reports real updates and failures.
 
 ```sh
 sh docker/update.sh                  # newest release tag
 sh docker/update.sh --branch main    # follow a branch instead
 sh docker/update.sh --skip-ci-check  # by hand: also when the tests did not pass
+sh docker/update.sh --skip-signature-check  # by hand: also a tag without a valid signature
 sh docker/update.sh --rebuild        # also rebuild without new code, for fresh base images
 ```
 
@@ -134,6 +135,40 @@ backup, and rebuild once a week for new base images and security fixes.
 Check the log, or drop the redirect so cron mails the output. A release that keeps failing is retried (and rolled
 back) on every run until a fixed release is tagged. Manual backups from updates are never rotated; delete old
 ones from `/backups/manual` now and then.
+
+### Signed releases
+
+`update.sh` only installs a release tag that is signed with a key in `/etc/vault/allowed_signers` on the server, so
+whoever gets into the GitHub account can't put a release on it. Without that file it installs nothing new and exits with
+an error. The server and the PC that signs need Git 2.34 or newer. A branch (`--branch`) has no signature to check, so
+don't follow one from cron.
+
+Once, on the PC that makes the releases (give the key a passphrase, and never copy the private key to the server):
+
+```sh
+ssh-keygen -t ed25519 -C "vault release" -f ~/.ssh/vault_release
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/vault_release.pub
+```
+
+Once, on every server, with the contents of `vault_release.pub`:
+
+```sh
+sudo mkdir -p /etc/vault
+echo 'release namespaces="git" <contents of vault_release.pub>' | sudo tee /etc/vault/allowed_signers
+sudo chmod 755 /etc/vault && sudo chmod 644 /etc/vault/allowed_signers
+```
+
+Each line is one key: add a line for another PC, remove it when that key is lost. Every release, after the checks on `main`
+passed:
+
+```sh
+git fetch origin
+git tag -s 0.1.38 origin/main -m "0.1.38"
+git push origin refs/tags/0.1.38
+```
+
+A tag pushed without a signature stops the updates until it is removed or a newer, signed one is there.
 
 ### PostgreSQL major versions
 

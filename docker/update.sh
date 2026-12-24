@@ -4,13 +4,15 @@
 #   sh docker/update.sh                  update to the newest release tag (does nothing when already there)
 #   sh docker/update.sh --branch main    follow a branch instead of release tags
 #   sh docker/update.sh --skip-ci-check  also install code whose tests did not pass on GitHub (by hand, in a hurry)
+#   sh docker/update.sh --skip-signature-check  also install a release tag without a valid signature (by hand)
 #   sh docker/update.sh --rebuild        also rebuild and pull fresh images when the code did not change
 #
 # What it does, in order:
 #   1. Takes a lock, so two runs never overlap.
 #   2. Fetches origin and picks the target: the newest tag (version order), or origin/<branch>.
 #      It never moves backwards and stops when the checkout has local changes to tracked files
-#      or has diverged from the target. New code is only taken when its tests passed on GitHub (the
+#      or has diverged from the target. A new release tag must be signed with a key in
+#      /etc/vault/allowed_signers (docs/deploy.md, "Signed releases"); a branch has no signature to check. New code is only taken when its tests passed on GitHub (the
 #      CI jobs in CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and
 #      waits for the next run while they are still running.
 #   3. Takes a manual backup (`backup.sh once`) when the update contains a database migration.
@@ -26,7 +28,8 @@
 #
 #   15 4 * * * sh /srv/vault/docker/update.sh >> /srv/vault/update.log 2>&1
 #
-# Environment: UPDATE_WAIT_TIMEOUT (seconds to wait for healthy containers, default 300).
+# Environment: UPDATE_WAIT_TIMEOUT (seconds to wait for healthy containers, default 300),
+# UPDATE_ALLOWED_SIGNERS (the file with the release keys, default /etc/vault/allowed_signers).
 set -eu
 
 # cron starts with a minimal PATH; docker and git usually live in one of these.
@@ -38,6 +41,9 @@ cd "$(dirname "$0")/.."
 BRANCH=""
 REBUILD=0
 CI_CHECK=1
+SIGNATURE_CHECK=1
+# Outside the checkout, so a release can't bring its own key.
+ALLOWED_SIGNERS="${UPDATE_ALLOWED_SIGNERS:-/etc/vault/allowed_signers}"
 # The jobs of .github/workflows/ci.yml that must have passed.
 CI_JOBS="check e2e"
 WAIT_TIMEOUT="${UPDATE_WAIT_TIMEOUT:-300}"
@@ -57,8 +63,12 @@ while [ $# -gt 0 ]; do
       CI_CHECK=0
       shift
       ;;
+    --skip-signature-check)
+      SIGNATURE_CHECK=0
+      shift
+      ;;
     -h | --help)
-      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -136,6 +146,17 @@ fi
 
 if [ "$CODE_CHANGED" -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
   exit 0 # nothing to do, stay quiet for cron
+fi
+
+# Made by the owner of the release key: whoever can push to GitHub can also set a tag there.
+if [ "$CODE_CHANGED" -eq 1 ] && [ -z "$BRANCH" ] && [ "$SIGNATURE_CHECK" -eq 1 ]; then
+  [ -s "$ALLOWED_SIGNERS" ] || fail "no release key in $ALLOWED_SIGNERS, so the signature of $TARGET_NAME can't be checked; not updating (docs/deploy.md, \"Signed releases\")"
+  # Only SSH signatures count: a PGP one would be checked against whatever keys this user happens to have.
+  signature=$(git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
+    -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag "refs/tags/$TARGET_NAME" 2>&1) ||
+    fail "$TARGET_NAME has no valid signature of a key in $ALLOWED_SIGNERS; not updating. Git says: $(echo "$signature" | tail -n 1)"
+  # The signature covers the name in the tag, not the name it was pushed under.
+  [ "$(git for-each-ref --format='%(tag)' "refs/tags/$TARGET_NAME")" = "$TARGET_NAME" ] || fail "the tag $TARGET_NAME was signed under another name; not updating"
 fi
 
 # Tested before it runs here: a tag can be set on any commit (security review 2026-12-23, fourth round).
