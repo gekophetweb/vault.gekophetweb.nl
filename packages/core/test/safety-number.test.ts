@@ -178,14 +178,14 @@ describe("a check with someone already in the list (security review 2026-12-24, 
   const admin = { userId: "0190a0a0-0000-7000-8000-0000000000a1", key: new Uint8Array(32).fill(1) };
   const list = { teamId: "0190a0a0-0000-7000-8000-0000000000f1", seq: 4 };
 
-  it("never has the digits of a confirmation, of another list or of a check without one; the other half stays", async () => {
+  it("never has the digits of a confirmation, of another list (also with the same number) or of a check without one; the other half stays", async () => {
     const halves = await Promise.all(
-      [undefined, list, { ...list, member: true }, { ...list, seq: 5, member: true }].map(async (l) => {
+      [undefined, list, { ...list, hash: "h1" }, { ...list, seq: 5, hash: "h1" }, { ...list, hash: "h2" }].map(async (l) => {
         const n = await safetyNumber(me, l ? { ...admin, list: l } : admin);
         return { admin: n.slice(0, 6).join(), mine: n.slice(6).join() };
       }),
     );
-    expect(new Set(halves.map((h) => h.admin)).size).toBe(4);
+    expect(new Set(halves.map((h) => h.admin)).size).toBe(5);
     expect(new Set(halves.map((h) => h.mine)).size).toBe(1);
   });
 });

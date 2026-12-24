@@ -158,7 +158,14 @@ const lastUserOf = (raw: string): string | null => {
 export const unsavedRecoveryFlag = (userId: string) => `vault.recoveryUnsaved.${userId}`;
 /** The value of that mark when a recovery set it (a rotation sets "1"). */
 const RECOVERED = "recovery";
-export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
+export const refreshKey = (userId: string) => `${REFRESH}${userId}`;
+const REFRESH = "vault.refresh.";
+const SIGN_OUT = "vault.signOut.";
+/** The token that can only end the session whose refresh token is stored next to it. */
+const signOutKey = (userId: string) => `${SIGN_OUT}${userId}`;
+/** After a sign-out the server didn't confirm: what this browser held is gone, but its session may still be open. */
+export const SIGN_OUT_UNSURE_NOTICE =
+  "You are signed out here, but the server didn't confirm it. To be sure, sign in again and end the old session under Settings, Devices.";
 /** A sign-in that ended because the user left the page or another one started. */
 export const LOGIN_CANCELLED = "login_cancelled";
 /** `rotateAccountKey` refused: changes made on this device are still waiting to reach the server. */
@@ -629,7 +636,14 @@ export class Session {
     this.accessToken = res.accessToken;
     // Not announced yet: listeners hear "unlocked" once the vault is open.
     this.st = { phase: this.st.phase, userId: res.userId, email: a.email };
+    // Sessions this browser had before, of this user (a sign-in in another tab) or another one: their tokens go now, so no
+    // later sign-out could end them (security review 2026-12-24, sixth round). Ended once the new token is stored: a tab
+    // still on one of them goes on with that.
+    const earlier = this.signOutTokens();
     this.deps.local.setItem(refreshKey(res.userId), res.refreshToken);
+    if (res.signOutToken === undefined) this.deps.local.removeItem(signOutKey(res.userId));
+    else this.deps.local.setItem(signOutKey(res.userId), res.signOutToken);
+    for (const signOutToken of earlier) void this.api.endSession({ signOutToken }).catch(() => undefined);
     try {
       assertKdfParams(res.kdf, this.kdfMin);
       assertLoginMatchesPrelogin(a, res);
@@ -802,12 +816,19 @@ export class Session {
     // Shown locked while the server is told (eighth review): no plaintext stays on screen for up to LOGOUT_WAIT_MS.
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     const signIns = this.signIns;
+    let ended = false;
     try {
-      await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
-    } catch {
-      // Offline or already revoked: the local sign-out below still happens.
+      await settleWithin(
+        this.api.logout().then(() => {
+          ended = true;
+        }),
+        LOGOUT_WAIT_MS,
+      );
+    } catch (e) {
+      // Offline or already revoked: the local sign-out below still happens, and says so unless the session was over already.
+      ended = e instanceof ApiError && e.code === "unauthorized";
     }
-    if (this.signIns === signIns) await this.endSession(userId);
+    if (this.signIns === signIns) await this.endSession(userId, ended ? null : SIGN_OUT_UNSURE_NOTICE);
     // Something else ended this session meanwhile and somebody signed in: only what is left of this user goes.
     else if (this.st.userId !== userId) await this.wipeLocal(userId);
     return true;
@@ -1040,7 +1061,7 @@ export class Session {
     if (this.st.userId !== null && this.st.userId !== userId) {
       // Someone else signed in before the server answered: only what is left of the deleted account goes.
       try {
-        this.deps.local.removeItem(refreshKey(userId));
+        this.removeTokens(userId);
         await this.deps.storage.clear(userId);
         return true;
       } catch {
@@ -1050,8 +1071,8 @@ export class Session {
     return this.endSession(userId);
   }
 
-  /** The local half of signing out: stop timers, lock, clear the cache and every token. Each step is best effort. */
-  private async endSession(userId: string): Promise<boolean> {
+  /** The local half of signing out: stop timers, lock, clear the cache and every token. Each step is best effort. `notice`: for the sign-in page. */
+  private async endSession(userId: string, notice: string | null = null): Promise<boolean> {
     let clean = true;
     const attempt = async (fn: () => unknown) => {
       try {
@@ -1063,7 +1084,7 @@ export class Session {
     this.stopBackground();
     this.endGen++;
     this.outGen++;
-    this.notice = null;
+    this.notice = notice;
     // A warning about an unsaved recovery key stays stored for this user: it is shown at their next sign-in.
     if (this.rotatedRecoveryKey !== null) this.markRecoveryUnsaved(true, userId);
     this.setKeyNote(null);
@@ -1444,6 +1465,7 @@ export class Session {
     if (this.deps.local.getItem(refreshKey(userId)) === null) return;
     this.accessToken = t.accessToken;
     this.deps.local.setItem(refreshKey(userId), t.refreshToken);
+    if (t.signOutToken !== undefined) this.deps.local.setItem(signOutKey(userId), t.signOutToken);
   }
 
   /**
@@ -1468,7 +1490,7 @@ export class Session {
     void this.deps.clipboard?.clearNow();
     try {
       const key = refreshKey(userId);
-      if (presented !== undefined && this.deps.local.getItem(key) === presented) this.deps.local.removeItem(key);
+      if (presented !== undefined && this.deps.local.getItem(key) === presented) this.removeTokens(userId);
     } catch {
       // Storage unavailable: nothing more to remove.
     }
@@ -1517,19 +1539,32 @@ export class Session {
     // Somebody signed in meanwhile (which removed other users' tokens): this session is theirs now.
     if (this.signIns !== signIns) return;
     this.accessToken = null;
-    this.deps.local.removeItem(refreshKey(userId));
+    this.removeTokens(userId);
     this.set({ phase: "anon", userId: null, email: null });
   }
 
-  /** Removes stored refresh tokens, except `keep`'s. */
-  private removeRefreshTokens(keep?: string): void {
+  private removeTokens(userId: string): void {
+    this.deps.local.removeItem(refreshKey(userId));
+    this.deps.local.removeItem(signOutKey(userId));
+  }
+
+  /** The stored keys that start with one of `prefixes`. */
+  private storedKeys(...prefixes: string[]): string[] {
     const local = this.deps.local;
-    const keys: string[] = [];
-    for (let i = 0; i < local.length; i++) {
-      const k = local.key(i);
-      if (k?.startsWith("vault.refresh.") && (keep === undefined || k !== refreshKey(keep))) keys.push(k);
+    const keys = Array.from({ length: local.length }, (_, i) => local.key(i));
+    return keys.filter((k): k is string => k !== null && prefixes.some((p) => k.startsWith(p)));
+  }
+
+  /** The sign-out tokens of every session this browser holds. */
+  private signOutTokens(): string[] {
+    return this.storedKeys(SIGN_OUT).flatMap((k) => this.deps.local.getItem(k) ?? []);
+  }
+
+  /** Removes stored refresh and sign-out tokens, except `keep`'s. */
+  private removeRefreshTokens(keep?: string): void {
+    for (const k of this.storedKeys(REFRESH, SIGN_OUT)) {
+      if (keep === undefined || (k !== refreshKey(keep) && k !== signOutKey(keep))) this.deps.local.removeItem(k);
     }
-    for (const k of keys) local.removeItem(k);
   }
 
   private set(st: SessionState): void {

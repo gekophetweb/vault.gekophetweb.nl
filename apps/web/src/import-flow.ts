@@ -130,12 +130,13 @@ type ImportVault = Pick<Vault, "saveFolder" | "saveItem"> & { batch?: Vault["bat
  * Creates the folders (parents first), then the items, through the vault, in chunks of 50 inside
  * `vault.batch` (one save per chunk instead of per write) with a yield to the event loop between
  * chunks. Items whose folder is unknown go to the top level; an item that fails payload validation
- * is skipped and reported. When `signal` aborts, what is created stays and the outcome says how many.
+ * is skipped and reported. `shared`: the vault is a team's, so earlier passwords stay out, as when an item is moved
+ * there (security review 2026-12-24, sixth round). When `signal` aborts, what is created stays and the outcome says how many.
  */
 export async function runImport(
   vault: ImportVault,
   result: ImportResult,
-  o: { signal?: AbortSignal; onProgress?: (p: ImportProgress) => void } = {},
+  o: { shared?: boolean; signal?: AbortSignal; onProgress?: (p: ImportProgress) => void } = {},
 ): Promise<ImportOutcome> {
   const total = result.folders.length + result.items.length;
   const outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false, skipped: [], ids: [] };
@@ -182,7 +183,7 @@ export async function runImport(
         if (aborted()) break;
         const folderId = it.folderTempId !== undefined ? (ids.get(it.folderTempId) ?? null) : null;
         try {
-          outcome.ids.push(await vault.saveItem(null, it.payload, folderId));
+          outcome.ids.push(await vault.saveItem(null, o.shared ? { ...it.payload, passwordHistory: [] } : it.payload, folderId));
           outcome.items++;
         } catch (e) {
           if (!(e instanceof VaultError && e.code === "invalid_payload")) throw e;

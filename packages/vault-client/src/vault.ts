@@ -9,7 +9,7 @@ import {
   plainServerMessage,
 } from "@vault/api-client";
 import { VaultError, countOf, forkedFolderName, forkedSave, jumpedCount, laterCount, latestCount, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
-import { v5 as uuidv5, v7 as uuidv7 } from "uuid";
+import { v5 as uuidv5, v7 as uuidv7, validate as isUuid } from "uuid";
 import type { SpaceCrypto } from "./space.js";
 import {
   PERSONAL_SPACE,
@@ -465,7 +465,10 @@ export class Vault {
       for (const dto of this.viewItems.values()) {
         const p = this.plainItems.get(dto.id);
         if (!p || p.enc !== dto.payloadEnc || !("payload" in p)) continue;
-        const conflictOf = p.payload.fields.find((f) => f.name === CONFLICT_FIELD)?.value;
+        // Written by whoever saved the item, so a teammate can put anything there: only an item id counts, as apps make a
+        // link of it (security review 2026-12-24, sixth round).
+        const marked = p.payload.fields.find((f) => f.name === CONFLICT_FIELD)?.value;
+        const conflictOf = marked !== undefined && isUuid(marked) ? marked : undefined;
         out.push(
           Object.freeze({
             id: dto.id,

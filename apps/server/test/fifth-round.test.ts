@@ -81,7 +81,7 @@ describe("a team's key links", () => {
       syncGate: {
         ...gate,
         enter: async (id) => (turns++, full ? null : gate.enter(id)),
-        spend: (_u, space, n) => (spent.push([space, n]), n === 0 || spent.length < 2),
+        spend: (_u, _s, space, n) => (spent.push([space, n]), n === 0 || spent.length < 2),
       },
     });
     const { get, t, bytes } = await longChain(s);

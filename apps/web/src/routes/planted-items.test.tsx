@@ -153,3 +153,22 @@ describe("a warning about a team's key or the account's teams", () => {
     w.session.dispose();
   });
 });
+
+describe("an item a member marked as a conflict copy of something that is no item (security review 2026-12-24, sixth round)", () => {
+  it.each(["?", "#", "../../\t/evil.example"])("%j doesn't stop the team's list or All items", async (value) => {
+    const w = await teamWorld();
+    const alpha = await sharedTeam(w, "Alpha");
+    const vault = w.b.team(alpha)!.vault;
+    await vault.saveItem(null, newItemPayload({ name: "Honest" }), null);
+    await vault.saveItem(null, newItemPayload({ name: "Planted", fields: [{ name: "vault:conflictOf", value, hidden: false }] }), null);
+    await w.b.sync();
+    await w.session.syncAndWait();
+    for (const space of [alpha, "all"]) {
+      const page = renderAt(w.session, `/vault?space=${space}`);
+      expect(await screen.findByText("Honest")).toBeTruthy();
+      expect(screen.getByText("Planted")).toBeTruthy();
+      page.unmount();
+    }
+    w.session.dispose();
+  });
+});
