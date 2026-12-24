@@ -33,6 +33,20 @@ describe("safetyNumber", () => {
     expect(one.slice(6)).toEqual(two.slice(6));
   });
 
+  it("ties a half to the team and list it names, and only that half (L6)", async () => {
+    const a = { userId: "a", key: new Uint8Array(32).fill(1) };
+    const b = { userId: "b", key: new Uint8Array(32).fill(2) };
+    const plain = await safetyNumber(a, b);
+    const at = (teamId: string, seq: number) => safetyNumber({ ...a, list: { teamId, seq } }, b);
+    const four = await at("t1", 4);
+    expect(await at("T1", 4)).toEqual(four);
+    expect(await safetyNumber(b, { ...a, list: { teamId: "t1", seq: 4 } })).toEqual(four);
+    for (const other of [plain, await at("t1", 5), await at("t2", 4)]) {
+      expect(four.slice(0, 6)).not.toEqual(other.slice(0, 6));
+      expect(four.slice(6)).toEqual(other.slice(6));
+    }
+  });
+
   it("is 12 groups of 5 digits", async () => {
     const v = vectors.vectors[0]!;
     const n = await safetyNumber({ userId: v.aUser, key: fromHex(v.aHex) }, { userId: v.bUser, key: fromHex(v.bHex) });

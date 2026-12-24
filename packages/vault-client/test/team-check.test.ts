@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { ApiError } from "@vault/api-client";
 import {
   createSignKeys,
@@ -31,6 +31,7 @@ import {
   MEMBER_KEY_UNSIGNED,
   MemoryStorage,
   RECONFIRM_NEEDED,
+  SERVER_OUTDATED,
   SIGNED_ROSTERS_OFF,
   TEAM_NOT_SIGNED,
   VaultAccount,
@@ -43,7 +44,7 @@ import {
 } from "../src/index.js";
 import { CheckLevels, checkSession, startCheck } from "../src/team-check.js";
 import { nextRoster } from "../src/roster-trust.js";
-import type { SpaceListSync } from "../src/space-list-sync.js";
+import { SpaceListSync } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
 
@@ -481,7 +482,8 @@ describe("the safety-number check", () => {
     const member = await b.checkWithAdmin(teamId);
     // The admin's number is the one the server's key makes, not the member's.
     // What the admin's device expects of the member is the half the server's key makes.
-    const number = await safetyNumber({ userId: A, key: fromB64url(w.server.user(A).keys!.signPublicKey!) }, { userId: B, key: forged.keys.publicKey });
+    const list = { teamId, seq: w.server.team(teamId).rosterSeq! };
+    const number = await safetyNumber({ userId: A, key: fromB64url(w.server.user(A).keys!.signPublicKey!), list }, { userId: B, key: forged.keys.publicKey });
     expect(check.groups).toEqual(number.slice(0, 6));
     await neverPasses(check, member, "admin");
     expect(trustOf(storageB, B, teamId)).toBeUndefined();
@@ -1869,6 +1871,105 @@ describe("security review 2026-12-23, third round", () => {
     t.space.keyVersion = now.v;
     await phone.sync();
     expect(phone.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+  });
+
+  describe("L6: the check says how new the team's list is", () => {
+    /** B was on the team, was removed and is invited again; the phone never hears of it (its space list is held back). */
+    async function again() {
+      const { w, a, b, teamId } = await setup();
+      const phone = await openR(w, B);
+      await phone.sync();
+      const c1 = await a.confirm(teamId, B);
+      const m1 = await b.checkWithAdmin(teamId);
+      await passed(m1, c1);
+      await passed(c1, m1);
+      await c1.commit();
+      await b.sync();
+      const t = w.server.team(teamId);
+      const old = { row: { ...t.members.get(B)! }, lists: t.rosters.length, name: t.nameEnc };
+      await a.remove(teamId, B);
+      await a.invite(teamId, EMAIL[B]!);
+      const real = SpaceListSync.prototype.receive;
+      const held = vi.spyOn(SpaceListSync.prototype, "receive").mockImplementation(function (this: SpaceListSync, ...args) {
+        return this === lists(phone) ? Promise.resolve() : real.apply(this, args);
+      });
+      onTestFinished(() => void held.mockRestore());
+      await phone.acceptInvite((await phone.invites())[0]!.id);
+      return { w, a, b, phone, teamId, t, old, deliver: () => held.mockRestore() };
+    }
+
+    it.each([true, false])("a re-invited member isn't put back on the old key, whenever the space list arrives (after the check: %s)", async (after) => {
+      const { a, phone, teamId, t, old, deliver } = await again();
+      const c2 = await a.confirm(teamId, B);
+      const m2 = await phone.checkWithAdmin(teamId);
+      await passed(m2, c2);
+      await passed(c2, m2);
+      await c2.commit();
+      if (after) deliver();
+      const now = { row: t.members.get(B)!, rosters: t.rosters, seq: t.rosterSeq, enc: t.rosterEnc, name: t.nameEnc, v: t.space.keyVersion };
+      // The server shows the phone the team as it was before the removal.
+      t.rosters = t.rosters.slice(0, old.lists);
+      t.rosterSeq = old.lists;
+      t.rosterEnc = t.rosters.at(-1)!.rosterEnc;
+      t.members.set(B, old.row);
+      t.nameEnc = old.name;
+      t.space.keyVersion = 1;
+      await phone.sync();
+      if (phone.rejoinedTeams().length > 0) await phone.acknowledgeTeam(teamId);
+      await phone.sync();
+      expect(phone.team(teamId)?.trustState).not.toBe("trusted");
+      expect(phone.team(teamId)?.vault ?? null).toBeNull();
+      t.rosters = now.rosters;
+      t.rosterSeq = now.seq;
+      t.rosterEnc = now.enc;
+      t.members.set(B, now.row);
+      t.nameEnc = now.name;
+      t.space.keyVersion = now.v;
+      await phone.sync();
+      expect(phone.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+    });
+
+    it("a member who finishes the check on two devices isn't locked out on either", async () => {
+      const { a, b, phone, teamId, deliver } = await again();
+      await b.sync();
+      const c2 = await a.confirm(teamId, B);
+      const onPhone = await phone.checkWithAdmin(teamId);
+      const onLaptop = await b.checkWithAdmin(teamId);
+      await passed(onLaptop, c2);
+      await passed(c2, onLaptop);
+      await c2.commit();
+      await b.sync();
+      await passed(onPhone, c2);
+      deliver();
+      for (let i = 0; i < 2; i++) {
+        for (const v of [phone, b]) {
+          await v.sync();
+          // Added again after a removal: the user says they know the team, as before.
+          if (v.rejoinedTeams().length > 0) await v.acknowledgeTeam(teamId);
+        }
+      }
+      expect(phone.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+      expect(b.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
+    });
+
+    it.each([["an older list", -1], ["no list", null]] as const)("a server that names %s to the member gets digits that never match", async (_name, lie) => {
+      const { w, a, phone, teamId } = await again();
+      const c2 = await a.confirm(teamId, B);
+      const t = w.server.team(teamId);
+      const seq = t.confirmingLists.get(B)!;
+      expect(seq).toBe(t.rosterSeq);
+      if (lie === null) t.confirmingLists.delete(B);
+      else t.confirmingLists.set(B, seq + lie);
+      const m2 = await phone.checkWithAdmin(teamId);
+      expect(await m2.submit(readOut(m2, c2))).toBe(false);
+      expect(await m2.submitQr(c2.qr)).toBe(false);
+    });
+
+    it("an admin's app doesn't fall back when the server doesn't pass the list on", async () => {
+      const { w, a, teamId } = await again();
+      w.server.passesListOn = false;
+      await expect(a.confirm(teamId, B)).rejects.toMatchObject({ code: SERVER_OUTDATED });
+    });
   });
 
   describe("a second entry for one person under another spelling of their id", () => {

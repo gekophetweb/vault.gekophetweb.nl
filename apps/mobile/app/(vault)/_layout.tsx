@@ -1,6 +1,7 @@
 import { Tabs } from "expo-router";
-import { Pressable, Text } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { useSession } from "../../src/ui/session-context";
+import { SyncPill } from "../../src/ui/SyncPill";
 import { useTheme } from "../../src/ui/theme";
 
 /** The three tabs of the unlocked app: Vault, Generator, Settings. */
@@ -21,9 +22,12 @@ export default function VaultLayout() {
         headerStyle: { backgroundColor: t.surface },
         headerTitleStyle: { color: t.ink },
         headerRight: () => (
-          <Pressable accessibilityRole="button" accessibilityLabel="Lock" onPress={() => void session.lock()} hitSlop={8} style={{ minHeight: 48, justifyContent: "center", paddingHorizontal: 16 }}>
-            <Text style={{ color: t.accent, fontSize: 15, fontWeight: "600" }}>Lock</Text>
-          </Pressable>
+          <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 1 }}>
+            <SyncPill />
+            <Pressable accessibilityRole="button" accessibilityLabel="Lock" onPress={() => void session.lock()} hitSlop={8} style={{ minHeight: 48, justifyContent: "center", paddingHorizontal: 16 }}>
+              <Text style={{ color: t.accent, fontSize: 15, fontWeight: "600" }}>Lock</Text>
+            </Pressable>
+          </View>
         ),
         tabBarStyle: { backgroundColor: t.surface, borderTopColor: t.line, height: 56 },
       }}

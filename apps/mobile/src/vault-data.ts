@@ -25,6 +25,7 @@ export type VaultLike = {
   status(): {
     pending: number;
     rejected: number;
+    syncing: boolean;
     lastError: { code?: string; message: string } | null;
     warning?: { code: string; message: string } | null;
   };
@@ -123,8 +124,11 @@ export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
  * `heldKeyMismatch`: this phone holds a key another of the user's devices doesn't trust (MismatchedTeam).
  */
 export type MismatchedTeamRow = { id: string; name: string; hint: string | null; canCheckAgain: boolean; heldKeyMismatch: boolean };
-/** `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `error`. */
-export type SyncStatus = { pending: number; error: string | null; rejected: number; warnings: string[] };
+/**
+ * `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `error`.
+ * `syncing`: any vault is syncing now. `offline`: any of them couldn't reach the server last time, whatever `error` shows.
+ */
+export type SyncStatus = { pending: number; error: string | null; rejected: number; warnings: string[]; syncing: boolean; offline: boolean };
 
 /**
  * The vault screens' view of the open account (ported from the extension's handlers.ts): the rows and folders
@@ -403,11 +407,15 @@ export class VaultData {
     let pending = 0;
     let rejected = 0;
     let error: string | null = null;
+    let syncing = false;
+    let offline = false;
     const warnings: string[] = [];
     for (const s of this.spaces().values()) {
       const st = s.vault.status();
       pending += st.pending;
       rejected += st.rejected;
+      syncing ||= st.syncing;
+      offline ||= st.lastError?.code === "network";
       if (st.warning) warnings.push(`${vaultLabel(s.name, s.kind === "team")}: ${st.warning.message}`);
       // The warning is in `lastError` too while nothing else is.
       if (!st.warning || st.lastError?.code !== st.warning.code) error ??= st.lastError?.message ?? null;
@@ -422,9 +430,12 @@ export class VaultData {
     for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);
     // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
     const listError = this.account()?.spaceListError?.();
-    if (listError?.code === "network") error ??= listError.message;
+    if (listError?.code === "network") {
+      error ??= listError.message;
+      offline = true;
+    }
     else if (listError) warnings.push(listError.message);
-    return { pending, error, rejected, warnings };
+    return { pending, error, rejected, warnings, syncing, offline };
   }
 
   /**

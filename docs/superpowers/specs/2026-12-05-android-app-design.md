@@ -289,6 +289,22 @@ packages/core, vault-client, api-client   used as they are
 - On unlock, when the app comes to the front, every minute while unlocked and in front, after a write
   (debounced), and on pull to refresh. Not while in the background (non-goal). Sync errors and rejected
   writes show as a small status line, as in the web app and extension.
+- **Status in the header** (added 2026-12-24): on the three tabs, left of the **Lock** button, a small pill with a coloured
+  dot says how sync stands, over all the user's vaults together. The first of these that applies, as the web app's pill:
+
+  | Text | When | Colour |
+  |---|---|---|
+  | `N change(s) rejected` | the server refused changes | red |
+  | `Syncing` | a sync is running | green |
+  | `Offline`, `Offline (N pending)` | the server couldn't be reached at the last sync | amber |
+  | `Sync problem` | another sync error | red |
+  | `Check your vaults` | a warning about a vault, a team or its key | red |
+  | `N pending` | changes wait for the next sync | green |
+  | `Synced` | none of these | green |
+
+  It only shows the state: the explanation stays in the status line and warnings on the Vault tab, and pulling the list down
+  syncs. The pill is one line and gives way to the title and Lock on a narrow screen. TalkBack reads it as "Sync status:
+  Synced" when the user moves to it; changes aren't announced, as a sync runs every minute *(my call)*.
 
 ### 8.11 Settings
 - Auto-lock, biometric unlock on/off, the signed-in email and server, lock, sign out, the web app links from
@@ -330,7 +346,7 @@ notifications permissions. Step 2 adds the autofill service declaration (`BIND_A
   with unsynced changes.
 - **Storage:** the `VaultStorage` implementation passes the same contract tests as `MemoryStorage`, including
   a write interrupted between temp file and rename.
-- **UI:** component tests for the switcher, list order, TOTP from a scanned/pasted URI, add-item defaults.
+- **UI:** component tests for the switcher, the sync status in the header, list order, TOTP from a scanned/pasted URI, add-item defaults.
 - **End-to-end:** Maestro *(the main spec left the tool to the builder; my call: Maestro, as it needs no
   test code inside the app)*: sign in, unlock, add an item with a TOTP URI, see the code, copy, lock and
   unlock.

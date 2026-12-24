@@ -422,6 +422,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const teamId = uuidParam(c, "id");
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
+    const named = c.req.query("listSeq");
+    const seq = named === undefined ? null : S.ListSeqQuery.safeParse(named);
+    if (seq && !seq.success) return fail(c, 400, "validation", "listSeq must be a list number");
+    const listSeq = seq?.data ?? null;
     const userId = c.get("userId");
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return nf(c);
@@ -432,14 +436,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
     if (!row) return nf(c);
     // Remember who looked at this key to confirm the member: the member asks for that admin's
-    // signing key to check the safety number (GET /confirming-admin).
+    // signing key to check the safety number (GET /confirming-admin), and for the list that admin's code is tied to.
     await db.orm
       .update(teamMembers)
-      .set({ confirmingAdminId: userId })
+      .set({ confirmingAdminId: userId, confirmingListSeq: listSeq })
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
     return c.json({
       publicKey: row.publicKey,
       ...(row.signPublicKey && row.keySig ? { signPublicKey: row.signPublicKey, keySig: row.keySig } : {}),
+      ...(listSeq === null ? {} : { listSeq }),
     });
   });
 
@@ -735,14 +740,15 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
    * For an `accepted` member: the admin who fetched their public key to confirm them, with that
    * admin's signing key, so the member can check the safety number against the right person. 404
    * for anyone else, before an admin opened the confirmation, and when that admin is gone or no longer
-   * an admin; 409 `no_keys` (to that member only) when that admin has no signing key yet.
+   * an admin; 409 `no_keys` (to that member only) when that admin has no signing key yet; 426 to an app that doesn't
+   * say it can use the list number the admin's code is tied to (`?list=1`): its digits would never match.
    */
   app.get("/:id/confirming-admin", async (c) => {
     const teamId = uuidParam(c, "id");
     if (!teamId) return nf(c);
     const userId = c.get("userId");
     const [me] = await db.orm
-      .select({ admin: teamMembers.confirmingAdminId })
+      .select({ admin: teamMembers.confirmingAdminId, listSeq: teamMembers.confirmingListSeq })
       .from(teamMembers)
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId), eq(teamMembers.status, "accepted")));
     if (!me?.admin) return nf(c);
@@ -761,7 +767,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       );
     if (!a) return nf(c);
     if (!a.signPublicKey) return fail(c, 409, "no_keys", "The confirming admin has no signing key yet");
-    return c.json({ userId: a.userId, email: a.email, signPublicKey: a.signPublicKey });
+    if (me.listSeq !== null && c.req.query("list") !== "1") return fail(c, 426, "upgrade_required", "This team needs an updated app");
+    return c.json({ userId: a.userId, email: a.email, signPublicKey: a.signPublicKey, ...(me.listSeq === null ? {} : { listSeq: me.listSeq }) });
   });
 
   /**

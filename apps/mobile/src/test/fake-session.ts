@@ -2,7 +2,7 @@ import type { RegionsInfo } from "@vault/api-client";
 import type { FeedbackInput, MobileSession, SessionState } from "../session";
 import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
-import type { TeamCheck, VaultOption } from "../vault-data";
+import type { SyncStatus, TeamCheck, VaultOption } from "../vault-data";
 import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "../views";
 
 export const BASE_STATE: SessionState = {
@@ -52,7 +52,7 @@ export class FakeSession {
     submit: async () => true,
     submitQr: async () => true,
   };
-  status: { pending: number; error: string | null; rejected: number; warnings: string[] } = { pending: 0, error: null, rejected: 0, warnings: [] };
+  status: SyncStatus = { pending: 0, error: null, rejected: 0, warnings: [], syncing: false, offline: false };
   private readonly dataListeners = new Set<() => void>();
 
   readonly signIn = jest.fn<Promise<void>, [email: string, password: string]>(async () => {});

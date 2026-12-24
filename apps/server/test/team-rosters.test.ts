@@ -429,6 +429,27 @@ describe("signed member list chain", () => {
     expect((await ca(bob)).status).toBe(404); // now confirmed
   });
 
+  it("confirming-admin names the list the admin's code is tied to, and asks an app that can't use it to update (L6)", async () => {
+    const s = setup(db);
+    const { admin, t } = await signedTeam(s);
+    const adminSign = await putSignKey(s, admin);
+    const bob = await accepted(s, admin, t, "bob@example.com");
+    const key = (q: string) => call(s, "GET", `/api/teams/${t.id}/members/${bob.userId}/public-key${q}`, admin.auth);
+    const ca = (q: string) => call(s, "GET", `/api/teams/${t.id}/confirming-admin${q}`, bob.auth);
+    const me = { userId: admin.userId, email: "admin@example.com", signPublicKey: adminSign };
+    expect(await (await key("?listSeq=1")).json()).toMatchObject({ publicKey: toB64url(bob.keys.publicKey), listSeq: 1 });
+    expect(await (await ca("?list=1")).json()).toEqual({ ...me, listSeq: 1 });
+    const old = await ca("");
+    expect(old.status).toBe(426);
+    expect((await json<{ code: string }>(old)).code).toBe("upgrade_required");
+    for (const bad of ["0", "-1", "1.5", "x", "", "99999999999999999999"]) expect((await key(`?listSeq=${bad}`)).status).toBe(400);
+    expect(await (await ca("?list=1")).json()).toEqual({ ...me, listSeq: 1 });
+    // An admin's older app names no list: none is left over from another check.
+    expect(await (await key("")).json()).not.toHaveProperty("listSeq");
+    expect(await (await ca("?list=1")).json()).toEqual(me);
+    expect(await (await ca("")).json()).toEqual(me);
+  });
+
   it("admins: a confirmed member gets the team's admins (user id and email); anyone else gets 404 (R38)", async () => {
     const s = setup(db);
     const { admin, t } = await signedTeam(s);

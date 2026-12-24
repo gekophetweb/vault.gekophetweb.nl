@@ -432,6 +432,8 @@ export type FakeTeam = {
   rosters: { seq: number; keyVersion: number; rosterEnc: string; by?: string }[];
   /** Accepted member -> the admin who last fetched their public key (who `confirmingAdmin` names). */
   confirmingAdmins: Map<string, string>;
+  /** Accepted member -> the `seq` of the list that admin's code is tied to. */
+  confirmingLists: Map<string, number>;
   /** The key chain: link per key version (written by rotations). */
   keyLinks: Map<number, string>;
   pendingRemovals: { email: string; userId?: string; at: string }[];
@@ -485,6 +487,8 @@ export class FakeServer {
   failRotations = 0;
   /** A hostile server: the public key the admin members view lists for a user, instead of theirs. */
   readonly memberKeyOverride = new Map<string, string>();
+  /** False: a server from before the admin's code named a list. */
+  passesListOn = true;
   /** A hostile server: the signing key (and keySig) served for a user, instead of theirs (public-key, confirming-admin and admin members view). */
   readonly signKeyOverride = new Map<string, { signPublicKey: string; keySig?: string }>();
   /** A hostile server: users left out of the admin members view. */
@@ -831,6 +835,7 @@ export class FakeServer {
           rosterSeq: b.rosterSeq ?? null,
           rosters: b.rosterSeq !== undefined ? [{ seq: b.rosterSeq, keyVersion: 1, rosterEnc: b.rosterEnc }] : [],
           confirmingAdmins: new Map(),
+          confirmingLists: new Map(),
           keyLinks: new Map(),
           pendingRemovals: [],
           members: new Map([[userId, { role: "admin", status: "confirmed", wrappedTeamKey: b.wrappedTeamKey }]]),
@@ -992,15 +997,18 @@ export class FakeServer {
         this.invites.splice(this.findInvite(userId, inviteId), 1);
         return {};
       },
-      memberPublicKey: async (teamId, target) => {
+      memberPublicKey: async (teamId, target, listSeq) => {
         log("memberPublicKey " + teamId);
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         const keys = this.users.get(target)?.keys;
         if (!m || m.status !== "accepted" || !keys) this.notFound();
         t.confirmingAdmins.set(target, userId);
+        const named = this.passesListOn ? listSeq : undefined;
+        if (named === undefined) t.confirmingLists.delete(target);
+        else t.confirmingLists.set(target, named);
         const real = keys.signPublicKey && keys.keySig ? { signPublicKey: keys.signPublicKey, keySig: keys.keySig } : {};
-        return { publicKey: keys.publicKey, ...real, ...this.signKeyOverride.get(target) };
+        return { publicKey: keys.publicKey, ...real, ...this.signKeyOverride.get(target), ...(named === undefined ? {} : { listSeq: named }) };
       },
       confirmingAdmin: async (teamId) => {
         log("confirmingAdmin " + teamId);
@@ -1011,7 +1019,8 @@ export class FakeServer {
         // As apps/server/src/teams/members.ts: an admin without a signing key is a 409, not the 404.
         if (!admin.keys.signPublicKey) throw this.verdict("no_keys", "The confirming admin has no signing key yet", 409);
         const signPublicKey = this.signKeyOverride.get(adminId)?.signPublicKey ?? admin.keys.signPublicKey;
-        return { userId: adminId, email: admin.email, signPublicKey };
+        const listSeq = t.confirmingLists.get(userId);
+        return { userId: adminId, email: admin.email, signPublicKey, ...(listSeq === undefined ? {} : { listSeq }) };
       },
       teamAdmins: async (teamId) => {
         log("teamAdmins " + teamId);
