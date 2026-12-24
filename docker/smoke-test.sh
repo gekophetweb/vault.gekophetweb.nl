@@ -78,9 +78,20 @@ cid=$(dc ps -q app)
 echo "== app has only its own variables"
 dc exec -T app sh -c 'env | grep -E "^(POSTGRES_PASSWORD|POSTGRES_USER|TUNNEL_TOKEN)="' && fail "app received variables it does not need" || true
 
+echo "== the server runs with the limited database user, and doesn't hold the superuser's password"
+[ "$(dc exec -T app sh -c 'tr "\\0" "\\n" </proc/1/cmdline | tail -n 1' | tr -d '\r')" = "dist/main.mjs" ] || fail "the server isn't the container's first process"
+dc exec -T -u node app cat /proc/1/environ | tr '\0' '\n' | grep -q "^DATABASE_URL=postgres://vault_app:" || fail "the server doesn't use vault_app"
+if dc exec -T -u node app cat /proc/1/environ | grep -aq "$PGPASS"; then fail "the server holds the superuser's password"; fi
+# A second process with the container's environment, like the healthcheck: root sees the password in it, the server's user must not.
+environs() { dc exec -T app sh -c 'sleep 20 >/dev/null 2>&1 & sleep 1; exec env -i '"$1"' /bin/sh -c "cat /proc/[0-9]*/environ 2>/dev/null; true"'; }
+environs "" | grep -aq "$PGPASS" || fail "the check below checks nothing"
+if environs "/usr/bin/setpriv --reuid=node --regid=node --init-groups" | grep -aq "$PGPASS"; then fail "the server's user can read the superuser's password"; fi
+users=$(dc exec -T db sh -c 'psql -tA -U "$POSTGRES_USER" -d vault -c "select distinct usename from pg_stat_activity where client_addr is not null"' | tr -d '\r')
+[ "$users" = "vault_app" ] || fail "database connections from: $users"
+
 echo "== runs as non-root"
-user=$(dc exec -T app id -u)
-[ "$user" != "0" ] || fail "app runs as root"
+user=$(dc exec -T app stat -c %u /proc/1 | tr -d '\r')
+[ "$user" = "1000" ] || fail "the server runs as user $user"
 
 echo "== register, verify (test-only, straight in the db), login, create item"
 EMAIL="smoke-$(rand_hex 4)@example.test"
@@ -179,6 +190,7 @@ live=$(psql_db -d vault -c "select count(*) from sessions where revoked_at is nu
 
 echo "== after the restore a client with the old epoch gets reset:true"
 dc up -d --wait --wait-timeout 120 app || fail "app did not come back after the restore"
+dc exec -T app node dist/operator.mjs grant "$EMAIL" >/dev/null || fail "grant an operator"
 # shellcheck disable=SC2086 # two words: epoch and revision
 smoke expect-reset $before_restore || fail "a client with the pre-restore epoch was not reset"
 

@@ -344,8 +344,23 @@ pages. After adding a region, update `REGIONS` on **every** region and restart e
 - [ ] The tunnel is the only way in. The server takes the client address from the `CF-Connecting-IP` header
   (rate limits, sign-in lockout, known networks, team IP allowlists, audit), and only from the peers in
   `TRUSTED_PROXIES` (see "Client addresses" below). `docker compose logs app` shows no `TRUSTED_PROXIES is not set` warning.
+- [ ] The server uses the limited database user: `docker compose logs app` shows no `DATABASE_URL isn't a superuser` line (see "Database user").
 - [ ] Backups are copied offsite, the backup container is healthy, and a restore has been tested.
 - [ ] `docker compose logs app` is checked now and then.
+
+### Database user
+
+`POSTGRES_USER` in `.env` is the superuser of the database, also in `DATABASE_URL`. The server doesn't run with it. On
+every start the `app` container first migrates with that login and makes the user `<database>_app` (`vault_app`), or puts
+its rights right again. The server then runs with that user only: it can read and change the rows of the app's tables, but
+can't make or drop tables, read files or run programs in the `db` container, or see the migration history. Its password is
+new on every start and is stored nowhere. There is nothing to set in `.env`, also after an update or a restore.
+
+- The server runs as `node` in its container. The start step, the healthcheck and `docker compose exec app` run as root:
+  their environment holds the superuser's login, and the server's user can't read it there.
+- The `backup` container and `operator.mjs` still use the superuser.
+- With a `DATABASE_URL` that isn't a superuser the server uses that login itself and logs a line about it.
+- Two `app` containers on one database don't work: the second start changes the password of the first.
 
 ### Client addresses
 

@@ -30,6 +30,8 @@ export type Config = {
   webDistDir?: string;
   /** Drizzle migrations folder; unset means the source-relative default. */
   migrationsDir?: string;
+  /** The database was migrated by the container's first step (start.sh); this process has a login that can't. */
+  databasePrepared: boolean;
   /** Every region, in REGIONS order (this one alone when REGIONS is unset). */
   regions: Region[];
   /** The id of this deployment's own region. */
@@ -135,6 +137,7 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   WEB_DIST_DIR: z.string().min(1).optional(),
   MIGRATIONS_DIR: z.string().min(1).optional(),
+  DATABASE_PREPARED: z.string().optional(),
   NODE_ENV: z.string().optional(),
   REGIONS: z.string().min(1).optional(),
   REGION: z.string().min(1).optional(),
@@ -200,6 +203,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     shippedKdfs: SHIPPED_KDFS,
     webDistDir: e.WEB_DIST_DIR,
     migrationsDir: e.MIGRATIONS_DIR,
+    databasePrepared: e.DATABASE_PREPARED === "1",
     production: e.NODE_ENV === "production",
     requireSignedRosters: e.REQUIRE_SIGNED_ROSTERS,
     trustedProxies: e.TRUSTED_PROXIES,

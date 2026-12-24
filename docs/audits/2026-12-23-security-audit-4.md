@@ -4,15 +4,16 @@
 - **Code:** `develop` at `54c72c6` (0.1.32)
 - **Method:** six agents audited separate areas in parallel; the main session then checked every finding against the code
   and ran the reproductions again
-- **Status (2026-12-24):** every numbered finding is fixed. 0.1.35 is released, without the rest of L6.
+- **Status (2026-12-24):** every numbered finding is fixed. 0.1.36 is released.
   - In 0.1.33: M1 and L13 to L15 (`2f89d4d`), M2, M3 and L1 (`cd8aa46`), M4, L7 and L8 (`767cb19`), and a review of these
     fixes that completed M3 and M4 (`b6a0b6d`).
   - In 0.1.34: L2 and L3 (`92b97c4`), L9 to L11 (`c3a88e4`), L4, L5 and most of L6 (`7571b60`), L12 (`c9afe44`),
     L16 (`95eb9fe`) and L17 (`ad8979d`).
   - In 0.1.35: "Start over" in the extension, part of L9 (`ec32aef`), `update.sh` (`f2f2b7a`) and the restore steps (`72e9bbe`).
-  - After 0.1.35: the rest of L6 (`3165978`).
+  - In 0.1.36: the rest of L6 (`3165978`).
+  - After 0.1.36: the database user, the Android version code, the old Firefox files and the dependencies.
   - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand. Of the
-    other observations, only `update.sh` and the restore steps are done.
+    other observations, signed tags, the memory of item saves up to 256 KB and the access test table are open.
 
 ## Summary
 
@@ -318,6 +319,15 @@ The findings and suggested fixes above are as written before the fixes.
 - **L17:** as suggested. Not tried on a phone.
 - **`docker/update.sh`:** looks up the CI results before it installs anything. Signed tags: not done, the tags aren't signed.
 - **Restore steps:** chained, and the dump is looked for before the database is dropped.
+- **Database user:** the server now runs with a user that can only read and change rows, made by the container's first step on
+  every start (`docs/deploy.md`, "Database user"). The superuser's login was also readable from the healthcheck's process, so
+  the server now has its own user in the container. *What remains:* the backup container uses the superuser, and whoever takes
+  over the server can still read and change every row, as the server itself does.
+- **Android release:** the version code follows the version (0.1.36 is 1036). APKs up to 0.1.36 have code 1.
+- **Old Firefox files:** the signed 0.1.0, 0.1.18, 0.1.21 and 0.1.26 are removed. They stay in the Git history.
+- **Dependencies:** Hono is 4.13.28, and the Android project's `glob` and `minimatch` (test tools, not in the app) are set to
+  patched versions. `pnpm audit --prod` reports nothing in either project. Without `--prod`, advisories remain in build and test
+  tools: `domutils`, `esbuild` and `minimatch` in the main project, `parse5` in the Android one.
 
 ## Suggested order
 

@@ -44,14 +44,16 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # Only the native argon2 binding is installed (the matching linux-x64-gnu build from the lockfile);
-# everything else is inlined in dist/main.mjs.
+# everything else is inlined in dist/*.mjs.
 COPY --from=build /repo/node_modules/@node-rs ./node_modules/@node-rs
 COPY --from=build /repo/apps/server/dist ./dist
 COPY --from=build /repo/apps/server/drizzle ./drizzle
+COPY apps/server/start.sh ./start.sh
 COPY --from=build /repo/apps/web/dist ./web
 
-USER node
+# No USER: start.sh needs another user than the server's, which it runs as `node`.
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
-CMD ["node", "dist/main.mjs"]
+# Migrates, makes the limited database user, then becomes `node dist/main.mjs`.
+CMD ["sh", "start.sh"]
