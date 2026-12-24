@@ -16,6 +16,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   android: {
     package: "nl.gekophetweb.vault",
     // The cache is ciphertext, but the vault must not leave the phone through Android backups either.
+    // Android 12 and later also need the rules of plugins/with-no-transfer.
     allowBackup: false,
     permissions: ["CAMERA", "USE_BIOMETRIC"],
     blockedPermissions: [
@@ -45,6 +46,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     "./plugins/with-flag-secure",
     // No other app's screen in the vault's task (Android 7 to 10).
     "./plugins/with-own-task",
+    // Nor in phone-to-phone transfers.
+    "./plugins/with-no-transfer",
     // Refuses a release build signed with the public debug key; assembleRelease also writes
     // releases/vault-<version>.apk (tracked in git).
     "./plugins/with-versioned-apk",
