@@ -96,7 +96,9 @@ export type BuiltOn = { id: string; revision: number; version: string; updatedAt
 export type ItemRow = {
   id: string;
   vault: string;
+  /** As shown (vaultLabel): a team says it is one. */
   vaultName: string;
+  team: boolean;
   folderId: string | null;
   revision: number;
   version: string;

@@ -27,14 +27,14 @@ describe("space switcher", () => {
     const user = userEvent.setup();
     renderAt(w.session, "/vault");
     const switcher = (await screen.findByLabelText("Space")) as HTMLSelectElement;
-    expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Ops", "All items"]);
+    expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Team: Ops", "All items"]);
     expect(await list().findByText("My bank")).toBeTruthy();
     expect(list().queryByText("Router admin")).toBeNull();
 
-    await user.selectOptions(switcher, "Ops");
+    await user.selectOptions(switcher, "Team: Ops");
     expect(await list().findByText("Router admin")).toBeTruthy();
     expect(list().queryByText("My bank")).toBeNull();
-    expect(screen.getByRole("heading", { level: 1, name: "Ops" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "Team: Ops" })).toBeTruthy();
     w.session.dispose();
   });
 
@@ -47,7 +47,7 @@ describe("space switcher", () => {
     renderAt(w.session, "/vault");
     const switcher = (await screen.findByLabelText("Space")) as HTMLSelectElement;
     await waitFor(() =>
-      expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Boat", "Yard", "Alpha", "Zulu", "All items"]),
+      expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Boat", "Yard", "Team: Alpha", "Team: Zulu", "All items"]),
     );
     w.session.dispose();
   });
@@ -69,7 +69,7 @@ describe("space switcher", () => {
     const mine = rows.find((r) => r.textContent?.includes("Mail") && !r.textContent.includes("server"))!;
     const theirs = rows.find((r) => r.textContent?.includes("Mail server"))!;
     expect(within(mine).getByText("My vault")).toBeTruthy();
-    expect(within(theirs).getByText("Ops")).toBeTruthy();
+    expect(within(theirs).getByText("Team: Ops")).toBeTruthy();
     w.session.dispose();
   });
 });

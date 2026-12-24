@@ -127,7 +127,7 @@ describe("handle", () => {
     expect(st.vaults).toEqual([{ id: "personal", name: "My vault", kind: "main" }, { id: "t1", name: "Team One", kind: "team" }]);
     expect(st.teamsToConfirm).toEqual([]);
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team One" }]);
+    expect(view.items).toMatchObject([{ id: "ti", vault: "t1", vaultName: "Team: Team One", team: true }]);
   });
 
   it("spaces carry kind and are ordered: My vault, personal vaults by name, teams", async () => {
@@ -391,7 +391,7 @@ describe("handle", () => {
     ]);
     await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Mine" }) });
     let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team One"]]);
+    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team: Team One"]]);
     const broadcast = vi.spyOn(browser.runtime, "sendMessage").mockResolvedValue(undefined);
     await ask(s, { type: "setVaultChoice", choice: "personal" });
     expect(await local.getVaultChoice()).toBe("personal");

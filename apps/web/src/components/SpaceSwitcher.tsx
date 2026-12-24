@@ -24,7 +24,7 @@ export function SpaceSwitcher({
   const teams = spaces.filter((s) => s.team?.kind === "team");
   const option = (s: SpaceView) => (
     <option key={s.id} value={s.id}>
-      {s.name}
+      {s.label}
     </option>
   );
 

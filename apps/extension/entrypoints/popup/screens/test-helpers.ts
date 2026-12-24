@@ -44,6 +44,7 @@ export function itemRow(id: string, over: Omit<Partial<ItemRow>, "payload"> & { 
     id,
     vault: "personal",
     vaultName: "My vault",
+    team: false,
     revision: 1,
     version: `v-${id}`,
     updatedAt: "2026-01-01T00:00:00.000Z",

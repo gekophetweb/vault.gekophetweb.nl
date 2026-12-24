@@ -156,7 +156,8 @@ describe("ItemForm - add", () => {
 
 const existing = itemRow("a", {
   vault: "t1",
-  vaultName: "Team Blue",
+  vaultName: "Team: Blue",
+  team: true,
   folderId: "ft",
   payload: {
     name: "GitHub",
@@ -182,7 +183,8 @@ describe("ItemForm - edit", () => {
     expect(value("Website 1")).toBe("https://github.com");
     expect((screen.getByLabelText("Match rule 1") as HTMLSelectElement).value).toBe("host");
     expect(screen.queryByLabelText("Vault")).toBeNull();
-    expect(screen.getByText("Team Blue")).toBeTruthy();
+    expect(screen.getByText("Team: Blue")).toBeTruthy();
+    expect(screen.getByText("Everyone in this team can see it.")).toBeTruthy();
     expect((screen.getByRole("checkbox", { name: "Favourite" }) as HTMLInputElement).checked).toBe(true);
     expect(await screen.findByRole("option", { name: "Team stuff" })).toBeTruthy();
     expect((screen.getByLabelText("Folder") as HTMLSelectElement).value).toBe("ft");

@@ -42,6 +42,7 @@ import {
   type AccountApi,
   type RotatedAccount,
   type VaultStorage,
+  unsyncedCount,
 } from "@vault/vault-client";
 import { deviceName as defaultDeviceName } from "./device";
 import type { AccountCache, AccountRecord } from "./idb-storage";
@@ -714,14 +715,7 @@ export class Session {
 
   private async pendingOf(userId: string): Promise<number> {
     const a = this.openAccountOrNull();
-    // Refused changes count: signing out deletes them just the same (security review 2026-12-23).
-    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
-    if (a) return spacesOf(a).reduce((n, v) => n + unsynced(v.status()), 0);
-    let n = 0;
-    for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
-    }
-    return n;
+    return unsyncedCount(this.deps.storage, userId, a);
   }
 
   /**

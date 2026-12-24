@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { vaultLabel } from "@vault/vault-client";
 import { send, type PopupState } from "../../../src/messages";
 import { DeviceVouchNotice } from "./DeviceVouch";
 
@@ -39,7 +40,7 @@ export function VaultSwitcher({ state, onStateChanged }: { state: PopupState; on
     );
   const option = (v: PopupState["vaults"][number]) => (
     <option key={v.id} value={v.id}>
-      {v.name}
+      {vaultLabel(v.name, v.kind === "team")}
     </option>
   );
   const personal = state.vaults.filter((v) => v.kind === "personal");

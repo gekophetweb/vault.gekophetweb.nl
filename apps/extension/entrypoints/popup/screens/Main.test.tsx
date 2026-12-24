@@ -92,7 +92,7 @@ describe("Main", () => {
     const user = userEvent.setup();
     render(<Main state={unlocked()} onSettings={() => undefined} />);
     const select = screen.getByRole("combobox", { name: "Vault" }) as HTMLSelectElement;
-    expect([...select.options].map((o) => o.textContent)).toEqual(["All vaults", "My vault", "Team Blue"]);
+    expect([...select.options].map((o) => o.textContent)).toEqual(["All vaults", "My vault", "Team: Team Blue"]);
     await user.selectOptions(select, "t1");
     expect(sendMock).toHaveBeenCalledWith({ type: "setVaultChoice", choice: "t1" });
   });
@@ -277,7 +277,7 @@ describe("Main", () => {
     );
     const select = screen.getByRole("combobox", { name: "Vault" });
     expect(within(select).getByRole("group", { name: "Vaults" }).textContent).toBe("Archive");
-    expect(within(select).getByRole("group", { name: "Teams" }).textContent).toBe("Team Blue");
+    expect(within(select).getByRole("group", { name: "Teams" }).textContent).toBe("Team: Team Blue");
     expect(within(select).getByRole("option", { name: "My vault" }).parentElement).toBe(select);
   });
 

@@ -247,7 +247,7 @@ export function ItemEditorRoute() {
  * The space an item lives in: the one its link names (`inParam` under All items, else `?space=`), and no other. A member
  * of another team can give an item there the same id: falling back to it once the item goes from its own space would put
  * what the user types into that team (security review 2026-12-23). Under All items a link that names none finds the item
- * wherever it is. A new item goes to the `?space=` team, else to the personal vault.
+ * wherever it is. A new item goes to the `?space=` team, else to the personal vault; the editor settles on it at the start.
  */
 function ownerOf(spaces: readonly SpaceView[] | null, id: string | null, spaceParam: string, inParam: string | null): SpaceView | null {
   if (!spaces) return null;
@@ -264,10 +264,16 @@ function ItemEditor({ id }: { id: string | null }) {
   const spaces = useSpaces();
   const spaceParam = useSpaceParam();
   const [params] = useSearchParams();
-  // Settled once the item is found: from then on it is the one in that space, also when the link names none.
+  // Settled once the item is found: from then on it is the one in that space, also when the link names none. A new item
+  // stays with the space its draft started in: when a team went, it would be saved to My vault, and the other way round
+  // when one came back (security review 2026-12-23, fourth round).
   const [opened, setOpened] = useState<string | null>(null);
+  const [label, setLabel] = useState<string | null>(null);
   const view = opened === null ? ownerOf(spaces, id, spaceParam, params.get(ITEM_SPACE)) : (spaces?.find((s) => s.id === opened) ?? null);
-  if (id && view && opened === null) setOpened(view.id);
+  if (view && opened === null) {
+    setOpened(view.id);
+    setLabel(view.label);
+  }
   const navigate = useNavigate();
   const location = useLocation();
   const item = (id && view?.items.find((i) => i.id === id)) || null;
@@ -292,6 +298,19 @@ function ItemEditor({ id }: { id: string | null }) {
   if (!spaces) return null;
   const teams = spaces.flatMap((s) => (s.team ? [s.team] : []));
   const account = session.account;
+
+  if (!view && !id) {
+    return (
+      <section className="detail">
+        <h2>New item</h2>
+        <p role="alert">
+          {label ?? "The vault of this new item"} isn&apos;t available on this device any more, so it can&apos;t be saved there. What you typed
+          comes back when it does, as long as you stay on this page.
+        </p>
+        <Link to="/vault">Back to the list</Link>
+      </section>
+    );
+  }
 
   if (!view || (id && !item)) {
     const unsupported = view?.unsupported.find((u) => u.id === id);
@@ -491,6 +510,11 @@ function ItemEditor({ id }: { id: string | null }) {
 
       <form onSubmit={save} className="editor" noValidate>
         <fieldset disabled={inTrash || moveBusy}>
+          <div className="field">
+            <span className="label">Vault</span>
+            <span>{view.label}</span>
+            {view.team?.kind === "team" && <p className="hint">Everyone in this team can see it.</p>}
+          </div>
           <div className="field">
             <label htmlFor={`${uid}-name`}>Name</label>
             <input id={`${uid}-name`} value={draft.name} onChange={(e) => set({ name: e.target.value })} maxLength={500} />

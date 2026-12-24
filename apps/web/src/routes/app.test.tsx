@@ -353,7 +353,7 @@ describe("personal vaults in the vault shell", () => {
     await w.session.account!.createVault("Alpha");
     renderAt(w.session, "/vault");
     await screen.findByLabelText("Space");
-    expect(options()).toEqual(["My vault", "Alpha", "Zeta", "Ops", "All items"]);
+    expect(options()).toEqual(["My vault", "Alpha", "Zeta", "Team: Ops", "All items"]);
     w.session.dispose();
   });
 

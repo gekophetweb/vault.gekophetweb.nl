@@ -182,6 +182,7 @@ export function fakeRow(id: string, p: PayloadInput, over: Partial<ItemRow> = {}
     id,
     vault: "personal",
     vaultName: "My vault",
+    team: false,
     folderId: null,
     revision: 1,
     version: `v-${id}`,

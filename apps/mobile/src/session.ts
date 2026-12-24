@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -610,18 +610,8 @@ export class MobileSession {
    * Sign-out would discard them.
    */
   async pendingCount(): Promise<number> {
-    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
-    const account = this.acct;
-    if (account && this.st.phase === "unlocked") {
-      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + unsynced(v.status()), 0);
-    }
-    const userId = this.st.userId;
-    if (!userId) return 0;
-    let n = 0;
-    for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
-    }
-    return n;
+    const { userId, phase } = this.st;
+    return userId ? unsyncedCount(this.deps.storage, userId, phase === "unlocked" ? this.acct : null) : 0;
   }
 
   /** Revokes the server session (best effort) and removes everything this phone holds for the user. */

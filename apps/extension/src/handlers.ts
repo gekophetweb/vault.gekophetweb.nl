@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { isTeamWarning, unfinishedRemoval, type Vault } from "@vault/vault-client";
+import { isTeamWarning, unfinishedRemoval, vaultLabel, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -165,10 +165,11 @@ async function items(session: ExtensionSession, query: string, tabUrl: string | 
   const chosen = choice !== "all" && vaults.has(choice) ? [choice] : options.map((o) => o.id);
   const rows: ItemRow[] = [];
   for (const id of chosen) {
-    const name = options.find((o) => o.id === id)!.name;
+    const { name, kind } = options.find((o) => o.id === id)!;
+    const team = kind === "team";
     for (const i of vaults.get(id)!.items()) {
       if (i.deletedAt !== null) continue;
-      rows.push({ id: i.id, vault: id, vaultName: name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
+      rows.push({ id: i.id, vault: id, vaultName: vaultLabel(name, team), team, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
     }
   }
   return buildItemsView(rows, query, tabUrl);

@@ -1,7 +1,7 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
 import { clearClipboardIfPending } from "./clipboard";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -581,18 +581,8 @@ export class ExtensionSession {
    * Sign-out would discard them.
    */
   async pendingCount(): Promise<number> {
-    const unsynced = (s: { pending: number; rejected: number }) => s.pending + s.rejected;
-    const account = this.acct;
-    if (account && this.st.phase === "unlocked") {
-      return [account.personal, ...account.teams().map((t) => t.vault)].reduce((n, v) => n + unsynced(v.status()), 0);
-    }
-    const userId = this.st.userId;
-    if (!userId) return 0;
-    let n = 0;
-    for (const space of await this.deps.storage.listSpaces(userId)) {
-      n += unsynced(await Vault.peekStatus(this.deps.storage, userId, space));
-    }
-    return n;
+    const { userId, phase } = this.st;
+    return userId ? unsyncedCount(this.deps.storage, userId, phase === "unlocked" ? this.acct : null) : 0;
   }
 
   /** Revokes the server session (best effort) and removes everything this browser holds for the user. */

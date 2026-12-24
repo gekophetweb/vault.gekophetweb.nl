@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { MATCH_RULES, applyTotpInput, formFromRow, fromScannedQr, newItemDefaults, validateItemForm, type ItemFormValues } from "../../src/item-form";
 import { listenForScan } from "../../src/scan-channel";
-import { folderOutline, PERSONAL } from "../../src/views";
+import { folderOutline, PERSONAL, vaultLabel } from "../../src/views";
 import { Button, ErrorText, Field, Heading, Notice, Select } from "../../src/ui/components";
 import { describeError } from "../../src/ui/errors";
 import { Generator } from "../../src/ui/Generator";
@@ -14,15 +14,15 @@ import { useSession } from "../../src/ui/session-context";
 import { SIZES, useTheme } from "../../src/ui/theme";
 import type { VaultOption } from "../../src/vault-data";
 
-/** One of a few choices, as chips (the vault, the match rule). */
 /** Your own vaults first, then teams, marked as such: a team can have any name, "My vault" too. */
 function vaultChoices(vaults: VaultOption[]): { id: string; name: string }[] {
   return [...vaults.filter((v) => v.kind !== "team"), ...vaults.filter((v) => v.kind === "team")].map((v) => ({
     id: v.id,
-    name: v.kind === "team" ? `Team: ${v.name}` : v.name,
+    name: vaultLabel(v.name, v.kind === "team"),
   }));
 }
 
+/** One of a few choices, as chips (the vault, the match rule). */
 function Choice<T extends string | null>({ label, value, options, onChange }: { label: string; value: T; options: { id: T; name: string }[]; onChange: (v: T) => void }) {
   const t = useTheme();
   return (
@@ -175,6 +175,13 @@ export default function ItemEditScreen() {
         <Choice label="Vault" value={values.vault} options={vaultChoices(writable)} onChange={(vaultId) => set({ vault: vaultId, folderId: null })} />
       )}
       {!started && writable.find((v) => v.id === values.vault)?.kind === "team" && <Notice>Everyone in this team can see it.</Notice>}
+      {started && (
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: t.ink, fontSize: SIZES.small, fontWeight: "600" }}>Vault</Text>
+          <Text style={{ color: t.ink, fontSize: SIZES.text }}>{started.row.vaultName}</Text>
+        </View>
+      )}
+      {started?.row.team && <Notice>Everyone in this team can see it.</Notice>}
       <Field label="Name" value={values.name} onChangeText={(name) => set({ name })} autoCapitalize="sentences" />
       <Field label="Username" value={values.username} onChangeText={(username) => set({ username })} />
       <Field label="Password" value={values.password} onChangeText={(password) => set({ password })} secureTextEntry={!showPassword} mono />

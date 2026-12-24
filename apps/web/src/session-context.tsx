@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
+import { vaultLabel } from "@vault/vault-client";
 import type {
   DecryptedFolder,
   DecryptedItem,
@@ -47,6 +48,8 @@ export type SpaceView = VaultView & {
   id: string;
   /** "My vault" or the team's name. */
   name: string;
+  /** The name as shown (vaultLabel): a team says it is one. */
+  label: string;
   /** The team space (kind "team" or "personal"), or null for My vault. */
   team: TeamView | null;
 };
@@ -140,6 +143,7 @@ function spaceView(id: string, name: string, team: TeamView | null, vault: Vault
   return {
     id,
     name,
+    label: vaultLabel(name, team?.kind === "team"),
     team,
     vault,
     items: vault.items(),

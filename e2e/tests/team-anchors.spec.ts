@@ -65,9 +65,9 @@ test("team key anchors: a device refuses a team key that isn't the one the accou
       await sync(second);
       await second.getByRole("link", { name: "Vault home" }).click();
       // The team is a usable space here (the control for the third device below).
-      await expect(spaceSwitcher(second).locator("option")).toHaveText(["My vault", "Acme", "All items"], { timeout: 2_000 });
+      await expect(spaceSwitcher(second).locator("option")).toHaveText(["My vault", "Team: Acme", "All items"], { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
-    await spaceSwitcher(second).selectOption({ label: "Acme" });
+    await spaceSwitcher(second).selectOption({ label: "Team: Acme" });
     await expect(second.getByRole("link", { name: new RegExp(ITEM) })).toBeVisible();
   });
 

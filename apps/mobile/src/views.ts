@@ -6,11 +6,16 @@ import type { ItemPayload } from "@vault/core";
 /** The id of the personal vault (a team vault has its team's id). */
 export const PERSONAL = "personal";
 
+/** A copy of `vaultLabel` of @vault/vault-client (see the note above): a team can have any name, "My vault" too. */
+export const vaultLabel = (name: string, team: boolean): string => (team ? `Team: ${name}` : name);
+
 /** One live item of one vault, as the screens use it. */
 export type ItemRow = {
   id: string;
   vault: string;
+  /** As shown (vaultLabel): a team says it is one. */
   vaultName: string;
+  team: boolean;
   folderId: string | null;
   revision: number;
   version: string;

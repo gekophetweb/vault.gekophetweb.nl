@@ -56,8 +56,8 @@ describe("two teams with an item of the same id", () => {
     const { w, beta, id, passwords } = await planted();
     renderAt(w.session, "/vault?space=all");
     const row = (await screen.findByText("real-user")).closest("a")!;
-    expect(within(row).getByText("Beta")).toBeTruthy();
-    expect(within(screen.getByText("planted-user").closest("a")!).getByText("Alpha")).toBeTruthy();
+    expect(within(row).getByText("Team: Beta")).toBeTruthy();
+    expect(within(screen.getByText("planted-user").closest("a")!).getByText("Team: Alpha")).toBeTruthy();
     await userEvent.click(row);
     expect(screen.getByLabelText<HTMLInputElement>("Username").value).toBe("real-user");
     expect(document.querySelectorAll(".item-list li.selected")).toHaveLength(1);

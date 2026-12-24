@@ -9,6 +9,7 @@ function row(name: string, urls: { url: string; match?: "domain" | "host" | "exa
     id: `id-${++n}`,
     vault: "personal",
     vaultName: "My vault",
+    team: false,
     revision: 1,
     version: "v",
     updatedAt: "",
@@ -37,6 +38,13 @@ describe("buildItemsView", () => {
     const view = buildItemsView([c, a, b], "", TAB);
     expect(names(view.suggested)).toEqual(["Beta", "Alpha", "charlie"]);
     expect(names(view.items)).toEqual(["Beta", "Alpha", "charlie"]);
+  });
+
+  it("suggests the user's own items before a team's, however the team's matches or is marked (security review 2026-12-23, fourth round)", () => {
+    const mine = row("Bank", [{ url: "https://example.com/", match: "host" }]);
+    const own = row("Bank own", [{ url: "https://login.example.com/", match: "host" }]);
+    const planted = { ...row("Bank", [{ url: TAB, match: "exact" }], true), vault: "t1", team: true };
+    expect(buildItemsView([planted, mine, own], "", TAB).suggested.map((r) => r.team)).toEqual([false, true]);
   });
 
   it("suggests nothing for a non-web tab or no tab", () => {

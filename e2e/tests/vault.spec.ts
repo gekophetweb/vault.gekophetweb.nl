@@ -132,7 +132,7 @@ test("register, sync, conflict, export/import, auto-lock", async ({ page, browse
     await page.getByLabel("File", { exact: true }).setInputFiles(file);
     await page.getByLabel("Export password", { exact: true }).fill(EXPORT_PW);
     await page.getByRole("button", { name: "Open file" }).click();
-    await page.getByRole("button", { name: "Import", exact: true }).click();
+    await page.getByRole("button", { name: "Import into My vault", exact: true }).click();
     await expect(page.getByText(/Imported \d+ items?/)).toBeVisible();
     await page.getByRole("link", { name: "Vault home" }).click();
     // The restored item is complete: username, both URLs and a working TOTP.

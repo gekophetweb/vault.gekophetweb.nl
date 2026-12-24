@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import type { FolderRow, ItemRow as Row, VaultOption } from "../../../src/messages";
 import { compareFolderNames } from "@vault/core";
+import { vaultLabel } from "@vault/vault-client";
 
 type Node = { key: string; name: string; children: Node[]; items: Row[]; count: number };
 
@@ -17,7 +18,7 @@ const byName = (a: { name: string }, b: { name: string }) => compareFolderNames(
  * not synced yet) and folders whose parent is unknown go to the root, so nothing disappears.
  */
 export function buildTree(vault: VaultOption, folders: readonly FolderRow[], rows: readonly Row[]): Node {
-  const root: Node = { key: `v:${vault.id}`, name: vault.name, children: [], items: [], count: 0 };
+  const root: Node = { key: `v:${vault.id}`, name: vaultLabel(vault.name, vault.kind === "team"), children: [], items: [], count: 0 };
   const nodes = new Map<string, Node>(folders.map((f) => [f.id, { key: `f:${vault.id}:${f.id}`, name: f.name, children: [], items: [], count: 0 }]));
   const parentOf = new Map(folders.map((f) => [f.id, f.parentId]));
   // A parent chain that loops back is treated as having no parent.

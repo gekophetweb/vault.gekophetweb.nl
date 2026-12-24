@@ -171,10 +171,12 @@ describe("VaultData", () => {
     const rows = data.rows("all");
     expect(rows.map((r) => [r.id, r.vault, r.vaultName])).toEqual([
       ["a", "personal", "My vault"],
-      ["t1", "team1", "Crew"],
+      ["t1", "team1", "Team: Crew"],
     ]);
     expect(rows[0]).toMatchObject({ folderId: null, revision: 1, version: "v-a", updatedAt: "2026-01-01T00:00:00.000Z" });
     expect(rows[0]!.payload.name).toBe("Alpha");
+    expect(rows.map((r) => r.team)).toEqual([false, true]);
+    expect(data.item("team1", "t1")).toMatchObject({ vaultName: "Team: Crew", team: true });
   });
 
   it("rows of one vault; a choice that is gone falls back to everything", () => {

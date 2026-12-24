@@ -2,7 +2,7 @@ import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@va
 import { isTeamWarning, unfinishedRemoval } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
-import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck } from "./views";
+import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
 
 export { PERSONAL };
 
@@ -179,7 +179,7 @@ export class VaultData {
   }
 
   /** The vaults a choice stands for. A choice that is gone (team left, not acknowledged) falls back to everything. */
-  private chosen(choice: VaultChoice): [string, { name: string; vault: VaultLike }][] {
+  private chosen(choice: VaultChoice): [string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }][] {
     const spaces = this.spaces();
     const one = choice !== "all" ? spaces.get(choice) : undefined;
     return one ? [[choice, one]] : [...spaces];
@@ -190,7 +190,7 @@ export class VaultData {
     for (const [id, s] of this.chosen(choice)) {
       for (const i of s.vault.items()) {
         if (i.deletedAt !== null) continue;
-        rows.push({ id: i.id, vault: id, vaultName: s.name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload });
+        rows.push({ id: i.id, vault: id, vaultName: vaultLabel(s.name, s.kind === "team"), team: s.kind === "team", folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload });
       }
     }
     return rows;
@@ -201,7 +201,7 @@ export class VaultData {
     const s = this.spaces().get(vault);
     const i = s?.vault.items().find((x) => x.id === id && x.deletedAt === null);
     if (!s || !i) return null;
-    return { id: i.id, vault, vaultName: s.name, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload };
+    return { id: i.id, vault, vaultName: vaultLabel(s.name, s.kind === "team"), team: s.kind === "team", folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload };
   }
 
   folders(choice: VaultChoice): FolderRow[] {

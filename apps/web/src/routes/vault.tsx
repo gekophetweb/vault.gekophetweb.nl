@@ -223,7 +223,7 @@ export function VaultLayout() {
   const detailOpen = !!itemMatch || !!newMatch;
   const wide = !!trashMatch || !!settingsMatch || !!importMatch || !!exportMatch || !!teamsMatch || !!teamSettingsMatch || !!vaultSettingsMatch || feedbackOpen;
   const folderName = space.folders.find((f) => f.id === folder)?.name;
-  const allHeading = all || space.id === PERSONAL ? "All items" : space.name;
+  const allHeading = all || space.id === PERSONAL ? "All items" : space.label;
   const heading =
     folder === "all"
       ? allHeading
@@ -560,7 +560,7 @@ export function VaultLayout() {
               unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
               selectedId={openKey}
               search={listSearch}
-              spaceOf={all ? (i) => spaceOfItem.get(i)?.name : undefined}
+              spaceOf={all ? (i) => spaceOfItem.get(i)?.label : undefined}
               keyOf={keyOf}
               searchOf={searchOf}
               draggable={!all}

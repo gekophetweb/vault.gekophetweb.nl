@@ -828,3 +828,15 @@ round says about reserving a body's stated length.
   warning `count_jumped`. *Residual:* a member who writes several such counts while a device that holds one of them is
   offline can still have that device take a later save for an older one.
 - **Trashing or restoring a folder on a device that is behind takes only the trash state (L1),** as for items.
+
+## Security review changes, 2026-12-24, fourth round: which vault
+
+- **A team is always shown as "Team: X" (M4),** through `vaultLabel`, because its admin can name it "My vault". Rows carry
+  the label already, so a screen can't forget it. Editing an item says which vault it is in, and for a team that everyone
+  in it can see it.
+- **The extension suggests the user's own items before those of teams (M4),** also when a team's item matches the address
+  more exactly: the match rule and the star of a team's item are set by its members.
+- **Signing out counts the unsynced changes of every space on the device (L7),** also of a team that is closed there
+  (`unsyncedCount`).
+- **An import and a new item stay with the vault they started in (L8).** When it goes, the import stops and a new item can't
+  be saved; one that comes back takes nothing over. The import button and the result name the vault.

@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { folderLabels } from "../components/FolderTree";
 import { newItemPayload, parseTotpInput, siteOrigin, type ItemPayload, type TotpConfig } from "@vault/core";
+import { vaultLabel } from "@vault/vault-client";
 import { send, type BuiltOn, type FolderRow, type ItemRow, type VaultOption } from "../../../src/messages";
 import { Generator } from "../components/Generator";
 import { SecretInput } from "../components/SecretInput";
@@ -105,6 +106,7 @@ export function ItemForm({
   const uid = useId();
   const [start] = useState(() => item);
   const [vaultName] = useState(() => item?.vaultName ?? "");
+  const [inTeam] = useState(() => item?.team ?? false);
   const [draft, setDraft] = useState<Draft>(() => initialDraft(item, tabUrl, vaults, vaultChoice));
   const [totpInput, setTotpInput] = useState("");
   const [folders, setFolders] = useState<FolderRow[]>([]);
@@ -200,6 +202,7 @@ export function ItemForm({
           <div className="field">
             <span className="label">Vault</span>
             <span>{vaultName}</span>
+            {inTeam && <span className="hint">Everyone in this team can see it.</span>}
           </div>
         ) : (
           <div className="field">
@@ -215,7 +218,7 @@ export function ItemForm({
                   <optgroup key={g.label} label={g.label}>
                     {g.list.map((v) => (
                       <option key={v.id} value={v.id}>
-                        {v.kind === "team" ? `Team: ${v.name}` : v.name}
+                        {vaultLabel(v.name, v.kind === "team")}
                       </option>
                     ))}
                   </optgroup>

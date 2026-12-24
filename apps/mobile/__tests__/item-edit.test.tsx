@@ -266,3 +266,17 @@ describe("editing an item", () => {
     expect(screen.getByText("This item no longer exists.")).toBeTruthy();
   });
 });
+
+describe("which vault an edited item is in (security review 2026-12-23, fourth round)", () => {
+  it.each([
+    ["Team: My vault", true],
+    ["My vault", false],
+  ])("%s", async (vaultName, team) => {
+    Object.assign(mockParams, { id: "m", vault: "v1" });
+    await setup((f) => {
+      f.rowData = [fakeRow("m", { name: "Bank" }, { vault: "v1", vaultName, team })];
+    });
+    expect(screen.getByText(vaultName)).toBeTruthy();
+    expect(screen.queryByText("Everyone in this team can see it.") !== null).toBe(team);
+  });
+});

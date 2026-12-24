@@ -81,7 +81,7 @@ describe("payloadFromValues and formFromRow", () => {
     favorite: true,
     future: { kept: 1 },
   });
-  const row = { id: "i", vault: "personal", vaultName: "My vault", folderId: "f", revision: 3, version: "v", updatedAt: "t", payload: base };
+  const row = { id: "i", vault: "personal", vaultName: "My vault", team: false, folderId: "f", revision: 3, version: "v", updatedAt: "t", payload: base };
 
   it("a form opened on an item and saved unchanged gives the same payload", () => {
     expect(payloadFromValues(formFromRow(row), base)).toEqual(base);
