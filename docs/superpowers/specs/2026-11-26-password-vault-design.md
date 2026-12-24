@@ -886,3 +886,14 @@ round says about reserving a body's stated length.
 - **`docker/pg-upgrade.sh` runs both databases without a network (L16),** the new one with a random password.
 - **Android data extraction rules (L17),** `plugins/with-no-transfer`: all app data is left out of cloud backups and
   phone-to-phone transfers, next to `allowBackup="false"`.
+
+## Security review changes, 2026-12-24, fourth round: updates, restores and the extension's sign-in
+
+- **`docker/update.sh` only installs code whose tests passed.** It asks GitHub for the results of the CI jobs `check` and `e2e` of
+  the commit. No result, a failed one or no answer stops the update; a running one is left for the next run.
+  `--skip-ci-check` is for updates by hand. *Residual:* tags aren't signed, so whoever can push to the repository can still
+  release.
+- **The restore steps start the app only when every step worked,** and look for the dump before the database is dropped.
+- **"Start over" in the extension's 2FA step holds while a code is on its way (L9):** the late answer opens nothing, and its
+  server session ends. The Android app doesn't offer it then. In both apps sign-ins run one after the other, so a late one
+  can't take another user's place.
