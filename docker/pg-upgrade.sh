@@ -117,7 +117,8 @@ counts() { # container
 
 say "starting $OLD on the old data"
 docker pull -q "$OLD" >/dev/null
-docker run -d --name "$old_c" -v "$vol":/var/lib/postgresql \
+# Neither database is on a network: this script reaches them with `docker exec` only.
+docker run -d --name "$old_c" --network none -v "$vol":/var/lib/postgresql \
   -e PGDATA="/var/lib/postgresql/$old_major/docker" "$OLD" >/dev/null
 wait_ready "$old_c"
 before=$(counts "$old_c")
@@ -130,9 +131,11 @@ say "starting $NEW on a fresh cluster"
 # The superuser is created by initdb; the dump's ALTER ROLE then restores its own password hash.
 # The volume is mounted elsewhere with an explicit PGDATA: at the default path the image refuses to
 # initialise while older data is present, which is right everywhere except here.
-docker run -d --name "$new_c" -v "$vol":/pgvol -e PGDATA="/pgvol/$new_major/docker" \
+pass=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+[ ${#pass} -eq 48 ] || fail "could not make a random password"
+docker run -d --name "$new_c" --network none -v "$vol":/pgvol -e PGDATA="/pgvol/$new_major/docker" \
   -e POSTGRES_USER="$user" -e POSTGRES_DB=postgres \
-  -e POSTGRES_PASSWORD="pgup-$(date +%s)-$tag" "$NEW" >/dev/null
+  -e POSTGRES_PASSWORD="$pass" "$NEW" >/dev/null
 wait_ready "$new_c"
 
 say "restoring"
