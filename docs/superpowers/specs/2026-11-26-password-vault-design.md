@@ -797,3 +797,19 @@ Apps:
 - **The extension's lock and clipboard timers don't follow the clock (L14).** Chrome's alarms do, so the offscreen document
   counts, with the alarms as the fallback. Firefox has no such document and only uses its alarms.
 - **Android:** no activity has a task affinity (L16), and folders are found by vault and id (L17).
+
+## Security review changes, 2026-12-23, fourth round: server
+
+From the audit in `docs/audits/2026-12-23-security-audit-4.md`; the codes are its findings. This replaces what the third
+round says about reserving a body's stated length.
+
+- **Uploads count what has arrived, not what a request says will come (M1).** A few accounts that only stated a length kept
+  everybody else from changing a password or signing out a device. An upload takes its place at its first byte, and a
+  request without a body takes none. When the memory for them (64 MiB) is full, the account holding the most is cut off, so
+  a small request still goes in. *Residual:* someone with a copy of a session's own token can still take that session's
+  four places; signing out, or another session, works.
+- **The sign-in, sign-up and recovery routes read bodies the same way (L15):** 32 at once per network and 16 MiB in all.
+- **Every write without a password ends with the session check (L13),** through one helper (`signedInTx`): feedback, the
+  operator's answers, declining an invite and recording an export were missing.
+- **Account changes are limited per session, 30 an hour, and per account, 90 (L14).** A stolen session no longer uses up the
+  owner's.

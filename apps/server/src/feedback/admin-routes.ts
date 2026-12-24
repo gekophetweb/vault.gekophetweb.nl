@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
-import { requireAuth, requireOperator, type AuthEnv } from "../auth/middleware.js";
+import { SignedOut, requireAuth, requireOperator, signedInTx, type AuthEnv } from "../auth/middleware.js";
 import { feedbackEvents, feedbackThreads, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import type { Tx } from "../vault/revision.js";
@@ -64,6 +64,7 @@ export function feedbackAdminRoutes(deps: AppDeps): Hono<AuthEnv> {
   );
   app.onError((e, c) => {
     if (e instanceof BadBody) return fail(c, 400, "validation", e.message);
+    if (e instanceof SignedOut) return fail(c, 401, "unauthorized", "Authentication required");
     console.error("feedback admin route error:", e instanceof Error ? e.name : "unknown");
     return c.json({ code: "internal", message: "Internal error" }, 500);
   });
@@ -160,7 +161,7 @@ export function feedbackAdminRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.FeedbackReplyRequest);
     const operatorId = c.get("userId");
     const now = deps.clock();
-    const done = await db.orm.transaction(async (tx) => {
+    const done = await signedInTx(deps, c, async (tx) => {
       const [t] = await tx
         .select({ id: feedbackThreads.id })
         .from(feedbackThreads)
@@ -191,7 +192,7 @@ export function feedbackAdminRoutes(deps: AppDeps): Hono<AuthEnv> {
     const operatorId = c.get("userId");
     const now = deps.clock();
     const duplicateOf = b.duplicateOf?.toLowerCase();
-    const done = await db.orm.transaction(async (tx) => {
+    const done = await signedInTx(deps, c, async (tx) => {
       // Lock the thread row: a user reply and this status change cannot interleave.
       const [cur] = await tx.select().from(feedbackThreads).where(eq(feedbackThreads.id, id)).for("update");
       if (!cur) return "not_found" as const;
