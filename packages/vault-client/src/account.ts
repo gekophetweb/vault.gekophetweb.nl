@@ -1719,11 +1719,18 @@ export class VaultAccount {
     if (admin.userId.toLowerCase() === this.userId.toLowerCase() || toB64url(adminKey) === toB64url(mine)) {
       throw new VaultError(ROSTER_INVALID, "The server named you as the admin to check with. Ask an admin to start your confirmation again.");
     }
+    // Every admin's app that ties its code to the list says which one. Without it the digits would say nothing about how
+    // new the lists are, so a server that leaves it out could show this device the team from before a removal (security
+    // review 2026-12-24, fifth round).
+    const listSeq = admin.listSeq;
+    if (listSeq === undefined) {
+      throw new VaultError(ADMIN_CANT_CHECK, "Your admin's app is too old for this check. Ask them to update it and start your confirmation again.");
+    }
     const k = await signKeyHash(adminKey);
     const check = await startCheck(
       { userId: this.userId, key: mine },
       // The number of the list is the server's word until the digits match: they are made from the one the admin's device holds.
-      { userId: admin.userId, key: adminKey, ...(admin.listSeq === undefined ? {} : { list: { teamId, seq: admin.listSeq } }) },
+      { userId: admin.userId, key: adminKey, list: { teamId, seq: listSeq } },
       async () => {
         await this.exclusive(async () => {
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
@@ -1744,7 +1751,7 @@ export class VaultAccount {
           if (before?.s !== undefined) this.lists.addTeamListFloor(teamId, before.s);
           // Nor one up to the list the admin held, which this user isn't in (`confirm`): so a list from an earlier
           // membership never counts, also when this device hasn't heard of that yet (L6).
-          if (admin.listSeq !== undefined) this.lists.addTeamListFloor(teamId, admin.listSeq);
+          this.lists.addTeamListFloor(teamId, listSeq);
           if (!this.lists.setTrust(teamId, { a: admin.userId, k, at })) throw unknown();
           if (returning) await this.takeBack(teamId);
           await this.saveCache();
@@ -1761,7 +1768,11 @@ export class VaultAccount {
 
   /**
    * `checkWithAdmin` for a confirmed team (see there), with the signer of the list `pick` names: the newest one
-   * (a re-check) or the first one that holds this user (never checked).
+   * (a re-check) or the first one that holds this user (never checked). The admin's code is tied to the newest list their
+   * device holds (`checkMember`), so it only matches when the lists served here reach that one too, and the team is
+   * rooted on that newest list: a server can't have an honest check open the team as it was before a removal (security
+   * review 2026-12-24, fifth round). When the newest list doesn't follow from the first one here (an admin's hand-over
+   * in between), the check is with the signer of the newest one.
    */
   private async checkAgain(
     teamId: string,
@@ -1776,6 +1787,7 @@ export class VaultAccount {
     const found = await s.openListOf(ctx, rosters, pick);
     const invalid = () => new VaultError(ROSTER_INVALID, "This team's newest member list can't be checked here");
     if (!found) throw invalid();
+    /** The list the check is with the signer of. */
     const { list } = found;
     // Never a list older than the one this account verified (trust.s): the server could withhold the newer ones
     // and have an honest check root the account on a list from before a removal, lowering its mark on every
@@ -1812,28 +1824,33 @@ export class VaultAccount {
     }
     const admin = list.body.signer;
     const k = await signKeyHash(adminKey);
-    const h = await rosterHash(list);
+    const me = { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) };
+    /** The list the code is tied to and the team is rooted on. */
+    const newest = pick === "newest" ? list : await s.newestFrom(ctx, rosters, list, new RosterTrust(teamId, me, this.ownFormer));
+    if (!newest) return this.checkAgain(teamId, mine, gen, "newest");
+    const { seq } = newest.body;
+    const h = await rosterHash(newest);
     // The team's admins by email (R38); "" when they can't be fetched now.
     const admins = await this.api.teamAdmins(teamId).catch(() => null);
     if (admins) this.adminEmails.set(teamId, new Map(admins.admins.map((x) => [x.userId, x.email] as const)));
     const email = admins?.admins.find((m) => m.userId === admin)?.email ?? "";
     const check = await startCheck(
       { userId: this.userId, key: mine },
-      { userId: admin, key: adminKey },
+      { userId: admin, key: adminKey, list: { teamId, seq, member: true } },
       async () => {
         await this.exclusive(async () => {
           const space = this.spaces.get(teamId);
           if (this.lockGen !== gen || !this.userKeys) throw new VaultLockedError();
           if (!space) throw new VaultError("not_found", "No such team");
           // Again here: another device may have verified a newer list while the check ran.
-          if (this.belowVerified(teamId, list.body.seq)) {
+          if (this.belowVerified(teamId, seq)) {
             throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
           }
           const before = this.lists.entry(teamId)?.trust;
-          const trust: TeamTrust = { a: admin, k, s: list.body.seq, h, at: before ? this.nowAfter(before.at) : this.clock().toISOString() };
+          const trust: TeamTrust = { a: admin, k, s: seq, h, at: before ? this.nowAfter(before.at) : this.clock().toISOString() };
           if (!this.lists.setTrust(teamId, trust)) throw new VaultError("unknown_team", "Accept the invite to this team first");
-          space.roster ??= new RosterTrust(teamId, { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) }, this.ownFormer);
-          space.roster.rootAt(list, trust);
+          space.roster ??= new RosterTrust(teamId, me, this.ownFormer);
+          space.roster.rootAt(newest, trust);
           await this.activate(space);
           await this.saveCache();
           this.emit();
@@ -1842,7 +1859,7 @@ export class VaultAccount {
       },
       this.checkLevels.forTeam(teamId),
     );
-    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, { seq: list.body.seq, h }) });
+    return Object.assign(check, { admin: { userId: admin, email }, warning: this.adminCheckWarning(teamId, admin, { seq, h }) });
   }
 
   /**
@@ -1891,7 +1908,8 @@ export class VaultAccount {
    * The admin's side of the check with a member already confirmed (design §5.6.3: a team switched over to
    * signed lists; or a member's re-check after their chain broke, §5.4): the safety number of this admin and
    * the member's signing key **in the list this device trusts** (never the server's members view), asking more
-   * groups after each miss for this member (`ASK_SIZES`). Nothing is signed: a pass completes the conversation
+   * groups after each miss for this member (`ASK_SIZES`). This admin's half is tied to that list's number, so a member
+   * whose device was shown older lists reads out other digits (`checkAgain`). Nothing is signed: a pass completes the conversation
    * (the member's own device keeps its trust), and lets this device make them an admin in this app run (`setRole`,
    * R35), and take a new encryption key their checked signing key vouches for (MEMBER_CHECK_NEEDED): a key change
    * that stopped on them starts again (with signing-key rotation off: on, a member's new keys come only through
@@ -1900,6 +1918,8 @@ export class VaultAccount {
    */
   async checkMember(teamId: string, userId: string): Promise<CheckSession> {
     if (!this.signedRosters) throw new VaultError(SIGNED_ROSTERS_OFF, "Checking with a member isn't on yet");
+    // The member's device gets the newest lists when the check starts: this one has to hold the same.
+    await this.refreshTeams().catch(() => undefined);
     const { ref } = this.currentKey(teamId);
     const list = this.requireList(teamId, ref);
     const id = userId.toLowerCase();
@@ -1911,7 +1931,7 @@ export class VaultAccount {
     if (!theirs) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
     const gen = this.lockGen;
     return startCheck(
-      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey) },
+      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey), list: { teamId, seq: list.body.seq, member: true } },
       { userId: member!.userId, key: theirs },
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();

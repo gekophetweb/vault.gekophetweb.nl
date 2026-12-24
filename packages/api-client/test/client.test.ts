@@ -731,3 +731,22 @@ describe("signed team rosters", () => {
     expect((err as ApiError).status).toBe(426);
   });
 });
+
+describe("teamKeyLinks (security review 2026-12-24, fifth round)", () => {
+  const TEAM = "0190a0a0-0000-7000-8000-0000000000aa";
+  const link = (keyVersion: number) => ({ keyVersion, linkEnc: ENC });
+
+  it("asks for every page, from the last version it has", async () => {
+    const pages = [{ links: [link(2), link(3)], more: true }, { links: [link(4)], more: false }];
+    const { client, fetchMock } = setup(() => json(200, pages.shift()));
+    expect(await client.teamKeyLinks(TEAM, 0)).toEqual({ links: [link(2), link(3), link(4)] });
+    const url = `https://vault.test/api/teams/${TEAM}/key-links`;
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([`${url}?since=0`, `${url}?since=3`]);
+  });
+
+  it("stops at a page that doesn't move forward", async () => {
+    const { client, fetchMock } = setup(() => json(200, { links: [link(2)], more: true }));
+    await client.teamKeyLinks(TEAM, 0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

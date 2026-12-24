@@ -156,6 +156,8 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     totp: opts.totp,
     requests: [] as { path: string; body: Json }[],
     offline: false,
+    /** Off: a server from before sign-out tokens. */
+    signOutTokens: true,
     /** GET /api/regions: this list, 500 for "fail", 404 for "404" (an older server). */
     regions: (opts.regions ?? ONE_REGION) as RegionsInfo | "fail" | "404",
     /** Paths whose next request fails with a network error. */
@@ -231,6 +233,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(200, {
           accessToken: "access-1",
           refreshToken: "refresh-1",
+          ...(state.signOutTokens ? { signOutToken: "sign-out-1" } : {}),
           kdf: r.kdf,
           salt: r.salt,
           wrappedAccountKey: r.wrappedAccountKey,
@@ -248,7 +251,9 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
       case "/api/auth/logout":
         return json(204, null);
       case "/api/auth/refresh":
-        return json(200, { accessToken: "access-2", refreshToken: "refresh-2" });
+        return json(200, { accessToken: "access-2", refreshToken: "refresh-2", ...(state.signOutTokens ? { signOutToken: "sign-out-1" } : {}) });
+      case "/api/auth/end-session":
+        return body.signOutToken === "sign-out-1" ? json(204, null) : json(401, { code: "unauthorized", message: "Unknown session" });
       case "/api/sync":
         if (state.syncGate) await state.syncGate;
         return json(200, { revision: state.revision, epoch: "epoch-0", reset: false, folders: [...state.folders.values()], items: [...state.items.values()] });

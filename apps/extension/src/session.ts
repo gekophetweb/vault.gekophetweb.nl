@@ -66,6 +66,9 @@ type LoginAttempt = {
 };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
+/** After a sign-out the server didn't confirm: what this browser held is gone, but its session may still be open. */
+export const SIGN_OUT_UNSURE_NOTICE =
+  "You are signed out here, but the server didn't confirm it. To be sure, end this device's session in the web app: Settings, Devices.";
 
 export class WrongPasswordError extends VaultError {
   constructor() {
@@ -298,7 +301,10 @@ export class ExtensionSession {
       this.accessToken = res.accessToken;
       // Not announced yet: listeners hear "unlocked" once the account is open.
       this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
-      await this.tokenWrite(() => local.setRefreshToken(res.userId, res.refreshToken));
+      await this.tokenWrite(async () => {
+        await local.setRefreshToken(res.userId, res.refreshToken);
+        await local.setSignOutToken(res.userId, res.signOutToken);
+      });
       stillWanted();
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
@@ -604,7 +610,7 @@ export class ExtensionSession {
     return userId ? unsyncedCount(this.deps.storage, userId, phase === "unlocked" ? this.acct : null) : 0;
   }
 
-  /** Revokes the server session (best effort) and removes everything this browser holds for the user. */
+  /** Revokes the server session (a notice says when that isn't sure) and removes everything this browser holds for the user. */
   signOut(): Promise<void> {
     return this.run(() => this.doSignOut());
   }
@@ -626,25 +632,33 @@ export class ExtensionSession {
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
-    // The logout request still sends the refresh token: held here, not in storage, while it is asked.
+    // The logout request still sends the refresh token: held here, not in storage, while it is asked. After a lock only
+    // the sealed one is left, and the sign-out token ends the session instead.
     this.signingOutToken = userId ? await local.getRefreshToken(userId).catch(() => null) : null;
+    const signOutToken = userId && !this.signingOutToken ? await local.getSignOutToken(userId).catch(() => null) : null;
     await attempt(() => session.clearUnlocked());
     await attempt(() => this.tokenWrite(() => local.lockRefreshTokens()));
     await attempt(() => this.stopTimers());
     await this.clearCopied();
-    if (userId) {
-      try {
-        await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
-      } catch {
-        // Offline or already revoked: the local sign-out below still happens.
-      }
-    }
+    let ended = !userId;
+    const end = async () => {
+      if (this.signingOutToken) {
+        await this.api.logout().catch((e: unknown) => {
+          // Refused as unknown: the session was over already.
+          if (!(e instanceof ApiError && e.code === "unauthorized")) throw e;
+        });
+      } else if (signOutToken) await this.api.endSession({ signOutToken });
+      else return;
+      ended = true;
+    };
+    // Offline, or an answer that takes too long: the local sign-out below still happens, and says so.
+    if (userId) await attempt(() => settleWithin(end(), LOGOUT_WAIT_MS));
     const account = this.acct;
     this.newApi(this.st.server);
     this.signingOutToken = null;
     this.acct = null;
     this.accessToken = null;
-    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: null });
+    this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: ended ? null : SIGN_OUT_UNSURE_NOTICE });
     if (account) await attempt(() => closeAccount(account));
     // Again: a token stored meanwhile (by the logout request's own refresh) goes too.
     await attempt(() => session.clearUnlocked());
@@ -905,7 +919,9 @@ export class ExtensionSession {
     if (!userId || !signedIn()) return;
     this.accessToken = t.accessToken;
     await this.tokenWrite(async () => {
-      if (signedIn()) await local.setRefreshToken(userId, t.refreshToken);
+      if (!signedIn()) return;
+      await local.setRefreshToken(userId, t.refreshToken);
+      if (t.signOutToken !== undefined) await local.setSignOutToken(userId, t.signOutToken);
     });
     if (signedIn() && this.st.phase === "unlocked") await session.setAccessToken(t.accessToken);
   }

@@ -89,10 +89,14 @@ const login = (name: string, extra: Partial<Parameters<typeof newItemPayload>[0]
 
 type World = { server: FakeServer; keys: Record<string, Uint8Array> };
 
-/** The QR `them`'s device shows in their check with `me`: their own half of the pair's number (keys as served). */
-async function qrOf(w: World, them: string, me: string): Promise<string> {
+/**
+ * The QR `them`'s device shows in their check with `me`: their own half of the pair's number (keys as served).
+ * `checksMemberOf`: `them` is an admin of that team who checks with a member, so their half is tied to its newest list.
+ */
+async function qrOf(w: World, them: string, me: string, checksMemberOf?: string): Promise<string> {
   const party = (id: string) => ({ userId: id, key: fromB64url(w.server.user(id).keys!.signPublicKey!) });
-  return safetyQrPayload(await safetyNumber(party(me), party(them)), halfIndex(party(them), party(me)));
+  const theirs = checksMemberOf ? { ...party(them), list: { teamId: checksMemberOf, seq: w.server.team(checksMemberOf).rosterSeq!, member: true } } : party(them);
+  return safetyQrPayload(await safetyNumber(party(me), theirs), halfIndex(party(them), party(me)));
 }
 
 function world(): World {
@@ -3329,7 +3333,7 @@ describe("VaultAccount", () => {
         expect(recheck.admin.userId).toBe(A);
         // Two histories: the one offered may be from an admin removed in the other (review 4).
         expect(recheck.warning).toBe("admin_unconfirmed");
-        expect(await recheck.submitQr(await qrOf(w, A, C))).toBe(true);
+        expect(await recheck.submitQr(await qrOf(w, A, C, teamId))).toBe(true);
         expect(c.team(teamId)!.trustState).toBe("trusted");
         expect(c.teamsAwaitingCheck()).toEqual([]);
         await c.sync();

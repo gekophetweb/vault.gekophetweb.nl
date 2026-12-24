@@ -21,7 +21,7 @@ import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { hostLookup, ipAllowed, ipCheck, MAX_COMMENT, MAX_HOST_ENTRIES, parseEntry, type Entry } from "./ip-allowlist.js";
 import { hangUp, keepBody, paced, readEnded } from "../security/uploads.js";
-import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, rateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
@@ -104,6 +104,9 @@ function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
     ...(blocked ? { ipRestricted: true } : {}),
   };
 }
+
+/** Most key links in one answer (each at most 512 characters). An older app reads only the first page. */
+export const KEY_LINK_PAGE = 1000;
 
 /** The team list's own share of the sync limits (SyncGate.spend), apart from the personal vault's and each team's. */
 const TEAM_LIST = "teams";
@@ -272,8 +275,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   // Notes up to their schema maximum must fit. Limited per account before anything is looked up or read (eighth
   // review): any team creator is its admin, so the admin check alone stops no one.
   const notesLimit = deps.uploads!(NOTES_BODY_BYTES, tooLarge);
-  const notesChanges = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  const notesChanges = sessionRateLimit("team-notes", {
     ...DEFAULT_RATE_LIMITS.teamNotes,
     ...deps.rateLimits?.teamNotes,
     now: deps.clock,
@@ -301,9 +303,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   // A rotation is up to a whole team in memory, and each signed one adds a member list that is kept: limited per
-  // account, and one body at a time per account, both before anything is read or looked up (eighth review).
-  const rotations = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  // session and account, and one body at a time per account, both before anything is read or looked up (eighth review).
+  const rotations = sessionRateLimit("team-rotate", {
     ...DEFAULT_RATE_LIMITS.rotate,
     ...deps.rateLimits?.rotate,
     now: deps.clock,
@@ -434,8 +435,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
    * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later.
    */
   // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
-  const emptyTrashes = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  const emptyTrashes = sessionRateLimit("team-empty-trash", {
     ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
     ...deps.rateLimits?.teamEmptyTrash,
     now: deps.clock,
@@ -496,34 +496,46 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   });
 
-  /** The key chain above `since` (default 0: all of it), for a member checking a newly sealed key. */
+  /** The key chain above `since` (default 0), oldest first, a page at a time, for a member checking a newly sealed key. */
   app.get("/:id/key-links", async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const raw = c.req.query("since");
     const since = raw === undefined ? 0 : /^\d{1,9}$/.test(raw) ? Number(raw) : null;
     const userId = c.get("userId");
-    // Access first, so an outsider gets the unknown-team 404 whatever the query.
-    const out = await db.orm.transaction(
-      async (tx) => {
-        if (!(await teamAccess(tx, userId, teamId, clientIp(c)))) return null;
-        if (since === null) return "invalid" as const;
-        return tx
-          .select({ keyVersion: teamKeyLinks.keyVersion, linkEnc: teamKeyLinks.linkEnc })
-          .from(teamKeyLinks)
-          .where(and(eq(teamKeyLinks.teamId, teamId), gt(teamKeyLinks.keyVersion, since)))
-          .orderBy(asc(teamKeyLinks.keyVersion));
-      },
-      { isolationLevel: "repeatable read", accessMode: "read only" },
-    );
-    if (!out) return notFound(c);
-    if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
-    return c.json({ links: out });
+    // Each key change adds a link for good: they take a turn and count like the member lists (security review
+    // 2026-12-24, fifth round).
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      // Access first, so an outsider gets the unknown-team 404 whatever the query.
+      const out = await db.orm.transaction(
+        async (tx) => {
+          if (!(await teamAccess(tx, userId, teamId, clientIp(c)))) return null;
+          if (since === null) return "invalid" as const;
+          const rows = await tx
+            .select({ keyVersion: teamKeyLinks.keyVersion, linkEnc: teamKeyLinks.linkEnc })
+            .from(teamKeyLinks)
+            .where(and(eq(teamKeyLinks.teamId, teamId), gt(teamKeyLinks.keyVersion, since)))
+            .orderBy(asc(teamKeyLinks.keyVersion))
+            .limit(KEY_LINK_PAGE + 1);
+          const links = rows.slice(0, KEY_LINK_PAGE);
+          if (!deps.syncGate!.spend(userId, `${teamId}:links`, links.reduce((n, l) => n + l.linkEnc.length, 0))) return "busy" as const;
+          return { links, more: rows.length > KEY_LINK_PAGE };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      if (!out) return notFound(c);
+      if (out === "invalid") return fail(c, 400, "validation", "Invalid request: since");
+      if (out === "busy") return syncBusy(c);
+      return c.json(out);
+    } finally {
+      done();
+    }
   });
 
   // Each rename makes every member's devices sync and adds a log row that stays: limited per account (tenth review).
-  const renames = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  const renames = sessionRateLimit("team-rename", {
     ...DEFAULT_RATE_LIMITS.teamChange,
     ...deps.rateLimits?.teamChange,
     now: deps.clock,

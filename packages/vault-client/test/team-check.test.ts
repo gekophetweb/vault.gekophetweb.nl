@@ -27,6 +27,7 @@ import {
 } from "@vault/core";
 import {
   CHECK_OVERTAKEN,
+  ADMIN_CANT_CHECK,
   CHECK_REQUIRED,
   MEMBER_KEY_UNSIGNED,
   MemoryStorage,
@@ -869,9 +870,9 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     return { one, two };
   }
 
-  /** What the admin reads out from their device holding `adminKey`: their half of the number with B. */
-  const adminHalf = async (w: World, adminKey: Uint8Array) =>
-    (await safetyNumber({ userId: B, key: signPub(w, B) }, { userId: A, key: adminKey })).slice(0, 6);
+  /** What the admin reads out from their device holding `adminKey`: their half of the number with B, tied to the newest list. */
+  const adminHalf = async (w: World, teamId: string, adminKey: Uint8Array) =>
+    (await safetyNumber({ userId: B, key: signPub(w, B) }, { userId: A, key: adminKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } })).slice(0, 6);
 
   it("a member's device stops at an admin's hand-over and waits for a check with them", async () => {
     const { w, b, storageB, teamId } = await team();
@@ -895,7 +896,7 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     await b.sync();
     const member = await b.checkWithAdmin(teamId);
     expect(member.admin.userId).toBe(A);
-    const theirs = await adminHalf(w, rot.keys.publicKey);
+    const theirs = await adminHalf(w, teamId, rot.keys.publicKey);
     expect(await member.submit(member.ask.map((i) => theirs[i]!))).toBe(true);
     expect(b.team(teamId)?.trustState).toBe("trusted");
     expect(trustOf(storageB, B, teamId)).toMatchObject({ a: A, k: await signKeyHash(rot.keys.publicKey), s: two.body.seq });
@@ -963,7 +964,7 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
       await b.sync();
       w.server.rostersFail = false;
       const member = await b.checkWithAdmin(teamId);
-      const theirs = await adminHalf(w, rot.keys.publicKey);
+      const theirs = await adminHalf(w, teamId, rot.keys.publicKey);
       expect(await member.submit(member.ask.map((i) => theirs[i]!))).toBe(true);
       expect(b.team(teamId)?.trustState).toBe("trusted");
       b.close();
@@ -994,7 +995,7 @@ describe("an admin's hand-over (signing-key rotation, design §4.4)", () => {
     await b.sync();
     const member = await b.checkWithAdmin(teamId);
     // The real admin reads out the half their real new key gives.
-    const real = await adminHalf(w, rot.keys.publicKey);
+    const real = await adminHalf(w, teamId, rot.keys.publicKey);
     expect(await member.submit(member.ask.map((i) => real[i]!))).toBe(false);
     expect(b.team(teamId)).toBeUndefined();
   });
@@ -1952,17 +1953,23 @@ describe("security review 2026-12-23, third round", () => {
       expect(b.team(teamId)).toMatchObject({ trustState: "trusted", keyVersion: 2 });
     });
 
-    it.each([["an older list", -1], ["no list", null]] as const)("a server that names %s to the member gets digits that never match", async (_name, lie) => {
+    it("a server that names an older list to the member gets digits that never match", async () => {
       const { w, a, phone, teamId } = await again();
       const c2 = await a.confirm(teamId, B);
       const t = w.server.team(teamId);
       const seq = t.confirmingLists.get(B)!;
       expect(seq).toBe(t.rosterSeq);
-      if (lie === null) t.confirmingLists.delete(B);
-      else t.confirmingLists.set(B, seq + lie);
+      t.confirmingLists.set(B, seq - 1);
       const m2 = await phone.checkWithAdmin(teamId);
       expect(await m2.submit(readOut(m2, c2))).toBe(false);
       expect(await m2.submitQr(c2.qr)).toBe(false);
+    });
+
+    it("a server that names no list to the member gets no check at all (security review 2026-12-24, fifth round)", async () => {
+      const { w, a, phone, teamId } = await again();
+      await a.confirm(teamId, B);
+      w.server.team(teamId).confirmingLists.delete(B);
+      await expect(phone.checkWithAdmin(teamId)).rejects.toMatchObject({ code: ADMIN_CANT_CHECK });
     });
 
     it("an admin's app doesn't fall back when the server doesn't pass the list on", async () => {

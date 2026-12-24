@@ -12,7 +12,7 @@ import { lockOn } from "../db/locks.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
 import { emailHash } from "../security/lockout.js";
-import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, ipRateLimit, sessionRateLimit } from "../security/rate-limit.js";
 import { syncBusy } from "../security/sync-gate.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
@@ -445,8 +445,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
   });
 
   // Each signed confirm adds a list to the team's chain for good: limited per account like role changes (tenth review).
-  const confirmLimit = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  const confirmLimit = sessionRateLimit("team-confirm", {
     ...DEFAULT_RATE_LIMITS.teamChange,
     ...deps.rateLimits?.teamChange,
     now: deps.clock,
@@ -540,8 +539,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
 
   // Each signed role change adds a list to the team's chain for good (and setting a role again is a legitimate one:
   // a server-side admin can still be a member in the signed list), so they are limited per account.
-  const roleLimit = rateLimit({
-    key: (c) => (c as Context<AuthEnv>).get("userId"),
+  const roleLimit = sessionRateLimit("team-role", {
     ...DEFAULT_RATE_LIMITS.roleChange,
     ...deps.rateLimits?.roleChange,
     now: deps.clock,
