@@ -299,8 +299,10 @@ describe("auth: register, verify, prelogin, login", () => {
       expect(res.status).toBe(400);
       expect(((await res.json()) as { code: string }).code).toBe("validation");
     }
-    const res = await s.app.request("/api/auth/login", { method: "POST", body: "not json" });
-    expect(res.status).toBe(400);
+    const send = (headers: Record<string, string>) => s.app.request("/api/auth/login", { method: "POST", headers, body: "not json" });
+    expect((await send({ "content-type": "application/json" })).status).toBe(400);
+    // Not said to be JSON: refused before it is read (sixth-round.test.ts).
+    expect((await send({})).status).toBe(415);
   });
 
   it("verification token is single-use, expires after 24h, and unknown tokens fail", async () => {

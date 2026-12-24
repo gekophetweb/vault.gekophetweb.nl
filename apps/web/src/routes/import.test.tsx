@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { configure, screen, within } from "@testing-library/react";
+import { configure, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DEFAULT_KDF, VaultError, exportEncrypted, newItemPayload, parseCsvHeaders, type ExportData, type ImportResult } from "@vault/core";
 import bitwardenJson from "../../../../packages/core/test/fixtures/import/bitwarden.json?raw";
 import genericCsv from "../../../../packages/core/test/fixtures/import/generic.csv?raw";
 import { SAMPLE_ENTRIES, migrationUri } from "../../../../packages/core/test/helpers/migration";
+import { collectExport } from "../export-flow";
 import { CHUNK, guessColumnMap, quotaProblem, readImportFile, runImport } from "../import-flow";
 import { fakeServer, installFastArgon2 } from "../test/fake-server";
 import { renderAt, signedIn } from "../test/render";
@@ -328,6 +329,34 @@ describe("import page: target space", () => {
     const team = w.session.account!.team(teamId)!.vault;
     expect(team.items().map((i) => i.payload.name)).toContain("Café ☕");
     expect(w.session.account!.personal.items()).toEqual([]);
+    w.session.dispose();
+  });
+
+  it("leaves earlier passwords out of a team and says so; a vault of your own keeps them (security review 2026-12-24, sixth round)", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops");
+    const own = await w.session.account!.createVault("Hobby");
+    await w.session.syncAndWait();
+    const from = w.session.account!.personal;
+    const id = await from.saveItem(null, newItemPayload({ name: "Mail", password: "old-secret" }), null);
+    await from.saveItem(id, { ...from.items().find((i) => i.id === id)!.payload, password: "new-secret" }, null);
+    const text = await exportEncrypted(collectExport(from), "export password here");
+    const user = userEvent.setup();
+    for (const space of [teamId, own]) {
+      const page = renderAt(w.session, `/vault/import?space=${space}`);
+      await user.upload(await screen.findByLabelText("File"), file(text, "export.json"));
+      fireEvent.change(await screen.findByLabelText("Export password"), { target: { value: "export password here" } });
+      await user.click(screen.getByRole("button", { name: "Open file" }));
+      const go = await screen.findByRole("button", { name: /^Import into / });
+      expect(screen.queryByText(/Earlier passwords .* left out/) !== null).toBe(space === teamId);
+      await user.click(go);
+      await screen.findByText(/imported 1 item/i);
+      page.unmount();
+    }
+    const history = (space: string) =>
+      w.session.account!.team(space)!.vault.items().map((i) => [i.payload.password, i.payload.passwordHistory.map((h) => h.password)]);
+    expect(history(teamId)).toEqual([["new-secret", []]]);
+    expect(history(own)).toEqual([["new-secret", ["old-secret"]]]);
     w.session.dispose();
   });
 

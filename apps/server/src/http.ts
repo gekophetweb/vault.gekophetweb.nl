@@ -1,4 +1,4 @@
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import type { z } from "zod";
 import * as S from "@vault/api-client";
 
@@ -28,6 +28,22 @@ export async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): 
   }
   return r.data;
 }
+
+/**
+ * Refuses a write whose body isn't declared as JSON (415), before anything is counted for it. For the routes that need no
+ * sign-in: another website can have a visitor's browser send them, from the visitor's own network, as long as the type is
+ * one a form could have (or none), and so use up their tries to sign in or recover. For JSON the browser asks first, and
+ * this server never agrees (security review 2026-12-24, sixth round). Signing out has no body and needs a sign-in: apps
+ * send it without an access token after a reload, and refresh on the 401.
+ */
+export const jsonOnly: MiddlewareHandler = async (c, next) => {
+  const exempt = c.req.method === "GET" || c.req.method === "HEAD" || c.req.path === "/api/auth/logout";
+  const type = (c.req.header("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (!exempt && type !== "application/json") {
+    return c.json({ code: "validation", message: "Send JSON (Content-Type: application/json)" }, 415);
+  }
+  await next();
+};
 
 /** 423: the email is locked; the lock is counted down in seconds. */
 export const lockedResponse = (c: Context, retryAfter: number) => {

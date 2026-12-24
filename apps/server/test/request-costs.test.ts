@@ -119,7 +119,7 @@ describe("a team's member lists", () => {
       syncGate: {
         ...real,
         enter: async (id) => (max.full ? null : real.enter(id)),
-        spend: (_u, space, bytes) => (bytes > max.bytes ? false : (spent.push([space, bytes]), true)),
+        spend: (_u, _s, space, bytes) => (bytes > max.bytes ? false : (spent.push([space, bytes]), true)),
       },
     });
     const admin = await newUser(s, "admin@example.com");

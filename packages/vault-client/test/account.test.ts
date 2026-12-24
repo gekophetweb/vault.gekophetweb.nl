@@ -76,6 +76,7 @@ import {
 import { addRemovals } from "../src/rotation.js";
 import type { TeamSpace } from "../src/team-space.js";
 import { FakeApi, FakeServer } from "./fake-api.js";
+import { newestList } from "./newest-list.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
 const B = "0190a0a0-0000-7000-8000-0000000000b2";
@@ -95,7 +96,7 @@ type World = { server: FakeServer; keys: Record<string, Uint8Array> };
  */
 async function qrOf(w: World, them: string, me: string, checksMemberOf?: string): Promise<string> {
   const party = (id: string) => ({ userId: id, key: fromB64url(w.server.user(id).keys!.signPublicKey!) });
-  const theirs = checksMemberOf ? { ...party(them), list: { teamId: checksMemberOf, seq: w.server.team(checksMemberOf).rosterSeq!, member: true } } : party(them);
+  const theirs = checksMemberOf ? { ...party(them), list: await newestList(w.server, checksMemberOf, them, w.keys[them]!) } : party(them);
   return safetyQrPayload(await safetyNumber(party(me), theirs), halfIndex(party(them), party(me)));
 }
 

@@ -48,6 +48,8 @@ type Stage =
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const mb = (kib: number) => Math.round(kib / 1024);
+/** How many of the items hold earlier passwords. */
+const withHistory = (r: ImportResult) => r.items.filter((i) => i.payload.passwordHistory.length > 0).length;
 
 export function ImportPage() {
   const session = useSession();
@@ -85,6 +87,8 @@ export function ImportPage() {
     setError(`${label.current} isn't available on this device any more, so nothing was imported. Choose again where to import.`);
   }, [gone]);
   if (!view) return null;
+  /** Others see what is imported here. */
+  const shared = view.team?.kind === "team";
 
   /** Starts reading a file for the vault that is chosen now. */
   const begin = (): object => {
@@ -184,6 +188,7 @@ export function ImportPage() {
     let outcome: ImportOutcome = { folders: 0, items: 0, totalItems: result.items.length, cancelled: false, skipped: [], ids: [] };
     try {
       outcome = await runImport(view.vault, result, {
+        shared,
         signal: ctl.signal,
         onProgress: (p) => {
           outcome = { ...outcome, folders: p.folders, items: p.items };
@@ -259,7 +264,7 @@ export function ImportPage() {
                 </option>
               ))}
             </select>
-            {view.team?.kind === "team" && <p className="hint">Everyone in {view.label} will see what you import here.</p>}
+            {shared && <p className="hint">Everyone in {view.label} will see what you import here.</p>}
             <TeamKeyWarning team={view.team} />
           </div>
           <div className="field">
@@ -391,6 +396,11 @@ export function ImportPage() {
             {plural(stage.result.items.length, "item")}, {plural(stage.result.folders.length, "folder")},{" "}
             {plural(stage.result.warnings.length, "warning")}
           </p>
+          {shared && withHistory(stage.result) > 0 && (
+            <p className="hint">
+              Earlier passwords (in {plural(withHistory(stage.result), "item")}) are left out: teammates get the current ones only.
+            </p>
+          )}
           {stage.result.warnings.length > 0 && (
             <ul className="warn-list" aria-label="Warnings">
               {stage.result.warnings.slice(0, MAX_WARNINGS_SHOWN).map((w, i) => (

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native";
 
 import VaultScreen from "../app/(vault)/index";
 import { FakeSession, fakeGuard, fakeRow } from "../src/test/fake-session";
@@ -86,6 +86,19 @@ describe("vault list", () => {
     await fireEvent.press(screen.getByRole("button", { name: "Work" }));
     expect(rowNames()).toEqual(["InSub"]);
     expect(screen.getByRole("button", { name: "Folder: Work" })).toBeTruthy();
+  });
+
+  it("says which folders are a team's, whatever the team is called (security review 2026-12-24, sixth round)", async () => {
+    const { fake } = await setup();
+    fake.options = [{ id: "personal", name: "My vault", kind: "mine" }, { id: "team1", name: "My vault", kind: "team" }];
+    fake.folderData = [
+      { id: "own", name: "Work", parentId: null, vault: "personal" },
+      { id: "theirs", name: "Shared", parentId: null, vault: "team1" },
+    ];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "Folder: All folders" }));
+    expect(within(screen.getByRole("button", { name: "Shared" })).getByText("Team: My vault")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: "Work" })).getByText("My vault")).toBeTruthy();
   });
 
   it("has an Add item button that opens the form", async () => {

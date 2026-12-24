@@ -711,7 +711,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           // One at least, whatever its size.
           while (n < Math.min(sizes.length, ROSTER_PAGE) && (n === 0 || bytes + sizes[n]!.bytes <= ROSTER_PAGE_BYTES)) bytes += sizes[n++]!.bytes;
           if (n === 0) return { rosters: [], more: false };
-          if (!deps.syncGate!.spend(userId, `${teamId}:rosters`, bytes)) return "busy" as const;
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), `${teamId}:rosters`, bytes)) return "busy" as const;
           const rosters = await t
             .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
             .from(teamRosters)

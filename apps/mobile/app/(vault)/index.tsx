@@ -1,7 +1,7 @@
 import { useRouter } from "expo-router";
 import { useMemo, useState } from "react";
 import { FlatList, Modal, Pressable, RefreshControl, Text, View } from "react-native";
-import { buildList, folderOutline } from "../../src/views";
+import { buildList, folderOutline, vaultLabel } from "../../src/views";
 import { Button, Field, Hint, Notice } from "../../src/ui/components";
 import { ItemRowView } from "../../src/ui/ItemRowView";
 import { useSession } from "../../src/ui/session-context";
@@ -42,6 +42,12 @@ export default function VaultScreen() {
   const showVault = choice === "all" || !session.vaultOptions().some((o) => o.id === choice);
   const multiVault = new Set(folders.map((f) => f.vault)).size > 1;
   const folderName = folder === null ? "All folders" : (folders.find(isPicked)?.name ?? "All folders");
+
+  /** The vault of a folder: a team says it is one, whatever its name is. */
+  const vaultOf = (id: string) => {
+    const v = session.vaultOptions().find((x) => x.id === id);
+    return v ? vaultLabel(v.name, v.kind === "team") : "";
+  };
 
   const refresh = async () => {
     setRefreshing(true);
@@ -136,7 +142,7 @@ export default function VaultScreen() {
                 >
                   <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: isSelected(o) ? "700" : "400" }}>{o.name}</Text>
                   {multiVault && o.id !== null && (
-                    <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{session.vaultOptions().find((v) => v.id === o.vault)?.name ?? ""}</Text>
+                    <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{vaultOf(o.vault)}</Text>
                   )}
                 </Pressable>
               )}

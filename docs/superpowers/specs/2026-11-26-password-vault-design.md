@@ -943,3 +943,26 @@ Apps:
 - **The extension names the vault of every row when the chosen team is gone,** as it lists all vaults then.
 - **"Open website" in the web list is now "Open <host>",** and is only there when the row shows that host.
 - **Half a character in a 2FA label or issuer** is written as U+FFFD; it stopped a team's CSV export and Android's edit screen.
+
+## Security review changes, 2026-12-24, sixth round: login and teams
+
+Sign-in and sessions:
+
+- **The bytes an account may sync are per session,** with three times as much for the account (`syncGate.spend`), for every
+  space, the team list, member lists and key links. One stolen session used up the owner's, also for an hour after it was signed
+  out, and re-encrypting starts with a full sync. *Residual:* three stolen sessions together still can.
+- **`/api/auth/*` only takes JSON** (`jsonOnly`, 415 before anything is counted), except signing out, which has no body and needs
+  a sign-in. Another website could have a visitor's browser send wrong sign-ins and recoveries from the visitor's own network,
+  which locked them out there.
+- **A sign-in in the web app ends the sessions this browser held before,** with the sign-out token it now stores next to the
+  refresh token. Signing in from two tabs left one session open that no sign-out ended.
+- **The web and Android apps say so when the server doesn't confirm a sign-out,** as the extension does.
+
+Teams:
+
+- **The admin's code of "Check with" is tied to the newest member list itself,** its number and hash (signed member lists design,
+  §5.4). A removed admin working with the server could add lists of their own until the number was the same. *Versions:* both
+  people need the new app; with an older one on one side the digits never match.
+- **A conflict copy only names an item id.** Anything else in `vault:conflictOf` stopped the web app's list for the whole team.
+- **An import into a team leaves earlier passwords out,** as a move does, and the preview says so. A vault of one's own keeps them.
+- **The Android folder menu says which folders are a team's.**

@@ -83,6 +83,9 @@ type LoginAttempt = {
 };
 
 export const SESSION_ENDED_NOTICE = "Your session ended. Sign in again.";
+/** After a sign-out the server didn't confirm: what this phone held is gone, but its session may still be open. */
+export const SIGN_OUT_UNSURE_NOTICE =
+  "You are signed out here, but the server didn't confirm it. To be sure, end this phone's session in the web app: Settings, Devices.";
 
 /** The state fields of a signed-out session. */
 const SIGNED_OUT = { phase: "anon", userId: null, email: null, totpRequired: false, biometric: "off", offerBiometrics: false } as const;
@@ -632,14 +635,14 @@ export class MobileSession {
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     // A new client first: a refresh still running on the old one can no longer store tokens.
     this.newApi(this.st.server);
-    if (userId) await this.logoutQuickly();
+    const ended = !userId || (await this.logoutQuickly());
     const account = this.acct;
     this.newApi(this.st.server);
     this.acct = null;
     this.dropKey();
     this.accessToken = null;
     this.stopTimers();
-    this.set({ ...this.st, ...SIGNED_OUT, notice: null });
+    this.set({ ...this.st, ...SIGNED_OUT, notice: ended ? null : SIGN_OUT_UNSURE_NOTICE });
     const attempt = async (fn: () => unknown) => {
       try {
         await fn();
@@ -1072,17 +1075,22 @@ export class MobileSession {
    */
   /**
    * Ends the session on the server, waiting LOGOUT_WAIT_MS at most: offline, revoked or stalled, the local sign-out
-   * goes on (the server session expires on its own).
+   * goes on (the server session expires on its own). False when the server didn't confirm it.
    */
-  private async logoutQuickly(): Promise<void> {
+  private async logoutQuickly(): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      this.api.logout().catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, LOGOUT_WAIT_MS);
+    const ended = await Promise.race([
+      this.api.logout().then(
+        () => true,
+        // Refused as unknown: the session was over already.
+        (e: unknown) => e instanceof ApiError && e.code === "unauthorized",
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), LOGOUT_WAIT_MS);
       }),
     ]);
     clearTimeout(timer);
+    return ended;
   }
 
   private async abortLogin(notice: string | null = null): Promise<void> {

@@ -21,7 +21,7 @@ function world() {
       open++;
       return () => void open--;
     },
-    spend: (userId, spaceId, bytes) => {
+    spend: (userId, _sessionId, spaceId, bytes) => {
       if (bytes > max.bytes) return false;
       spent.push({ userId, spaceId, bytes });
       return true;

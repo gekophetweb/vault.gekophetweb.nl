@@ -3,6 +3,7 @@ import { MAX_TEAMS_PER_USER } from "@vault/api-client";
 import type { Config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { retrying } from "./db/transactions.js";
+import { jsonOnly } from "./http.js";
 import { requireAuth, type AuthEnv } from "./auth/middleware.js";
 import { authRoutes } from "./auth/routes.js";
 import { keyRotationRoutes } from "./account/key-rotation.js";
@@ -62,6 +63,7 @@ export function createApp(given: AppDeps): Hono {
     await next();
   });
 
+  app.use("/api/auth/*", jsonOnly);
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.
   app.use("/api/auth/*", authUploads()(AUTH_BODY_BYTES, bodyLimitError));

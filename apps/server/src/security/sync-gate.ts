@@ -1,4 +1,6 @@
 import type { Context } from "hono";
+import { ACCOUNT_LIMIT_FACTOR } from "./rate-limit.js";
+
 /**
  * Limits on syncs per account (eighth and ninth review). A full sync (or a reset, which answers everything) builds the
  * whole space in memory, up to its quota: an account may run SYNCS_AT_ONCE syncs at once (more wait their turn, up to
@@ -6,6 +8,10 @@ import type { Context } from "hono";
  * charged before it is built. Counted per space (ninth review): a team admin who keeps purging their team's trash (each
  * purge makes the members' next team sync a reset) uses up that team's syncs, never the member's own vault or other
  * teams. Apps sync each space in turn and mostly ask only for what changed, so neither is felt.
+ *
+ * The bytes are per signed-in session, with ACCOUNT_LIMIT_FACTOR times as much for the account (see sessionRateLimit): one
+ * stolen session used up the account's, and its owner, who had signed it out, couldn't re-encrypt the vault for an hour, as
+ * that starts with a full sync (security review 2026-12-24, sixth round).
  */
 export const SYNCS_AT_ONCE = 4;
 export const SYNCS_WAITING = 64;
@@ -47,11 +53,11 @@ export type SyncGate = {
   enterWrite(userId: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
-   * "<team id>:rosters" for its member lists, "<team id>:links" for its key links) to `userId`; false when
-   * that would go over SYNC_BYTES_PER_HOUR, and a small one over its reserve too (nothing is charged, and the answer
-   * isn't built).
+   * "<team id>:rosters" for its member lists, "<team id>:links" for its key links) to `userId` and their session; false
+   * when that would go over SYNC_BYTES_PER_HOUR for the session or ACCOUNT_LIMIT_FACTOR times that for the account, and a
+   * small one over its reserve too (nothing is charged, and the answer isn't built).
    */
-  spend(userId: string, spaceId: string | null, bytes: number): boolean;
+  spend(userId: string, sessionId: string, spaceId: string | null, bytes: number): boolean;
   /** Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch; false over RESENT_BYTES_PER_HOUR. */
   spendWrite(userId: string, teamId: string, bytes: number): boolean;
   /**
@@ -61,10 +67,17 @@ export type SyncGate = {
   writePaused(userId: string, teamId: string): boolean;
 };
 
+type Hourly = {
+  /** Charges `bytes` to `key`; false, and nothing charged, when they don't fit. */
+  take(key: string, bytes: number): boolean;
+  /** Takes back what `take` just charged. */
+  giveBack(key: string, bytes: number): void;
+};
+
 /** At most `perHour` bytes in any hour for each key, added up per minute so many small charges stay cheap to keep. */
-function hourly(now: () => Date, perHour: number): (key: string, bytes: number) => boolean {
+function hourly(now: () => Date, perHour: number): Hourly {
   const spent = new Map<string, [number, number][]>();
-  return (key, bytes) => {
+  const take = (key: string, bytes: number): boolean => {
     const t = now().getTime();
     const list = (spent.get(key) ?? []).filter(([at]) => at > t - HOUR_MS);
     const total = list.reduce((n, [, b]) => n + b, 0);
@@ -80,6 +93,23 @@ function hourly(now: () => Date, perHour: number): (key: string, bytes: number) 
       spent.set(key, list);
     }
     return fits;
+  };
+  const giveBack = (key: string, bytes: number): void => {
+    const last = spent.get(key)?.at(-1);
+    if (last) last[1] -= bytes;
+  };
+  return { take, giveBack };
+}
+
+/** `perHour` bytes for each session, and ACCOUNT_LIMIT_FACTOR times that for its account; what one refuses, neither is charged. */
+function hourlyPerSession(now: () => Date, perHour: number): (account: string, session: string, bytes: number) => boolean {
+  const sessions = hourly(now, perHour);
+  const accounts = hourly(now, perHour * ACCOUNT_LIMIT_FACTOR);
+  return (account, session, bytes) => {
+    if (!sessions.take(session, bytes)) return false;
+    if (accounts.take(account, bytes)) return true;
+    sessions.giveBack(session, bytes);
+    return false;
   };
 }
 
@@ -118,21 +148,22 @@ function turns(atOnce: number, mayWait: number): (userId: string) => Promise<(()
 }
 
 export function syncGate(now: () => Date): SyncGate {
-  const syncs = hourly(now, SYNC_BYTES_PER_HOUR);
-  const reserve = hourly(now, SYNC_RESERVE_PER_HOUR);
+  const syncs = hourlyPerSession(now, SYNC_BYTES_PER_HOUR);
+  const reserve = hourlyPerSession(now, SYNC_RESERVE_PER_HOUR);
   const writes = hourly(now, RESENT_BYTES_PER_HOUR);
   const refused = new Map<string, number>();
 
   return {
     enter: turns(SYNCS_AT_ONCE, SYNCS_WAITING),
     enterWrite: turns(WRITES_AT_ONCE, WRITES_WAITING),
-    spend(userId, spaceId, bytes) {
-      const key = `${userId}\n${spaceId ?? "-"}`;
-      return syncs(key, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(key, bytes));
+    spend(userId, sessionId, spaceId, bytes) {
+      const account = `${userId}\n${spaceId ?? "-"}`;
+      const session = `${sessionId}\n${spaceId ?? "-"}`;
+      return syncs(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(account, session, bytes));
     },
     spendWrite(userId, teamId, bytes) {
       const key = `${userId}\n${teamId}`;
-      if (writes(key, bytes)) return true;
+      if (writes.take(key, bytes)) return true;
       refused.delete(key);
       while (refused.size >= MAX_SPACES) refused.delete(refused.keys().next().value as string);
       refused.set(key, now().getTime());

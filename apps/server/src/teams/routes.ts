@@ -117,7 +117,7 @@ const TEAM_LIST = "teams";
  * Each team's notes, which its other admins write, have a share of their own: over it only those stay out (the ids
  * returned), so nobody can stop the personal sync of someone who shares a team with them.
  */
-export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userId: string): Promise<ReadonlySet<string> | null> {
+export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userId: string, sessionId: string): Promise<ReadonlySet<string> | null> {
   const chars = (col: AnyPgColumn) => sql`coalesce(octet_length(${col}), 0)`;
   const rows = await q
     .select({
@@ -128,8 +128,8 @@ export async function spendTeamList(q: Pick<Tx, "select">, gate: SyncGate, userI
     .from(teamMembers)
     .innerJoin(teams, eq(teams.id, teamMembers.teamId))
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.suspendedAt)));
-  if (!gate.spend(userId, TEAM_LIST, rows.reduce((n, r) => n + Number(r.n), 0))) return null;
-  return new Set(rows.filter((r) => Number(r.notes) > 0 && !gate.spend(userId, `notes:${r.id}`, Number(r.notes))).map((r) => r.id));
+  if (!gate.spend(userId, sessionId, TEAM_LIST, rows.reduce((n, r) => n + Number(r.n), 0))) return null;
+  return new Set(rows.filter((r) => Number(r.notes) > 0 && !gate.spend(userId, sessionId, `notes:${r.id}`, Number(r.notes))).map((r) => r.id));
 }
 
 /** Looks up the host names in the allowlists of `userId`'s teams that `myTeams` needs. Before a transaction, never in one. */
@@ -404,7 +404,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const done = await deps.syncGate!.enter(userId);
     if (!done) return syncBusy(c);
     try {
-      const notesOut = await spendTeamList(db.orm, deps.syncGate!, userId);
+      const notesOut = await spendTeamList(db.orm, deps.syncGate!, userId, c.get("sessionId"));
       if (!notesOut) return syncBusy(c);
       await lookUpTeams(db.orm, userId, clientIp(c));
       const mine = await myTeams(db.orm, userId, clientIp(c), notesOut);
@@ -482,7 +482,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
           if (!t) return null;
           const space: Space = { kind: "team", teamId, keyVersion: access.keyVersion };
           // Charged to this team's budget for this member, before the answer is built (ninth review).
-          if (!deps.syncGate!.spend(userId, teamId, await syncCost(tx, space, syncBase(t, q.since, q.epoch)))) return "busy" as const;
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), teamId, await syncCost(tx, space, syncBase(t, q.since, q.epoch)))) return "busy" as const;
           const d = await syncSpace(tx, space, t, q.since, q.epoch);
           return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
         },
@@ -520,7 +520,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
             .orderBy(asc(teamKeyLinks.keyVersion))
             .limit(KEY_LINK_PAGE + 1);
           const links = rows.slice(0, KEY_LINK_PAGE);
-          if (!deps.syncGate!.spend(userId, `${teamId}:links`, links.reduce((n, l) => n + l.linkEnc.length, 0))) return "busy" as const;
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), `${teamId}:links`, links.reduce((n, l) => n + l.linkEnc.length, 0))) return "busy" as const;
           return { links, more: rows.length > KEY_LINK_PAGE };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },

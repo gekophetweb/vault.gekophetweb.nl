@@ -66,6 +66,7 @@ import type { SpaceListSync } from "../src/space-list-sync.js";
 import { nextRoster } from "../src/roster-trust.js";
 import { LISTED_WITH_OTHER_KEYS, SENT_TO_OLD_KEY, TEAM_KEY_STILL_KNOWN, TEAM_KEY_UNTRUSTED, type TeamSpace } from "../src/team-space.js";
 import { FakeServer } from "./fake-api.js";
+import { newestList } from "./newest-list.js";
 
 const A = "0190a0a0-0000-7000-8000-0000000000a1";
 const FAST: KdfParams = { alg: "argon2id", memoryKiB: 1024, iterations: 1, parallelism: 1 };
@@ -768,7 +769,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
 
     // The check, on A's new signing key: B's device takes the lists and the key from then on.
     const member = await b.checkWithAdmin(teamId);
-    const list = { teamId, seq: w.server.team(teamId).rosterSeq!, member: true };
+    const list = await newestList(w.server, teamId, B, w.keys[B]!);
     const theirs = (await safetyNumber({ userId: B, key: b.signKeys().publicKey }, { userId: A, key: a2.signKeys().publicKey, list })).slice(0, 6);
     expect(await member.submit(member.ask.map((i) => theirs[i]!))).toBe(true);
     await b.sync();
@@ -1143,7 +1144,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     const check = await a2.checkWithAdmin(teamId);
     // B reads out their half of the number with A, tied to the newest list.
     const mine = { userId: A, key: a2.signKeys().publicKey };
-    const admin = { userId: B, key: b2.signKeys().publicKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } };
+    const admin = { userId: B, key: b2.signKeys().publicKey, list: await newestList(w.server, teamId, B, w.keys[B]!) };
     const h = halfIndex(admin, mine);
     const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
     expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);
@@ -1194,7 +1195,7 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     expect(a2.teamsAwaitingCheck().find((t) => t.id === teamId)).toMatchObject({ trustState: "waiting_check", admin: B });
     const check = await a2.checkWithAdmin(teamId);
     const mine = { userId: A, key: a2.signKeys().publicKey };
-    const admin = { userId: B, key: b2.signKeys().publicKey, list: { teamId, seq: w.server.team(teamId).rosterSeq!, member: true } };
+    const admin = { userId: B, key: b2.signKeys().publicKey, list: await newestList(w.server, teamId, B, w.keys[B]!) };
     const h = halfIndex(admin, mine);
     const theirs = (await safetyNumber(mine, admin)).slice(h * 6, h * 6 + 6);
     expect(await check.submit(check.ask.map((i) => theirs[i]!))).toBe(true);

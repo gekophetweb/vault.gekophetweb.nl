@@ -186,7 +186,9 @@ Every change to members or roles is a new signed list, made on an admin's device
   starts from a list above `seq` that adds them.
   A server that names no list to the member's app is refused (`ADMIN_CANT_CHECK`), since 2026-12-24.
 - **Checks with a confirmed member ("Check with", `checkMember` and `checkAgain`) are tied to the newest list too,** since
-  2026-12-24: the admin's half uses `"vault/safety/v5/half-at-member-list\n"` and the same three values. The member's device
+  2026-12-24: the admin's half uses `"vault/safety/v6/half-at-member-list\n"`, the same three values and `"\n" + rosterHash` of that
+  list. *(v5 had no hash: a removed admin working with the server could sign lists of their own until the number was the same.
+  Sixth review, 2026-12-24.)* The member's device
   walks from the first list that holds the user to the newest one it is served and roots the team there. Shown older lists, it
   makes other digits. *Found then:* a server working with a removed member showed a second device of a member the team from
   before the removal, and an honest check opened it on the old key. Both people need an app with this: with an older one on

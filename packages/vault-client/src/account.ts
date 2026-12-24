@@ -1769,7 +1769,7 @@ export class VaultAccount {
   /**
    * `checkWithAdmin` for a confirmed team (see there), with the signer of the list `pick` names: the newest one
    * (a re-check) or the first one that holds this user (never checked). The admin's code is tied to the newest list their
-   * device holds (`checkMember`), so it only matches when the lists served here reach that one too, and the team is
+   * device holds (`checkMember`: its number and hash), so it only matches when the lists served here end in that one too, and the team is
    * rooted on that newest list: a server can't have an honest check open the team as it was before a removal (security
    * review 2026-12-24, fifth round). When the newest list doesn't follow from the first one here (an admin's hand-over
    * in between), the check is with the signer of the newest one.
@@ -1836,7 +1836,7 @@ export class VaultAccount {
     const email = admins?.admins.find((m) => m.userId === admin)?.email ?? "";
     const check = await startCheck(
       { userId: this.userId, key: mine },
-      { userId: admin, key: adminKey, list: { teamId, seq, member: true } },
+      { userId: admin, key: adminKey, list: { teamId, seq, hash: h } },
       async () => {
         await this.exclusive(async () => {
           const space = this.spaces.get(teamId);
@@ -1908,8 +1908,8 @@ export class VaultAccount {
    * The admin's side of the check with a member already confirmed (design §5.6.3: a team switched over to
    * signed lists; or a member's re-check after their chain broke, §5.4): the safety number of this admin and
    * the member's signing key **in the list this device trusts** (never the server's members view), asking more
-   * groups after each miss for this member (`ASK_SIZES`). This admin's half is tied to that list's number, so a member
-   * whose device was shown older lists reads out other digits (`checkAgain`). Nothing is signed: a pass completes the conversation
+   * groups after each miss for this member (`ASK_SIZES`). This admin's half is tied to that very list (number and hash), so a
+   * member whose device was shown older lists, or others with the same number, reads out other digits (`checkAgain`). Nothing is signed: a pass completes the conversation
    * (the member's own device keeps its trust), and lets this device make them an admin in this app run (`setRole`,
    * R35), and take a new encryption key their checked signing key vouches for (MEMBER_CHECK_NEEDED): a key change
    * that stopped on them starts again (with signing-key rotation off: on, a member's new keys come only through
@@ -1931,7 +1931,7 @@ export class VaultAccount {
     if (!theirs) throw new VaultError(ROSTER_INVALID, "This member isn't in the team's member list");
     const gen = this.lockGen;
     return startCheck(
-      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey), list: { teamId, seq: list.body.seq, member: true } },
+      { userId: this.userId, key: new Uint8Array(this.signKeys().publicKey), list: { teamId, seq: list.body.seq, hash: await rosterHash(list) } },
       { userId: member!.userId, key: theirs },
       async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
