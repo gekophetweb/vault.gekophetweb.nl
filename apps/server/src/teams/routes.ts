@@ -1,7 +1,6 @@
 import { syncBusy, type SyncGate } from "../security/sync-gate.js";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { bodyLimit } from "hono/body-limit";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
 import * as S from "@vault/api-client";
@@ -272,7 +271,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   };
   // Notes up to their schema maximum must fit. Limited per account before anything is looked up or read (eighth
   // review): any team creator is its admin, so the admin check alone stops no one.
-  const notesLimit = bodyLimit({ maxSize: NOTES_BODY_BYTES, onError: tooLarge });
+  const notesLimit = deps.uploads!(NOTES_BODY_BYTES, tooLarge);
   const notesChanges = rateLimit({
     key: (c) => (c as Context<AuthEnv>).get("userId"),
     ...DEFAULT_RATE_LIMITS.teamNotes,
@@ -355,7 +354,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json(out);
   });
 
-  app.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  app.use("*", deps.uploads!(MAX_BODY_BYTES, tooLarge));
 
   app.post("/", async (c) => {
     const b = await parseBody(c, S.CreateTeamRequest);

@@ -13,7 +13,7 @@
   - In 0.1.36: the rest of L6 (`3165978`).
   - After 0.1.36: the database user, the Android version code, the old Firefox files and the dependencies.
   - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand. Of the
-    other observations, signed tags, the memory of item saves up to 256 KB and the access test table are open.
+    other observations, the access test table is open.
 
 ## Summary
 
@@ -317,7 +317,12 @@ The findings and suggested fixes above are as written before the fixes.
   (`url-match.ts`), which any team member can write: 200,000 slashes took 22 seconds. Fixed too.
 - **L16:** as suggested, tried with a real upgrade of a throwaway volume from PostgreSQL 17 to 19.
 - **L17:** as suggested. Not tried on a phone.
-- **`docker/update.sh`:** looks up the CI results before it installs anything. Signed tags: not done, the tags aren't signed.
+- **Item saves up to 256 KB:** read under the same kind of limit as account requests, together with the team, invite and
+  feedback routes: 32 at once per session, 96 per account, 64 MiB in all. *Measured:* 1,152 unfinished saves of 250 KB from
+  12 accounts held 264 MB before and 67 MB after, and another account's save still got through.
+- **`docker/update.sh`:** looks up the CI results before it installs anything. Since the release after 0.1.37 it
+  also only takes tags signed with a key in `/etc/vault/allowed_signers` (`docs/deploy.md`, "Signed releases"). Tried with
+  missing, forged, altered and renamed tags. *What remains:* `--branch` has no signature to check.
 - **Restore steps:** chained, and the dump is looked for before the database is dropped.
 - **Database user:** the server now runs with a user that can only read and change rows, made by the container's first step on
   every start (`docs/deploy.md`, "Database user"). The superuser's login was also readable from the healthcheck's process, so

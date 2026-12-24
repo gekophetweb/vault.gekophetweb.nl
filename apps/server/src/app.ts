@@ -16,7 +16,7 @@ import { teamRoutes } from "./teams/routes.js";
 import { vaultRoutes } from "./vault/routes.js";
 import type { RateLimits } from "./security/rate-limit.js";
 import { syncGate, type SyncGate } from "./security/sync-gate.js";
-import { accountUploads, authUploads } from "./security/uploads.js";
+import { accountUploads, authUploads, signedInUploads, type Uploads } from "./security/uploads.js";
 import { ProxyTrust } from "./security/proxy-trust.js";
 import type { Mailer } from "./mail/mailer.js";
 import { securityHeaders, webApp } from "./web.js";
@@ -32,6 +32,8 @@ export type AppDeps = {
   webDistDir?: string | undefined;
   /** Sync limits per account, shared by personal and team syncs (made here when absent). */
   syncGate?: SyncGate | undefined;
+  /** Reads the bodies of the vault, team, invite and feedback routes, all under one limit (made here when absent). */
+  uploads?: Uploads<AuthEnv> | undefined;
 };
 
 /** Largest request body on /api/auth (login, register, recovery: keys and wrapped keys). */
@@ -49,7 +51,7 @@ const KEY_ROTATION_COMMIT = /^\/api\/account\/key-rotation\/[^/]+\/commit$/;
 const bodyLimitError = (c: Context) => c.json({ code: "validation", message: "Request body too large" }, 413);
 
 export function createApp(given: AppDeps): Hono {
-  const deps: AppDeps = { ...given, db: retrying(given.db), syncGate: given.syncGate ?? syncGate(given.clock) };
+  const deps: AppDeps = { ...given, db: retrying(given.db), syncGate: given.syncGate ?? syncGate(given.clock), uploads: given.uploads ?? signedInUploads() };
   const app = new Hono();
 
   app.use("*", securityHeaders({ production: deps.config.production }));
@@ -65,9 +67,9 @@ export function createApp(given: AppDeps): Hono {
   app.use("/api/auth/*", authUploads()(AUTH_BODY_BYTES, bodyLimitError));
   // Every account route needs a session: first, so nothing of a body is read for anyone else (security review 2026-12-23).
   app.use("/api/account/*", requireAuth(deps));
-  const uploads = accountUploads();
-  const accountLimit = uploads(ACCOUNT_BODY_BYTES, bodyLimitError);
-  const commitLimit = uploads(KEY_ROTATION_COMMIT_BYTES, bodyLimitError);
+  const account = accountUploads();
+  const accountLimit = account(ACCOUNT_BODY_BYTES, bodyLimitError);
+  const commitLimit = account(KEY_ROTATION_COMMIT_BYTES, bodyLimitError);
   app.use("/api/account/*", (c: Context<AuthEnv>, next) => (KEY_ROTATION_COMMIT.test(c.req.path) ? commitLimit(c, next) : accountLimit(c, next)));
 
   app.get("/api/health", async (c) => {
