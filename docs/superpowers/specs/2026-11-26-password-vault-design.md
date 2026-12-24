@@ -852,3 +852,16 @@ round says about reserving a body's stated length.
   folder gets no copy, only the warning.
 - **Warnings, the export page, the import hint and the move target say "Team: X" too.**
 - **An item made from a link to a team that is gone opens in My vault once saved.**
+
+## Security review changes, 2026-12-24, fourth round: removals and the web session
+
+- **An owed removal remembers the signed list it was made from (L2, L3),** `CachedTeams.removedMembers[].marks`. Only a
+  departure in a later list finishes it. After a restart a device starts at the list the account verified last: when it
+  missed lists and the team's key changed since, it can't tell whether the person left and was let back in. It then warns the
+  admin (`REMOVED_MEMBER_BACK`) instead of removing them. *Residual:* a removal remembered by an older version has no such
+  mark until the next list is taken.
+- **Only the latest sign-in of a web tab opens anything (L9).** Leaving the sign-in page, or starting another sign-in, ends
+  the one under way, and its server session with it. A sign-out that waits for the server leaves whoever signed in
+  meanwhile alone.
+- **A re-encryption that changed nothing puts the warning about an earlier unsaved recovery key back (L10).**
+- **Signing out during a re-encryption leaves no account record or cache (L11):** what it still wrote is removed again.
