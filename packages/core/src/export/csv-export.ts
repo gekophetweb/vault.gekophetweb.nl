@@ -25,6 +25,9 @@ export const defuseFormula = (v: string): string => {
   return FORMULA_START.test(inside) ? `'${inside}` : inside;
 };
 
+/** The longest folder path written, in characters. Every row repeats it, so another member's deep folders added up. */
+const MAX_PATH = 1000;
+
 export type CsvExportOptions = {
   /**
    * Prefix every cell that would start a formula with `'` (see `defuseFormula`). For a team export: its items were
@@ -36,7 +39,7 @@ export type CsvExportOptions = {
 
 /**
  * Plain, UNENCRYPTED CSV with the columns `folder,name,username,password,url,totp,notes`.
- * `folder` is the full path joined with "/", `url` joins several URLs with newlines, `totp` is an otpauth:// URI.
+ * `folder` is the full path joined with "/" (past MAX_PATH characters: "…/" and the folders nearest to the item), `url` joins several URLs with newlines, `totp` is an otpauth:// URI.
  *
  * Values are written exactly as stored unless `defuseFormulas` is set: by default they are NOT escaped against
  * spreadsheet formula injection (a value starting with `=`, `+`, `-` or `@` stays as is), because round-trip
@@ -47,14 +50,27 @@ export type CsvExportOptions = {
 export function exportCsv(data: ExportData, opts: CsvExportOptions = {}): string {
   const cell = opts.defuseFormulas ? (v: string) => quote(defuseFormula(v)) : quote;
   const byId = new Map(data.folders.map((f) => [f.id, f]));
+  const paths = new Map<string, string>();
   const pathOf = (id: string | null): string => {
+    if (!id) return "";
+    const known = paths.get(id);
+    if (known !== undefined) return known;
     const names: string[] = [];
+    let length = 0;
     const seen = new Set<string>();
-    for (let cur = id ? byId.get(id) : undefined; cur && !seen.has(cur.id); cur = cur.parentId ? byId.get(cur.parentId) : undefined) {
+    for (let cur = byId.get(id); cur && !seen.has(cur.id); cur = cur.parentId ? byId.get(cur.parentId) : undefined) {
       seen.add(cur.id);
-      names.unshift(cur.name);
+      length += cur.name.length + 1;
+      if (length > MAX_PATH) {
+        // One name that is too long by itself is cut; else the path stops at the folders that fit.
+        names.push(...(names.length === 0 ? [cur.name.slice(0, MAX_PATH)] : []), "…");
+        break;
+      }
+      names.push(cur.name);
     }
-    return names.join("/");
+    const path = names.reverse().join("/");
+    paths.set(id, path);
+    return path;
   };
   const rows = data.items.map(({ folderId, payload: p }) => [
     pathOf(folderId),

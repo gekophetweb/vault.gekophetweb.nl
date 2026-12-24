@@ -1,4 +1,5 @@
 import { getDomain } from "tldts";
+import { withoutTrailing } from "./trailing.js";
 
 export type UrlMatch = "exact" | "host" | "domain";
 export type UrlRule = UrlMatch | "never";
@@ -59,7 +60,7 @@ function parse(input: string): Parts | null {
   host = host.replace(/\.$/, "");
   if (host === "" || /[\s]/.test(host)) return null;
   if (port === (scheme === "https" ? "443" : "80")) port = "";
-  return { scheme, host, port, path: path.replace(/\/+$/, "") };
+  return { scheme, host, port, path: withoutTrailing(path, "/") };
 }
 
 export function isWebUrl(url: string): boolean {

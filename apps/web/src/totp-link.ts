@@ -34,7 +34,7 @@ export function sameService(account: ItemPayload, item: DecryptedItem): boolean 
 }
 
 const sameSecret = (a: TotpConfig | undefined, b: TotpConfig | undefined) =>
-  !!a && !!b && a.secret.replace(/=+$/, "").toUpperCase() === b.secret.replace(/=+$/, "").toUpperCase();
+  !!a && !!b && a.secret.replace(/=/g, "").toUpperCase() === b.secret.replace(/=/g, "").toUpperCase();
 
 const sameUser = (a: string | undefined, b: string | undefined) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
 
