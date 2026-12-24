@@ -876,3 +876,13 @@ round says about reserving a body's stated length.
 - **A check stops when what the account holds about the team changed while it ran (L6),** `CHECK_OVERTAKEN`: nothing is
   kept and the user starts again. This replaces the third round's guess at which of two checks was meant. A second device
   whose check was overtaken by the first one gets the team from the space list, without a check of its own.
+
+## Security review changes, 2026-12-24, fourth round: slow input, the PostgreSQL upgrade and Android transfers
+
+- **Input from someone else can't freeze the tab (L12).** Trailing characters are removed with a loop (`withoutTrailing`)
+  instead of a regular expression that starts again at each one: base64 in imports, and the path of an item's web address.
+  The CSV export works out each folder's path once and writes at most 1,000 characters of it: "…/" and the folders nearest
+  to the item.
+- **`docker/pg-upgrade.sh` runs both databases without a network (L16),** the new one with a random password.
+- **Android data extraction rules (L17),** `plugins/with-no-transfer`: all app data is left out of cloud backups and
+  phone-to-phone transfers, next to `allowBackup="false"`.
