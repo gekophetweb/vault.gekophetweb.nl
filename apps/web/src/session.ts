@@ -159,6 +159,8 @@ export const unsavedRecoveryFlag = (userId: string) => `vault.recoveryUnsaved.${
 /** The value of that mark when a recovery set it (a rotation sets "1"). */
 const RECOVERED = "recovery";
 export const refreshKey = (userId: string) => `vault.refresh.${userId}`;
+/** A sign-in that ended because the user left the page or another one started. */
+export const LOGIN_CANCELLED = "login_cancelled";
 /** `rotateAccountKey` refused: changes made on this device are still waiting to reach the server. */
 export const PENDING_CHANGES = "pending_changes";
 /** The notice after a rotation that went through while the new recovery key couldn't be shown (see `rotateAccountKey`). */
@@ -192,6 +194,8 @@ export type LoginAttempt = {
   readonly kdf: KdfParams;
   /** When it was made: the 2FA code is taken for LOGIN_ATTEMPT_TTL_MS at most. */
   readonly at: number;
+  /** Which sign-in of this tab it is: only the latest one, on a page nobody left, may open anything. */
+  readonly turn: number;
 };
 
 /**
@@ -360,6 +364,14 @@ export class Session {
   private rotating: Promise<unknown> | null = null;
   /** Bumped by lock, sign-out and session loss: work that started before must not go on as if nothing happened. */
   private endGen = 0;
+  /** Bumped by every new sign-in and by leaving the sign-in page: an earlier sign-in opens nothing any more. */
+  private turn = 0;
+  /** The sign-in the server accepted that is opening the vault now: the next one waits for it to open or end. */
+  private finishing: Promise<unknown> | null = null;
+  /** Bumped when a sign-in takes this session over: what still ends the one before it leaves the new one alone. */
+  private signIns = 0;
+  /** Bumped by a sign-out, not by a lock: what still writes for that user removes it again. */
+  private outGen = 0;
   /** The recovery key a rotation made, until the user says they saved it (the screen showing it may remount). */
   private rotatedRecoveryKey: string | null = null;
   private stopTriggers: (() => void) | null = null;
@@ -452,9 +464,14 @@ export class Session {
 
   /** The stored warning about a new recovery key this user never said they saved, or null. */
   private unsavedKeyNote(userId: string): string | null {
+    const mark = this.recoveryMark(userId);
+    return mark === null ? null : mark === RECOVERED ? RECOVERED_KEY_UNSEEN : ROTATED_KEY_UNSEEN;
+  }
+
+  /** What is stored about a recovery key of this user that isn't saved, or null. */
+  private recoveryMark(userId: string): string | null {
     try {
-      const mark = this.deps.local.getItem(unsavedRecoveryFlag(userId));
-      return mark === null ? null : mark === RECOVERED ? RECOVERED_KEY_UNSEEN : ROTATED_KEY_UNSEEN;
+      return this.deps.local.getItem(unsavedRecoveryFlag(userId));
     } catch {
       return null; // Storage unavailable.
     }
@@ -481,10 +498,10 @@ export class Session {
     this.setKeyNote(ROTATED_KEY_UNSEEN);
   }
 
-  private markRecoveryUnsaved(on: boolean, userId = this.st.userId ?? this.lastUser()?.userId): void {
+  private markRecoveryUnsaved(on: boolean, userId = this.st.userId ?? this.lastUser()?.userId, mark = "1"): void {
     if (!userId) return;
     try {
-      if (on) this.deps.local.setItem(unsavedRecoveryFlag(userId), "1");
+      if (on) this.deps.local.setItem(unsavedRecoveryFlag(userId), mark);
       else this.deps.local.removeItem(unsavedRecoveryFlag(userId));
     } catch {
       // Storage unavailable: only a reload forgets it.
@@ -536,11 +553,22 @@ export class Session {
 
   /** prelogin, refuse weak KDF params (a hostile server could downgrade them), one Argon2 run. */
   async prepareLogin(email: string, password: string, answer?: KeyChangeAnswer): Promise<LoginAttempt> {
+    this.cancelLogin();
+    const turn = this.turn;
     const pre = await this.api.prelogin({ email });
     assertKdfParams(pre.kdf, this.kdfMin);
     const { authKey, wrapKey } = await deriveLoginKeys(password, pre.salt, pre.kdf);
     const oldWrapKeys = await wrapKeysForRecords(this.deps.storage, email, answer?.previousPassword || password, pre.salt, this.kdfMin);
-    return { email, authKey, wrapKey, oldWrapKeys, salt: pre.salt, kdf: pre.kdf, at: (this.deps.now ?? Date.now)(), ...(answer ? { answer } : {}) };
+    return { email, authKey, wrapKey, oldWrapKeys, salt: pre.salt, kdf: pre.kdf, at: (this.deps.now ?? Date.now)(), turn, ...(answer ? { answer } : {}) };
+  }
+
+  /**
+   * Ends a sign-in that is under way: the user left the page, or starts another one. On a shared tab the server's late
+   * answer opened the first user's vault for the next (security review 2026-12-23, fourth round).
+   */
+  cancelLogin(): void {
+    this.turn++;
+    if (this.finishing && this.st.phase !== "unlocked") this.endGen++;
   }
 
   /** Sends the attempt (again, with `totpCode` after `totp_required`) and opens the vault. */
@@ -550,6 +578,13 @@ export class Session {
       throw new VaultError(LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE);
     }
     await this.rotating;
+    const over = () => {
+      if (a.turn === this.turn) return;
+      a.wrapKey.fill(0);
+      for (const k of a.oldWrapKeys ?? []) k.fill(0);
+      throw new VaultError(LOGIN_CANCELLED, "This sign-in was cancelled. Sign in again.");
+    };
+    over();
     const res = await this.api.login({
       email: a.email,
       authKey: a.authKey,
@@ -557,8 +592,38 @@ export class Session {
       deviceType: "web",
       ...(totpCode ? { totpCode } : {}),
     });
+    await this.finishing;
+    if (a.turn !== this.turn) this.endUnused(res);
+    over();
+    const run = this.finishLogin(a, res);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.finishing = settled;
+    void settled.then(() => {
+      if (this.finishing === settled) this.finishing = null;
+    });
+    return run;
+  }
+
+  /** Ends the server session of a sign-in that opens nothing here (best effort), without touching this one's. */
+  private endUnused(t: Tokens): void {
+    createApiClient({
+      baseUrl: this.deps.baseUrl ?? "",
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      getTokens: () => ({ accessToken: t.accessToken, refreshToken: t.refreshToken }),
+      setTokens: () => undefined,
+      onLoggedOut: () => undefined,
+    })
+      .logout()
+      .catch(() => undefined);
+  }
+
+  private async finishLogin(a: LoginAttempt, res: Awaited<ReturnType<ApiClient["login"]>>): Promise<void> {
     // From here the server holds a session for us: any failure below must end it again, or a
     // half-signed-in state (tokens stored, no vault) would be left behind.
+    this.signIns++;
     this.notice = null;
     this.newApi();
     this.accessToken = res.accessToken;
@@ -595,6 +660,7 @@ export class Session {
             keys: res.keys,
           });
         }
+        if (a.turn !== this.turn) throw new VaultError(LOGIN_CANCELLED, "This sign-in was cancelled. Sign in again.");
         // One signed-in user per browser profile: drop other users' refresh tokens.
         this.removeRefreshTokens(res.userId);
         this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
@@ -735,12 +801,15 @@ export class Session {
     void this.deps.clipboard?.clearNow();
     // Shown locked while the server is told (eighth review): no plaintext stays on screen for up to LOGOUT_WAIT_MS.
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
+    const signIns = this.signIns;
     try {
       await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
     } catch {
       // Offline or already revoked: the local sign-out below still happens.
     }
-    await this.endSession(userId);
+    if (this.signIns === signIns) await this.endSession(userId);
+    // Something else ended this session meanwhile and somebody signed in: only what is left of this user goes.
+    else if (this.st.userId !== userId) await this.wipeLocal(userId);
     return true;
   }
 
@@ -815,6 +884,8 @@ export class Session {
   private async rotateNow(password: string, totpCode: string | undefined): Promise<{ recoveryKey: string }> {
     const gen = this.endGen;
     const ended = () => this.endGen !== gen;
+    const outGen = this.outGen;
+    const signedOut = () => this.outGen !== outGen;
     const userId = this.st.userId;
     const account = this.openAccountOrNull();
     const rec = userId ? await this.deps.storage.getAccount(userId) : null;
@@ -823,6 +894,8 @@ export class Session {
     account.signKeys();
     const { authKey, accountKey } = await this.confirmPassword(password);
     let rotated: RotatedAccount | null = null;
+    /** The mark of an earlier unsaved recovery key, before this change put its own in its place (undefined: it didn't). */
+    let earlier: string | null | undefined;
     try {
       await this.syncAndWait();
       if (!ended() && account.personal.status().pending > 0) {
@@ -839,6 +912,7 @@ export class Session {
         held: () => account.heldForRotation(),
         beforeCommit: () => {
           if (ended()) throw new VaultError("session_ended", "The vault was locked, so nothing was changed. Unlock it and try again.");
+          if (earlier === undefined) earlier = this.recoveryMark(userId);
           // Before the commit goes out: a tab closed while it is on its way still leaves the warning behind.
           this.markRecoveryUnsaved(true, userId);
         },
@@ -856,7 +930,7 @@ export class Session {
             }
           : {}),
       });
-      return await this.openRotated(userId, rec, account, accountKey, rotated, ended);
+      return await this.openRotated(userId, rec, account, accountKey, rotated, ended, signedOut);
     } catch (e) {
       if (rotated) {
         // The server has the new key, but this device couldn't open the vault again. Unlocking does, or signing in.
@@ -869,13 +943,17 @@ export class Session {
         this.lock();
         this.noteKey(ROTATION_UNKNOWN);
       } else {
-        // Nothing was changed: there is no new recovery key to warn about.
-        this.markRecoveryUnsaved(false, userId);
+        // Nothing was changed: there is no new recovery key to warn about, but an earlier one may still be unsaved.
+        if (earlier !== undefined) this.markRecoveryUnsaved(earlier !== null, userId, earlier ?? undefined);
         this.resumeBackground();
       }
       throw e;
     } finally {
       accountKey.fill(0);
+      // Signed out while this wrote the new account record and cache: the sign-out may have cleared them before that. The
+      // record can be used to guess the master password offline (security review 2026-12-23, fourth round). Nobody signs
+      // in before this is done (`rotating`).
+      if (rotated && signedOut()) await this.deps.storage.clear(userId).catch(() => undefined);
     }
   }
 
@@ -887,6 +965,7 @@ export class Session {
     oldKey: Uint8Array,
     rotated: RotatedAccount,
     ended: () => boolean,
+    signedOut: () => boolean,
   ): Promise<{ recoveryKey: string }> {
     const { recoveryKey } = rotated;
     this.markRecoveryUnsaved(true, userId);
@@ -907,18 +986,21 @@ export class Session {
     }
     await this.releasing;
     // Another tab that took over meanwhile owns the cache: it has to sign in again, which moves it.
-    const mine = await this.acquireWriter(userId);
-    if (mine) {
+    const mine = !signedOut() && (await this.acquireWriter(userId));
+    if (mine && !signedOut()) {
       await moveCacheToNewKey(this.deps.storage, userId, oldKey, rotated.accountKey);
-      await this.deps.storage.putAccount({
-        ...rec,
-        kdf: rotated.kdf,
-        salt: rotated.salt,
-        wrappedAccountKey: rotated.wrappedAccountKey,
-        accountKeyVersion: rotated.accountKeyVersion,
-        keyIds: await withKeyId(await withKeyId(rec.keyIds, oldKey), rotated.accountKey),
-        keys: rotated.userKeys,
-      });
+      const keyIds = await withKeyId(await withKeyId(rec.keyIds, oldKey), rotated.accountKey);
+      if (!signedOut()) {
+        await this.deps.storage.putAccount({
+          ...rec,
+          kdf: rotated.kdf,
+          salt: rotated.salt,
+          wrappedAccountKey: rotated.wrappedAccountKey,
+          accountKeyVersion: rotated.accountKeyVersion,
+          keyIds,
+          keys: rotated.userKeys,
+        });
+      }
     }
     if (ended()) {
       rotated.accountKey.fill(0);
@@ -980,6 +1062,7 @@ export class Session {
     };
     this.stopBackground();
     this.endGen++;
+    this.outGen++;
     this.notice = null;
     // A warning about an unsaved recovery key stays stored for this user: it is shown at their next sign-in.
     if (this.rotatedRecoveryKey !== null) this.markRecoveryUnsaved(true, userId);
@@ -1409,11 +1492,14 @@ export class Session {
     this.vault = null;
     this.vaultUser = null;
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
+    const signIns = this.signIns;
     try {
       await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
     } catch {
       // A failed logout (offline, a server error) must not stop the rest: the token still goes (eighth review).
     }
+    // Somebody signed in meanwhile (which removed other users' tokens): this session is theirs now.
+    if (this.signIns !== signIns) return;
     this.accessToken = null;
     this.deps.local.removeItem(refreshKey(userId));
     this.set({ phase: "anon", userId: null, email: null });

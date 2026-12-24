@@ -174,3 +174,15 @@ describe("review of the fourth round", () => {
     w.session.dispose();
   });
 });
+
+it("leaving the sign-in page ends the sign-in under way (L9)", async () => {
+  const w = await teamWorld();
+  await w.session.logout(() => true);
+  const cancel = vi.spyOn(w.session, "cancelLogin");
+  const page = renderAt(w.session, "/login");
+  await screen.findByLabelText("Email");
+  cancel.mockClear();
+  page.unmount();
+  expect(cancel).toHaveBeenCalled();
+  w.session.dispose();
+});
