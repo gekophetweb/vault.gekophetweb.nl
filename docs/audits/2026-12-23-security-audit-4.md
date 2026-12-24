@@ -13,7 +13,7 @@
   - In 0.1.36: the rest of L6 (`3165978`).
   - In 0.1.37: the database user, the Android version code, the old Firefox files and the dependencies.
   - In 0.1.38: the signature check in `update.sh` and the limit on item saves.
-  - After 0.1.38: a review of these last fixes, the access test table, and the build and test tools.
+  - In 0.1.39: a review of these last fixes, the access test table, and the build and test tools.
   - The fixes in the apps and the server have regression tests; the shell scripts and the restore steps were tried by hand.
 
 ## Summary
