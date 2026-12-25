@@ -4,7 +4,7 @@ import { fakeBrowser } from "wxt/testing/fake-browser";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { send } from "../../src/messages";
 import { App } from "./App";
-import { itemRow, popupState, stubPermissions, stubTab } from "./screens/test-helpers";
+import { answerRows, itemRow, popupState, stubPermissions, stubTab } from "./screens/test-helpers";
 
 vi.mock("../../src/messages", async (orig) => ({ ...(await orig<object>()), send: vi.fn() }));
 const sendMock = vi.mocked(send);
@@ -81,7 +81,7 @@ describe("App", () => {
     sendMock.mockImplementation((async (req: { type: string; choice?: string }) => {
       if (req.type === "state") return popupState({ phase: "unlocked", vaults, vaultChoice: choice });
       if (req.type === "setVaultChoice") choice = req.choice!;
-      if (req.type === "items") return { suggested: [], items: choice === "t1" ? [team] : [mine, team] };
+      if (req.type === "items") return answerRows({ suggested: [], items: choice === "t1" ? [team] : [mine, team] }, req);
       if (req.type === "folders") return [];
       return undefined;
     }) as never);

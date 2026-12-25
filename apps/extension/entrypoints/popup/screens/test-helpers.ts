@@ -1,7 +1,8 @@
 import { browser } from "wxt/browser";
 import { vi } from "vitest";
 import { newItemPayload } from "@vault/core";
-import type { ItemRow, PopupState } from "../../../src/messages";
+import type { ItemRow, PopupState, Request } from "../../../src/messages";
+import { listView } from "../../../src/views";
 
 export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
 
@@ -53,6 +54,14 @@ export function itemRow(id: string, over: Omit<Partial<ItemRow>, "payload"> & { 
     ...rest,
     payload: newItemPayload({ name: `Item ${id}`, ...payload }),
   };
+}
+
+/** What the background answers with these rows: "items" with what the list shows of them, "item" with one in full. */
+export function answerRows(view: { suggested: ItemRow[]; items: ItemRow[] }, req: { type: string }): unknown {
+  const r = req as Request;
+  if (r.type === "items") return listView(view);
+  if (r.type === "item") return [...view.items, ...view.suggested].find((i) => i.vault === r.vault && i.id === r.id) ?? null;
+  return undefined;
 }
 
 /** Makes `tabs.query` answer with one active tab. */

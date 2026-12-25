@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { generateTotp } from "@vault/core";
-import type { ItemRow as Row } from "../../../src/messages";
+import { generateTotp, type ItemPayload } from "@vault/core";
+import { send, type ItemRow as FullRow, type ListRow as Row } from "../../../src/messages";
 import { copyText } from "./CopyButton";
 import { FillControl } from "./FillControl";
 import { RowMenu, type MenuAction } from "./RowMenu";
@@ -25,7 +25,7 @@ export function ItemRow({
   onEdit: () => void;
   now?: () => number;
 }) {
-  const { name, username, password, totp } = row.payload;
+  const { name, username, password, totp } = row;
   const [note, setNote] = useState<string | null>(null);
   useEffect(() => {
     if (note === null) return;
@@ -33,12 +33,18 @@ export function ItemRow({
     return () => clearTimeout(t);
   }, [note]);
 
-  const copy = (what: string, value: () => string | Promise<string>) => () =>
-    void copyText(value).then((ok) => setNote(ok ? `${what} copied` : `Can't copy the ${what.toLowerCase()}`));
+  // The list holds no secrets, and only the start of a long name: what is copied comes from the item itself.
+  const copy = (what: string, value: (p: ItemPayload) => string | Promise<string> | undefined) => () =>
+    void copyText(async () => {
+      const full = await send<FullRow | null>({ type: "item", vault: row.vault, id: row.id });
+      const text = full && (await value(full.payload));
+      if (!text) throw new Error("gone");
+      return text;
+    }).then((ok) => setNote(ok ? `${what} copied` : `Can't copy the ${what.toLowerCase()}`));
   const actions: MenuAction[] = [
-    ...(username ? [{ label: "Copy username", run: copy("Username", () => username) }] : []),
-    ...(password ? [{ label: "Copy password", run: copy("Password", () => password) }] : []),
-    ...(totp ? [{ label: "Copy 2FA code", run: copy("2FA code", () => generateTotp(totp, now())) }] : []),
+    ...(username ? [{ label: "Copy username", run: copy("Username", (p) => p.username) }] : []),
+    ...(password ? [{ label: "Copy password", run: copy("Password", (p) => p.password) }] : []),
+    ...(totp ? [{ label: "Copy 2FA code", run: copy("2FA code", (p) => p.totp && generateTotp(p.totp, now())) }] : []),
     { label: "Edit", run: onEdit },
   ];
 

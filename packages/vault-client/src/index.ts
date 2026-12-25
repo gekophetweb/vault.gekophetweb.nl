@@ -2,6 +2,8 @@ export {
   CONFLICT_FIELD,
   FOLDER_DELETED_MESSAGE,
   FORKED_SAVE,
+  ITEM_TOO_LARGE,
+  ITEM_TOO_LARGE_MESSAGE,
   STALE_KEY_MESSAGE,
   OLDER_KEY_RESTORE_MESSAGE,
   NO_TEAM_ACCESS_MESSAGE,
@@ -12,7 +14,6 @@ export {
   VAULT_KEY_CHANGE_NEEDED,
   VaultStorageError,
   filterItems,
-  hidesHost,
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,
@@ -24,6 +25,7 @@ export {
   type VaultOptions,
   type VaultStatus,
 } from "./vault.js";
+export { hidesHost } from "@vault/core";
 export { personalCrypto, spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 export {
   MemoryStorage,

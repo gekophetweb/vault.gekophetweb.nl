@@ -50,9 +50,20 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   return total;
 }
 
-/** Hard-deletes a team's whole trash now, whatever its age. The caller holds the team's row lock. */
-export function purgeTeamTrash(tx: Tx, teamId: string): Promise<number> {
-  return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => isNotNull(t.deletedAt));
+/**
+ * Hard-deletes a team's whole trash now, whatever its age, and the live rows `also` names; with `revision` only what
+ * hasn't changed since. The caller holds the team's row lock.
+ */
+export function purgeTeamTrash(
+  tx: Tx,
+  teamId: string,
+  also: { itemIds?: readonly string[] | undefined; folderIds?: readonly string[] | undefined; revision?: number | undefined } = {},
+): Promise<number> {
+  return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => {
+    const named = [...((t === items ? also.itemIds : also.folderIds) ?? [])];
+    const going = named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named));
+    return also.revision === undefined ? going : and(going, lte(t.revision, also.revision));
+  });
 }
 
 /**

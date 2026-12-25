@@ -1172,12 +1172,17 @@ export class FakeServer {
         if (removed > 0) space.purgedRevision = ++space.revision;
         return { removed, kept };
       },
-      emptyTeamTrash: async (teamId) => {
+      emptyTeamTrash: async (teamId, b = {}) => {
         log("emptyTeamTrash " + teamId);
         const { space } = this.access(userId, teamId, true);
+        const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
+        if (named && b.authKey === undefined) throw this.verdict("password_required", "Enter your master password", 403);
+        if (named && b.keyVersion !== space.keyVersion) throw this.verdict("conflict", "The team key has changed", 409);
         let removed = 0;
-        for (const rows of [space.itemRows, space.folderRows] as Map<string, { deletedAt: string | null }>[]) {
-          for (const [id, r] of [...rows]) if (r.deletedAt !== null && rows.delete(id)) removed++;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null; revision: number }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) {
+            if ((r.deletedAt !== null || ids?.includes(id)) && r.revision <= (b.revision ?? Infinity) && rows.delete(id)) removed++;
+          }
         }
         if (removed > 0) space.purgedRevision = ++space.revision;
         return { removed };

@@ -1,5 +1,6 @@
 import {
   ApiError,
+  MAX_PAYLOAD_CHARS,
   type ApiClient,
   type TeamChangeSigner,
   type InviteForMeDto,
@@ -80,7 +81,7 @@ import {
 } from "./team-check.js";
 import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
-import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
+import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, StaleKeyError, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -2791,13 +2792,60 @@ export class VaultAccount {
     return removed;
   }
 
-  /** Deletes a team's trashed items and folders for good (admin); returns how many. */
-  async emptyTrash(teamId: string): Promise<number> {
-    const { removed } = await this.api.emptyTeamTrash(teamId);
+  /**
+   * The team's vault while this device can say what the team's key opens: the team is trusted, on its current key, and
+   * synced since the app was opened. On any other device good items could look closed too.
+   */
+  private judgingVault(teamId: string): Vault | null {
+    const s = this.spaces.get(teamId);
+    if (!this.userKeys || !s?.confirmed || !s.vault || s.anchorMismatch || s.ipRestricted || s.closedHere() || !this.known.has(teamId)) return null;
+    if (s.trustState !== "trusted" && !(s.trustState === "legacy" && !this.signedRosters)) return null;
+    return s.currentKey()?.ref.keyVersion === s.dto.keyVersion && s.vault.pullsDone() > 0 ? s.vault : null;
+  }
+
+  /** The team's rows no key opens (Vault.undecryptable), for `emptyTrash`; none while this device can't be sure. */
+  undecryptable(teamId: string): { itemIds: string[]; folderIds: string[] } {
+    const vault = this.judgingVault(teamId);
+    try {
+      vault?.serverRows(); // throws when they are from before a key change
+      return vault?.undecryptable() ?? { itemIds: [], folderIds: [] };
+    } catch (e) {
+      if (e instanceof StaleKeyError || e instanceof VaultLockedError) return { itemIds: [], folderIds: [] };
+      throw e;
+    }
+  }
+
+  /**
+   * Deletes a team's trashed items and folders for good (admin); returns how many. `also` (from `undecryptable`) goes
+   * with them, with the password: junk that a member's session put there, which no app shows (security review 2026-12-25,
+   * eighth round). Only what still doesn't open right after a sync; the server keeps what changed since.
+   */
+  async emptyTrash(teamId: string, auth?: { authKey: string; totpCode?: string }, also?: { itemIds: string[]; folderIds: string[] }): Promise<number> {
+    const named = also && also.itemIds.length + also.folderIds.length > 0 ? await this.stillClosed(teamId, also) : {};
+    const { removed } = await this.api.emptyTeamTrash(teamId, { ...auth, ...named });
     const vault = this.spaces.get(teamId)?.vault;
     vault?.pullAllNext();
     await vault?.sync();
     return removed;
+  }
+
+  /** What of `also` this device still can't open after a sync, with the key version and revision that holds for. */
+  private async stillClosed(teamId: string, also: { itemIds: string[]; folderIds: string[] }) {
+    const sure = () => {
+      const vault = this.judgingVault(teamId);
+      if (!vault) throw new VaultError(TEAM_UNVERIFIED, "This device can't tell right now which items of this team open. Sync, and check the team on the Teams page, then try again.");
+      return vault;
+    };
+    const before = sure();
+    const pulls = before.pullsDone();
+    await before.sync();
+    const vault = sure();
+    if (vault !== before || vault.pullsDone() === pulls) throw new VaultError("not_synced", "Can't reach the server. Nothing was deleted; try again when you're online.");
+    const { keyVersion } = this.currentKey(teamId).ref;
+    const { revision } = vault.serverRows();
+    const now = vault.undecryptable();
+    const both = (a: string[], b: string[]) => a.filter((id) => b.includes(id));
+    return { itemIds: both(now.itemIds, also.itemIds), folderIds: both(now.folderIds, also.folderIds), keyVersion, revision };
   }
 
   /**
@@ -3468,6 +3516,7 @@ export class VaultAccount {
       // keeps the history.
       const payload = this.team(teamId)?.kind === "personal" ? item.payload : { ...item.payload, passwordHistory: [] };
       const enc = await encryptTeamItem(key, ref, itemId, payload);
+      if (enc.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new VaultError(ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE);
       ready();
       if (this.spaces.get(teamId)?.vault !== vault) throw new VaultError("not_found", "No such team");
       await this.api.moveItemToTeam(itemId, {

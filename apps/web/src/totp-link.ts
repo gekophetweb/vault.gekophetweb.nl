@@ -1,5 +1,5 @@
 import { VaultError, type ItemPayload, type TotpConfig } from "@vault/core";
-import type { DecryptedItem, Vault } from "@vault/vault-client";
+import { ITEM_TOO_LARGE, type DecryptedItem, type Vault } from "@vault/vault-client";
 
 /** Where one imported authenticator account goes: a new item, nowhere, or onto an item that exists. */
 export type LinkChoice = { kind: "new" } | { kind: "skip" } | { kind: "link"; itemId: string };
@@ -121,8 +121,9 @@ export async function runLink(vault: LinkVault, rows: LinkRow[], items: readonly
           out.linked++;
         }
       } catch (e) {
-        if (!(e instanceof VaultError && e.code === "invalid_payload")) throw e;
-        out.skipped.push(`"${r.payload.name || "Untitled"}" was skipped because its data is not valid.`);
+        if (!(e instanceof VaultError && (e.code === "invalid_payload" || e.code === ITEM_TOO_LARGE))) throw e;
+        const why = e.code === ITEM_TOO_LARGE ? "the item would become too large" : "its data is not valid";
+        out.skipped.push(`"${r.payload.name || "Untitled"}" was skipped because ${why}.`);
       }
     }
   };

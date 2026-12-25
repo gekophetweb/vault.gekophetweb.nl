@@ -1,14 +1,14 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { isTeamWarning, unfinishedRemoval, vaultLabel, type Vault } from "@vault/vault-client";
+import { isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
 import { PASSIVE_REQUESTS, type FolderRow, type ItemRow, type ItemsView, type PopupState, type Request, type Response, type VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
-import { awaitingCheckRows, buildItemsView } from "./views";
+import { awaitingCheckRows, buildItemsView, listView } from "./views";
 
 export const PERSONAL = "personal";
 export const PERSONAL_NAME = "My vault";
@@ -162,6 +162,19 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   };
 }
 
+const itemRow = (i: DecryptedItem, { id: vault, name, kind }: VaultOption): ItemRow => {
+  const team = kind === "team";
+  return { id: i.id, vault, vaultName: vaultLabel(name, team), team, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null };
+};
+
+/** One item in full, for its details, the form or a copy; null when it (or its vault) is gone. */
+function item(session: ExtensionSession, vault: string, id: string): ItemRow | null {
+  if (!session.account()) throw new VaultError("locked", "The vault is locked");
+  const { options, vaults } = spaces(session);
+  const found = vaults.get(vault)?.items().find((i) => i.id === id && i.deletedAt === null);
+  return found ? itemRow(found, options.find((o) => o.id === vault)!) : null;
+}
+
 async function items(session: ExtensionSession, query: string, tabUrl: string | null): Promise<ItemsView> {
   if (!session.account()) throw new VaultError("locked", "The vault is locked");
   const { options, vaults } = spaces(session);
@@ -170,14 +183,10 @@ async function items(session: ExtensionSession, query: string, tabUrl: string | 
   const chosen = choice !== "all" && vaults.has(choice) ? [choice] : options.map((o) => o.id);
   const rows: ItemRow[] = [];
   for (const id of chosen) {
-    const { name, kind } = options.find((o) => o.id === id)!;
-    const team = kind === "team";
-    for (const i of vaults.get(id)!.items()) {
-      if (i.deletedAt !== null) continue;
-      rows.push({ id: i.id, vault: id, vaultName: vaultLabel(name, team), team, folderId: i.folderId, revision: i.revision, version: i.version, updatedAt: i.updatedAt, payload: i.payload, match: null });
-    }
+    const option = options.find((o) => o.id === id)!;
+    for (const i of vaults.get(id)!.items()) if (i.deletedAt === null) rows.push(itemRow(i, option));
   }
-  return buildItemsView(rows, query, tabUrl);
+  return listView(buildItemsView(rows, query, tabUrl));
 }
 
 function folders(session: ExtensionSession, vault: string): FolderRow[] {
@@ -259,6 +268,8 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
     }
     case "items":
       return items(session, req.query, req.tabUrl);
+    case "item":
+      return item(session, req.vault, req.id);
     case "folders":
       return folders(session, req.vault);
     case "saveItem": {

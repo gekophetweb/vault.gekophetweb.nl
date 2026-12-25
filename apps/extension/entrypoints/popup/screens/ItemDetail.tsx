@@ -84,7 +84,7 @@ export function ItemDetail({
       </button>
       <h1>{payload.name}</h1>
       <div className="detail-actions">
-        {tabUrl !== null && tabId !== undefined && <FillControl row={row} tabId={tabId} />}
+        {tabUrl !== null && tabId !== undefined && <FillControl row={{ id: row.id, vault: row.vault, name: payload.name }} tabId={tabId} />}
         {openUrl && (
           <button
             type="button"

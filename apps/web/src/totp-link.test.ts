@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { newItemPayload, parseTotpInput, type ItemPayload } from "@vault/core";
+import { VaultError, newItemPayload, parseTotpInput, type ItemPayload } from "@vault/core";
 import type { DecryptedItem } from "@vault/vault-client";
 import { rowProblems, runLink, suggestChoice, suggestRows, type LinkRow } from "./totp-link";
 
@@ -94,5 +94,21 @@ describe("runLink", () => {
     expect(opts).toEqual({ builtOn: gh });
     expect(calls[1]![0]).toBeNull();
     expect(calls).toHaveLength(2);
+  });
+
+  it("goes on without an item that has no room left for the code (security review 2026-12-25, eighth round)", async () => {
+    const full = item({ name: "GitHub", username: "octocat" });
+    const vault = {
+      saveItem: async (id: string | null) => {
+        if (id === full.id) throw new VaultError("item_too_large", "nope");
+        return "new1";
+      },
+    };
+    const rows: LinkRow[] = [
+      { payload: account("GitHub", "octocat"), choice: { kind: "link", itemId: full.id }, replace: false },
+      { payload: account("Slack"), choice: { kind: "new" }, replace: false },
+    ];
+    const out = await runLink(vault as never, rows, [full]);
+    expect(out).toMatchObject({ created: 1, linked: 0, ids: ["new1"], skipped: ['"GitHub" was skipped because the item would become too large.'] });
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { hidesHost as original } from "@vault/vault-client";
+import { hidesHost as original } from "@vault/core";
+import { urlHost } from "./views";
 import { hidesHost, webUrl } from "./web-url";
 
 describe("webUrl", () => {
@@ -60,7 +61,7 @@ describe("webUrl", () => {
     expect(webUrl(url)).toBeNull();
   });
 
-  it("has the rule of vault-client, sign for sign", () => {
+  it("has the rule of core, sign for sign", () => {
     for (const url of ["", "https://", "//a.example", "a.example:80/x", "https:80", "https:80a.example", "https:a.example", "https:///a.example", "https://b@a.example", "https://a.example/@", "a\\b"]) {
       expect(hidesHost(url), url).toBe(original(url));
     }
@@ -70,7 +71,25 @@ describe("webUrl", () => {
     }
   });
 
-  it("still opens a host with letters of other alphabets", () => {
-    expect(webUrl("https://b\u00fccher.example/")).toBe("https://b\u00fccher.example/");
+  it.each([
+    "https://b\u00fccher.example/",
+    "https://B\u00dcCHER.example:8443/a?b#c",
+    "https://b\u0430nk.example/login", // a Cyrillic a
+    "https://bank.example\u2571login.evil.com/", // a line that looks like a slash
+    "https://bank.example\u30ce.evil.com/", // a Katakana letter that does too
+    "https://bank\ua4f8example.evil.com/", // a Lisu letter that looks like a dot
+    "https://\u4f8b\u3048.\u30c6\u30b9\u30c8/",
+    "https://\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444/",
+    "https://\u{1f600}\u{1f4a9}abc.example/",
+    "https://a\uff42c.example/",
+  ])("opens %j under the name a browser gives the host, and shows that (security review 2026-12-25, eighth round)", (url) => {
+    const real = new URL(url); // Node follows the browsers here
+    expect(webUrl(url)).toBe(real.href);
+    expect(urlHost(webUrl(url)!)).toBe(real.hostname);
+  });
+
+  it("refuses a host with a sign that stands for a slash, or a name too long for one", () => {
+    expect(webUrl("https://bank.example\u2100.evil.com/")).toBeNull();
+    expect(webUrl(`https://${"\u00fc".repeat(80)}.example/`)).toBeNull();
   });
 });

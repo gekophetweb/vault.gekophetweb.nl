@@ -88,6 +88,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "generatePassword",
   "generateTotp",
   "halfIndex",
+  "hidesHost",
   "hkdf",
   "hotp",
   "importEncrypted",
