@@ -229,6 +229,8 @@ packages/core, vault-client, api-client   used as they are
   the common case)*.
 
 ### 8.2 Vault switcher and teams
+*(Changed 2026-12-26: the switcher is the list's title and opens a sheet, and search is one row that makes room for its
+results. See `2026-12-26-mobile-compact-list-design.md`.)*
 - At the top of the list: "All vaults" (default), "My vault", each team. List, search and folders follow the
   choice; in "All vaults" each row shows its vault. Remembered on the phone.
 - **Teams on a new device:** as in the extension (§8.2 there): unverified teams show under "Teams to confirm"
