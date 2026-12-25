@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ACCOUNT_LIMIT_FACTOR } from "../src/security/rate-limit.js";
 import { RESENT_BYTES_PER_HOUR, SMALL_SYNC_BYTES, SYNC_BYTES_PER_HOUR, SYNC_RESERVE_PER_HOUR, SYNCS_AT_ONCE, SYNCS_WAITING, syncGate } from "../src/security/sync-gate.js";
 
 describe("sync gate (eighth and ninth review)", () => {
@@ -71,34 +72,38 @@ describe("sync gate (eighth and ninth review)", () => {
     expect(g.spend("a", "a-session", "team", SYNC_BYTES_PER_HOUR)).toBe(true);
   });
 
-  it("what an account's writes make a team's members fetch is limited per account and team, below their sync budget", () => {
+  it("what a session's writes make a team's members fetch is limited per session and team, with a few times that for the account, below their sync budget", () => {
     const now = { t: 0 };
     const g = syncGate(() => new Date(now.t));
-    expect(RESENT_BYTES_PER_HOUR).toBeLessThan(SYNC_BYTES_PER_HOUR / 2);
+    expect(RESENT_BYTES_PER_HOUR * ACCOUNT_LIMIT_FACTOR).toBeLessThan(SYNC_BYTES_PER_HOUR);
     for (let i = 0; i < 4; i++) {
-      expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
+      expect(g.spendWrite("a", "a-session", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
       now.t += 600_000;
     }
-    expect(g.spendWrite("a", "team", 1)).toBe(false);
-    expect(g.spendWrite("b", "team", 1)).toBe(true);
-    expect(g.spendWrite("a", "other", 1)).toBe(true);
+    expect(g.spendWrite("a", "a-session", "team", 1)).toBe(false);
+    expect(g.spendWrite("b", "b-session", "team", 1)).toBe(true);
+    expect(g.spendWrite("a", "a-session", "other", 1)).toBe(true);
+    // Another session of the account has its own (security review 2026-12-25), up to the account's.
+    expect(g.spendWrite("a", "a-second", "team", RESENT_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spendWrite("a", "a-third", "team", RESENT_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spendWrite("a", "a-fourth", "team", 1)).toBe(false);
     // Apart from what the account itself syncs.
     expect(g.spend("a", "a-session", "team", SYNC_BYTES_PER_HOUR)).toBe(true);
     now.t = 3_600_001;
-    expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
+    expect(g.spendWrite("a", "a-session", "team", RESENT_BYTES_PER_HOUR / 4)).toBe(true);
   });
 });
 
-it("after a refused write the account's writes to that team pause for a minute (security review 2026-12-23)", () => {
+it("after a refused write the session's writes to that team pause for a minute (security review 2026-12-23)", () => {
   const now = { t: 0 };
   const g = syncGate(() => new Date(now.t));
-  expect(g.writePaused("a", "team")).toBe(false);
-  expect(g.spendWrite("a", "team", RESENT_BYTES_PER_HOUR)).toBe(true);
-  expect(g.writePaused("a", "team")).toBe(false);
-  expect(g.spendWrite("a", "team", 1)).toBe(false);
-  expect(g.writePaused("a", "team")).toBe(true);
-  expect(g.writePaused("b", "team")).toBe(false);
-  expect(g.writePaused("a", "other")).toBe(false);
+  expect(g.writePaused("a-session", "team")).toBe(false);
+  expect(g.spendWrite("a", "a-session", "team", RESENT_BYTES_PER_HOUR)).toBe(true);
+  expect(g.writePaused("a-session", "team")).toBe(false);
+  expect(g.spendWrite("a", "a-session", "team", 1)).toBe(false);
+  expect(g.writePaused("a-session", "team")).toBe(true);
+  expect(g.writePaused("a-second", "team")).toBe(false);
+  expect(g.writePaused("a-session", "other")).toBe(false);
   now.t += 60_000;
-  expect(g.writePaused("a", "team")).toBe(false);
+  expect(g.writePaused("a-session", "team")).toBe(false);
 });

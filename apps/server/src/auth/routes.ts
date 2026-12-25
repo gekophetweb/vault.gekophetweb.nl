@@ -30,6 +30,10 @@ import {
   signAccessToken,
 } from "./tokens.js";
 
+/** The device name is the client's own words: one plain line, without control or invisible characters (Postgres refuses a NUL). */
+const plainDeviceName = (name: string): string =>
+  name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim() || "An unnamed device";
+
 const emailEq = (email: string) => eq(sql`lower(${users.email})`, email);
 
 /**
@@ -90,8 +94,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /** Tells the owner about a sign-in from a network their account hasn't signed in from lately. */
   async function notifyNewSignIn(to: string, deviceName: string, at: Date): Promise<void> {
-    // The device name is the client's own words: one plain line, kept short.
-    const device = deviceName.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim().slice(0, 80) || "an unnamed device";
+    const device = deviceName.slice(0, 80);
     await sendMail(
       to,
       "New sign-in to your vault",
@@ -395,12 +398,11 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const signedInBefore = newNetwork
       ? (await db.orm.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.userId, u.id), eq(auditLog.event, "login"))).limit(1)).length > 0
       : false;
-    // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts).
-    await rememberNetwork(db, keys.pair, deps.clock());
 
     const now = deps.clock();
     const sessionId = uuidv7();
     const refresh = makeRefreshToken(config.jwtSecret, sessionId);
+    const deviceName = plainDeviceName(b.deviceName);
     // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
     // re-encryption that landed meanwhile signed out every session, and must not miss this one.
     await db.orm.transaction(async (tx) => {
@@ -408,15 +410,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       await tx.insert(sessions).values({
         id: sessionId,
         userId: u.id,
-        deviceName: b.deviceName,
+        deviceName,
         deviceType: b.deviceType,
         refreshTokenHash: refresh.hash,
         createdAt: now,
         lastSeenAt: now,
       });
+      // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts). Only
+      // with the session: a sign-in that failed here made the network a known one, and the next, real one went out
+      // without a mail (security review 2026-12-25, seventh round).
+      await rememberNetwork(tx, keys.pair, now);
     });
+    if (newNetwork && signedInBefore) await notifyNewSignIn(u.email, deviceName, now);
     await audit(db, u.id, "login", req);
-    if (newNetwork && signedInBefore) await notifyNewSignIn(u.email, b.deviceName, now);
     const [k] = await db.orm
       .select({
         publicKey: userKeys.publicKey,

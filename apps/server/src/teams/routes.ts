@@ -1,4 +1,4 @@
-import { syncBusy, type SyncGate } from "../security/sync-gate.js";
+import { inWriteTurn, syncBusy, type SyncGate } from "../security/sync-gate.js";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -9,7 +9,7 @@ import { accountTotpGate } from "../account/routes.js";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, listDetail } from "../audit.js";
 import { verifySecret } from "../auth/password.js";
-import { requireAuth, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
+import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { auditLog, teamInvites, teamKeyLinks, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
@@ -24,7 +24,7 @@ import { hangUp, keepBody, paced, readEnded } from "../security/uploads.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
-import { Stop, UUID, activeMemberships, mountMemberRoutes, sendMail } from "./members.js";
+import { Stop, UUID, activeMemberships, hasOtherAdmin, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
 import { appendRoster } from "./rosters.js";
 import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
 
@@ -186,19 +186,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return UUID.test(id) ? id.toLowerCase() : null;
   };
 
-  /** Runs `fn` in a transaction; a thrown Stop, or a session signed out meanwhile, rolls back and becomes the response. */
-  const inTx = async <T>(c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> => {
-    try {
-      return await db.orm.transaction(async (tx) => {
-        const out = await fn(tx);
-        if (!(await stillSignedIn(tx, c))) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
-        return out;
-      });
-    } catch (e) {
-      if (e instanceof Stop) return e.res;
-      throw e;
-    }
-  };
+  const inTx = <T>(c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> => inTeamTx(deps, c, fn);
 
   // ---- routes with their own body limit ----
   //
@@ -647,13 +635,32 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json({ entries, yourIp: ip ?? null });
   });
 
+  /**
+   * Whether the caller may delete the team: an admin, and from an allowed network unless they are its last admin. Another
+   * admin could allow only an address of their own, make someone an admin and leave: nobody could then leave the team,
+   * change the list, delete the team or delete their account, but with SQL on the server (security review 2026-12-25,
+   * seventh round). Deleting shows nothing of the team, and takes the password (and the 2FA code when on).
+   */
+  const mayDelete = async (t: Tx, userId: string, teamId: string, ip: string | undefined): Promise<boolean> => {
+    try {
+      return (await teamAccess(t, userId, teamId, ip))?.role === "admin";
+    } catch (e) {
+      if (!(e instanceof IpRestricted)) throw e;
+      const [admin] = await t
+        .select({ id: teamMembers.userId })
+        .from(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId), eq(teamMembers.role, "admin"), activeMember));
+      if (!admin || (await hasOtherAdmin(t, teamId, userId))) throw e;
+      return true;
+    }
+  };
+
   app.delete("/:id", accountRateLimit("team-delete", deps), async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const { authKey, totpCode } = await parseBody(c, S.DeleteTeamRequest);
     const userId = c.get("userId");
-    const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
-    if (access?.role !== "admin") return notFound(c);
+    if (!(await db.orm.transaction((t) => mayDelete(t, userId, teamId, clientIp(c))))) return notFound(c);
     const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
     if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
@@ -667,17 +674,20 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // committed while the password was checked wins, and the answer is the unknown-team 404.
       // And only while the account is as the password was checked against, the calling session included: one changed
       // meanwhile (a thief shut out) wins too (security review 2026-12-23).
-      const deleted = await db.orm.transaction(async (t) => {
-        await lockUnchanged(t, u, c.get("sessionId"));
-        const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
-        if (locked.length === 0 || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") return false;
-        await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
-        await t.delete(teams).where(eq(teams.id, teamId));
-        return true;
-      }).catch((e: unknown) => {
+      const deleted = await inWriteTurn(deps.syncGate!, c, () =>
+        db.orm.transaction(async (t) => {
+          await lockUnchanged(t, u, c.get("sessionId"));
+          const locked = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+          if (locked.length === 0 || !(await mayDelete(t, userId, teamId, clientIp(c)))) return false;
+          await auditIn(t, userId, "team_deleted", auditReq(c, deps.config.preloginSecret), teamId);
+          await t.delete(teams).where(eq(teams.id, teamId));
+          return true;
+        }),
+      ).catch((e: unknown) => {
         if (e instanceof AccountChanged) return "changed" as const;
         throw e;
       });
+      if (deleted instanceof Response) return { res: deleted, failed: false };
       if (deleted === "changed") return { res: fail(c, 409, "conflict", ACCOUNT_CHANGED), failed: false };
       return { res: deleted ? c.body(null, 204) : notFound(c), failed: false };
     }, SIGNED_IN);

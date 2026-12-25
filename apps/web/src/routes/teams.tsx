@@ -224,10 +224,10 @@ export function TeamsPage() {
   const closed = signed ? account.teamsAwaitingCheck() : [];
   const awaiting = signed
     ? [
-        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail }])),
+        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail, removable: t.canRemove ? t.admin : undefined }])),
         ...teams
           .filter((t) => t.trustState === "waiting_check")
-          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail })),
+          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail, removable: undefined })),
       ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
@@ -320,6 +320,12 @@ export function TeamsPage() {
                       <>
                         <span className="hint">Waiting for your check with {admin}</span>
                         <span className="hint">Checking takes a minute and makes sure nobody can read the team in your place.</span>
+                        {t.removable && (
+                          <span className="hint">
+                            They changed their own key in this team. If you don&apos;t expect that, you can remove them instead: the team then opens again without
+                            them.
+                          </span>
+                        )}
                       </>
                     )}
                   </div>
@@ -327,6 +333,21 @@ export function TeamsPage() {
                     <button type="button" className="btn btn-small btn-primary" disabled={checking !== null} onClick={() => setChecking(t.id)}>
                       {t.trustState === "conflict" ? "Check again" : "Check with an admin"}
                     </button>
+                    {t.removable && (
+                      <button
+                        type="button"
+                        className="btn btn-small btn-quiet danger"
+                        aria-label={`Remove ${admin}`}
+                        disabled={busy || checking !== null}
+                        onClick={() => {
+                          const who = t.removable!;
+                          if (!window.confirm(`Remove ${admin} from ${name ?? "this team"}?`)) return;
+                          void act(() => account.remove(t.id, who, t.adminEmail ? { emails: new Map([[who, t.adminEmail]]) } : {}));
+                        }}
+                      >
+                        Remove
+                      </button>
+                    )}
                   </div>
                 </li>
               );

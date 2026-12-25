@@ -93,6 +93,8 @@ export type ActivateContext = {
    * a key above version `v` is taken only when it is in `keys`. Its key links prove nothing, nor does a member list.
    */
   vaultRekey?(teamId: string): { v: number; keys: ReadonlySet<string> } | undefined;
+  /** True while this device still has to finish removing `userId` from the team (VaultAccount.remove). */
+  removing?(teamId: string, userId: string): boolean;
   /** What was held of the team before it was dropped from this device (CachedTeams.droppedCounts). */
   droppedCounts?(teamId: string): readonly [string, DroppedRow][] | undefined;
   /** The team's vault is open with them, and saved them. */
@@ -591,7 +593,33 @@ export class TeamSpace {
       this.handover = null;
       return;
     }
-    if (this.trustState !== "conflict" && !this.selfConflict) this.setWaiting(h.admin, me);
+    if (this.trustState !== "conflict" && !this.selfConflict) this.setWaiting(h.with ?? h.admin, me);
+  }
+
+  /**
+   * Who this user checks with again on the team's `newest` list, which the check roots the team on: `waitsFor` (the admin
+   * whose hand-over closed the team, or the one checked before), else the signer of the first list with this user, else
+   * the signer of `newest`; the first of them that is still an admin in it. One rule for the name shown, the check itself
+   * and the members the admin's app offers it for (VaultAccount.membersAwaitingMyCheck): they each had their own, so a
+   * member was sent to an admin whose app didn't offer the check (security review 2026-12-25, seventh round). The code is
+   * tied to `newest` by its hash, so whoever it is vouches for that very list.
+   */
+  async checkPartner(ctx: ActivateContext, newest: SignedRoster, waitsFor: string | undefined): Promise<string> {
+    const isAdmin = (u: string | undefined): u is string =>
+      u !== undefined && u !== ctx.userId && newest.body.members.some((m) => m.userId === u && m.role === "admin");
+    if (isAdmin(waitsFor)) return waitsFor;
+    const first = ctx.signed ? await this.startingSigner(ctx, ctx.signed) : undefined;
+    return isAdmin(first) ? first : newest.body.signer;
+  }
+
+  /** True when every list of `lists` from `seq` on opens here and is signed by `admin`. */
+  private async allSignedBy(admin: string, lists: readonly RosterListDto[], seq: number, keyFor: (v: number) => Promise<Uint8Array | null>): Promise<boolean> {
+    for (const l of lists) {
+      if (l.seq < seq) continue;
+      const key = await keyFor(l.keyVersion);
+      if ((key ? await openList(this.id, l, key) : null)?.body.signer !== admin) return false;
+    }
+    return true;
   }
 
   /**
@@ -905,7 +933,11 @@ export class TeamSpace {
       for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);
       if (result.state === "conflict") {
         sc.noteConflict(this.id);
-        return this.trustConflict(trust, at(), ctx.userId);
+        this.trustConflict(trust, at(), ctx.userId);
+        const newest = this.selfConflict ? null : await this.openListOf(ctx, lists, "newest");
+        newest?.key.fill(0);
+        if (newest) this.checkAdmin = await this.checkPartner(ctx, newest.list, trust.a);
+        return;
       }
       if (result.state === "waiting_check") {
         this.setWaiting(mine ? ctx.userId : result.admin, ctx.userId);
@@ -914,16 +946,31 @@ export class TeamSpace {
       if (result.state === "handover") {
         // The re-check path (`checkWithAdmin`): the user checks the admin's new key, which roots the newest list.
         const mark: HandoverMark = { admin: result.admin, seq: rt.current()!.body.seq + 1, at: trust.at, own: null };
+        // With a newer team key offered, no key change can follow from the list trusted here any more.
+        const replaceable = !d && (await this.allSignedBy(mark.admin, lists, mark.seq, keyFor));
         this.handover = mark;
         this.setWaiting(result.admin, ctx.userId);
         // When this user's own key changed too, the newest list may still name the key it replaced: then the admin
         // has to re-confirm this user before the check can pass (VaultAccount.teamsAwaitingReconfirm).
         const newest = await this.openListOf(ctx, lists, "newest");
         newest?.key.fill(0);
+        const checkWith = newest ? await this.checkPartner(ctx, newest.list, mark.admin) : mark.admin;
         if (!ctx.stillUnlocked()) throw new VaultLockedError();
-        const own = listedEntry(newest?.list, ctx.userId);
-        this.handover = { ...mark, own: canonicalKey(own?.signPublicKey) };
-        return;
+        if (!replaceable || !ctx.removing?.(this.id, mark.admin)) {
+          const own = listedEntry(newest?.list, ctx.userId);
+          this.handover = {
+            ...mark,
+            own: canonicalKey(own?.signPublicKey),
+            ...(checkWith === mark.admin ? {} : { with: checkWith }),
+            ...(replaceable ? { replaceable: true as const } : {}),
+          };
+          this.setWaiting(checkWith, ctx.userId);
+          return;
+        }
+        // This user is removing them, so their word on their own key doesn't matter: the team goes on from the list
+        // trusted here, which the key change without them builds on. Waiting for a check with them instead let any admin
+        // keep the others from ever removing them (security review 2026-12-25, seventh round).
+        this.handover = null;
       }
       if (result.state === "broken") {
         const message =

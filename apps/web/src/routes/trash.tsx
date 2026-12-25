@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { filterItems } from "@vault/vault-client";
+import { ReauthForm } from "../components/ReauthForm";
 import { describeError } from "../errors";
-import { useCurrentSpace, useSession } from "../session-context";
+import { useAccount, useCurrentSpace, useSession, type SpaceView } from "../session-context";
+import { Block } from "./settings-security";
 
 const PURGE_DAYS = 30;
 
@@ -56,6 +58,43 @@ export function TrashPage() {
           })}
         </ul>
       )}
+      {view.team === null && <EmptyTrash view={view} />}
     </section>
+  );
+}
+
+/**
+ * Empties the trash of My vault now. Also what doesn't open: junk that someone with a stolen session uploaded counts
+ * towards the vault's limits, and nothing else in the app can remove it.
+ */
+function EmptyTrash({ view }: { view: SpaceView }) {
+  const account = useAccount();
+  const [withClosed, setWithClosed] = useState(false);
+  const closed = view.vault.undecryptable();
+  const closedCount = closed.itemIds.length + closed.folderIds.length;
+  const trashed = [...view.items, ...view.folders].filter((x) => x.deletedAt !== null).length;
+  if (!account || trashed + closedCount === 0) return null;
+  const those = `${closedCount} ${closed.folderIds.length > 0 ? "items and folders" : closedCount === 1 ? "item" : "items"} that can't be opened`;
+  return (
+    <Block title="Empty trash">
+      <p className="hint">This deletes everything in the trash for good, on all your devices. It can&apos;t be undone.</p>
+      <ReauthForm
+        label="Empty trash"
+        busyLabel="Emptying…"
+        action={async (auth) => {
+          await account.emptyPersonalTrash(auth, withClosed ? closed : undefined);
+          setWithClosed(false);
+        }}
+      >
+        {closedCount > 0 && (
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={withClosed} onChange={(e) => setWithClosed(e.target.checked)} /> Also delete {those}
+            </label>
+            <p className="hint">Your key doesn&apos;t open {closedCount === 1 ? "it" : "them"}: damaged, or put there by someone who had one of your sessions but not your password.</p>
+          </div>
+        )}
+      </ReauthForm>
+    </Block>
   );
 }

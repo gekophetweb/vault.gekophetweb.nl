@@ -1,8 +1,9 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState, type ReactNode } from "react";
 import { Linking, Pressable, ScrollView, Text, View } from "react-native";
+import { urlHost } from "../../src/views";
 import { webUrl } from "../../src/web-url";
-import { Button, ErrorText } from "../../src/ui/components";
+import { Button, ErrorText, Hint } from "../../src/ui/components";
 import { CopyButton } from "../../src/ui/CopyButton";
 import { describeError } from "../../src/ui/errors";
 import { useSession } from "../../src/ui/session-context";
@@ -102,6 +103,7 @@ export default function ItemScreen() {
         <Button title="Edit" style={{ flex: 1 }} onPress={() => router.push({ pathname: "/item/edit", params: { id: row.id, vault: row.vault } })} />
         <Button title="Delete" style={{ flex: 1 }} onPress={() => setConfirmDelete(true)} />
       </View>
+      {openUrl && <Hint>{`Opens ${urlHost(openUrl)}`}</Hint>}
       {confirmDelete && (
         <View accessibilityRole="alert" style={{ gap: 8, padding: 12, borderRadius: SIZES.r, backgroundColor: t.dangerSoft }}>
           <Text style={{ color: t.danger, fontSize: SIZES.text }}>Move this item to the trash?</Text>

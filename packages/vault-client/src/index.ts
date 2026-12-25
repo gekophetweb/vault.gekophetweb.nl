@@ -12,6 +12,7 @@ export {
   VAULT_KEY_CHANGE_NEEDED,
   VaultStorageError,
   filterItems,
+  hidesHost,
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,

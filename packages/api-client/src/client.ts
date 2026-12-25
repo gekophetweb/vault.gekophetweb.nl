@@ -300,6 +300,11 @@ export function createApiClient(opts: ApiClientOptions) {
       call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
+    /** Ends a session that started after this one, which `revokeSession` refuses with `password_required`. */
+    revokeNewerSession: (id: string, b: In<typeof S.RevokeNewerSessionRequest>): Promise<Out<typeof S.RevokeSessionResponse>> =>
+      call("POST", `/api/account/sessions/${enc(id)}/revoke`, b, S.RevokeSessionResponse, true),
+    emptyTrash: (b: In<typeof S.EmptyTrashRequest>): Promise<Out<typeof S.EmptyTrashResponse>> =>
+      call("POST", "/api/account/empty-trash", b, S.EmptyTrashResponse, true),
 
     /** Full sync without `since`; a delta from `since` otherwise, under `epoch` (see SyncRequest). */
     sync: (since?: number, epoch?: string): Promise<Out<typeof S.PersonalSyncResponse>> =>

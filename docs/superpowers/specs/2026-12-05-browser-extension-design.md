@@ -171,7 +171,8 @@ without asking for the password again.
   activity elsewhere)*, checked with `alarms` and also on every background start (the deadline is
   stored, so a stopped background still locks on time).
 - **Session ended by the server** (refresh refused): back to the sign-in screen with a notice, as in
-  the web app.
+  the web app. Locked, the extension has no token to send, so a request still under way then is no such refusal *(changed
+  2026-12-25)*.
 
 ### 8.2 Vault switcher
 - At the top of the popup: "All vaults" (default), "My vault", and each team the user can see,
@@ -204,7 +205,8 @@ without asking for the password again.
   custom fields (hidden ones masked).
 - Copy buttons for username, password, TOTP code and custom field values. Copied secrets are cleared
   from the clipboard after 30 s, as in the web app *(see §11 on how)*.
-- "Open" opens the item's first URL in a new tab.
+- "Open" opens the item's first URL in a new tab, with the host it opens below the buttons. There is none for an address that
+  reads like another one than it opens (`hidesHost`) *(changed 2026-12-25)*.
 - "Fill" (§8.6), "Edit", "Delete" (to the trash, with a confirm).
 
 ### 8.5 Add and edit

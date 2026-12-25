@@ -1246,4 +1246,5 @@ async function closeAccount(account: VaultAccount): Promise<void> {
   await Promise.all(spaces.map((v) => v.idle()));
   account.close();
   await Promise.all(spaces.map((v) => v.idle()));
+  await account.written();
 }

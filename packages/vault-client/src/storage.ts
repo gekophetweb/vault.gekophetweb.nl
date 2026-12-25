@@ -83,8 +83,10 @@ export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (It
 /**
  * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the
  * `at` of the check the account had then, and this user's own signing key in the newest list (TeamSpace.handover).
+ * `with`: who to check with when that isn't `admin` (TeamSpace.checkPartner). `replaceable`: `admin` signed every list
+ * from there on, under the key held here, so a key change that removes them can take the place of those.
  */
-export type HandoverMark = { admin: string; seq: number; at: string; own: string | null };
+export type HandoverMark = { admin: string; seq: number; at: string; own: string | null; with?: string; replaceable?: true };
 
 /** Up to which signed list someone being removed is known to be a member still; null: no signed list then. */
 export type RemovalMark = { seq: number; keyVersion: number } | null;
@@ -241,6 +243,46 @@ export interface VaultStorage {
   listSpaces(userId: string): Promise<string[]>;
   loadTeams(userId: string): Promise<CachedTeams | null>;
   saveTeams(userId: string, v: CachedTeams): Promise<void>;
+}
+
+/**
+ * The storage as one open account and its vaults use it. Closed, it writes nothing more: an account that waited for an
+ * answer when it was closed (a sign-out, a lock) went on once that came, and put its teams back after everything was
+ * removed, or its older record, with an older rollback guard, over that of the account opened after it (security review
+ * 2026-12-25, seventh round).
+ */
+export class AccountStorage implements VaultStorage {
+  private closed = false;
+  private readonly writing = new Set<Promise<void>>();
+
+  constructor(private readonly to: VaultStorage) {}
+
+  close(): void {
+    this.closed = true;
+  }
+
+  /** Resolves once no write is under way (never rejects). */
+  async written(): Promise<void> {
+    while (this.writing.size > 0) await Promise.allSettled([...this.writing]);
+  }
+
+  private write(fn: () => Promise<void>): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    const run = fn();
+    this.writing.add(run);
+    const done = () => void this.writing.delete(run);
+    run.then(done, done);
+    return run;
+  }
+
+  load = (userId: string, spaceId: string) => this.to.load(userId, spaceId);
+  listUsers = () => this.to.listUsers();
+  listSpaces = (userId: string) => this.to.listSpaces(userId);
+  loadTeams = (userId: string) => this.to.loadTeams(userId);
+  save = (userId: string, spaceId: string, v: CachedVault) => this.write(() => this.to.save(userId, spaceId, v));
+  removeSpace = (userId: string, spaceId: string) => this.write(() => this.to.removeSpace(userId, spaceId));
+  clear = (userId: string) => this.write(() => this.to.clear(userId));
+  saveTeams = (userId: string, v: CachedTeams) => this.write(() => this.to.saveTeams(userId, v));
 }
 
 const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;

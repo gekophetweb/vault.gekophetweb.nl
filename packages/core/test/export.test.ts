@@ -72,6 +72,10 @@ describe("encrypted export", () => {
 
   it("rejects non-JSON, wrong format and wrong version with ImportError", async () => {
     await expect(importEncrypted("{nope", "x")).rejects.toBeInstanceOf(ImportError);
+    // An item nested deeper than any app writes, which nothing could save (security review 2026-12-25, seventh round).
+    const deep = JSON.parse('{"0":'.repeat(40) + "1" + "}".repeat(40)) as unknown;
+    const nested = await exportEncrypted({ folders: [], items: [{ id: "i", folderId: null, payload: { ...newItemPayload({ name: "P" }), x: deep } }] }, "correct horse");
+    await expect(importEncrypted(nested, "correct horse")).rejects.toBeInstanceOf(ImportError);
     await expect(importEncrypted(JSON.stringify({ format: "other", version: 1 }), "x")).rejects.toBeInstanceOf(ImportError);
     const json = JSON.parse(await exportEncrypted({ folders: [], items: [] }, "x"));
     await expect(importEncrypted(JSON.stringify({ ...json, version: 2 }), "x")).rejects.toBeInstanceOf(ImportError);
