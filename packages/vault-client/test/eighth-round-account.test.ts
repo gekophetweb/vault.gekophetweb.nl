@@ -219,3 +219,36 @@ describe("a team whose key doesn't open", () => {
     expect(await f.teamsThatDontOpen()).toEqual([]);
   });
 });
+
+describe("emptying the trash of My vault", () => {
+  beforeEach(() => autoVouchNewDevices(true));
+
+  it("leaves what a stolen session put there after the last sync, on every device", async () => {
+    const w = world();
+    const a = await w.open();
+    const bank = await a.personal.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await a.personal.deleteItem(await a.personal.saveItem(null, newItemPayload({ name: "Old" }), null));
+    await a.sync();
+    await w.server.client(A).deleteItem(bank);
+    expect(await a.emptyPersonalTrash(AUTH)).toBe(1);
+    expect(names(a)).toEqual(["Bank"]);
+  });
+
+  it("leaves an item another device repaired after this one said it can't be opened", async () => {
+    const w = world();
+    const a = await w.open();
+    const bank = await a.personal.saveItem(null, newItemPayload({ name: "Bank" }), null);
+    await a.sync();
+    const b = await w.open();
+    const rows = w.server.user(A).personal;
+    rows.itemRows.set(bank, { ...rows.itemRows.get(bank)!, payloadEnc: "v1.AAAAAAAAAAAAAAAA.xx", revision: ++rows.revision });
+    await b.sync();
+    const closed = b.personal.undecryptable();
+    expect(closed.itemIds).toEqual([bank]);
+    await a.sync();
+    await a.sync();
+    expect(await b.emptyPersonalTrash(AUTH, closed)).toBe(0);
+    await a.sync();
+    expect([names(a), names(b)]).toEqual([["Bank"], ["Bank"]]);
+  });
+});

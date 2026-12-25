@@ -411,7 +411,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /** Empties the trash of My vault now, with the items and folders named: with the password, as nothing brings them back. */
   app.post("/empty-trash", auth, changes, async (c) => {
-    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion } = await parseBody(c, S.EmptyTrashRequest);
+    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion, revision } = await parseBody(c, S.EmptyTrashRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
@@ -423,12 +423,13 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       // lockUnchanged holds the version for the transaction. A device with the old key would name every item it has.
       const bad = itemIds.length + folderIds.length > 0 ? accountKeyRefusal(u.accountKeyVersion, accountKeyVersion) : null;
       if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
-      const removed = await db.orm.transaction(async (tx) => {
+      const { removed, kept } = await db.orm.transaction(async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds });
+        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds }, revision);
       });
       if (removed > 0) await audit(db, u.id, "trash_emptied", auditReq(c, config.preloginSecret));
-      return { res: c.json({ removed }), failed: false };
+      // `kept` only for who named a revision: the answer to older apps stays as it was.
+      return { res: c.json(revision === undefined ? { removed } : { removed, kept }), failed: false };
     }, SIGNED_IN);
   });
 

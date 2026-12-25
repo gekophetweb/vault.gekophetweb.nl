@@ -2731,10 +2731,11 @@ export class VaultAccount {
 
   /**
    * Deletes the trash of My vault for good, and the rows of `also` (see Vault.undecryptable); returns how many. With the
-   * password: a stolen session could otherwise destroy what its owner wants back.
+   * password: a stolen session could otherwise destroy what its owner wants back. Only what this device has seen: rows
+   * changed after its last sync stay (security review 2026-12-25, eighth round), so sync, and show what there is, first.
    */
   async emptyPersonalTrash(auth: { authKey: string; totpCode?: string }, also?: { itemIds: string[]; folderIds: string[] }): Promise<number> {
-    const { removed } = await this.api.emptyTrash({ ...auth, ...also });
+    const { removed } = await this.api.emptyTrash({ ...auth, ...also, revision: this.personal.syncedRevision() });
     this.personal.pullAllNext();
     await this.personal.sync();
     return removed;

@@ -115,3 +115,47 @@ describe("earlier space lists", () => {
     expect((await page(s, u.auth)).lists).toEqual([]);
   });
 });
+
+describe("emptying the trash with the revision the device showed", () => {
+  type Row = { id: string; revision: number; deletedAt: string | null };
+  const sync = async (s: Setup, auth: Auth) => (await (await call(s, "GET", "/api/sync", auth)).json()) as { revision: number; items: Row[] };
+  const put = async (s: Setup, auth: Auth, id: string, baseRevision: number | null) => {
+    const r = await call(s, "PUT", `/api/items/${id}`, auth, { baseRevision, folderId: null, wrappedItemKey: enc, payloadEnc: enc, accountKeyVersion: 1 });
+    expect([200, 201]).toContain(r.status);
+    return ((await r.json()) as Row).revision;
+  };
+  const trash = async (s: Setup, auth: Auth, r: Row) =>
+    expect((await call(s, "DELETE", `/api/items/${r.id}`, auth, { baseRevision: r.revision })).status).toBeLessThan(300);
+  const empty = async (s: Setup, auth: Auth, body: object) => {
+    const r = await call(s, "POST", "/api/account/empty-trash", auth, { accountKeyVersion: 1, ...body });
+    expect(r.status).toBe(200);
+    return r.json();
+  };
+
+  it("keeps what another (stolen) session put there since, and says how many", async () => {
+    const s = setup(db);
+    const u = await newUser(s, OWNER);
+    const thief = await signIn(s, u.authKey);
+    const ids = [uuid(), uuid(), uuid()];
+    for (const id of ids) await put(s, u.auth, id, null);
+    await trash(s, u.auth, (await sync(s, u.auth)).items.find((r) => r.id === ids[0])!);
+    const seen = await sync(s, u.auth);
+    for (const r of seen.items.filter((x) => !x.deletedAt)) await trash(s, thief, r);
+    expect(await empty(s, u.auth, { authKey: u.authKey, revision: seen.revision })).toEqual({ removed: 1, kept: 2 });
+    expect((await sync(s, u.auth)).items.map((r) => r.id).sort()).toEqual(ids.slice(1).sort());
+    // An older app names no revision: everything goes, as before.
+    expect(await empty(s, u.auth, { authKey: u.authKey })).toEqual({ removed: 2 });
+  });
+
+  it("keeps a named item another device saved again", async () => {
+    const s = setup(db);
+    const u = await newUser(s, OWNER);
+    const id = uuid();
+    const junk = await put(s, u.auth, id, null);
+    const seen = await sync(s, u.auth);
+    await put(s, u.auth, id, junk);
+    expect(await empty(s, u.auth, { authKey: u.authKey, itemIds: [id], revision: seen.revision })).toEqual({ removed: 0, kept: 1 });
+    expect((await sync(s, u.auth)).items.map((r) => r.id)).toEqual([id]);
+    expect(await empty(s, u.auth, { authKey: u.authKey, itemIds: [id], revision: (await sync(s, u.auth)).revision })).toEqual({ removed: 1, kept: 0 });
+  });
+});

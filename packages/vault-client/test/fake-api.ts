@@ -1114,11 +1114,16 @@ export class FakeServer {
         if (b.itemIds || b.folderIds) underKey(b);
         const space = u().personal;
         let removed = 0;
-        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null }>, string[] | undefined][]) {
-          for (const [id, r] of [...rows]) if ((r.deletedAt !== null || ids?.includes(id)) && rows.delete(id)) removed++;
+        let kept = 0;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null; revision: number }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) {
+            if (r.deletedAt === null && !ids?.includes(id)) continue;
+            if (b.revision !== undefined && r.revision > b.revision) kept++;
+            else if (rows.delete(id)) removed++;
+          }
         }
         if (removed > 0) space.purgedRevision = ++space.revision;
-        return { removed };
+        return { removed, kept };
       },
       emptyTeamTrash: async (teamId) => {
         log("emptyTeamTrash " + teamId);

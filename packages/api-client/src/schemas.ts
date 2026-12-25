@@ -439,8 +439,11 @@ export const EmptyTrashRequest = DeleteAccountRequest.extend({
   folderIds: z.array(Uuid).max(MAX_FOLDERS_PER_USER).optional(),
   /** The account key the caller has, as in PutItemRequest: under another one it can't tell what opens. */
   accountKeyVersion: z.number().int().positive().optional(),
+  /** The revision the caller last synced: rows changed after it stay, as the caller never saw them there. Absent in older apps. */
+  revision: z.number().int().nonnegative().optional(),
 });
-export const EmptyTrashResponse = z.object({ removed: z.number().int().nonnegative() });
+/** `kept`: rows in the trash (or named) that stayed because they changed after `revision`; absent on older servers. */
+export const EmptyTrashResponse = z.object({ removed: z.number().int().nonnegative(), kept: z.number().int().nonnegative().optional() });
 
 // ---- sync / vault ----
 

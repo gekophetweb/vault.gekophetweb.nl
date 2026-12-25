@@ -92,3 +92,30 @@ describe("a vault of the user's own that the account's list lost", () => {
     w.session.dispose();
   });
 });
+
+describe("emptying the trash of My vault", () => {
+  it("asks again when something came into it meanwhile, with the new count", async () => {
+    const server = await fakeServer();
+    const { session } = await signedIn(server);
+    const vault = session.account!.personal;
+    const [bank, old] = [await vault.saveItem(null, newItemPayload({ name: "Bank" }), null), await vault.saveItem(null, newItemPayload({ name: "Old" }), null)];
+    await session.syncAndWait();
+    const st = server.state;
+    const trash = (id: string) => st.items.set(id, { ...st.items.get(id)!, deletedAt: new Date().toISOString(), revision: ++st.revision });
+    trash(old);
+    await session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(session, "/vault/trash");
+    const r = await block("Empty trash");
+    expect(r.getByText(/1 item or folder/)).toBeTruthy();
+    // A stolen session, which this device hears of only once the button is pressed.
+    trash(bank);
+    await user.type(r.getByLabelText("Master password"), server.password);
+    await user.click(r.getByRole("button", { name: "Empty trash" }));
+    expect((await r.findByRole("alert")).textContent).toContain("now holds 2 items and folders");
+    expect([...st.items.keys()].sort()).toEqual([bank, old].sort());
+    await user.click(r.getByRole("button", { name: "Empty trash" }));
+    await waitFor(() => expect(st.items.size).toBe(0));
+    session.dispose();
+  });
+});
