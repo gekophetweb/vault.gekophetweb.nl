@@ -16,6 +16,7 @@ import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, isKnownNe
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
+import { inChangeTurn } from "../security/sync-gate.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
 import {
   EMAIL_TOKEN_TTL_MS,
@@ -405,7 +406,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const deviceName = plainDeviceName(b.deviceName);
     // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
     // re-encryption that landed meanwhile signed out every session, and must not miss this one.
-    await db.orm.transaction(async (tx) => {
+    const busy = await inChangeTurn(deps.syncGate!, c, u.id, () => db.orm.transaction(async (tx) => {
       await lockUnchanged(tx, u);
       await tx.insert(sessions).values({
         id: sessionId,
@@ -420,7 +421,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       // with the session: a sign-in that failed here made the network a known one, and the next, real one went out
       // without a mail (security review 2026-12-25, seventh round).
       await rememberNetwork(tx, keys.pair, now);
-    });
+    }));
+    if (busy) return busy;
     if (newNetwork && signedInBefore) await notifyNewSignIn(u.email, deviceName, now);
     await audit(db, u.id, "login", req);
     const [k] = await db.orm

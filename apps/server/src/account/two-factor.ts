@@ -15,6 +15,7 @@ import {
 } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq } from "../audit.js";
+import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { verifySecret } from "../auth/password.js";
 import { endOtherAccess } from "../auth/sessions.js";
@@ -24,6 +25,7 @@ import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
 import { accountTotpGate, notifyTwoFactor } from "./routes.js";
 import { accountRateLimit } from "../security/rate-limit.js";
+import { inChangeTurn } from "../security/sync-gate.js";
 
 const PERIOD_S = 30;
 const SECRET_BYTES = 20;
@@ -63,12 +65,20 @@ export async function matchTotpStep(
 
 /** Stores the step only if it is newer than the stored one, so two concurrent uses of a code cannot both win. */
 async function claimStep(deps: AppDeps, userId: string, step: number): Promise<boolean> {
-  const rows = await deps.db.orm
-    .update(users)
-    .set({ totpLoginLastStep: step })
-    .where(and(eq(users.id, userId), or(isNull(users.totpLoginLastStep), lt(users.totpLoginLastStep, step))))
-    .returning({ id: users.id });
-  return rows.length > 0;
+  // It writes the user's row, so it waits like the change it is for (that one takes its own turn, after this). Too many
+  // waiting: the code isn't used up, and is refused like a wrong one.
+  const done = await deps.syncGate!.enterChange(userId);
+  if (!done) return false;
+  try {
+    const rows = await deps.db.orm
+      .update(users)
+      .set({ totpLoginLastStep: step })
+      .where(and(eq(users.id, userId), or(isNull(users.totpLoginLastStep), lt(users.totpLoginLastStep, step))))
+      .returning({ id: users.id });
+    return rows.length > 0;
+  } finally {
+    done();
+  }
 }
 
 /** Verifies a login 2FA code for an account with an enabled secret and records the accepted step. */
@@ -104,6 +114,9 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
     return u;
   };
   type User = NonNullable<Awaited<ReturnType<typeof loadUser>>>;
+  /** A change of the user's row, in the account's turn for changes: a Response when too many wait. */
+  const changeTx = <T>(c: Parameters<typeof fail>[0], u: User, fn: (tx: Tx) => Promise<T>) =>
+    inChangeTurn(deps.syncGate!, c, u.id, () => db.orm.transaction(fn));
   const badCode = (c: Parameters<typeof fail>[0]) => fail(c, 401, "totp_invalid", "Invalid code");
 
   const guarded = (c: Parameters<typeof fail>[0], u: User, run: () => Promise<GuardOutcome>) =>
@@ -123,10 +136,11 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       const secret = base32Encode(randomBytes(SECRET_BYTES));
       const pending = await encryptSecret(deps, u.id, secret);
       // Not when the password changed since it was checked: that change drops a pending setup, and must not miss this one.
-      await db.orm.transaction(async (tx) => {
+      const busy = await changeTx(c, u, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set({ totpLoginPendingEnc: pending }).where(eq(users.id, u.id));
       });
+      if (busy) return { res: busy, failed: false };
       await audit(db, u.id, "2fa_setup_started", auditReq(c, config.preloginSecret));
       await notifyTwoFactor(deps, u.email, "setup");
       const otpauthUri = toOtpauthUri({
@@ -156,7 +170,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (step === null) return { res: badCode(c), failed: true };
       // Only the pending secret that was just verified may become live (guards against a concurrent re-setup).
       // A session stolen before 2FA went on must not outlive it: every other session is signed out.
-      const rows = await db.orm.transaction(async (tx) => {
+      const rows = await changeTx(c, u, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         const updated = await tx
           .update(users)
@@ -166,6 +180,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (updated.length > 0) await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
         return updated;
       });
+      if (rows instanceof Response) return { res: rows, failed: false };
       if (rows.length === 0) {
         return { res: fail(c, 409, "conflict", "Setup changed, start again"), failed: false };
       }
@@ -190,7 +205,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
       // The same per-account lock as the other account changes: guesses from many networks are counted together.
       const gate = await accountTotpGate(deps, c, u, u.email, b.code, "account");
       if (gate) return gate.failed ? { res: badCode(c), failed: true } : gate;
-      await db.orm.transaction(async (tx) => {
+      const busy = await changeTx(c, u, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         await tx
           .update(users)
@@ -198,6 +213,7 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
           .where(eq(users.id, u.id));
         await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
       });
+      if (busy) return { res: busy, failed: false };
       await audit(db, u.id, "2fa_disabled", auditReq(c, config.preloginSecret));
       await notifyTwoFactor(deps, u.email, "disabled");
       return { res: c.body(null, 204), failed: false };
