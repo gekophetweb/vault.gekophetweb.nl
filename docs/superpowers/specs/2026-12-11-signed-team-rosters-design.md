@@ -608,3 +608,10 @@ Changes §5.4 and §8.
   stays. The admin to remove is shown apart from the one to check with.
 - **An account's own unreadable lists** (made with a stolen session) are replaced by its next signed key change (`ownListBroken`), never
   below the list the account verified last.
+
+## Security review changes, 2026-12-25, ninth round
+
+Changes §8.
+
+- **A team closed as a conflict stays closed** when the server leaves it out of one list and lists it again: the mark and the hashes it
+  was told by are kept with the dropped team, also over a restart. Only a new check opens it.

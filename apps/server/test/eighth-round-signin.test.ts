@@ -214,7 +214,7 @@ describe("addresses that go on guessing one account's password", () => {
 
   it("don't add up from week to week either", async () => {
     expect(await going(4, EMAIL_WEEK_MS, false)).toBeLessThanOrEqual(9);
-  });
+  }, 90_000); // thousands of tries, one after another
 
   it("don't keep the owner out of a new network once they signed in on their own, also where they mistyped a few times", async () => {
     await ownerSignsIn(start);

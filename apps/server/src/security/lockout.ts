@@ -46,8 +46,10 @@ export const DECAY_HOURS = 24;
 export const KNOWN_NETWORK_DAYS = 90;
 
 /**
- * Failures are tracked per email, not per user, so unknown emails behave exactly like known ones
- * and the lockout never reveals whether an account exists. Only an HMAC of the email is stored.
+ * Failures are tracked per email, not per user, so unknown emails are counted exactly like known ones. Only an HMAC of the
+ * email is stored. *Accepted limit:* the email-wide lock can still tell who has an account. A sign-in starts its count over,
+ * and never waits for it on a network the owner uses, which only happens where there is an account. Seeing that takes
+ * enough wrong tries to lock the address (security review 2026-12-25, ninth round, finding 5).
  */
 export const emailHash = (secret: string, normalizedEmail: string): string =>
   createHmac("sha256", secret).update(normalizedEmail).digest("hex");
