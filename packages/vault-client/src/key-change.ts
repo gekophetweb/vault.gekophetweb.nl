@@ -21,6 +21,7 @@ export function withAccountKeyVersion(api: AccountApi, version: number, onKeyCha
   return {
     ...api,
     putSignKey: (b) => told(api.putSignKey({ ...b, ...v })),
+    ...(api.replaceSignKey ? { replaceSignKey: (b) => told(api.replaceSignKey!({ ...b, ...v })) } : {}),
     putSpaceList: (b) => told(api.putSpaceList({ ...b, ...v })),
     emptyTrash: (b) => told(api.emptyTrash({ ...b, ...v })),
     putItem: (id, b) => told(api.putItem(id, b.teamId === undefined ? { ...b, ...v } : b)),

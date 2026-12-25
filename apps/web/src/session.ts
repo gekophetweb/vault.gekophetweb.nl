@@ -933,6 +933,18 @@ export class Session {
   }
 
   /**
+   * Replaces a signing key on the account that isn't the user's (`VaultAccount.signKeyNotOurs`), with what
+   * `confirmPassword` gave. The caller wipes `accountKey`.
+   */
+  async replaceSignKey(auth: { authKey: string; totpCode?: string }, accountKey: Uint8Array): Promise<void> {
+    const userId = this.st.userId;
+    const account = this.openAccountOrNull();
+    if (!userId || !account) throw new VaultError("not_signed_in", "Unlock the vault first");
+    await account.replaceSignKey(accountKey, { currentAuthKey: auth.authKey, ...(auth.totpCode === undefined ? {} : { totpCode: auth.totpCode }) });
+    await this.cacheKeys(userId, account.userKeysDto());
+  }
+
+  /**
    * After a password change by `userId`: the cached record must match the server's, or the old password would keep
    * unlocking offline. The user is the one who asked, not whoever is signed in once the server answers (security
    * review 2026-12-23): their record would no longer open.

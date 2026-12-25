@@ -251,9 +251,9 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /**
-   * Keys go up with an access token alone (devices do it at unlock, without the password), and are never replaced:
-   * so each upload is logged. A key someone else planted with a stolen token shows on the owner's own devices (they
-   * can't open it: "account keys changed"), and in the safety-number check.
+   * Keys go up with an access token alone (devices do it at unlock, without the password), and none replaces another:
+   * so each upload is logged. A key someone else planted with a stolen token shows on the owner's own devices, as they
+   * can't open it, and in the safety-number check. A signing key is then replaced with the password (POST below).
    */
   const keysUploaded = (c: Context, event: "user_keys_set" | "sign_key_set") =>
     audit(db, c.get("userId") as string, event, auditReq(c, config.preloginSecret));
@@ -283,6 +283,41 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     const [has] = await db.orm.select({ userId: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
     if (!has) return fail(c, 409, "no_keys", "Account has no keypair yet");
     return fail(c, 409, "conflict", "Signing key already exists");
+  });
+
+  /**
+   * Puts the owner's signing key in place of one they can't open: a stolen session can store one while the account has
+   * none, and nobody could replace it (security review 2026-12-25, ninth round). With the password, and the 2FA code
+   * when on. Whoever stored it had a session, so every other one is signed out.
+   */
+  app.post("/sign-key", auth, changes, async (c) => {
+    const b = await parseBody(c, S.ReplaceSignKeyRequest);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
+      if (gate) return gate;
+      const bad = accountKeyRefusal(u.accountKeyVersion, b.accountKeyVersion);
+      if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
+      const done = await changeTx(deps, c, u.id, async (tx) => {
+        await lockUnchanged(tx, u, c.get("sessionId"));
+        const rows = await tx
+          .update(userKeys)
+          .set({ signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig })
+          .where(and(eq(userKeys.userId, u.id), eq(userKeys.signPublicKey, b.replaces)))
+          .returning({ userId: userKeys.userId });
+        if (rows.length > 0) await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
+        return rows.length > 0;
+      });
+      if (done instanceof Response) return { res: done, failed: false };
+      if (!done) return { res: fail(c, 409, "conflict", "The signing key has changed; sign in again"), failed: false };
+      await keysUploaded(c, "sign_key_set");
+      await notifySignKeyReplaced(deps, u.email);
+      return { res: c.body(null, 204), failed: false };
+    }, SIGNED_IN);
   });
 
   /**
@@ -666,6 +701,19 @@ async function notifyRecoveryKeyChanged(deps: AppDeps, email: string): Promise<v
       email,
       "Your recovery key was replaced",
       "A new recovery key was just made for your vault; the old one no longer works.\n\nIf this was not you, change your master password now.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Tells the owner their signing key was replaced. Mail errors never change the response. */
+async function notifySignKeyReplaced(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your signing key was replaced",
+      "The signing key of your vault was just replaced, with your master password, and your other devices were signed out. It vouches for you in teams.\n\nIf this was not you, change your master password now.",
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

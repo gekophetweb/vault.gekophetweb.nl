@@ -304,6 +304,9 @@ export function createApiClient(opts: ApiClientOptions) {
       call("PUT", "/api/account/keys", b, S.PutUserKeysResponse, true),
     putSignKey: (b: In<typeof S.PutSignKeyRequest>): Promise<Out<typeof S.PutSignKeyResponse>> =>
       call("PUT", "/api/account/sign-key", b, S.PutSignKeyResponse, true),
+    /** Signs every other session out, like the other changes of credentials. */
+    replaceSignKey: (b: In<typeof S.ReplaceSignKeyRequest>): Promise<Out<typeof S.ReplaceSignKeyResponse>> =>
+      credentialChange("POST", "/api/account/sign-key", b, S.ReplaceSignKeyResponse),
     /** 409 (ApiError) on a stale baseRevision; its body carries `current`. */
     putSpaceList: (b: In<typeof S.PutSpaceListRequest>): Promise<Out<typeof S.PutSpaceListResponse>> =>
       call("PUT", "/api/account/space-list", b, S.PutSpaceListResponse, true),

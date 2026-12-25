@@ -703,6 +703,32 @@ export function DevicesSection() {
 
 // ---- key fingerprint ----
 
+/** Shown while the account's signing key is someone else's (security review 2026-12-25, ninth round). */
+function ForeignSignKey() {
+  const session = useSession();
+  const account = useAccount();
+  const [done, setDone] = useState(false);
+  if (done) return <p role="status">Your signing key was replaced, and your other devices were signed out.</p>;
+  if (!account?.signKeyNotOurs()) return null;
+  return (
+    <>
+      <p className="form-error" role="alert">
+        The signing key on your account isn&apos;t yours. Someone may have had access to one of your devices. Your items
+        are safe, but you can&apos;t change teams until you replace it.
+      </p>
+      <ReauthForm
+        label="Replace signing key"
+        action={async (auth, accountKey) => {
+          await session.replaceSignKey(auth, accountKey);
+          setDone(true);
+        }}
+      >
+        <p className="hint">This also signs out your other devices.</p>
+      </ReauthForm>
+    </>
+  );
+}
+
 /** The fingerprint of this user's public key, which an admin compares before confirming them into a team. */
 export function SecuritySection() {
   const account = useAccount();
@@ -720,6 +746,7 @@ export function SecuritySection() {
   }, [account]);
   return (
     <Block title="Security">
+      <ForeignSignKey />
       <span className="label">Your key fingerprint</span>
       {failed ? (
         <Alert error="Couldn't show your key fingerprint. Reload the page and try again." />

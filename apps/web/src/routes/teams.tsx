@@ -279,6 +279,12 @@ export function TeamsPage() {
   return (
     <section className="page">
       <h1>Teams</h1>
+      {account?.signKeyNotOurs() && (
+        <p className="form-error" role="alert">
+          The signing key on your account isn&apos;t yours, so you can&apos;t change teams. Replace it under{" "}
+          <Link to="/settings">Settings</Link>, in the Security block.
+        </p>
+      )}
       <p className="lead">
         Share passwords with the people you work with. Team items are encrypted with a key only the team&apos;s members
         hold.

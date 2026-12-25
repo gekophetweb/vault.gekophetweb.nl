@@ -124,7 +124,7 @@ export type AccountApi = Pick<
   | "putSpaceList"
   | "spaceLists"
 > &
-  Partial<Pick<ApiClient, "signsTeamChanges" | "holdTeamWrites">>;
+  Partial<Pick<ApiClient, "signsTeamChanges" | "holdTeamWrites" | "replaceSignKey">>;
 
 export type AccountOptions = {
   api: AccountApi;
@@ -345,6 +345,11 @@ const MAX_LIST_ATTEMPTS = 3;
  * always checked against `encPublicKey`, the X25519 key this device opened (never one the server
  * serves): a mismatch is SIGN_KEY_MISMATCH. When the upload loses to another device (409), the keys
  * are reloaded and the stored one is opened and checked the same way. Other upload failures give `sign: null`.
+ *
+ * So does a stored key this account's key doesn't open (`notOurs`), unless this device had one of its own before (`had`):
+ * someone with a stolen session can store theirs while the account has none, and refusing the whole vault for it locked
+ * the owner out for good (security review 2026-12-25, ninth round). Nothing is trusted because of it: a server gets the
+ * same state by failing the upload, and the account signs nothing until `replaceSignKey`.
  */
 async function ensureSignKeys(
   api: AccountApi,
@@ -353,15 +358,17 @@ async function ensureSignKeys(
   dto: UserKeysDto,
   encPublicKey: Uint8Array,
   reload: (() => Promise<UserKeysDto | null>) | undefined,
-): Promise<{ dto: UserKeysDto; sign: SignKeys | null }> {
+  had: boolean,
+): Promise<{ dto: UserKeysDto; sign: SignKeys | null; notOurs?: true }> {
   const mismatch = () => new VaultError(SIGN_KEY_MISMATCH, "The signing key on the server isn't yours. Don't trust this account's team lists.");
-  const openStored = async (stored: UserKeysDto) => {
+  const openStored = async (stored: UserKeysDto): Promise<{ dto: UserKeysDto; sign: SignKeys | null; notOurs?: true }> => {
     if (!stored.signPublicKey || !stored.signPrivateKeyEnc || !stored.keySig) throw mismatch();
     let sign: SignKeys;
     try {
       sign = await openSignKeys(accountKey, { signPublicKey: stored.signPublicKey, signPrivateKeyEnc: stored.signPrivateKeyEnc });
     } catch {
-      throw mismatch();
+      if (had) throw mismatch();
+      return { dto: stored, sign: null, notOurs: true };
     }
     if (!verifyEncryptionKey(sign.publicKey, userId, encPublicKey, stored.keySig)) {
       sign.privateKey.fill(0);
@@ -451,6 +458,8 @@ export class VaultAccount {
   private userKeys: UserKeys | null;
   /** Null while locked, or unlocked without a signing key (its upload failed: SIGN_KEYS_UNAVAILABLE). */
   private sign: SignKeys | null;
+  /** The stored signing key isn't this account's (see ensureSignKeys). */
+  private foreignSignKey: boolean;
   private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
   readonly signedRosters: boolean;
   /** AccountOptions.rotateSignKey. */
@@ -545,12 +554,13 @@ export class VaultAccount {
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
   private readonly adminEmails = new Map<string, ReadonlyMap<string, string>>();
 
-  private constructor(o: AccountOptions & { storage: AccountStorage }, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
+  private constructor(o: AccountOptions & { storage: AccountStorage }, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, foreignSignKey: boolean, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? true;
     this.rotateSignKey = o.rotateSignKey ?? false;
     this.sign = sign;
+    this.foreignSignKey = foreignSignKey;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
     this.userId = o.userId;
@@ -600,8 +610,9 @@ export class VaultAccount {
       }
     }
     let sign: SignKeys | null;
+    let notOurs: true | undefined;
     try {
-      ({ dto, sign } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys));
+      ({ dto, sign, notOurs } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys, false));
     } catch (err) {
       keys.privateKey.fill(0);
       throw err;
@@ -627,7 +638,7 @@ export class VaultAccount {
       movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map<string, boolean>())),
       ...(o.now ? { now: o.now } : {}),
     });
-    const account = new VaultAccount(o, dto, keys, sign, personal);
+    const account = new VaultAccount(o, dto, keys, sign, notOurs === true, personal);
     self.account = account;
     await account.loadCache();
     return account;
@@ -3562,9 +3573,45 @@ export class VaultAccount {
     this.emit();
   }
 
-  /** The account's signing key (Ed25519). Throws VaultLockedError while locked, SIGN_KEYS_UNAVAILABLE when its upload failed at unlock. */
+  /** True while the account's stored signing key is someone else's: it can't change teams until `replaceSignKey`. */
+  signKeyNotOurs(): boolean {
+    return this.foreignSignKey;
+  }
+
+  /**
+   * Makes a signing key of this account's own and stores it in place of the one that isn't (`signKeyNotOurs`), with the
+   * password (and the 2FA code when on). `accountKey` stays the caller's to wipe.
+   */
+  async replaceSignKey(accountKey: Uint8Array, auth: { currentAuthKey: string; totpCode?: string }): Promise<void> {
+    if (!this.userKeys || this.closed) throw new VaultLockedError();
+    const replaces = this.keysDto.signPublicKey;
+    if (!this.foreignSignKey || !replaces || !this.api.replaceSignKey) throw new VaultError("conflict", "Your signing key is in order already");
+    const gen = this.lockGen;
+    const { keys, upload } = await createSignKeys(accountKey);
+    const mine = { ...upload, keySig: signEncryptionKey(keys, this.userId, this.userKeys.publicKey) };
+    try {
+      await this.api.replaceSignKey({ ...mine, replaces, ...auth });
+    } catch (e) {
+      keys.privateKey.fill(0);
+      throw e;
+    }
+    this.keysDto = { ...this.keysDto, ...mine };
+    this.foreignSignKey = false;
+    // Locked meanwhile: the next unlock opens it.
+    if (this.lockGen !== gen || this.closed) keys.privateKey.fill(0);
+    else this.sign = keys;
+    this.emit();
+  }
+
+  /**
+   * The account's signing key (Ed25519). Throws VaultLockedError while locked, SIGN_KEYS_UNAVAILABLE when its upload failed
+   * at unlock, SIGN_KEY_MISMATCH while the stored one isn't ours.
+   */
   signKeys(): SignKeys {
     if (!this.userKeys) throw new VaultLockedError();
+    if (this.foreignSignKey) {
+      throw new VaultError(SIGN_KEY_MISMATCH, "The signing key on your account isn't yours, so nothing can be changed in teams. Replace it in the web app, under Settings > Security.");
+    }
     if (!this.sign) throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be uploaded yet. Unlock again when online.");
     return this.sign;
   }
@@ -3583,9 +3630,10 @@ export class VaultAccount {
     const stored = userKeys ?? this.keysDto;
     assertSignKeyKept(this.keysDto, stored);
     const keys = await openUserKeys(accountKey, stored);
-    let opened: { dto: UserKeysDto; sign: SignKeys | null };
+    let opened: Awaited<ReturnType<typeof ensureSignKeys>>;
     try {
-      opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys);
+      const had = this.keysDto.signPublicKey !== undefined && !this.foreignSignKey;
+      opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys, had);
     } catch (err) {
       keys.privateKey.fill(0);
       throw err;
@@ -3601,6 +3649,7 @@ export class VaultAccount {
     this.keysDto = opened.dto;
     this.userKeys = keys;
     this.sign = opened.sign;
+    this.foreignSignKey = opened.notOurs === true;
     await this.personal.unlock(personalCrypto(accountKey));
     if (this.lockGen !== gen) {
       this.personal.lock();
