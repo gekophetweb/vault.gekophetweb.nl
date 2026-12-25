@@ -739,14 +739,18 @@ export function SecuritySection() {
 
 // ---- delete account ----
 
+const UNOPENED = Symbol("a team that doesn't open");
+
 /**
  * The team that blocks an account delete (`409 last_admin`): one this user administers alone that
  * still has other members. Null when it can't be told (offline, or the list changed).
  */
-async function lastAdminTeam(session: ReturnType<typeof useSession>): Promise<string | null> {
+async function lastAdminTeam(session: ReturnType<typeof useSession>): Promise<string | typeof UNOPENED | null> {
   const account = session.account;
   const me = session.state().userId;
   if (!account) return null;
+  // First one that doesn't open: nothing else in the app says it is there.
+  if ((await account.teamsThatDontOpen().catch(() => [])).some((t) => t.way === "delete" && (t.memberCount ?? 0) > 1)) return UNOPENED;
   const mine = account.teams().filter((t) => t.role === "admin" && t.memberCount > 1);
   for (const t of mine) {
     try {
@@ -788,7 +792,9 @@ export function DeleteSection({ email, twoFactorEnabled }: { email: string | nul
         if (err instanceof ApiError && err.code === "last_admin") {
           const team = await lastAdminTeam(session);
           throw new Error(
-            team
+            team === UNOPENED
+              ? "You're the only admin of a team that doesn't open and has other members. Go to Teams: you can delete it under \"Teams that don't open\". Then try again."
+              : team
               ? `Make someone else an admin of ${team} or delete the team first.`
               : "Make someone else an admin of your teams or delete them first.",
             { cause: err },

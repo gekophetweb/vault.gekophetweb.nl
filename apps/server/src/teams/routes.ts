@@ -57,6 +57,7 @@ type DtoRow = {
   rosterSeq: number | null;
   memberCount: number;
   ipAllowlist: string[];
+  createdAt: Date;
 };
 
 /** Columns of one membership row joined with its team; accepted and confirmed members both count. */
@@ -72,6 +73,7 @@ const dtoColumns = {
   rosterEnc: teams.rosterEnc,
   rosterSeq: teams.rosterSeq,
   ipAllowlist: teams.ipAllowlist,
+  createdAt: teams.createdAt,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
@@ -102,6 +104,7 @@ function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
     // shape stays byte-identical for release A) and for an accepted member, like the other team fields.
     ...(confirmed && r.rosterSeq !== null ? { rosterSeq: r.rosterSeq } : {}),
     ...(blocked ? { ipRestricted: true } : {}),
+    ...(confirmed ? { createdAt: r.createdAt.toISOString() } : {}),
   };
 }
 

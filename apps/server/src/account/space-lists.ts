@@ -1,0 +1,94 @@
+import { and, desc, eq, lt, sql } from "drizzle-orm";
+import type { SpaceListsResponse } from "@vault/api-client";
+import type { Db } from "../db/client.js";
+import { spaceListHistory, users } from "../db/schema.js";
+import type { Tx } from "../vault/revision.js";
+
+/*
+ * Earlier space lists (security review 2026-12-25, eighth round). A stolen session can put any text in place of the
+ * newest one, as often as it likes; a new device then finds nothing it can open. What is kept must therefore not depend
+ * on how many lists come after a good one.
+ */
+
+/** Longer than a session can last (SESSION_TTL_MS, 30 days): what a thief replaced on the first day is still there at the end. */
+export const SPACE_LISTS_KEPT_MS = 35 * 86_400_000;
+/**
+ * Kept of each day (UTC): the first FIRST_OF_DAY lists that were replaced, which nothing that comes later pushes out, and
+ * the LONGEST_OF_DAY that were the current one longest, so the last list of a busy day isn't lost to a burst after it.
+ */
+export const FIRST_OF_DAY = 4;
+export const LONGEST_OF_DAY = 2;
+/** Most characters kept per account. Over it the largest go first: a list of up to 37 KB (over 100 teams) never does. */
+export const SPACE_LISTS_CHARS = 8 * 1024 * 1024;
+/** Characters in one answer, at least one list. */
+export const SPACE_LISTS_PAGE_CHARS = 1024 * 1024;
+
+/** Keeps the account's current list, which is about to be replaced. The caller holds the user row lock. */
+export async function keepSpaceList(tx: Tx, userId: string, now: Date): Promise<void> {
+  const [u] = await tx
+    .select({ enc: users.spaceListEnc, revision: users.spaceListRevision, accountKeyVersion: users.accountKeyVersion })
+    .from(users)
+    .where(eq(users.id, userId));
+  if (!u?.enc) return;
+  await tx
+    .insert(spaceListHistory)
+    .values({ userId, revision: u.revision, enc: u.enc, accountKeyVersion: u.accountKeyVersion, replacedAt: now })
+    .onConflictDoNothing();
+  // How long one was current is told from the list kept before it: too long after one that wasn't kept, which can only
+  // take the places of LONGEST_OF_DAY.
+  await tx.execute(sql`
+    WITH stood AS (
+      SELECT revision, octet_length(enc) AS n, date_trunc('day', replaced_at AT TIME ZONE 'UTC') AS day,
+        coalesce(replaced_at - lag(replaced_at) OVER (ORDER BY revision), interval '100 years') AS current_for
+      FROM ${spaceListHistory} WHERE user_id = ${userId}
+    ), ranked AS (
+      SELECT revision, n,
+        row_number() OVER (PARTITION BY day ORDER BY revision) AS nth,
+        row_number() OVER (PARTITION BY day ORDER BY current_for DESC, revision) AS longest
+      FROM stood
+    ), sized AS (
+      SELECT revision, sum(n) OVER (ORDER BY n, revision) AS total
+      FROM ranked WHERE nth <= ${FIRST_OF_DAY} OR longest <= ${LONGEST_OF_DAY}
+    )
+    DELETE FROM ${spaceListHistory} WHERE user_id = ${userId}
+      AND revision NOT IN (SELECT revision FROM sized WHERE total <= ${SPACE_LISTS_CHARS})`);
+}
+
+/** The revisions and sizes of one page of the account's earlier lists under its current key, newest first. */
+export async function spaceListPage(tx: Pick<Tx, "select">, userId: string, before: number | undefined): Promise<{ revisions: number[]; chars: number; more: boolean }> {
+  const rows = await tx
+    .select({ revision: spaceListHistory.revision, n: sql<number>`octet_length(${spaceListHistory.enc})` })
+    .from(spaceListHistory)
+    .innerJoin(users, and(eq(users.id, spaceListHistory.userId), eq(users.accountKeyVersion, spaceListHistory.accountKeyVersion)))
+    .where(and(eq(spaceListHistory.userId, userId), before === undefined ? undefined : lt(spaceListHistory.revision, before)))
+    .orderBy(desc(spaceListHistory.revision));
+  const revisions: number[] = [];
+  let chars = 0;
+  for (const r of rows) {
+    if (revisions.length > 0 && chars + r.n > SPACE_LISTS_PAGE_CHARS) break;
+    revisions.push(r.revision);
+    chars += r.n;
+  }
+  return { revisions, chars, more: revisions.length < rows.length };
+}
+
+/** The lists of `spaceListPage`: every revision from the last to the first of it. */
+export async function spaceListsOf(tx: Pick<Tx, "select">, userId: string, revisions: readonly number[]): Promise<SpaceListsResponse["lists"]> {
+  if (revisions.length === 0) return [];
+  const rows = await tx
+    .select({ enc: spaceListHistory.enc, revision: spaceListHistory.revision, replacedAt: spaceListHistory.replacedAt })
+    .from(spaceListHistory)
+    .where(
+      and(
+        eq(spaceListHistory.userId, userId),
+        sql`${spaceListHistory.revision} between ${revisions.at(-1)!} and ${revisions[0]!}`,
+      ),
+    )
+    .orderBy(desc(spaceListHistory.revision));
+  return rows.map((r) => ({ ...r, replacedAt: r.replacedAt.toISOString() }));
+}
+
+/** Drops earlier space lists after SPACE_LISTS_KEPT_MS. */
+export async function purgeSpaceLists(db: Db, now: Date): Promise<void> {
+  await db.orm.delete(spaceListHistory).where(lt(spaceListHistory.replacedAt, new Date(now.getTime() - SPACE_LISTS_KEPT_MS)));
+}

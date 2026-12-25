@@ -296,6 +296,9 @@ export function createApiClient(opts: ApiClientOptions) {
     /** 409 (ApiError) on a stale baseRevision; its body carries `current`. */
     putSpaceList: (b: In<typeof S.PutSpaceListRequest>): Promise<Out<typeof S.PutSpaceListResponse>> =>
       call("PUT", "/api/account/space-list", b, S.PutSpaceListResponse, true),
+    /** Earlier space lists, newest first; from below revision `before`. */
+    spaceLists: (before?: number): Promise<Out<typeof S.SpaceListsResponse>> =>
+      call("GET", `/api/account/space-lists${before === undefined ? "" : `?before=${before}`}`, undefined, S.SpaceListsResponse, true),
     listSessions: ():Promise<Out<typeof S.ListSessionsResponse>> =>
       call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>

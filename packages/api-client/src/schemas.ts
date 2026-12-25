@@ -232,6 +232,13 @@ export const SpaceListConflictBody = z.object({
   current: SpaceListDto.nullable(),
 });
 
+/**
+ * `GET /api/account/space-lists?before=`: earlier space lists the server kept, newest first, for a device that can't open
+ * the newest one and holds none itself. `more`: ask again with `before` the last revision. Not on older servers (404).
+ */
+export const SpaceListsResponse = z.object({ lists: z.array(SpaceListDto.extend({ replacedAt: Iso })), more: z.boolean() });
+export type SpaceListsResponse = z.infer<typeof SpaceListsResponse>;
+
 export const RegisterRequest = z.object({
   email: z.string().email(),
   kdf: KdfParamsDto,
@@ -595,6 +602,8 @@ export const TeamDto = z.object({
    * action answers 403 ip_restricted. Absent otherwise (and on older servers).
    */
   ipRestricted: z.boolean().optional(),
+  /** When the team was made: tells teams without a readable name apart. Absent until confirmed (and on older servers). */
+  createdAt: Iso.optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 

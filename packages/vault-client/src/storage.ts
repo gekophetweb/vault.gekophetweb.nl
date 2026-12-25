@@ -164,6 +164,8 @@ export type CachedTeams = {
   spaceListReceived?: boolean;
   /** The list is from before an account-key change made on another device (SpaceListSync.outdate). */
   spaceListOutdated?: true;
+  /** When this device went back to an earlier list the server kept (SPACE_LIST_RESTORED). */
+  spaceListRestoredAt?: string;
   /**
    * Device vouching (fresh-device rollback design): "unvouched" while this device waits for another of the account's
    * devices to answer its question, "vouched" after. Absent: not decided yet, or a cache from before it (a cache that
