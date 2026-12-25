@@ -2,11 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError } from "@vault/api-client";
-import { generateKey, newItemPayload } from "@vault/core";
+import { encryptTeamItem, generateKey, newItemPayload } from "@vault/core";
 import { MemoryStorage, VaultAccount } from "@vault/vault-client";
 import { USER_ID, installFastArgon2 } from "../test/fake-server";
 import { renderAt } from "../test/render";
-import { B_EMAIL, B_ID, sharedTeam, teamWorld, type TeamWorld } from "../test/teams";
+import { B_EMAIL, B_ID, sharedTeam, teamItem, teamWorld, type TeamWorld } from "../test/teams";
 
 beforeEach(() => {
   installFastArgon2();
@@ -203,6 +203,27 @@ describe("team settings as an admin", () => {
     expect(asked).toHaveBeenCalledWith(expect.stringContaining("1 item"));
     expect(await trash.findByText("The trash is empty.")).toBeTruthy();
     expect(w.world.team(teamId).space.itemRows.size).toBe(0);
+    w.session.dispose();
+  });
+
+  it("deletes what no key opens only when asked, with the password (security review 2026-12-25, eighth round)", async () => {
+    const w = await teamWorld();
+    const teamId = await sharedTeam(w, "Ops", "admin");
+    const keep = await teamItem(w, teamId, "Keep");
+    const junkId = "0190a0a0-0000-7000-8000-000000000001";
+    const sealed = await encryptTeamItem(generateKey(), { teamId, keyVersion: 1 }, junkId, newItemPayload({ name: "x" }));
+    await w.world.client(B_ID).putItem(junkId, { teamId, keyVersion: 1, folderId: null, baseRevision: null, ...sealed });
+    await w.session.syncAndWait();
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    const trash = within(await screen.findByRole("region", { name: "Trash" }));
+    const box = await trash.findByRole("checkbox", { name: "Also delete 1 item that can't be opened" });
+    expect(trash.queryByLabelText("Master password")).toBeNull();
+    await user.click(box);
+    await user.type(trash.getByLabelText("Master password"), w.server.password);
+    await user.click(trash.getByRole("button", { name: "Delete for good" }));
+    await waitFor(() => expect([...w.world.team(teamId).space.itemRows.keys()]).toEqual([keep]));
+    await waitFor(() => expect(trash.queryByRole("checkbox")).toBeNull());
     w.session.dispose();
   });
 

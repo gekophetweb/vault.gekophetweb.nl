@@ -7,6 +7,7 @@ import { ConfirmMember } from "../components/ConfirmMember";
 import { AdminMemberCheck, AdminReconfirmCheck } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
+import { ReauthForm } from "../components/ReauthForm";
 import { describeError } from "../errors";
 import { useAccount, useSession, useSessionState, useTeams, useVaultView } from "../session-context";
 import { Block } from "./settings-security";
@@ -673,6 +674,10 @@ function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }
   const [busy, setBusy] = useState(false);
   const count = view?.items.filter((i) => i.deletedAt !== null).length ?? 0;
   const items = count === 1 ? "1 item" : `${count} items`;
+  const [withClosed, setWithClosed] = useState(false);
+  const closed = account.undecryptable(team.id);
+  const some = (n: number, what: string) => (n === 0 ? [] : [`${n} ${what}${n === 1 ? "" : "s"}`]);
+  const those = [...some(closed.itemIds.length, "item"), ...some(closed.folderIds.length, "folder")].join(" and ");
   const empty = async () => {
     if (busy || !window.confirm(`Delete everything in the trash of ${team.name} (${items}) for good? This can't be undone.`)) return;
     setBusy(true);
@@ -690,10 +695,36 @@ function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }
       <p className="hint">
         {count === 0 ? "The trash is empty." : `${items} in the trash. Members can still open and restore them until they are deleted for good.`}
       </p>
-      <Alert error={error} />
-      <button type="button" className="btn danger" disabled={busy || count === 0} onClick={() => void empty()}>
-        {busy ? "Emptying…" : "Empty trash"}
-      </button>
+      {those !== "" && (
+        <div className="field">
+          <label className="check">
+            <input type="checkbox" checked={withClosed} onChange={(e) => setWithClosed(e.target.checked)} /> Also delete {those} that can&apos;t be opened
+          </label>
+          <p className="hint">
+            The team&apos;s key doesn&apos;t open {those.startsWith("1 ") && !those.includes(" and ") ? "it" : "them"}: damaged, or put there by someone who had a member&apos;s session but not the key. They count towards the team&apos;s
+            limits. This can&apos;t be undone.
+          </p>
+        </div>
+      )}
+      {those !== "" && withClosed ? (
+        <ReauthForm
+          label="Delete for good"
+          busyLabel="Deleting…"
+          action={async (auth) => {
+            await account.emptyTrash(team.id, auth, closed);
+            setWithClosed(false);
+          }}
+        >
+          <p className="hint">{count === 0 ? `This deletes ${those} for good.` : `This deletes everything in the trash (${items}) and ${those} that can't be opened for good.`}</p>
+        </ReauthForm>
+      ) : (
+        <>
+          <Alert error={error} />
+          <button type="button" className="btn danger" disabled={busy || count === 0} onClick={() => void empty()}>
+            {busy ? "Emptying…" : "Empty trash"}
+          </button>
+        </>
+      )}
     </Block>
   );
 }

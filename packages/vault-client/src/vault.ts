@@ -1712,9 +1712,11 @@ export class Vault {
     const seen = res.reset ? this.computeView(false) : null;
     const servedIds = rolledBack ? null : new Set([...res.items.map((i) => i.id), ...res.folders.map((f) => f.id)]);
     const before = seen ? { items: [...seen.items.values()], folders: [...seen.folders.values()] } : null;
-    // A reset for a purge drops what it no longer serves; live rows among them are told (deleted elsewhere, or not).
+    // A reset for a purge drops what it no longer serves; live rows among them are told (deleted elsewhere, or not), but
+    // not junk an admin had removed (undecryptable): this device never had it as an item.
+    const closed = new Set(res.reset && this.key ? this.undecryptable().itemIds : []);
     const droppedLive =
-      res.reset && servedIds ? [...this.srvItems.values()].filter((i) => i.deletedAt === null && !servedIds.has(i.id)).length : 0;
+      res.reset && servedIds ? [...this.srvItems.values()].filter((i) => i.deletedAt === null && !servedIds.has(i.id) && !closed.has(i.id)).length : 0;
     if (res.reset) {
       // Also a trashed row, and one dropped without a word: an older save of it may be served next.
       // And a row served at a lower revision with other content: what is held goes for it without having been compared

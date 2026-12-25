@@ -3,6 +3,7 @@ import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
+import type { z } from "zod";
 import * as S from "@vault/api-client";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
 import { accountTotpGate } from "../account/routes.js";
@@ -31,6 +32,8 @@ import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
 const MAX_BODY_BYTES = 64 * 1024;
 /** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
 const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
+/** `POST /:id/empty-trash`: room for the id of every row a team can have. */
+const EMPTY_TRASH_BODY_BYTES = (S.MAX_ITEMS_PER_USER + S.MAX_FOLDERS_PER_USER) * 40 + 4 * 1024;
 /**
  * Bytes of key change bodies the server may be reading at once, all accounts together (eighth review): each reserves its
  * team's body limit before a byte is read, so neither a few big teams nor many small ones can make it buffer more.
@@ -343,6 +346,66 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     return c.json(out);
   });
 
+  /**
+   * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
+   * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later. Also the live
+   * rows named: junk that no key opens, which a member's session can upload up to those limits, and which stayed when
+   * that member was removed (security review 2026-12-25, eighth round). Those take the password (and the 2FA code when
+   * on), as in My vault: the server can't tell them from any other row.
+   */
+  // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
+  const emptyTrashes = sessionRateLimit("team-empty-trash", {
+    ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
+    ...deps.rateLimits?.teamEmptyTrash,
+    now: deps.clock,
+    refund: blockedByIp,
+  });
+
+  app.post("/:id/empty-trash", emptyTrashes, adminFirst, deps.uploads!(EMPTY_TRASH_BODY_BYTES, tooLarge), async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    // An older app sends nothing, or {}.
+    const b: z.infer<typeof S.EmptyTeamTrashRequest> = (await c.req.text()) === "" ? {} : await parseBody(c, S.EmptyTeamTrashRequest);
+    const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
+    const userId = c.get("userId");
+    /** `u`: the account the password was checked against, when it was. */
+    const empty = async (u?: typeof users.$inferSelect): Promise<Response> => {
+      const out = await inTx(c, async (t) => {
+        if (u) await lockUnchanged(t, u, c.get("sessionId"));
+        if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+        const revision = await nextTeamRevision(t, teamId);
+        if (revision === null) throw new Stop(notFound(c));
+        const access = await teamAccess(t, userId, teamId, clientIp(c));
+        if (access?.role !== "admin") throw new Stop(notFound(c));
+        // A device with an older key opens none of the team's rows, and would name them all.
+        if (named && b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+        const removed = await purgeTeamTrash(t, teamId, b);
+        // Every member's next sync is a full one, so the trash goes from their devices too.
+        if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
+        await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
+        return removed;
+      });
+      return out instanceof Response ? out : c.json({ removed: out });
+    };
+    const { authKey } = b;
+    if (authKey === undefined) return named ? fail(c, 403, "password_required", "Enter your master password to delete these items") : empty();
+    const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
+      if (gate) return gate;
+      try {
+        return { res: await empty(u), failed: false };
+      } catch (e) {
+        if (e instanceof AccountChanged) return { res: fail(c, 409, "conflict", ACCOUNT_CHANGED), failed: false };
+        throw e;
+      }
+    }, SIGNED_IN);
+  });
+
   app.use("*", deps.uploads!(MAX_BODY_BYTES, tooLarge));
 
   app.post("/", async (c) => {
@@ -416,37 +479,6 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     } finally {
       done();
     }
-  });
-
-  /**
-   * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
-   * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later.
-   */
-  // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
-  const emptyTrashes = sessionRateLimit("team-empty-trash", {
-    ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
-    ...deps.rateLimits?.teamEmptyTrash,
-    now: deps.clock,
-    refund: blockedByIp,
-  });
-
-  app.post("/:id/empty-trash", emptyTrashes, async (c) => {
-    const teamId = idParam(c);
-    if (!teamId) return notFound(c);
-    const userId = c.get("userId");
-    const out = await inTx(c, async (t) => {
-      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
-      const revision = await nextTeamRevision(t, teamId);
-      if (revision === null) throw new Stop(notFound(c));
-      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
-      const removed = await purgeTeamTrash(t, teamId);
-      // Every member's next sync is a full one, so the trash goes from their devices too.
-      if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
-      await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
-      return removed;
-    });
-    if (out instanceof Response) return out;
-    return c.json({ removed: out });
   });
 
   /** One team's rows, with the personal sync's delta and reset rules on the team's own cursor. */

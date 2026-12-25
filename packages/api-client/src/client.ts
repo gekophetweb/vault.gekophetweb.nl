@@ -413,9 +413,9 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, {}, S.SuspendMemberResponse, true),
     unsuspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, undefined, S.SuspendMemberResponse, true),
-    /** Deletes the team's trash for good (admin). */
-    emptyTeamTrash: (id: string): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/empty-trash`, {}, S.EmptyTeamTrashResponse, true),
+    /** Deletes the team's trash for good (admin), and the rows `b` names. */
+    emptyTeamTrash: (id: string, b: In<typeof S.EmptyTeamTrashRequest> = {}): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/empty-trash`, b, S.EmptyTeamTrashResponse, true),
     /** Every key chain link above `since` (oldest first), to check a newly sealed team key: the server sends them in pages. */
     teamKeyLinks: async (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> => {
       const links: Out<typeof S.TeamKeyLinksResponse>["links"] = [];

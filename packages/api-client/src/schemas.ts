@@ -826,7 +826,21 @@ export const RemoveMemberResponse = Empty;
  * the key change that removes them, or gives it back. While anyone is suspended a rotation must remove them.
  */
 export const SuspendMemberResponse = Empty;
-/** `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good. */
+/**
+ * `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good, and the live ones
+ * named (ones no device can open, as in EmptyTrashRequest). Naming any takes the password, the 2FA code when on, and the
+ * team's current key version. Older servers delete the trash only.
+ */
+export const EmptyTeamTrashRequest = z.object({
+  authKey: AuthKey.optional(),
+  totpCode: z.string().max(16).optional(),
+  itemIds: z.array(Uuid).max(MAX_ITEMS_PER_USER).optional(),
+  folderIds: z.array(Uuid).max(MAX_FOLDERS_PER_USER).optional(),
+  /** The team key the caller has: under another one it can't tell what opens. */
+  keyVersion: z.number().int().positive().optional(),
+  /** What the caller saw: rows changed after this revision stay. */
+  revision: z.number().int().nonnegative().optional(),
+});
 export const EmptyTeamTrashResponse = z.object({ removed: z.number().int().nonnegative() });
 
 export const TeamAuditEventDto = z.object({
