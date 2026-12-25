@@ -16,7 +16,9 @@ import { DEFAULT_RATE_LIMITS, ipRateLimit, sessionRateLimit } from "../security/
 import { inWriteTurn, syncBusy } from "../security/sync-gate.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
+import { endHold, requireNotHeld } from "./hold.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
+import { teamSignature } from "./signed-change.js";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -52,9 +54,11 @@ export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "las
 /**
  * Open invites someone sent for a team go when they stop being its admin (removed, left, suspended or made a member).
  * Each is logged in the team (team_invite_dropped), so its admins can tell it from a revoke: as `actor`, whoever made
- * the change (the admin who demoted, removed or suspended the sender, or the sender leaving), about the sender.
+ * the change (the admin who demoted, removed or suspended the sender, or the sender leaving), about the sender. So does
+ * their hold on the team's writes, which nobody could end otherwise.
  */
 export async function dropInvitesBy(tx: Tx, teamId: string, sender: string, actor: Actor): Promise<void> {
+  await endHold(tx, teamId, sender);
   const gone = await tx
     .delete(teamInvites)
     .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, sender)))
@@ -463,6 +467,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.ConfirmMemberRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const now = deps.clock();
     const out = await inTx(deps, c, async (t) => {
@@ -475,6 +481,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
       const [k] = await t.select({ publicKey: userKeys.publicKey }).from(userKeys).where(eq(userKeys.userId, target));
       await lockAsAdmin(c, t, userId, teamId);
+      await requireNotHeld(t, teamId, userId, now);
       const [m] = await t
         .select({
           email: users.email,
@@ -524,9 +531,12 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.ReconfirmMemberRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
+      await requireNotHeld(t, teamId, userId, deps.clock());
       // Nobody re-confirms themselves: the check is another admin's.
       if (target === userId) throw new Stop(fail(c, 400, "validation", "Invalid request: you cannot re-confirm yourself"));
       const [m] = await t
@@ -557,9 +567,12 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const target = uuidParam(c, "userId");
     if (!teamId || !target) return nf(c);
     const b = await parseBody(c, S.SetMemberRoleRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
+      await requireNotHeld(t, teamId, userId, deps.clock());
       const [team] = await t
         .select({ keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
         .from(teams)
@@ -724,11 +737,12 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           if (n === 0) return { rosters: [], more: false };
           if (!deps.syncGate!.spend(userId, c.get("sessionId"), `${teamId}:rosters`, bytes)) return "busy" as const;
           const rosters = await t
-            .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc })
+            .select({ seq: teamRosters.seq, keyVersion: teamRosters.keyVersion, rosterEnc: teamRosters.rosterEnc, by: teamRosters.appendedBy })
             .from(teamRosters)
             .where(and(above, lte(teamRosters.seq, sizes[n - 1]!.seq)))
             .orderBy(teamRosters.seq);
-          return { rosters, more: sizes.length > n };
+          // Only their own are marked: the app may then have them replaced (RotateTeamRequest.replaceOwnRosters).
+          return { rosters: rosters.map(({ by, ...r }) => (by === userId ? { ...r, mine: true } : r)), more: sizes.length > n };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },
       );

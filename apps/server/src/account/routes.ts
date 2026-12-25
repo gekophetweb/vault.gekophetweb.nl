@@ -11,6 +11,7 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
+import { teamSignature } from "../teams/signed-change.js";
 import { inWriteTurn } from "../security/sync-gate.js";
 import type { Tx } from "../vault/revision.js";
 import { emptyPersonalTrash } from "../vault/purge.js";
@@ -277,6 +278,15 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     const [has] = await db.orm.select({ userId: userKeys.userId }).from(userKeys).where(eq(userKeys.userId, userId)).limit(1);
     if (!has) return fail(c, 409, "no_keys", "Account has no keypair yet");
     return fail(c, 409, "conflict", "Signing key already exists");
+  });
+
+  /**
+   * The account's app signs its team changes: from now on unsigned ones are refused (teams/signed-change.ts). Signed
+   * itself, so someone with only a session can't lock the owner's older app out of their teams with it.
+   */
+  app.post("/signs-team-changes", auth, async (c) => {
+    const signed = await teamSignature(deps, c, true);
+    return signed instanceof Response ? signed : c.body(null, 204);
   });
 
   /** Replaces the encrypted space list when `baseRevision` is the stored revision; otherwise 409 with the current one. */

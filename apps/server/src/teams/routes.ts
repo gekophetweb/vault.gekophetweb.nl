@@ -25,8 +25,10 @@ import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } fr
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, hasOtherAdmin, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
+import { holdWrites, requireNotHeld } from "./hold.js";
 import { appendRoster } from "./rosters.js";
 import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
+import { teamSignature } from "./signed-change.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
@@ -274,6 +276,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.PutTeamNotesRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
@@ -281,6 +285,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
+      await requireNotHeld(t, teamId, userId, deps.clock());
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -317,6 +322,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
+    // A list is only dropped for someone who has the account's key, never for just a session.
+    if (!signed) b.replaceOwnRosters = false;
     const userId = c.get("userId");
     // Removing yourself is leaving, which has its own route; refuse before anything changes.
     if ((b.removeUserIds ?? []).some((x) => x.toLowerCase() === userId)) {
@@ -533,6 +542,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RenameTeamRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(c, async (t) => {
       // Admin-only; a member or an outsider is answered exactly like a missing team.
@@ -543,6 +554,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // The role too: a demotion that committed while this waited wins.
       const cur = await teamAccess(t, userId, teamId, clientIp(c));
       if (cur?.role !== "admin") throw new Stop(notFound(c));
+      await requireNotHeld(t, teamId, userId, deps.clock());
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -551,6 +563,33 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
     return c.json(out);
+  });
+
+  // Always signed: with only a session, someone could keep stopping everybody else's saves. Each one ends by itself, and
+  // there is a gap before the next (hold.ts).
+  const holds = sessionRateLimit("team-hold-writes", {
+    ...DEFAULT_RATE_LIMITS.teamHoldWrites,
+    ...deps.rateLimits?.teamHoldWrites,
+    now: deps.clock,
+    refund: blockedByIp,
+  });
+  app.post("/:id/hold-writes", holds, async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const signed = await teamSignature(deps, c, true);
+    if (signed instanceof Response) return signed;
+    const userId = c.get("userId");
+    const out = await inTx(c, async (t) => {
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+      // The lock without the revision: raising it would refuse a key change that is on its way.
+      const [locked] = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if (!locked || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+      return holdWrites(t, teamId, userId, deps.clock());
+    });
+    if (out instanceof Response) return out;
+    if ("until" in out) return c.json({ until: out.until.toISOString() });
+    c.header("Retry-After", String(out.retryAfter));
+    return c.json({ code: "rate_limited", message: "The team was held for a key change just now", retryAfter: out.retryAfter }, 429);
   });
 
   // ---- IP allowlist (admins; admins are held to it too) ----
@@ -572,6 +611,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.SetTeamIpAllowlistRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const ip = clientIp(c);
     const userId = c.get("userId");
     // Before any host name is looked up: only this team's admins may have the server ask DNS.
