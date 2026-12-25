@@ -18,5 +18,18 @@ export async function unsyncedCount(storage: VaultStorage, userId: string, open:
   return counts.reduce((n, s) => n + s.pending + s.rejected, 0);
 }
 
+/**
+ * Whether this device holds nothing of `userId` that must outlive a sign-in that fails: no account record, and no changes
+ * that aren't on the server. What such a sign-in wrote goes again, as its record can be used to guess the master password
+ * offline (security review 2026-12-25, eighth round). False when it can't be read.
+ */
+export async function nothingHeld(storage: VaultStorage & { getAccount(userId: string): Promise<unknown> }, userId: string): Promise<boolean> {
+  try {
+    return (await storage.getAccount(userId)) === null && (await unsyncedCount(storage, userId, null)) === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** A space's name as every screen shows it: a team is marked as one, because its admin can name it "My vault" too. */
 export const vaultLabel = (name: string, team: boolean): string => (team ? `Team: ${name}` : name);
