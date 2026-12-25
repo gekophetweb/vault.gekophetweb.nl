@@ -79,7 +79,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
+import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, StaleKeyError, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -519,6 +519,13 @@ export class VaultAccount {
   private readonly droppedCounts = new Map<string, [string, DroppedRow][]>();
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
+  /**
+   * Likewise the teams dropped while closed because another list took the place of a trusted one, and what tells such a
+   * list (TeamSpace.fork, .links; with the ones held: CachedTeams.forks, .listLinks). A server that left one out of a
+   * single list got it open again on the key of an admin who was removed (security review 2026-12-25, ninth round).
+   */
+  private readonly droppedForks = new Map<string, ForkMark>();
+  private readonly droppedLinks = new Map<string, ListLinks>();
   /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
   private readonly droppedOwnErrors = new Map<string, OwnEntryError>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
@@ -1135,6 +1142,10 @@ export class VaultAccount {
         s.seenSigned = this.droppedSigned.has(d.id);
         s.handover = this.droppedHandovers.get(d.id) ?? null;
         this.droppedHandovers.delete(d.id);
+        s.fork = this.droppedForks.get(d.id) ?? null;
+        this.droppedForks.delete(d.id);
+        s.links = this.droppedLinks.get(d.id) ?? null;
+        this.droppedLinks.delete(d.id);
         s.ownEntryError = this.droppedOwnErrors.get(d.id) ?? null;
         this.droppedOwnErrors.delete(d.id);
       }
@@ -1156,6 +1167,8 @@ export class VaultAccount {
     if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
+    if (s?.fork) this.droppedForks.set(teamId, s.fork);
+    if (s?.links) this.droppedLinks.set(teamId, s.links);
     if (s?.ownEntryError) this.droppedOwnErrors.set(teamId, s.ownEntryError);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
     this.spaces.delete(teamId);
@@ -3068,7 +3081,8 @@ export class VaultAccount {
 
   /**
    * The user says a vault `ownVaultsToAccept` lists is theirs, after a warning: the account trusts the key it has now,
-   * and it opens on every device.
+   * and it opens on every device. That key is replaced right away: an account-key change that didn't have the vault in the
+   * list left no mark on it, so someone with the old account key may know it (security review 2026-12-25, ninth round).
    */
   async acceptOwnVault(id: string): Promise<void> {
     this.requireUnlocked();
@@ -3083,6 +3097,7 @@ export class VaultAccount {
       this.keepFloor(id);
       this.tombstones.delete(id);
       this.lists.set(id, { state: "known", kind: "personal", anchor });
+      this.lists.addVaultRekey(id, s.version);
       await this.activate(s);
       await this.saveCache();
       this.emit();
@@ -3763,6 +3778,8 @@ export class VaultAccount {
       for (const [id, mark] of handovers) if (!held.has(id)) this.droppedHandovers.set(id, mark);
       const links = new Map((cached.listLinks ?? []).map(({ teamId, ...l }) => [teamId, l]));
       const forks = new Map((cached.forks ?? []).map(({ teamId, ...f }) => [teamId, f]));
+      for (const [id, l] of links) if (!held.has(id)) this.droppedLinks.set(id, l);
+      for (const [id, f] of forks) if (!held.has(id)) this.droppedForks.set(id, f);
       const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
       for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
       this.checkLevels.load(cached.checkLevels ?? []);
@@ -3851,8 +3868,14 @@ export class VaultAccount {
         ...[...this.droppedHandovers].map(([teamId, mark]) => ({ teamId, ...mark })),
         ...[...this.spaces.values()].flatMap((s) => (s.handover ? [{ teamId: s.id, ...s.handover }] : [])),
       ],
-      listLinks: [...this.spaces.values()].flatMap((s) => (s.links ? [{ teamId: s.id, ...s.links }] : [])),
-      forks: [...this.spaces.values()].flatMap((s) => (s.fork ? [{ teamId: s.id, ...s.fork }] : [])),
+      listLinks: [
+        ...[...this.droppedLinks].map(([teamId, l]) => ({ teamId, ...l })),
+        ...[...this.spaces.values()].flatMap((s) => (s.links ? [{ teamId: s.id, ...s.links }] : [])),
+      ],
+      forks: [
+        ...[...this.droppedForks].map(([teamId, f]) => ({ teamId, ...f })),
+        ...[...this.spaces.values()].flatMap((s) => (s.fork ? [{ teamId: s.id, ...s.fork }] : [])),
+      ],
       ownEntryErrors: [
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),

@@ -397,6 +397,10 @@ export class Session {
   private writer: { userId: string; release: () => void } | null = null;
   /** A lock() or sign-out still finishing: the old vault's saves, then the writer lock's release. */
   private releasing: Promise<void> | null = null;
+  /** The accounts `retire` still waits for: a sign-out closes them at once. */
+  private readonly retiring = new Set<VaultAccount>();
+  /** Sign-outs under way: nothing is unlocked meanwhile. */
+  private signingOut = 0;
   /** An unlock under way (and those before it): a sign-out clears what it wrote only once it is done. */
   private unlocking: Promise<void> | null = null;
   private otherTab = false;
@@ -752,6 +756,9 @@ export class Session {
 
   /** Offline unlock: Argon2 over the cached KDF params, then unwrap the cached account key. */
   async unlock(password: string): Promise<void> {
+    // The unlock page shows while a sign-out waits for the server: what opened then stayed open behind the sign-in page
+    // (security review 2026-12-25, ninth round).
+    if (this.signingOut > 0) throw new VaultError("not_signed_in", "You're being signed out. Sign in again in a moment.");
     const run = this.unlockNow(password);
     const settled = Promise.allSettled([this.unlocking, run]).then(() => undefined);
     this.unlocking = settled;
@@ -848,6 +855,15 @@ export class Session {
     if (!userId) return true;
     const pending = await this.pendingOf(userId);
     if (pending > 0 && !(await confirm(pending))) return false;
+    this.signingOut++;
+    try {
+      return await this.logoutNow(userId);
+    } finally {
+      this.signingOut--;
+    }
+  }
+
+  private async logoutNow(userId: string): Promise<boolean> {
     // The keys go first: the vault is closed while the server is told, however long that takes.
     this.endGen++;
     this.stopBackground();
@@ -1190,23 +1206,15 @@ export class Session {
     this.account = null;
     this.vault = null;
     this.vaultUser = null;
-    if (account) {
-      await attempt(async () => {
-        // Closed, the vaults queue and save nothing more; idle() also waits for a save still
-        // encrypting, so nothing can write this user's slots again after we clear them.
-        const spaces = spacesOf(account);
-        account.close();
-        await Promise.all(spaces.map((v) => v.idle()));
-        await account.written();
-      });
-    }
-    // An unlock this ended may still be writing the account record (security review 2026-12-25, eighth round).
-    await this.unlocking;
-    await attempt(() => (this.replaced(userId, mark) ? undefined : this.deps.storage.clear(userId)));
-    await attempt(async () => {
-      await this.releasing;
-      this.releaseWriter();
-    });
+    // Nothing here waits for the server: one that didn't answer a sync kept the tokens and the vault on this device
+    // (security review 2026-12-25, ninth round).
+    await attempt(() => this.closeNow(account));
+    this.releasing = null;
+    this.releaseWriter();
+    const { unlocking } = this;
+    const signIns = this.signIns;
+    const clear = () => (this.replaced(userId, mark) ? undefined : this.deps.storage.clear(userId));
+    await attempt(clear);
     this.otherTab = false;
     this.accessToken = null;
     await attempt(() => {
@@ -1214,6 +1222,18 @@ export class Session {
       this.removeTokens(userId);
       if ((this.lastUser()?.userId ?? userId) === userId) this.deps.local.removeItem(LAST_USER_KEY);
     });
+    // An unlock this ended may still be writing the account record (security review 2026-12-25, eighth round): that goes
+    // again, now or, when the unlock waits for the server, once it is done. Not if somebody signed in since.
+    const again = () => (this.signIns === signIns && this.deps.local.getItem(refreshKey(userId)) === null ? clear() : undefined);
+    if (unlocking) {
+      let done = false;
+      const late = unlocking.then(async () => {
+        done = true;
+        await attempt(again);
+      });
+      await settleWithin(late, UNLOCK_WAIT_MS);
+      if (!done) await attempt(again);
+    }
     this.set({ phase: "anon", userId: null, email: null });
     return clean;
   }
@@ -1511,6 +1531,8 @@ export class Session {
    */
   private retire(account: VaultAccount): void {
     const prev = this.releasing;
+    const { writer } = this;
+    this.retiring.add(account);
     const run = (async () => {
       await prev;
       const spaces = spacesOf(account);
@@ -1519,13 +1541,23 @@ export class Session {
       await Promise.all(spaces.map((v) => v.idle()));
       await account.written();
       // Not when a newer account of this session took the lock in the meantime.
-      if (!this.openAccountOrNull()) this.releaseWriter();
+      if (!this.openAccountOrNull() && this.writer === writer) this.releaseWriter();
     })();
-    const settled = run.catch(() => undefined);
+    const settled = run.catch(() => undefined).then(() => void this.retiring.delete(account));
     this.releasing = settled;
     void settled.then(() => {
       if (this.releasing === settled) this.releasing = null;
     });
+  }
+
+  /**
+   * Closes `account` and what `retire` still waits for, without letting their saves land: for a sign-out, which clears it
+   * all. Resolves once what they were writing is written; nothing follows it.
+   */
+  private async closeNow(account: VaultAccount | null): Promise<void> {
+    const all = [...new Set([...this.retiring, ...(account ? [account] : [])])];
+    for (const a of all) a.close();
+    await Promise.all(all.map((a) => a.written()));
   }
 
   /**
@@ -1610,11 +1642,14 @@ export class Session {
     const userId = this.st.userId ?? whose;
     const signIns = this.signIns;
     this.signedOutByServer();
+    const closing = this.closeNow(null);
     if (!userId || (!this.rotating && !this.releasing && !this.finishing && !this.unlocking)) return;
     await this.finishing;
     await this.unlocking;
     await this.rotating;
-    await this.releasing;
+    await closing;
+    // A sign-in or unlock that was ended opened an account of its own.
+    await this.closeNow(null);
     if (this.signIns !== signIns || this.lastUser()?.userId === userId || this.deps.local.getItem(refreshKey(userId)) !== null) return;
     await this.deps.storage.clear(userId).catch(() => undefined);
   }
@@ -1694,6 +1729,8 @@ function spacesOf(a: VaultAccount): Vault[] {
 
 /** How long a sign-out waits for the server before it finishes here anyway. */
 export const LOGOUT_WAIT_MS = 5_000;
+/** How long a sign-out waits for an unlock it ended; the device is cleared before that. */
+const UNLOCK_WAIT_MS = 2_000;
 
 /** `p`, or a quiet end after `ms`: a server that never answers can't hold anything open. */
 async function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {

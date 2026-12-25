@@ -238,7 +238,7 @@ describe("a member who keeps saving", () => {
     expect(await code(await hold(w))).toBe("429 rate_limited");
     expect((await w.saveAs(admin)).status).toBe(429);
     expect(await code(await signed(s, admin, w.keys, "PATCH", T, { nameEnc: junk(), keyVersion: 1 }))).toBe("429 rate_limited");
-    expect((await call(s, "POST", `${T}/members/${member.userId}/suspend`, admin.auth)).status).toBe(204);
+    expect((await signed(s, admin, w.keys, "POST", `${T}/members/${member.userId}/suspend`)).status).toBe(204);
     expect((await w.saveAs(admin)).status).toBe(201);
   });
 

@@ -57,6 +57,7 @@ describe("webUrl", () => {
     ["another sign for the dot", "https://bank.example\u3002evil.com"],
     ["a slash that isn't one", "https://bank.example\u2044login.evil.com"],
     ["no scheme, and no host", "//evil.example"],
+    ["a percent-encoded host (ninth round)", "https://github.com%2e%65vil.example"],
   ])("refuses %s: it reads like another address than the one it opens (security review 2026-12-25, seventh round)", (_, url) => {
     expect(webUrl(url)).toBeNull();
   });
