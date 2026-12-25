@@ -29,6 +29,30 @@ describe("App", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("did not answer");
   });
 
+  // The browser reads the popup's files from disk each time, but runs the background and the manifest it loaded earlier.
+  it("offers a restart when the browser still runs an older version, whose answers it can't read", async () => {
+    const user = userEvent.setup();
+    const loaded = vi.fn(() => ({ version: "0.1.28" }));
+    const reload = vi.fn();
+    Object.assign(fakeBrowser.runtime, { getManifest: loaded, reload });
+    // What 0.1.28 answers: no `warnings`, which left the popup blank.
+    const { warnings: _, ...status } = popupState().status;
+    sendMock.mockImplementation((async (req: { type: string }) => (req.type === "state" ? { ...popupState({ phase: "unlocked" }), status } : undefined)) as never);
+    render(<App version="0.1.42" />);
+    expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Vault was updated");
+    expect(screen.getByText(/0\.1\.42/)).toBeTruthy();
+    expect(sendMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Restart Vault" }));
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("opens as usual when the browser runs this version", async () => {
+    Object.assign(fakeBrowser.runtime, { getManifest: () => ({ version: "0.1.42" }) });
+    sendMock.mockResolvedValue(popupState({ phase: "anon" }));
+    render(<App version="0.1.42" />);
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
   it("shows the sign-in form again after Start over", async () => {
     const user = userEvent.setup();
     sendMock.mockImplementation((async (req: { type: string }) => {

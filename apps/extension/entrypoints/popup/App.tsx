@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { send } from "../../src/messages";
+import { Restart, needsRestart } from "./components/Restart";
+import { APP_VERSION } from "./components/VersionLine";
 import { Main } from "./screens/Main";
 import { Settings } from "./screens/Settings";
 import { SignIn } from "./screens/SignIn";
@@ -10,7 +12,11 @@ import { usePopupState } from "./usePopupState";
 /** At most this often: each one rewrites the lock deadline. */
 const ACTIVITY_EVERY_MS = 10_000;
 
-export function App() {
+export function App({ version = APP_VERSION }: { version?: string }) {
+  return needsRestart(version) ? <Restart version={version} /> : <Screens />;
+}
+
+function Screens() {
   const { state, failed, refresh } = usePopupState();
   const [view, setView] = useState<"main" | "settings" | { vault: string }>("main");
   const phase = state?.phase;

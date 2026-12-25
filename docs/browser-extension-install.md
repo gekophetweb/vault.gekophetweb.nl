@@ -24,7 +24,8 @@ This writes two folders:
 | Firefox | `apps/extension/.output/firefox-mv3` |
 
 Leave the folder where it is after installing: the browser loads the extension from it. To update,
-pull the new code and run the build again, then reload the extension as described below.
+pull the new code and run the build again, then reload the extension as described below. If you forget,
+the popup says "Vault was updated" with a **Restart Vault** button, which does the same.
 
 ## 2a. Chrome and Edge
 
