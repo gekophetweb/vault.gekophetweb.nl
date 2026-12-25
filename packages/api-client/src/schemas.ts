@@ -212,6 +212,16 @@ export const PutSignKeyRequest = z.object({
   accountKeyVersion: AccountKeyVersion.optional(),
 });
 export const PutSignKeyResponse = Empty;
+/**
+ * `POST /api/account/sign-key`: puts the account's own signing key in place of `replaces`, one its owner can't open (stored
+ * with a stolen session), after the password and the 2FA code when on.
+ */
+export const ReplaceSignKeyRequest = PutSignKeyRequest.extend({
+  replaces: B64url32,
+  currentAuthKey: AuthKey,
+  totpCode: z.string().max(16).optional(),
+});
+export const ReplaceSignKeyResponse = Empty;
 
 /** The encrypted space list (which spaces the user has joined): v1 EncString, at most 256 KiB. */
 const SpaceListEnc = z

@@ -17,7 +17,8 @@ export function ReauthForm({
 }: {
   label: string;
   busyLabel?: string;
-  action: (auth: { authKey: string; totpCode?: string }) => Promise<void>;
+  /** `accountKey` is wiped once it is done. */
+  action: (auth: { authKey: string; totpCode?: string }, accountKey: Uint8Array) => Promise<void>;
   onCancel?: () => void;
   children?: ReactNode;
 }) {
@@ -37,8 +38,11 @@ export function ReauthForm({
     setError(null);
     try {
       const { authKey, accountKey } = await session.confirmPassword(pw);
-      accountKey.fill(0);
-      await action({ authKey, ...(needCode ? { totpCode: code } : {}) });
+      try {
+        await action({ authKey, ...(needCode ? { totpCode: code } : {}) }, accountKey);
+      } finally {
+        accountKey.fill(0);
+      }
       setPw("");
       setCode("");
     } catch (err) {

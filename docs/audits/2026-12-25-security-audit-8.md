@@ -112,9 +112,10 @@ Rows no key opens count towards the team's limits, aren't shown anywhere and sta
 - **Finding 1:** a team already hit by a junk key change can't be repaired. An account that only uses old apps isn't protected
   until a new app has synced once. Saving over items isn't signed: a member's session can still do that, as a member can.
 - **Finding 1:** a copied signed request can be sent again until its access token ends, 15 minutes at most. That only matters for the
-  team's name, notes and networks, and for role changes without a member list; the others can't be repeated.
+  team's name, notes and networks, for role changes without a member list, and for holding a team's writes, within its limits; the
+  others can't be repeated. *(Corrected in round nine: holding was left out here.)*
 - **Finding 1:** on an account that has no signing key yet, a stolen session can still store one of its own. The owner's devices refuse
-  it, and re-encrypting the vault replaces it.
+  it. *(Corrected in round nine: re-encrypting did not replace it, and the owner was locked out. See finding 1 of that report.)*
 - **Finding 2:** a team, or a vault with other people in it, can't be accepted by hand. An admin has to check with the user or invite
   them again.
 - **Finding 9:** an owner who types five wrong passwords on a new network during such an attack waits 24 hours there, and each further

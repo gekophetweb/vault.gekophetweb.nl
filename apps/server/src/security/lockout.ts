@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, lte, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import type { Tx } from "../vault/revision.js";
 import { loginAttempts, loginEmailShares, loginKnownNetworks } from "../db/schema.js";
@@ -46,8 +46,10 @@ export const DECAY_HOURS = 24;
 export const KNOWN_NETWORK_DAYS = 90;
 
 /**
- * Failures are tracked per email, not per user, so unknown emails behave exactly like known ones
- * and the lockout never reveals whether an account exists. Only an HMAC of the email is stored.
+ * Failures are tracked per email, not per user, so unknown emails are counted exactly like known ones. Only an HMAC of the
+ * email is stored. *Accepted limit:* the email-wide lock can still tell who has an account. A sign-in starts its count over,
+ * and never waits for it on a network the owner uses, which only happens where there is an account. Seeing that takes
+ * enough wrong tries to lock the address (security review 2026-12-25, ninth round, finding 5).
  */
 export const emailHash = (secret: string, normalizedEmail: string): string =>
   createHmac("sha256", secret).update(normalizedEmail).digest("hex");
@@ -170,13 +172,13 @@ export type NetworkNews = "new" | "again" | null;
  * A sign-in from this network, in the transaction that stores its session: exempt from the email-wide lock for the next
  * KNOWN_NETWORK_DAYS. Tells what it was until now.
  */
-export async function rememberNetwork(tx: Tx, pair: string, now: Date): Promise<NetworkNews> {
+export async function rememberNetwork(tx: Tx, userId: string, pair: string, now: Date): Promise<NetworkNews> {
   // Locked, so a device signed out at the same time still counts for the next sign-in.
   const [was] = await tx.select().from(loginKnownNetworks).where(eq(loginKnownNetworks.pairHash, pair)).for("update");
   await tx
     .insert(loginKnownNetworks)
-    .values({ pairHash: pair, lastOkAt: now })
-    .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now, mailAgain: false } });
+    .values({ pairHash: pair, userId, lastOkAt: now })
+    .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { userId, lastOkAt: now, mailAgain: false } });
   if (!was || !isRecent(was.lastOkAt, now)) return "new";
   return was.mailAgain ? "again" : null;
 }
@@ -190,6 +192,18 @@ export async function rememberNetwork(tx: Tx, pair: string, now: Date): Promise<
 export async function mailAgainFor(tx: Tx, networks: (string | null)[], own: string | null): Promise<void> {
   const hashes = [...new Set(networks)].filter((n): n is string => n !== null && n !== own);
   if (hashes.length > 0) await tx.update(loginKnownNetworks).set({ mailAgain: true }).where(inArray(loginKnownNetworks.pairHash, hashes));
+}
+
+/**
+ * The same for every network of the account but `own`, when its password, 2FA or key changed. Not by the sessions: those
+ * are gone within a day of signing out, long before a network is no longer a known one, so a thief who had signed out by
+ * themself was never mailed about again (security review 2026-12-25, ninth round).
+ */
+export async function mailAgainForAll(tx: Tx, userId: string, own: string | null): Promise<void> {
+  await tx
+    .update(loginKnownNetworks)
+    .set({ mailAgain: true })
+    .where(and(eq(loginKnownNetworks.userId, userId), own === null ? undefined : ne(loginKnownNetworks.pairHash, own)));
 }
 
 /** Counts one attempt towards what this network may add to the email-wide counter this week; false when that is used up. */

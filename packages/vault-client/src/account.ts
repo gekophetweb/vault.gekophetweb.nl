@@ -79,7 +79,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
+import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, StaleKeyError, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -124,7 +124,7 @@ export type AccountApi = Pick<
   | "putSpaceList"
   | "spaceLists"
 > &
-  Partial<Pick<ApiClient, "signsTeamChanges" | "holdTeamWrites">>;
+  Partial<Pick<ApiClient, "signsTeamChanges" | "holdTeamWrites" | "replaceSignKey">>;
 
 export type AccountOptions = {
   api: AccountApi;
@@ -345,6 +345,11 @@ const MAX_LIST_ATTEMPTS = 3;
  * always checked against `encPublicKey`, the X25519 key this device opened (never one the server
  * serves): a mismatch is SIGN_KEY_MISMATCH. When the upload loses to another device (409), the keys
  * are reloaded and the stored one is opened and checked the same way. Other upload failures give `sign: null`.
+ *
+ * So does a stored key this account's key doesn't open (`notOurs`), unless this device had one of its own before (`had`):
+ * someone with a stolen session can store theirs while the account has none, and refusing the whole vault for it locked
+ * the owner out for good (security review 2026-12-25, ninth round). Nothing is trusted because of it: a server gets the
+ * same state by failing the upload, and the account signs nothing until `replaceSignKey`.
  */
 async function ensureSignKeys(
   api: AccountApi,
@@ -353,15 +358,17 @@ async function ensureSignKeys(
   dto: UserKeysDto,
   encPublicKey: Uint8Array,
   reload: (() => Promise<UserKeysDto | null>) | undefined,
-): Promise<{ dto: UserKeysDto; sign: SignKeys | null }> {
+  had: boolean,
+): Promise<{ dto: UserKeysDto; sign: SignKeys | null; notOurs?: true }> {
   const mismatch = () => new VaultError(SIGN_KEY_MISMATCH, "The signing key on the server isn't yours. Don't trust this account's team lists.");
-  const openStored = async (stored: UserKeysDto) => {
+  const openStored = async (stored: UserKeysDto): Promise<{ dto: UserKeysDto; sign: SignKeys | null; notOurs?: true }> => {
     if (!stored.signPublicKey || !stored.signPrivateKeyEnc || !stored.keySig) throw mismatch();
     let sign: SignKeys;
     try {
       sign = await openSignKeys(accountKey, { signPublicKey: stored.signPublicKey, signPrivateKeyEnc: stored.signPrivateKeyEnc });
     } catch {
-      throw mismatch();
+      if (had) throw mismatch();
+      return { dto: stored, sign: null, notOurs: true };
     }
     if (!verifyEncryptionKey(sign.publicKey, userId, encPublicKey, stored.keySig)) {
       sign.privateKey.fill(0);
@@ -451,6 +458,8 @@ export class VaultAccount {
   private userKeys: UserKeys | null;
   /** Null while locked, or unlocked without a signing key (its upload failed: SIGN_KEYS_UNAVAILABLE). */
   private sign: SignKeys | null;
+  /** The stored signing key isn't this account's (see ensureSignKeys). */
+  private foreignSignKey: boolean;
   private readonly reloadUserKeys: (() => Promise<UserKeysDto | null>) | undefined;
   readonly signedRosters: boolean;
   /** AccountOptions.rotateSignKey. */
@@ -510,6 +519,13 @@ export class VaultAccount {
   private readonly droppedCounts = new Map<string, [string, DroppedRow][]>();
   /** Likewise the teams dropped while closed at an admin's hand-over (with the ones held: CachedTeams.handovers). */
   private readonly droppedHandovers = new Map<string, HandoverMark>();
+  /**
+   * Likewise the teams dropped while closed because another list took the place of a trusted one, and what tells such a
+   * list (TeamSpace.fork, .links; with the ones held: CachedTeams.forks, .listLinks). A server that left one out of a
+   * single list got it open again on the key of an admin who was removed (security review 2026-12-25, ninth round).
+   */
+  private readonly droppedForks = new Map<string, ForkMark>();
+  private readonly droppedLinks = new Map<string, ListLinks>();
   /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
   private readonly droppedOwnErrors = new Map<string, OwnEntryError>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
@@ -545,12 +561,13 @@ export class VaultAccount {
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
   private readonly adminEmails = new Map<string, ReadonlyMap<string, string>>();
 
-  private constructor(o: AccountOptions & { storage: AccountStorage }, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
+  private constructor(o: AccountOptions & { storage: AccountStorage }, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, foreignSignKey: boolean, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? true;
     this.rotateSignKey = o.rotateSignKey ?? false;
     this.sign = sign;
+    this.foreignSignKey = foreignSignKey;
     this.writeTeamAnchors = o.writeTeamAnchors ?? true;
     this.storage = o.storage;
     this.userId = o.userId;
@@ -600,8 +617,9 @@ export class VaultAccount {
       }
     }
     let sign: SignKeys | null;
+    let notOurs: true | undefined;
     try {
-      ({ dto, sign } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys));
+      ({ dto, sign, notOurs } = await ensureSignKeys(o.api, o.accountKey, o.userId, dto, keys.publicKey, o.reloadUserKeys, false));
     } catch (err) {
       keys.privateKey.fill(0);
       throw err;
@@ -627,7 +645,7 @@ export class VaultAccount {
       movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map<string, boolean>())),
       ...(o.now ? { now: o.now } : {}),
     });
-    const account = new VaultAccount(o, dto, keys, sign, personal);
+    const account = new VaultAccount(o, dto, keys, sign, notOurs === true, personal);
     self.account = account;
     await account.loadCache();
     return account;
@@ -1124,6 +1142,10 @@ export class VaultAccount {
         s.seenSigned = this.droppedSigned.has(d.id);
         s.handover = this.droppedHandovers.get(d.id) ?? null;
         this.droppedHandovers.delete(d.id);
+        s.fork = this.droppedForks.get(d.id) ?? null;
+        this.droppedForks.delete(d.id);
+        s.links = this.droppedLinks.get(d.id) ?? null;
+        this.droppedLinks.delete(d.id);
         s.ownEntryError = this.droppedOwnErrors.get(d.id) ?? null;
         this.droppedOwnErrors.delete(d.id);
       }
@@ -1145,6 +1167,8 @@ export class VaultAccount {
     if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
+    if (s?.fork) this.droppedForks.set(teamId, s.fork);
+    if (s?.links) this.droppedLinks.set(teamId, s.links);
     if (s?.ownEntryError) this.droppedOwnErrors.set(teamId, s.ownEntryError);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
     this.spaces.delete(teamId);
@@ -3057,7 +3081,8 @@ export class VaultAccount {
 
   /**
    * The user says a vault `ownVaultsToAccept` lists is theirs, after a warning: the account trusts the key it has now,
-   * and it opens on every device.
+   * and it opens on every device. That key is replaced right away: an account-key change that didn't have the vault in the
+   * list left no mark on it, so someone with the old account key may know it (security review 2026-12-25, ninth round).
    */
   async acceptOwnVault(id: string): Promise<void> {
     this.requireUnlocked();
@@ -3072,6 +3097,7 @@ export class VaultAccount {
       this.keepFloor(id);
       this.tombstones.delete(id);
       this.lists.set(id, { state: "known", kind: "personal", anchor });
+      this.lists.addVaultRekey(id, s.version);
       await this.activate(s);
       await this.saveCache();
       this.emit();
@@ -3562,9 +3588,45 @@ export class VaultAccount {
     this.emit();
   }
 
-  /** The account's signing key (Ed25519). Throws VaultLockedError while locked, SIGN_KEYS_UNAVAILABLE when its upload failed at unlock. */
+  /** True while the account's stored signing key is someone else's: it can't change teams until `replaceSignKey`. */
+  signKeyNotOurs(): boolean {
+    return this.foreignSignKey;
+  }
+
+  /**
+   * Makes a signing key of this account's own and stores it in place of the one that isn't (`signKeyNotOurs`), with the
+   * password (and the 2FA code when on). `accountKey` stays the caller's to wipe.
+   */
+  async replaceSignKey(accountKey: Uint8Array, auth: { currentAuthKey: string; totpCode?: string }): Promise<void> {
+    if (!this.userKeys || this.closed) throw new VaultLockedError();
+    const replaces = this.keysDto.signPublicKey;
+    if (!this.foreignSignKey || !replaces || !this.api.replaceSignKey) throw new VaultError("conflict", "Your signing key is in order already");
+    const gen = this.lockGen;
+    const { keys, upload } = await createSignKeys(accountKey);
+    const mine = { ...upload, keySig: signEncryptionKey(keys, this.userId, this.userKeys.publicKey) };
+    try {
+      await this.api.replaceSignKey({ ...mine, replaces, ...auth });
+    } catch (e) {
+      keys.privateKey.fill(0);
+      throw e;
+    }
+    this.keysDto = { ...this.keysDto, ...mine };
+    this.foreignSignKey = false;
+    // Locked meanwhile: the next unlock opens it.
+    if (this.lockGen !== gen || this.closed) keys.privateKey.fill(0);
+    else this.sign = keys;
+    this.emit();
+  }
+
+  /**
+   * The account's signing key (Ed25519). Throws VaultLockedError while locked, SIGN_KEYS_UNAVAILABLE when its upload failed
+   * at unlock, SIGN_KEY_MISMATCH while the stored one isn't ours.
+   */
   signKeys(): SignKeys {
     if (!this.userKeys) throw new VaultLockedError();
+    if (this.foreignSignKey) {
+      throw new VaultError(SIGN_KEY_MISMATCH, "The signing key on your account isn't yours, so nothing can be changed in teams. Replace it in the web app, under Settings > Security.");
+    }
     if (!this.sign) throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be uploaded yet. Unlock again when online.");
     return this.sign;
   }
@@ -3583,9 +3645,10 @@ export class VaultAccount {
     const stored = userKeys ?? this.keysDto;
     assertSignKeyKept(this.keysDto, stored);
     const keys = await openUserKeys(accountKey, stored);
-    let opened: { dto: UserKeysDto; sign: SignKeys | null };
+    let opened: Awaited<ReturnType<typeof ensureSignKeys>>;
     try {
-      opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys);
+      const had = this.keysDto.signPublicKey !== undefined && !this.foreignSignKey;
+      opened = await ensureSignKeys(this.api, accountKey, this.userId, stored, keys.publicKey, this.reloadUserKeys, had);
     } catch (err) {
       keys.privateKey.fill(0);
       throw err;
@@ -3601,6 +3664,7 @@ export class VaultAccount {
     this.keysDto = opened.dto;
     this.userKeys = keys;
     this.sign = opened.sign;
+    this.foreignSignKey = opened.notOurs === true;
     await this.personal.unlock(personalCrypto(accountKey));
     if (this.lockGen !== gen) {
       this.personal.lock();
@@ -3714,6 +3778,8 @@ export class VaultAccount {
       for (const [id, mark] of handovers) if (!held.has(id)) this.droppedHandovers.set(id, mark);
       const links = new Map((cached.listLinks ?? []).map(({ teamId, ...l }) => [teamId, l]));
       const forks = new Map((cached.forks ?? []).map(({ teamId, ...f }) => [teamId, f]));
+      for (const [id, l] of links) if (!held.has(id)) this.droppedLinks.set(id, l);
+      for (const [id, f] of forks) if (!held.has(id)) this.droppedForks.set(id, f);
       const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
       for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
       this.checkLevels.load(cached.checkLevels ?? []);
@@ -3802,8 +3868,14 @@ export class VaultAccount {
         ...[...this.droppedHandovers].map(([teamId, mark]) => ({ teamId, ...mark })),
         ...[...this.spaces.values()].flatMap((s) => (s.handover ? [{ teamId: s.id, ...s.handover }] : [])),
       ],
-      listLinks: [...this.spaces.values()].flatMap((s) => (s.links ? [{ teamId: s.id, ...s.links }] : [])),
-      forks: [...this.spaces.values()].flatMap((s) => (s.fork ? [{ teamId: s.id, ...s.fork }] : [])),
+      listLinks: [
+        ...[...this.droppedLinks].map(([teamId, l]) => ({ teamId, ...l })),
+        ...[...this.spaces.values()].flatMap((s) => (s.links ? [{ teamId: s.id, ...s.links }] : [])),
+      ],
+      forks: [
+        ...[...this.droppedForks].map(([teamId, f]) => ({ teamId, ...f })),
+        ...[...this.spaces.values()].flatMap((s) => (s.fork ? [{ teamId: s.id, ...s.fork }] : [])),
+      ],
       ownEntryErrors: [
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),

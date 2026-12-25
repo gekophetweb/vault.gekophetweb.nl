@@ -147,3 +147,7 @@ A stolen session can overwrite the list with anything. The server therefore keep
 the one with the highest version that opens, and says so (`SPACE_LIST_RESTORED`). This gives the server nothing new, as
 it could always send an old list as the newest: the device is just as unvouched afterwards, and its teams open only once
 another device or the user confirms it. A device that has a list never asks for earlier ones.
+
+*(Ninth round, 2026-12-25)* The places of a day are counted for each session that wrote a list (`written_by`). They were shared, so
+one stolen session could take them all and push the user's own lists out. One session keeps at most 8 MiB, an account 64 MiB.
+*Accepted:* a list replaced more than 35 days ago is gone, also when only junk followed it.

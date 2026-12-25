@@ -613,6 +613,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !target) return nf(c);
     const userId = c.get("userId");
     const self = target === userId;
+    // Leaving too: only an invite and a new check bring an admin back (security review 2026-12-25, ninth round).
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const now = deps.clock();
     const out = await inTx(deps, c, async (t) => {
       if (self) {
@@ -673,7 +676,18 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     if (!teamId || !target) return nf(c);
     const userId = c.get("userId");
     if (target === userId) return fail(c, 400, "validation", "Use leave to remove yourself");
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const out = await inTx(deps, c, async (t) => {
+      // Nothing to change: no lock, and no new revision, which would stop the key change of an admin who holds the team's
+      // writes (security review 2026-12-25, ninth round).
+      await requireAdmin(c, t, userId, teamId);
+      const [as] = await t
+        .select({ status: teamMembers.status, suspendedAt: teamMembers.suspendedAt })
+        .from(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+      if (as?.status !== "confirmed") throw new Stop(nf(c));
+      if ((as.suspendedAt !== null) === on) return true;
       // Giving access back counts their teams: under their user row lock, taken first like accept and create do
       // (user row, then team row), so an accept racing this can't take them past the limit.
       if (!on) {

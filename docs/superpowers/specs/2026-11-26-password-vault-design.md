@@ -1062,3 +1062,41 @@ Teams and items:
 - **The extension's list holds no secrets** and at most 10,000 rows, the user's own first. `item` fetches one in full.
 - **An address that hides its host never matches a site** (`hidesHost`, now in `core`), nor does one with letters outside ASCII. Android shows and
   opens such a host as `xn--`.
+
+## Security review changes, 2026-12-25, ninth round: login and teams
+
+Report: `docs/audits/2026-12-25-security-audit-9.md`. Migration `0030`.
+
+Sign-in and sessions:
+
+- **A signing key that isn't the user's no longer locks them out.** A session can store one while the account has none. A device
+  that never had a signing key of the account opens the vault without one (`signKeyNotOurs`); it signs nothing, and trusts nothing
+  because of it. A device that had one still refuses the vault. The owner replaces it in the web app under Settings > Security
+  (`POST /api/account/sign-key`), with the password and the 2FA code. That signs every other session out and mails the owner. The
+  request names the key it replaces, so it never replaces a newer one.
+- **Sign-ups of one address wait their turn in memory** (`inSignupTurn`), and one for an address with an account no longer locks that
+  account's row. Marking an account as signing its team changes takes the turn for writes, so `teamSignature` must not run inside one.
+- **Known networks belong to an account** (`login_known_networks.user_id`). A password, 2FA or key change marks all of them but the
+  current one, whether or not a session from there still exists.
+- **The right secret without the 2FA code is logged everywhere.** At `/recover` as a started recovery, mailed at most once a day unless the
+  first step already was. Behind a session like at sign-in (`login_code_missing`), and not mailed when the code followed from there.
+- **API answers carry `Cache-Control: no-store`,** unless they set their own (`/api/regions`).
+- **A sign-out never waits for a sync.** It closes the vault, which writes nothing more, clears the device, and only then waits up to
+  two seconds for an unlock it ended, after which it clears again. In the web app nothing can be unlocked meanwhile.
+- **Accepted limit: the email-wide lock.** Someone who locks an address on purpose can see afterwards whether it has an account, or that
+  its owner just signed in: a sign-in starts the count over, and networks the owner uses are exempt. Without those two an outsider
+  could keep the owner out, which is worse. It takes at least 50 wrong tries from ten networks each time.
+
+Stolen sessions:
+
+- **Stopping someone's access, giving it back, removing someone and leaving are signed too,** once the account signs.
+- **Earlier space lists are kept per session that wrote them** (`written_by`): see the fresh-device rollback design.
+- **A key change upload is one at a time per session,** three per account.
+
+Teams and items:
+
+- **What changes nothing no longer raises a team's revision,** and an account-key change that would touch a team whose writes are held
+  gets `429 rate_limited` and changes nothing.
+- **A team closed at a replaced list stays closed** when the server leaves it out of a list and brings it back (`droppedForks`).
+- **A vault taken back by hand gets a new key at once** (`acceptOwnVault` sets `vault-rekey:`).
+- **A percent-encoded host hides its host** (`hidesHost`): it never matches a site and gets no link.

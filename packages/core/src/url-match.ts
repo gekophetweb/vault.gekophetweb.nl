@@ -91,8 +91,9 @@ const UNCLEAR_IN_HOST = new RegExp(
 /**
  * Whether a stored address reads like another one than a browser opens, so there should be no button that opens it: a
  * backslash or a user name in it, a scheme without exactly "//" and a host after it ("https:///evil.example" opens
- * evil.example), or a host with UNCLEAR_IN_HOST characters ("https://bank.example\n.evil.com" is one host). Items in a
- * team are written by other people (security review 2026-12-25, seventh round).
+ * evil.example), a host with UNCLEAR_IN_HOST characters ("https://bank.example\n.evil.com" is one host), or a
+ * percent-encoded one ("https://bank.example%2eevil.com" opens bank.example.evil.com; ninth round). Items in a team are
+ * written by other people (security review 2026-12-25, seventh round).
  */
 export function hidesHost(url: string): boolean {
   const s = url.trim();
@@ -101,7 +102,7 @@ export function hidesHost(url: string): boolean {
   const scheme = /^https?:(?!\d+(?:[/?#]|$))/i.exec(s)?.[0] ?? "";
   if (scheme && !s.startsWith("//", scheme.length)) return true;
   const host = s.slice(scheme ? scheme.length + 2 : 0).split(/[/?#]/)[0]!;
-  return host === "" || host.includes("@") || UNCLEAR_IN_HOST.test(host);
+  return host === "" || /[@%]/.test(host) || UNCLEAR_IN_HOST.test(host);
 }
 
 /**

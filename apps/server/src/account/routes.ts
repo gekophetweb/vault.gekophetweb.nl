@@ -4,10 +4,11 @@ import { endOtherAccess } from "../auth/sessions.js";
 import * as S from "@vault/api-client";
 import { KdfParamsError, assertKdfParams } from "@vault/core";
 import type { AppDeps } from "../app.js";
-import { audit, auditReq } from "../audit.js";
+import { audit, auditReq, clientIp } from "../audit.js";
 import { SignedOut, requireAuth, signedInTx, type AuthEnv } from "../auth/middleware.js";
 import { dummyHash, hashSecret, verifySecret } from "../auth/password.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
+import { codeGiven, codeMissing } from "../auth/unfinished-sign-in.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
@@ -17,10 +18,10 @@ import { keepSpaceList, spaceListPage, spaceListsOf } from "./space-lists.js";
 import type { Tx } from "../vault/revision.js";
 import { emptyPersonalTrash } from "../vault/purge.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
-import { LOCK_AFTER, clearFailures, emailHash, lockedFor, mailAgainFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { LOCK_AFTER, clearFailures, emailHash, lockKeys, lockedFor, mailAgainFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
-import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
+import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit, sessionRateLimit } from "../security/rate-limit.js";
 import type { Context } from "hono";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -94,6 +95,18 @@ export function recoveryRoutes(deps: AppDeps): Hono {
   const verified = async (u: Awaited<ReturnType<typeof find>>, recoveryAuth: string) =>
     (await verifySecret(u ? u.recoveryAuthHash : await dummyHash(), recoveryAuth)) && !!u;
 
+  /** Logs and mails a right recovery key that didn't get further, unless the last day has one (step 1 logs and mails each). */
+  const recoveryUnfinished = async (c: Context, u: { id: string; email: string }): Promise<void> => {
+    const [told] = await db.orm
+      .select({ id: auditLog.id })
+      .from(auditLog)
+      .where(and(eq(auditLog.userId, u.id), eq(auditLog.event, "recovery_started"), gt(auditLog.createdAt, new Date(deps.clock().getTime() - 86_400_000))))
+      .limit(1);
+    if (told) return;
+    await audit(db, u.id, "recovery_started", auditReq(c, config.preloginSecret));
+    await notifyRecoveryStarted(deps, u.email);
+  };
+
   app.post("/recover/challenge", perAddress, perNetwork, async (c) => {
     const b = await parseBody(c, S.RecoverChallengeRequest);
     const email = normEmail(b.email);
@@ -125,7 +138,11 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       const ok = await verified(u, b.recoveryAuth);
       if (!u || !ok) return { res: denied(c), failed: true };
       const gate = await recoveryTotpGate(deps, c, u, email, b.totpCode);
-      if (gate) return gate;
+      if (gate) {
+        // Whoever sent this has the recovery key: the owner hears of it, also when the first step was skipped.
+        await recoveryUnfinished(c, u);
+        return gate;
+      }
       const authHash = await hashSecret(b.authKey);
       // The recovery key just used is replaced in the same step (newRecovery, required): it may be why the account
       // needed recovering.
@@ -135,7 +152,10 @@ export function recoveryRoutes(deps: AppDeps): Hono {
         await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
         await endOtherAccess(tx, u.id, null, deps.clock());
       });
-      if (busy) return { res: busy, failed: false };
+      if (busy) {
+        await recoveryUnfinished(c, u);
+        return { res: busy, failed: false };
+      }
       // Also when the challenge step was skipped (no recovery_started): the owner hears the recovery key was used.
       await audit(db, u.id, "recovery_completed", auditReq(c, config.preloginSecret));
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
@@ -251,9 +271,9 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /**
-   * Keys go up with an access token alone (devices do it at unlock, without the password), and are never replaced:
-   * so each upload is logged. A key someone else planted with a stolen token shows on the owner's own devices (they
-   * can't open it: "account keys changed"), and in the safety-number check.
+   * Keys go up with an access token alone (devices do it at unlock, without the password), and none replaces another:
+   * so each upload is logged. A key someone else planted with a stolen token shows on the owner's own devices, as they
+   * can't open it, and in the safety-number check. A signing key is then replaced with the password (POST below).
    */
   const keysUploaded = (c: Context, event: "user_keys_set" | "sign_key_set") =>
     audit(db, c.get("userId") as string, event, auditReq(c, config.preloginSecret));
@@ -286,10 +306,45 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /**
+   * Puts the owner's signing key in place of one they can't open: a stolen session can store one while the account has
+   * none, and nobody could replace it (security review 2026-12-25, ninth round). With the password, and the 2FA code
+   * when on. Whoever stored it had a session, so every other one is signed out.
+   */
+  app.post("/sign-key", auth, changes, async (c) => {
+    const b = await parseBody(c, S.ReplaceSignKeyRequest);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, b.currentAuthKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
+      if (gate) return gate;
+      const bad = accountKeyRefusal(u.accountKeyVersion, b.accountKeyVersion);
+      if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
+      const done = await changeTx(deps, c, u.id, async (tx) => {
+        await lockUnchanged(tx, u, c.get("sessionId"));
+        const rows = await tx
+          .update(userKeys)
+          .set({ signPublicKey: b.signPublicKey, signPrivateKeyEnc: b.signPrivateKeyEnc, keySig: b.keySig })
+          .where(and(eq(userKeys.userId, u.id), eq(userKeys.signPublicKey, b.replaces)))
+          .returning({ userId: userKeys.userId });
+        if (rows.length > 0) await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
+        return rows.length > 0;
+      });
+      if (done instanceof Response) return { res: done, failed: false };
+      if (!done) return { res: fail(c, 409, "conflict", "The signing key has changed; sign in again"), failed: false };
+      await keysUploaded(c, "sign_key_set");
+      await notifySignKeyReplaced(deps, u.email);
+      return { res: c.body(null, 204), failed: false };
+    }, SIGNED_IN);
+  });
+
+  /**
    * The account's app signs its team changes: from now on unsigned ones are refused (teams/signed-change.ts). Signed
    * itself, so someone with only a session can't lock the owner's older app out of their teams with it.
    */
-  app.post("/signs-team-changes", auth, async (c) => {
+  app.post("/signs-team-changes", auth, sessionRateLimit("signs-team-changes", { ...DEFAULT_RATE_LIMITS.teamChange, ...deps.rateLimits?.teamChange, now: deps.clock }), async (c) => {
     const signed = await teamSignature(deps, c, true);
     return signed instanceof Response ? signed : c.body(null, 204);
   });
@@ -308,7 +363,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       await keepSpaceList(tx, userId, deps.clock());
       const [row] = await tx
         .update(users)
-        .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
+        .set({ spaceListEnc: b.enc, spaceListBy: c.get("sessionId"), spaceListRevision: sql`${users.spaceListRevision} + 1` })
         .where(and(eq(users.id, userId), isNull(users.deletedAt), eq(users.spaceListRevision, b.baseRevision)))
         .returning({ revision: users.spaceListRevision });
       return row ?? null;
@@ -556,6 +611,28 @@ export async function accountTotpGate(
   code: string | undefined,
   kind: "login" | "recovery" | "account",
 ): Promise<GuardOutcome | null> {
+  const gate = await countedTotpGate(deps, c, u, email, code, kind);
+  // Behind a session the master password was right just before this. Someone with a stolen session could try passwords,
+  // or use the one they had, without the owner hearing of it (security review 2026-12-25, ninth round).
+  if (kind === "account" && u.totpLoginSecretEnc) {
+    if (gate) await passwordWithoutCode(deps, c, u);
+    else await codeGiven(deps, u.id, lockKeys(deps.config.preloginSecret, normEmail(email), clientIp(c), deps.clock()).pair);
+  }
+  return gate;
+}
+
+/** The right master password behind a session, where the 2FA code was missing or wrong: logged, and mailed later unless the code followed. */
+export const passwordWithoutCode = (deps: AppDeps, c: Context, u: { id: string; email: string }): Promise<void> =>
+  codeMissing(deps, u.id, auditReq(c, deps.config.preloginSecret), lockKeys(deps.config.preloginSecret, normEmail(u.email), clientIp(c), deps.clock()).pair);
+
+async function countedTotpGate(
+  deps: AppDeps,
+  c: Context,
+  u: Totp & { email: string },
+  email: string,
+  code: string | undefined,
+  kind: "login" | "recovery" | "account",
+): Promise<GuardOutcome | null> {
   if (!u.totpLoginSecretEnc || code === undefined) return totpGate(deps, c, u, code);
   const key = emailHash(deps.config.preloginSecret, `${email}\n${kind}-totp`);
   const r = await reserveAttempt(deps.db, key, deps.clock());
@@ -666,6 +743,19 @@ async function notifyRecoveryKeyChanged(deps: AppDeps, email: string): Promise<v
       email,
       "Your recovery key was replaced",
       "A new recovery key was just made for your vault; the old one no longer works.\n\nIf this was not you, change your master password now.",
+    );
+  } catch (err) {
+    console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+  }
+}
+
+/** Tells the owner their signing key was replaced. Mail errors never change the response. */
+async function notifySignKeyReplaced(deps: AppDeps, email: string): Promise<void> {
+  try {
+    await deps.mailer.send(
+      email,
+      "Your signing key was replaced",
+      "The signing key of your vault was just replaced, with your master password, and your other devices were signed out. It vouches for you in teams.\n\nIf this was not you, change your master password now.",
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

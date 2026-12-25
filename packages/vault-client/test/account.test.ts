@@ -297,13 +297,21 @@ describe("VaultAccount", () => {
       expect(() => a.signKeys()).toThrow(VaultLockedError);
     });
 
-    it("a signing key someone else's account key made is sign_key_mismatch", async () => {
+    it("a signing key someone else's account key made leaves the vault open without one, but not on a device that had its own", async () => {
       const w = world();
-      await open(w, A);
+      const had = await open(w, A);
       const other = await createSignKeys(w.keys[B]!);
       const keys = w.server.user(A).keys!;
       w.server.user(A).keys = { ...keys, ...other.upload, keySig: signEncryptionKey(other.keys, A, fromB64url(keys.publicKey)) };
-      await expect(open(w, A)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
+      const a = await open(w, A);
+      expect(a.signKeyNotOurs()).toBe(true);
+      expect(() => a.signKeys()).toThrow(expect.objectContaining({ code: SIGN_KEY_MISMATCH }));
+      // Still so after a lock: the key it knows is that one.
+      a.lock();
+      await a.unlock(w.keys[A]!, null);
+      expect(a.signKeyNotOurs()).toBe(true);
+      had.lock();
+      await expect(had.unlock(w.keys[A]!, w.server.user(A).keys)).rejects.toMatchObject({ code: SIGN_KEY_MISMATCH });
     });
 
     it("a signing key upload that fails (not 409) does not fail unlock: signKeys is unavailable until a later unlock uploads", async () => {
