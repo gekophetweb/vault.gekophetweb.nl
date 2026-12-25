@@ -17,8 +17,8 @@ import {
   type TeamTrust,
 } from "@vault/core";
 
-/** One signed list as the server keeps it (`GET …/rosters`). */
-export type RosterListDto = { seq: number; keyVersion: number; rosterEnc: string };
+/** One signed list as the server keeps it (`GET …/rosters`); `mine`: this account added it. */
+export type RosterListDto = { seq: number; keyVersion: number; rosterEnc: string; mine?: boolean | undefined };
 
 export type RosterTrustResult =
   | { state: "trusted"; roster: SignedRoster }
@@ -35,6 +35,8 @@ export const ROSTER_UNTRUSTED = "roster_untrusted";
 
 /** `broken` reason: a list (or the key to open it) that the walk needs isn't there now; tried again later. */
 export const UNAVAILABLE = "unavailable";
+/** `broken` reason: a list doesn't open under its key: garbage, from the server or from whoever added it. */
+export const UNREADABLE = "unreadable";
 /** `broken` reason: this account's own hand-over list changes more than this user's own entry; it was not taken. */
 export const HANDOVER_CHANGED = "handover_changed";
 /** `broken` reason: the admin who signed the list isn't in it; it was not taken. */
@@ -189,7 +191,7 @@ export class RosterTrust {
       const next = await this.open(l, key);
       // A list that doesn't open is no evidence of anything (anyone can serve garbage, no team key needed):
       // the walk stops and the team stays on what it trusts (R43).
-      if (!next) return { state: "broken", reason: "unreadable" };
+      if (!next) return { state: "broken", reason: UNREADABLE };
       const step = await verifyRosterStep(cur, next, key);
       // Below the account's own `s`, a list that opens but fails the step means another device verified a
       // different history.
@@ -226,7 +228,7 @@ export class RosterTrust {
       const key = await keyFor(l.keyVersion);
       if (!key) return { state: "broken", reason: UNAVAILABLE };
       const list = await this.open(l, key);
-      if (!list) return { state: "broken", reason: "unreadable" };
+      if (!list) return { state: "broken", reason: UNREADABLE };
       if ((await rosterHash(list)) !== trust.h) return conflictIf(l.keyVersion, key);
       this.rootAt(list, trust);
       return { state: "trusted", roster: list };

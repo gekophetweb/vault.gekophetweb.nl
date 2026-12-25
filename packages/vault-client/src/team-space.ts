@@ -18,7 +18,7 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, listedEntry, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
+import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, UNREADABLE, canonicalKey, listedEntry, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
@@ -289,6 +289,11 @@ export class TeamSpace {
   handover: HandoverMark | null = null;
   /** Requests for the member lists in a row that broke off right after the server had answered. */
   private listsDropped = 0;
+  /**
+   * The lists after the trusted one were added by this user's own account, and the next can't be opened: made with a
+   * stolen session (no app sends one). A signed key change replaces them (security review 2026-12-25, eighth round).
+   */
+  ownListBroken = false;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
   private unvouched = false;
   /** The signed member list trusted here (signed lists on; memory only, rebuilt from the space list's `trust`). */
@@ -928,6 +933,12 @@ export class TeamSpace {
         return;
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      const seq = rt.current()?.body.seq ?? null;
+      const after = seq === null ? [] : lists.filter((l) => l.seq > seq);
+      // Not below the list the account verified on another device: then this one is behind, or the server garbles a real
+      // list, and a key change from here could bring back someone removed since.
+      this.ownListBroken =
+        result.state === "broken" && result.reason === UNREADABLE && seq !== null && seq >= (trust.s ?? 0) && after.length > 0 && after.every((l) => l.mine === true);
       // However the walk ended, and also a list that isn't the newest any more: the team's key of that time went to the
       // keys it held.
       for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);

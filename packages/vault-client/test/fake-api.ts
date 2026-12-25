@@ -27,9 +27,11 @@ import {
   type ItemDto,
   type TeamDto,
   type TeamMemberStatus,
+  type TeamChangeSigner,
   type TeamRole,
   type UserKeysDto,
 } from "@vault/api-client";
+import { verifyTeamChange } from "@vault/core";
 import type { AccountApi, KeyRotationApi, VaultApi } from "../src/index.js";
 import { SpaceListSync } from "../src/space-list-sync.js";
 
@@ -574,6 +576,25 @@ export class FakeServer {
   }
   /** Changes the answer to a rename (a hostile server). */
   renameAnswer: ((dto: TeamDto) => TeamDto) | null = null;
+  /** As a server that checks who signs team changes (teams/signed-change.ts); off, an older one, which ignores signatures. */
+  teamSignatures = false;
+  /** The accounts whose team changes are taken signed only. */
+  readonly signers = new Set<string>();
+  /** Checks a team change the way the server does. */
+  private async signed(userId: string, method: string, path: string, body: unknown, sign: TeamChangeSigner | undefined, always = false): Promise<boolean> {
+    if (!this.teamSignatures) return false;
+    const r = { method, path, accessToken: `token-${userId}`, body: JSON.stringify(body) };
+    const signature = await sign?.(r);
+    if (!signature) {
+      if (always || this.signers.has(userId)) throw this.verdict("upgrade_required", "Update the app to change this team", 426);
+      return false;
+    }
+    if (!(await verifyTeamChange(this.user(userId).keys?.signPublicKey ?? "", { userId, ...r }, signature))) throw this.verdict("signature_invalid", "Not signed", 403);
+    this.signers.add(userId);
+    return true;
+  }
+  /** Who holds a team's writes for a key change (POST …/hold-writes), until it lands. */
+  readonly held = new Map<string, string>();
   /** An older server, without the suspend route. */
   noSuspend = false;
   private notFound(): never {
@@ -663,7 +684,8 @@ export class FakeServer {
         log("sync");
         const r = await u().personal.sync(since, epoch);
         const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
-        return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}) };
+        const unsigned = this.teamSignatures && u().keys?.signPublicKey && !this.signers.has(userId);
+        return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}), ...(unsigned ? { signsTeamChanges: false } : {}) };
       },
       startKeyRotation: async () => {
         log("startKeyRotation");
@@ -776,6 +798,7 @@ export class FakeServer {
       putItem: async (id, b) => {
         log("putItem " + id);
         if (b.teamId === undefined) underKey(b);
+        if (b.teamId !== undefined && this.held.has(b.teamId) && this.held.get(b.teamId) !== userId) throw this.verdict("rate_limited", "Held", 429);
         return this.spaceOf(userId, b.teamId).putItem(id, b);
       },
       deleteItem: async (id, b) => {
@@ -868,8 +891,22 @@ export class FakeServer {
         this.teams.delete(teamId);
         return {};
       },
-      rotateTeam: async (teamId, b) => {
+      signsTeamChanges: async (sign) => {
+        log("signsTeamChanges");
+        await this.signed(userId, "POST", "/api/account/signs-team-changes", {}, sign, true);
+        return {};
+      },
+      holdTeamWrites: async (teamId, sign) => {
+        log("holdTeamWrites " + teamId);
+        if (!this.teamSignatures) this.notFound();
+        await this.signed(userId, "POST", `/api/teams/${teamId}/hold-writes`, {}, sign, true);
+        this.access(userId, teamId, true);
+        this.held.set(teamId, userId);
+        return { until: new Date(0).toISOString() };
+      },
+      rotateTeam: async (teamId, b, sign) => {
         log("rotateTeam " + teamId);
+        const signed = await this.signed(userId, "POST", `/api/teams/${teamId}/rotate`, b, sign);
         const t = this.access(userId, teamId, true);
         if (this.rotateGate) await this.rotateGate(teamId);
         if (this.failRotations > 0) {
@@ -898,9 +935,11 @@ export class FakeServer {
         if ([...t.members].some(([id, m]) => m.suspended && !removing.has(id))) this.conflict();
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
         if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) {
-          // As the server: lists appended by the members this rotation removes may be replaced.
+          // As the server: lists appended by the members this rotation removes may be replaced, and in a signed request
+          // the caller's own when asked.
+          const by = new Set([...removing, ...(signed && b.replaceOwnRosters ? [userId] : [])]);
           const tail = t.rosters.filter((r) => r.seq >= b.rosterSeq!);
-          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && removing.has(r.by.toLowerCase()))) this.conflict();
+          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && by.has(r.by.toLowerCase()))) this.conflict();
           t.rosters = t.rosters.filter((r) => r.seq < b.rosterSeq!);
         }
         for (const id of removing) t.members.delete(id);
@@ -909,6 +948,7 @@ export class FakeServer {
           t.rosterSeq = b.rosterSeq;
         }
         t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
+        if (this.held.get(teamId) === userId) this.held.delete(teamId);
         for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
         t.nameEnc = b.nameEnc;
         t.notesEnc = b.notesEnc;
@@ -1033,7 +1073,8 @@ export class FakeServer {
         log("teamRosters " + teamId);
         const t = this.access(userId, teamId);
         if (this.rostersFail) throw this.verdict("internal", "Internal error", 500);
-        return { rosters: clone(t.rosters.filter((r) => r.seq > since)) };
+        const rosters = clone(t.rosters.filter((r) => r.seq > since));
+        return { rosters: this.teamSignatures ? rosters.map((r) => ({ ...r, ...(r.by === userId ? { mine: true } : {}) })) : rosters };
       },
       confirmMember: async (teamId, target, b) => {
         log("confirmMember " + teamId);
@@ -1070,8 +1111,9 @@ export class FakeServer {
         t.rosterEnc = b.rosterEnc;
         return {};
       },
-      setMemberRole: async (teamId, target, b) => {
+      setMemberRole: async (teamId, target, b, sign) => {
         log("setMemberRole " + teamId);
+        await this.signed(userId, "PATCH", `/api/teams/${teamId}/members/${target}`, b, sign);
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
         if (!m || m.status !== "confirmed") this.notFound();
