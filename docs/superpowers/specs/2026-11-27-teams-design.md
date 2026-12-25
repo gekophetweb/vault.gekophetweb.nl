@@ -268,7 +268,8 @@ POST   /api/teams                         create: name_enc, own sealed team key
 GET    /api/teams                         my teams, role, status, pending invites for my email
 PATCH  /api/teams/:id                     rename (admin)
 DELETE /api/teams/:id                     delete the team and all its items, after re-entering the
-                                          master password; gone for everyone at once (admin)
+                                          master password; gone for everyone at once (admin; the last
+                                          active one also from a network the team doesn't allow)
 POST   /api/teams/:id/invites             invite by email (admin); re-mails an address at most every
                                           12 hours (same answer), rate-limited per IP (30/hour)
 DELETE /api/teams/:id/invites/:inviteId   cancel an invite (admin)

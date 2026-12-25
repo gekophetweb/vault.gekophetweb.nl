@@ -321,7 +321,10 @@ class BadKeys extends Error {}
  * an admin's key change built on the old public key is refused (409) and made again with the new one. Each team is
  * marked as owing a key change: whoever had the old private key still has its current key. So is every team the
  * account is suspended in: its key there stays sealed to the old keypair, and if access is given back the admin's
- * key change is what seals the team key to the new one (security review 2026-12-21, finding 6).
+ * key change is what seals the team key to the new one (security review 2026-12-21, finding 6). But those keep their
+ * revision: raising it refused the key change that removes the member, as often as they changed their own key (security
+ * review 2026-12-25, seventh round). No key change that keeps them can go in unseen and clear the mark: rotateTeamIn takes
+ * none while anyone is suspended, and giving access back raises the revision.
  */
 async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<string[]> {
   const memberships = () =>
@@ -343,7 +346,8 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
   const suspended = (await suspendedIn()).map((r) => r.teamId);
   // In id order: two of these, or one with a team's own writes, lock in the same order.
   for (const teamId of [...before.map((r) => r.teamId), ...suspended].sort()) {
-    if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
+    if (suspended.includes(teamId)) await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+    else if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
   }
   // Again under the locks: a removal, suspension or key change may have landed in between.
   const held = await memberships();

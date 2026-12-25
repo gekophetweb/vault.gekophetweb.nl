@@ -41,13 +41,18 @@ export default function VaultScreen() {
   const status = session.syncStatus();
   const showVault = choice === "all" || !session.vaultOptions().some((o) => o.id === choice);
   const multiVault = new Set(folders.map((f) => f.vault)).size > 1;
-  const folderName = folder === null ? "All folders" : (folders.find(isPicked)?.name ?? "All folders");
-
-  /** The vault of a folder: a team says it is one, whatever its name is. */
+  /**
+   * The vault of a folder, where that must be told: a team says it is one, whatever its name is, also when every folder is
+   * that team's (security review 2026-12-25, seventh round).
+   */
   const vaultOf = (id: string) => {
     const v = session.vaultOptions().find((x) => x.id === id);
-    return v ? vaultLabel(v.name, v.kind === "team") : "";
+    return v && (multiVault || v.kind === "team") ? vaultLabel(v.name, v.kind === "team") : "";
   };
+  /** A folder's name, and its vault where that must be told. */
+  const named = (f: { name: string; vault: string }) => [f.name, vaultOf(f.vault)].filter(Boolean).join(", ");
+  const picked = folder === null ? undefined : folders.find(isPicked);
+  const folderName = picked ? named(picked) : "All folders";
 
   const refresh = async () => {
     setRefreshing(true);
@@ -132,7 +137,7 @@ export default function VaultScreen() {
               renderItem={({ item: o }) => (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={o.name}
+                  accessibilityLabel={o.id === null ? o.name : named(o)}
                   accessibilityState={{ selected: isSelected(o) }}
                   onPress={() => {
                     setPickedFolder(o.id === null ? null : { vault: o.vault, id: o.id });
@@ -141,7 +146,7 @@ export default function VaultScreen() {
                   style={{ minHeight: 44, justifyContent: "center", paddingLeft: 12 + Math.min(o.depth, 12) * 16, paddingRight: 12 }}
                 >
                   <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: isSelected(o) ? "700" : "400" }}>{o.name}</Text>
-                  {multiVault && o.id !== null && (
+                  {o.id !== null && vaultOf(o.vault) !== "" && (
                     <Text style={{ color: t.ink2, fontSize: SIZES.small }}>{vaultOf(o.vault)}</Text>
                   )}
                 </Pressable>

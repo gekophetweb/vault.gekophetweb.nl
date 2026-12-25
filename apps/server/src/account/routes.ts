@@ -11,6 +11,9 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
+import { inWriteTurn } from "../security/sync-gate.js";
+import type { Tx } from "../vault/revision.js";
+import { emptyPersonalTrash } from "../vault/purge.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
 import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
@@ -219,16 +222,23 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     }, SIGNED_IN);
   });
 
+  /**
+   * A write to the account that needs no password, in its turn for writes: they wait for the user's row, and nothing else
+   * limits how often one comes.
+   */
+  const ownWrite = <T>(c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>) => inWriteTurn(deps.syncGate!, c, () => signedInTx(deps, c, fn));
+
   /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
   app.put("/keys", auth, async (c) => {
     const b = await parseBody(c, S.PutUserKeysRequest);
-    const rows = await signedInTx(deps, c, (tx) =>
+    const rows = await ownWrite(c, (tx) =>
       tx
         .insert(userKeys)
         .values({ userId: c.get("userId"), ...b })
         .onConflictDoNothing()
         .returning({ userId: userKeys.userId }),
     );
+    if (rows instanceof Response) return rows;
     if (rows.length === 0) return fail(c, 409, "conflict", "Keys already exist");
     await keysUploaded(c, "user_keys_set");
     return c.body(null, 204);
@@ -248,7 +258,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     // Under the user row lock, and only under the current account key: this key is never replaced, so one wrapped
     // under a key that a re-encryption just retired could never be opened again.
-    const rows = await signedInTx(deps, c, async (tx) => {
+    const rows = await ownWrite(c, async (tx) => {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;
@@ -258,6 +268,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         .where(and(eq(userKeys.userId, userId), isNull(userKeys.signPublicKey)))
         .returning({ userId: userKeys.userId });
     });
+    if (rows instanceof Response) return rows;
     if (!Array.isArray(rows)) return fail(c, rows.status, rows.code, rows.message);
     if (rows.length > 0) {
       await keysUploaded(c, "sign_key_set");
@@ -272,7 +283,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
     const userId = c.get("userId");
-    const put = await signedInTx(deps, c, async (tx) => {
+    const put = await ownWrite(c, async (tx) => {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;
@@ -283,6 +294,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning({ revision: users.spaceListRevision });
       return row ?? null;
     });
+    if (put instanceof Response) return put;
     if (put && "code" in put) return fail(c, put.status, put.code, put.message);
     if (put) return c.json({ revision: put.revision });
     const [u] = await db.orm
@@ -326,18 +338,76 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
+  const noSession = (c: Context) => fail(c, 404, "not_found", "Session not found");
+  const ofUser = (id: string, userId: string) => and(eq(sessions.id, id), eq(sessions.userId, userId), isNull(sessions.revokedAt));
+
+  /**
+   * Ends this session or one that started before it. A later one takes the password (below): a stolen session could end
+   * every session its owner started, as soon as it was there, and so keep them from signing it out, changing the password
+   * or re-encrypting for as long as it lasted (security review 2026-12-25, seventh round). The owner's newest sign-in can
+   * always end a stolen one here.
+   */
   app.delete("/sessions/:id", auth, async (c) => {
     const id = c.req.param("id");
-    const notFound = () => fail(c, 404, "not_found", "Session not found");
-    if (!UUID.test(id)) return notFound();
-    const rows = await db.orm
-      .update(sessions)
-      .set({ revokedAt: deps.clock() })
-      .where(and(eq(sessions.id, id), eq(sessions.userId, c.get("userId")), isNull(sessions.revokedAt)))
-      .returning({ id: sessions.id });
-    if (rows.length === 0) return notFound();
-    await audit(db, c.get("userId"), "session_revoked", auditReq(c, config.preloginSecret));
+    const userId = c.get("userId");
+    if (!UUID.test(id)) return noSession(c);
+    const [target] = await db.orm.select({ createdAt: sessions.createdAt }).from(sessions).where(ofUser(id, userId));
+    if (!target) return noSession(c);
+    const [own] = await db.orm.select({ createdAt: sessions.createdAt }).from(sessions).where(ofUser(c.get("sessionId"), userId));
+    if (!own) return fail(c, 401, "unauthorized", "Authentication required");
+    if (target.createdAt.getTime() > own.createdAt.getTime()) {
+      return fail(c, 403, "password_required", "That device signed in after this one: enter your master password to sign it out");
+    }
+    const rows = await db.orm.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, userId)).returning({ id: sessions.id });
+    if (rows.length === 0) return noSession(c);
+    await audit(db, userId, "session_revoked", auditReq(c, config.preloginSecret));
     return c.body(null, 204);
+  });
+
+  /** Ends any session of the account, with the password (and the 2FA code when on). */
+  app.post("/sessions/:id/revoke", auth, changes, async (c) => {
+    const id = c.req.param("id");
+    const { authKey, totpCode } = await parseBody(c, S.RevokeNewerSessionRequest);
+    if (!UUID.test(id)) return noSession(c);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, totpCode, "account");
+      if (gate) return gate;
+      const ended = await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u, c.get("sessionId"));
+        return tx.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, u.id)).returning({ id: sessions.id });
+      });
+      if (ended.length === 0) return { res: noSession(c), failed: false };
+      await audit(db, u.id, "session_revoked", auditReq(c, config.preloginSecret));
+      return { res: c.body(null, 204), failed: false };
+    }, SIGNED_IN);
+  });
+
+  /** Empties the trash of My vault now, with the items and folders named: with the password, as nothing brings them back. */
+  app.post("/empty-trash", auth, changes, async (c) => {
+    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion } = await parseBody(c, S.EmptyTrashRequest);
+    const u = await loadUser(c.get("userId"));
+    if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, totpCode, "account");
+      if (gate) return gate;
+      // lockUnchanged holds the version for the transaction. A device with the old key would name every item it has.
+      const bad = itemIds.length + folderIds.length > 0 ? accountKeyRefusal(u.accountKeyVersion, accountKeyVersion) : null;
+      if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
+      const removed = await db.orm.transaction(async (tx) => {
+        await lockUnchanged(tx, u, c.get("sessionId"));
+        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds });
+      });
+      if (removed > 0) await audit(db, u.id, "trash_emptied", auditReq(c, config.preloginSecret));
+      return { res: c.json({ removed }), failed: false };
+    }, SIGNED_IN);
   });
 
   app.delete("/", auth, changes, async (c) => {

@@ -199,6 +199,12 @@ export class ExtensionSession {
     if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
     // A login waiting for its 2FA code belongs to the old server: its credential must never go to this one.
     this.dropAttempt();
+    if (origin !== this.st.server) {
+      // Nor may a token of a session there that wasn't ended (security review 2026-12-25, seventh round).
+      this.endSessions(await local.signOutTokens());
+      await this.tokenWrite(() => local.clearRefreshTokens());
+      await local.clearLastUser();
+    }
     await local.setServer(origin);
     this.newApi(origin);
     this.set({ ...this.st, server: origin, totpRequired: false });
@@ -275,6 +281,11 @@ export class ExtensionSession {
     });
   }
 
+  /** Ends sessions at the server in use now, with their sign-out tokens (best effort). */
+  private endSessions(signOutTokens: readonly string[]): void {
+    for (const signOutToken of signOutTokens) void this.api.endSession({ signOutToken }).catch(() => undefined);
+  }
+
   private dropAttempt(): void {
     this.attempt?.wrapKey.fill(0);
     for (const k of this.attempt?.oldWrapKeys ?? []) k.fill(0);
@@ -301,10 +312,15 @@ export class ExtensionSession {
       this.accessToken = res.accessToken;
       // Not announced yet: listeners hear "unlocked" once the account is open.
       this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
+      // Sessions this browser had before: their tokens go now, so no later sign-out could end them (security review
+      // 2026-12-25, seventh round; the web app does the same).
+      let earlier: string[] = [];
       await this.tokenWrite(async () => {
+        earlier = await local.signOutTokens();
         await local.setRefreshToken(res.userId, res.refreshToken);
         await local.setSignOutToken(res.userId, res.signOutToken);
       });
+      this.endSessions(earlier);
       stillWanted();
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
@@ -929,10 +945,20 @@ export class ExtensionSession {
   /**
    * The server ended the session (refresh refused). The cache with any queued changes stays for the
    * next sign-in as the same user; the key and the refused refresh token go.
+   *
+   * Without `presented` no token was sent, so the server refused nothing: this browser had none to send. After a lock
+   * that is so until the unlock, and a sync still under way then said "signed out" while the session lived on, with its
+   * tokens here (security review 2026-12-25, seventh round).
    */
   private async signedOutByServer(presented?: string): Promise<void> {
     const userId = this.st.userId;
     if (!userId) return;
+    if (presented === undefined) {
+      const epoch = this.epoch;
+      const locked = () => this.st.phase === "locked";
+      if (locked() || (await local.getRefreshToken(userId).catch(() => null)) !== null) return;
+      if (locked() || epoch !== this.epoch) return;
+    }
     const account = this.acct;
     this.acct = null;
     account?.lock();
@@ -965,6 +991,7 @@ async function closeAccount(account: VaultAccount): Promise<void> {
   await Promise.all(spaces.map((v) => v.idle()));
   account.close();
   await Promise.all(spaces.map((v) => v.idle()));
+  await account.written();
 }
 
 /** How long a sign-out waits for the server before it finishes here anyway. */

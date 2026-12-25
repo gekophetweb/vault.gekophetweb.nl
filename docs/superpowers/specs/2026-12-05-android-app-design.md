@@ -245,7 +245,8 @@ packages/core, vault-client, api-client   used as they are
 - Name, vault, folder, username, password (hidden, with show), TOTP code with countdown ring, URLs, notes,
   custom fields (hidden ones masked).
 - Copy buttons for username, password, TOTP code and custom field values (§8.8).
-- "Open" opens a URL in the browser (only `http`/`https`).
+- "Open" opens a URL in the browser (only `http`/`https`), as in the extension: with its host below the buttons, and not for an
+  address that hides it *(changed 2026-12-25)*.
 - "Edit", "Delete" (to the trash, with a confirm).
 
 ### 8.5 Add and edit

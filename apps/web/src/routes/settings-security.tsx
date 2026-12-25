@@ -5,6 +5,7 @@ import { ApiError, type SessionDto } from "@vault/api-client";
 import { VaultError, createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
 import { PERSONAL_VAULT_MISSING, materialApplied, replyLost } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
+import { ReauthForm } from "../components/ReauthForm";
 import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
 import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
@@ -616,6 +617,8 @@ export function DevicesSection() {
   const session = useSession();
   const navigate = useNavigate();
   const [list, setList] = useState<SessionDto[] | null>(null);
+  /** The device that takes the master password to sign out: it signed in after this one. */
+  const [asking, setAsking] = useState<string | null>(null);
   const { error, setError, run } = useAction();
 
   const load = useCallback(async () => {
@@ -638,8 +641,14 @@ export function DevicesSection() {
       ? `Sign out of this device?${lost}`
       : `Sign out "${s.deviceName}"? It will need your master password to sign in again.`;
     if (!window.confirm(msg)) return;
+    setAsking(null);
     await run(async () => {
-      await session.api.revokeSession(s.id);
+      try {
+        await session.api.revokeSession(s.id);
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.code !== "password_required") throw e;
+        return setAsking(s.id);
+      }
       if (s.current) {
         if (session.state().userId !== userId) return; // someone else signed in meanwhile
         await session.logout(() => true);
@@ -666,9 +675,24 @@ export function DevicesSection() {
                   {new Date(s.lastSeenAt).toLocaleDateString()}.
                 </span>
               </div>
-              <button type="button" className="btn btn-small" aria-label={`Revoke ${s.deviceName}`} onClick={() => revoke(s)}>
-                Revoke
-              </button>
+              {asking !== s.id && (
+                <button type="button" className="btn btn-small" aria-label={`Revoke ${s.deviceName}`} onClick={() => revoke(s)}>
+                  Revoke
+                </button>
+              )}
+              {asking === s.id && (
+                <ReauthForm
+                  label={`Sign out ${s.deviceName}`}
+                  onCancel={() => setAsking(null)}
+                  action={async (auth) => {
+                    await session.api.revokeNewerSession(s.id, auth);
+                    setAsking(null);
+                    await load();
+                  }}
+                >
+                  <p className="hint">This device signed in after the one you are using, so signing it out takes your master password.</p>
+                </ReauthForm>
+              )}
             </li>
           ))}
         </ul>

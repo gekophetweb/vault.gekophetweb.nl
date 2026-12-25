@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { webUrl } from "./web-url";
+import { hidesHost as original } from "@vault/vault-client";
+import { hidesHost, webUrl } from "./web-url";
 
 describe("webUrl", () => {
   it("accepts http and https", () => {
@@ -43,5 +44,33 @@ describe("webUrl", () => {
     } finally {
       globalThis.URL = Real;
     }
+  });
+
+  it.each([
+    ["more slashes than two", "https:///evil.example"],
+    ["fewer slashes than two", "https:evil.example"],
+    ["a line break in the host", "https://bank.example\n.evil.com"],
+    ["a tab in the host", "https://bank.example\t.evil.com"],
+    ["a space nobody sees", "https://bank.example\u200b.evil.com"],
+    ["a mark that turns the text around", "https://\u202emoc.live"],
+    ["another sign for the dot", "https://bank.example\u3002evil.com"],
+    ["a slash that isn't one", "https://bank.example\u2044login.evil.com"],
+    ["no scheme, and no host", "//evil.example"],
+  ])("refuses %s: it reads like another address than the one it opens (security review 2026-12-25, seventh round)", (_, url) => {
+    expect(webUrl(url)).toBeNull();
+  });
+
+  it("has the rule of vault-client, sign for sign", () => {
+    for (const url of ["", "https://", "//a.example", "a.example:80/x", "https:80", "https:80a.example", "https:a.example", "https:///a.example", "https://b@a.example", "https://a.example/@", "a\\b"]) {
+      expect(hidesHost(url), url).toBe(original(url));
+    }
+    for (let c = 0; c <= 0xffff; c++) {
+      const url = `https://a${String.fromCharCode(c)}b.example`;
+      if (hidesHost(url) !== original(url)) expect.fail(`differs for U+${c.toString(16)}`);
+    }
+  });
+
+  it("still opens a host with letters of other alphabets", () => {
+    expect(webUrl("https://b\u00fccher.example/")).toBe("https://b\u00fccher.example/");
   });
 });

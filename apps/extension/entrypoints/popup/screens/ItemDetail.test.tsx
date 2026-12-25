@@ -93,6 +93,14 @@ describe("ItemDetail", () => {
     expect(create).toHaveBeenCalledWith({ url: "https://github.com/login" });
   });
 
+  it("shows the host Open goes to, as the browser reads it (security review 2026-12-25, seventh round)", () => {
+    const r = itemRow("x", { payload: { name: "Bank", urls: [{ url: "https://b\u0430nk.example/bank.example", match: "host" }] } });
+    render(<ItemDetail {...base} row={r} />);
+    const open = screen.getByRole("button", { name: "Open" });
+    // The second letter is a Cyrillic one: written out, that shows.
+    expect(document.getElementById(open.getAttribute("aria-describedby")!)?.textContent).toBe("Opens xn--bnk-6cd.example");
+  });
+
   it("reads a scheme-less host:port as https", async () => {
     const create = vi.spyOn(browser.tabs, "create").mockResolvedValue({} as never);
     const user = userEvent.setup();

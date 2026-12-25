@@ -1,4 +1,4 @@
-import { WRITE_PAUSE_MS, syncBusy } from "../security/sync-gate.js";
+import { WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -144,42 +144,36 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
    * idempotent no-op ...) rolls everything back, the revision bumps included. Waits for the account's turn first
    * (WRITES_AT_ONCE), before it takes a database connection.
    */
-  const run = async (c: Context<AuthEnv>, fn: (tx: Tx) => Promise<Reply>): Promise<Response> => {
-    const done = await deps.syncGate!.enterWrite(c.get("userId"));
-    if (!done) {
-      c.header("Retry-After", "5");
-      return fail(c, 429, "rate_limited", "Too many changes at once");
-    }
-    let reply: Reply;
-    try {
-      reply = await db.orm.transaction(async (tx) => {
-        const r = await fn(tx);
-        if (!r.commit) throw r;
-        if (!(await stillSignedIn(tx, c))) throw err(401, "unauthorized", "Authentication required");
-        return r;
-      });
-    } catch (e) {
-      if (e instanceof Reply) reply = e;
-      // Another user created the same id between our ownership check and the insert.
-      else if (isUniqueViolation(e)) reply = notFound();
-      else throw e;
-    } finally {
-      done();
-    }
-    return c.json(reply.body as never, reply.status);
-  };
+  const run = (c: Context<AuthEnv>, fn: (tx: Tx) => Promise<Reply>): Promise<Response> =>
+    inWriteTurn(deps.syncGate!, c, async () => {
+      let reply: Reply;
+      try {
+        reply = await db.orm.transaction(async (tx) => {
+          const r = await fn(tx);
+          if (!r.commit) throw r;
+          if (!(await stillSignedIn(tx, c))) throw err(401, "unauthorized", "Authentication required");
+          return r;
+        });
+      } catch (e) {
+        if (e instanceof Reply) reply = e;
+        // Another user created the same id between our ownership check and the insert.
+        else if (isUniqueViolation(e)) reply = notFound();
+        else throw e;
+      }
+      return c.json(reply.body as never, reply.status);
+    });
 
   /**
    * One write to a space (the personal vault without `teamId`, else that team): first bumps the
    * space's revision, serializing its writes. A team the caller can't reach answers 404. In a team, the rows it gave that
-   * revision, which every member fetches again, count towards the caller's RESENT_BYTES_PER_HOUR.
+   * revision, which every member fetches again, count towards the session's RESENT_BYTES_PER_HOUR.
    */
   const write = async (
     c: Context<AuthEnv>,
     teamId: string | undefined,
     fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
   ): Promise<Response> => {
-    if (teamId !== undefined && deps.syncGate!.writePaused(c.get("userId"), teamId.toLowerCase())) {
+    if (teamId !== undefined && deps.syncGate!.writePaused(c.get("sessionId"), teamId.toLowerCase())) {
       c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
       return fail(c, 429, "rate_limited", "Too many large changes to this team in the last hour");
     }
@@ -189,7 +183,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (opened === "not_found") throw notFound();
       const { rev, space } = opened;
       const reply = await fn(tx, rev, space, deps.clock());
-      if (space.kind === "team" && reply.commit && !deps.syncGate!.spendWrite(c.get("userId"), space.teamId, await syncCost(tx, space, rev - 1))) {
+      if (space.kind === "team" && reply.commit && !deps.syncGate!.spendWrite(c.get("userId"), c.get("sessionId"), space.teamId, await syncCost(tx, space, rev - 1))) {
         throw err(429, "rate_limited", "Too many large changes to this team in the last hour");
       }
       return reply;

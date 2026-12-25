@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { and, eq, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
+import type { Tx } from "../vault/revision.js";
 import { loginAttempts, loginEmailShares, loginKnownNetworks } from "../db/schema.js";
 import { ipBucket, ipNetwork } from "./rate-limit.js";
 
@@ -154,9 +155,9 @@ export async function isKnownNetwork(db: Db, pair: string, now: Date): Promise<b
   return !!row && row.lastOkAt.getTime() > since.getTime();
 }
 
-/** A sign-in from this network: it is exempt from the email-wide lock for the next KNOWN_NETWORK_DAYS. */
-export async function rememberNetwork(db: Db, pair: string, now: Date): Promise<void> {
-  await db.orm
+/** A sign-in from this network, in the transaction that stores its session: exempt from the email-wide lock for the next KNOWN_NETWORK_DAYS. */
+export async function rememberNetwork(tx: Tx, pair: string, now: Date): Promise<void> {
+  await tx
     .insert(loginKnownNetworks)
     .values({ pairHash: pair, lastOkAt: now })
     .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now } });

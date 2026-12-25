@@ -52,7 +52,26 @@ export function newItemPayload(input: z.input<typeof ItemPayloadSchema>): ItemPa
   return ItemPayloadSchema.parse(input);
 }
 
+/** Objects and lists inside each other in a payload; apps use 3, so this leaves room for what a newer one adds. */
+export const MAX_PAYLOAD_DEPTH = 32;
+
+/**
+ * Whether a payload is nested deeper than MAX_PAYLOAD_DEPTH. Unknown keys are kept as they are, so a team member could
+ * send one nested thousands of levels: parsing it works, but comparing, copying or exporting it runs out of stack, which
+ * stopped the whole team's sync and the key change that would remove them (security review 2026-12-25, seventh round).
+ * Level by level, not recursive: the check itself must not run out of stack.
+ */
+export function nestedTooDeep(payload: unknown): boolean {
+  let level = [payload];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > MAX_PAYLOAD_DEPTH) return true;
+    level = level.flatMap((v) => (typeof v === "object" && v !== null ? Object.values(v) : [])).filter((v) => typeof v === "object" && v !== null);
+  }
+  return false;
+}
+
 export function parsePayload(payload: ItemPayload): ItemPayload {
+  if (nestedTooDeep(payload)) throw new VaultError("invalid_payload", "Item payload is nested too deeply");
   const r = ItemPayloadSchema.safeParse(payload);
   if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
   return r.data;
@@ -204,6 +223,7 @@ export function decodePayload(plaintext: Uint8Array): ItemPayload {
     if (typeof v === "number" && v > 1) throw new UnsupportedPayloadError("item payload version is newer than this client supports");
     if (type !== undefined && type !== "login") throw new UnsupportedPayloadError("unsupported item type");
   }
+  if (nestedTooDeep(json)) throw new DecryptError("invalid payload");
   const parsed = ItemPayloadSchema.safeParse(json);
   if (!parsed.success) throw new DecryptError("invalid payload");
   return parsed.data;
