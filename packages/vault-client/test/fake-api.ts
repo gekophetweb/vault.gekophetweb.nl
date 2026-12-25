@@ -898,9 +898,9 @@ export class FakeServer {
         if ([...t.members].some(([id, m]) => m.suspended && !removing.has(id))) this.conflict();
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
         if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) {
-          // As the server: lists appended by the members this rotation removes may be replaced.
+          // As the server (appendRoster): lists by the members this rotation removes, or by someone who is no member, may be replaced.
           const tail = t.rosters.filter((r) => r.seq >= b.rosterSeq!);
-          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && removing.has(r.by.toLowerCase()))) this.conflict();
+          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && (removing.has(r.by.toLowerCase()) || !t.members.has(r.by.toLowerCase())))) this.conflict();
           t.rosters = t.rosters.filter((r) => r.seq < b.rosterSeq!);
         }
         for (const id of removing) t.members.delete(id);
@@ -1074,7 +1074,11 @@ export class FakeServer {
         log("setMemberRole " + teamId);
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
-        if (!m || m.status !== "confirmed") this.notFound();
+        // As the server: nobody who is being removed, and never the last admin with access.
+        if (!m || m.status !== "confirmed" || m.suspended) this.notFound();
+        if (m.role === "admin" && b.role === "member" && ![...t.members].some(([id, x]) => id !== target && x.role === "admin" && x.status === "confirmed" && !x.suspended)) {
+          throw this.verdict("last_admin", "A team needs at least one admin", 409);
+        }
         if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
           // A signed role change: applied only together with the next list (the seq compare-and-swap), at the
           // key version it names, which must still be the team's (R27).

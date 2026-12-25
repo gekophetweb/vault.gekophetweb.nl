@@ -194,7 +194,10 @@ export class RosterTrust {
       // Below the account's own `s`, a list that opens but fails the step means another device verified a
       // different history.
       if (!step.ok) return cur.body.seq < s ? conflictIf(l.keyVersion, key) : { state: "broken", reason: step.reason };
-      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return conflictIf(l.keyVersion, key);
+      // Signed by an admin of the list trusted here: evidence no server can make, whichever key it opens under. A removal
+      // that takes the place of the removed admin's last list always comes under a new one (security review 2026-12-25,
+      // eighth round).
+      if (next.body.seq === s && (await rosterHash(next)) !== trust.h) return { state: "conflict" };
       const handover = this.handoverStep(cur, next);
       if (handover === "refused") return { state: "handover", admin: next.body.signer };
       if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
