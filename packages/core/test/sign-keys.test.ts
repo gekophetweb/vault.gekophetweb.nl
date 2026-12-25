@@ -10,8 +10,10 @@ import {
   openSignKeys,
   signEncryptionKey,
   signKeyHash,
+  signTeamChange,
   toB64url,
   verifyEncryptionKey,
+  verifyTeamChange,
 } from "../src/index.js";
 
 const fromHex = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
@@ -95,6 +97,22 @@ describe("sign keys", () => {
     });
     expect(opened.privateKey).toEqual(seed);
     expect(await signKeyHash(pub)).toBe(vectors.signKeyHash);
+    expect(await signTeamChange({ publicKey: pub, privateKey: seed }, vectors.teamChange)).toBe(vectors.teamChangeSig);
+    expect(await verifyTeamChange(vectors.signPublicKey, vectors.teamChange, vectors.teamChangeSig)).toBe(true);
+  });
+
+  it("a signed team change covers every part of the request, and nothing signed for another purpose passes", async () => {
+    const { keys } = await createSignKeys(generateKey());
+    const pub = toB64url(keys.publicKey);
+    const r = { userId: "user-1", method: "POST", path: "/api/teams/t/rotate", accessToken: "a.b.c", body: "{}" };
+    const sig = await signTeamChange(keys, r);
+    expect(await verifyTeamChange(pub, r, sig)).toBe(true);
+    for (const other of [{ userId: "user-2" }, { method: "PATCH" }, { path: "/api/teams/u/rotate" }, { accessToken: "a.b.d" }, { body: "{ }" }]) {
+      expect(await verifyTeamChange(pub, { ...r, ...other }, sig)).toBe(false);
+    }
+    expect(await verifyTeamChange(toB64url((await createSignKeys(generateKey())).keys.publicKey), r, sig)).toBe(false);
+    expect(await verifyTeamChange(pub, r, signEncryptionKey(keys, "user-1", generateKeyPair().publicKey))).toBe(false);
+    expect(await verifyTeamChange(pub, r, "not a sig!")).toBe(false);
   });
 
   it("signKeyHash is the b64url SHA-256 of the key, and refuses a key that is not 32 bytes", async () => {

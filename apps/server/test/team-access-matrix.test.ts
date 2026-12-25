@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
+import { TEAM_SIGNATURE_HEADER } from "@vault/api-client";
 import {
+  createSignKeys,
   encryptTeamFolderName,
   encryptTeamItem,
   encryptTeamName,
   encryptTeamNotes,
+  generateKey,
   newItemPayload,
   rotateTeam,
   sealTeamKey,
+  signEncryptionKey,
+  signTeamChange,
+  type SignKeys,
 } from "@vault/core";
 import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
@@ -41,6 +47,24 @@ type Row = {
   namesRows?: true;
   run: (w: World, actor: U, teamId: string) => Response | Promise<Response>;
 };
+
+const signKeys = new WeakMap<U, SignKeys>();
+/** `call`, signed with the user's signing key (made on the first use): for the routes that take nothing else. */
+async function signedCall(s: Setup, u: U, method: string, path: string, body: unknown) {
+  let keys = signKeys.get(u);
+  if (!keys) {
+    const made = await createSignKeys(generateKey());
+    keys = made.keys;
+    signKeys.set(u, keys);
+    await call(s, "PUT", "/api/account/sign-key", u.auth, { ...made.upload, keySig: signEncryptionKey(keys, u.userId, u.keys.publicKey) });
+  }
+  const accessToken = u.auth.authorization!.slice("Bearer ".length);
+  const signature = await signTeamChange(keys, { userId: u.userId, method, path, accessToken, body: JSON.stringify(body) });
+  const res = await call(s, method, path, { ...u.auth, [TEAM_SIGNATURE_HEADER]: signature }, body);
+  // The other rows send theirs unsigned, as an app from before signing.
+  await db.sql`update users set signs_team_changes = false where id = ${u.userId}`;
+  return res;
+}
 
 const fakeTeam = (t: Team, id: string): Team => ({ ...t, id, ref: { ...t.ref, teamId: id } });
 const itemBody = async (t: Team, id: string, baseRevision: number | null) => ({
@@ -223,6 +247,7 @@ const ROWS: Row[] = [
   { name: "suspend", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/members/${other(w, u)}/suspend`, u.auth) },
   { name: "give access back", adminOnly: true, adminStatus: 204, run: (w, u, t) => call(w.s, "DELETE", `/api/teams/${t}/members/${other(w, u)}/suspend`, u.auth) },
   { name: "empty trash", adminOnly: true, adminStatus: 200, run: (w, u, t) => call(w.s, "POST", `/api/teams/${t}/empty-trash`, u.auth) },
+  { name: "hold writes", adminOnly: true, adminStatus: 200, run: (w, u, t) => signedCall(w.s, u, "POST", `/api/teams/${t}/hold-writes`, {}) },
   { name: "allowed networks", adminOnly: true, adminStatus: 200, run: (w, u, t) => call(w.s, "GET", `/api/teams/${t}/ip-allowlist`, u.auth) },
   {
     name: "change allowed networks",

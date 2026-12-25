@@ -169,9 +169,12 @@ export {
   openSignKeys,
   signEncryptionKey,
   signKeyHash,
+  signTeamChange,
   verifyEncryptionKey,
+  verifyTeamChange,
   type SignKeys,
   type SignKeysUpload,
+  type TeamChange,
 } from "./sign-keys.js";
 export { canonicalJson } from "./canonical-json.js";
 export {

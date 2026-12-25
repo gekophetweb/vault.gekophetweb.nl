@@ -21,6 +21,8 @@ export type RateLimits = {
   teamChange: RateLimitSpec;
   /** Emptying a team's trash (ninth review): each one makes every member's next team sync a full one. */
   teamEmptyTrash: RateLimitSpec;
+  /** Holding a team's writes for a key change, per session (eighth round): each stops everybody else's saves for a moment. */
+  teamHoldWrites: RateLimitSpec;
   /**
    * Account-key change uploads, per session (tenth review): each writes up to 512 KiB and totals the rows sent so far.
    * A whole vault (64 MiB in ~400 KB batches) is about 170 of them.
@@ -51,6 +53,7 @@ export const DEFAULT_RATE_LIMITS: RateLimits = {
   teamNotes: { limit: 60, windowMs: 3_600_000 },
   teamChange: { limit: 60, windowMs: 3_600_000 },
   teamEmptyTrash: { limit: 20, windowMs: 3_600_000 },
+  teamHoldWrites: { limit: 12, windowMs: 3_600_000 },
   exportLog: { limit: 60, windowMs: 3_600_000 },
   accountChange: { limit: 30, windowMs: 3_600_000 },
   keyRotationRows: { limit: 400, windowMs: 3_600_000 },

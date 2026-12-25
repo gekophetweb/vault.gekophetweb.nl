@@ -70,6 +70,8 @@ export const API_ERROR_CODES = [
   "member_key_changed",
   /** 403: ending a session that started after the calling one takes the password (`RevokeNewerSessionRequest`). */
   "password_required",
+  /** 403: a team change whose signature (TEAM_SIGNATURE_HEADER) isn't by the account's signing key. */
+  "signature_invalid",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -638,6 +640,8 @@ export const PersonalSyncResponse = SyncResponse.extend({
   moved: z.array(Uuid).optional(),
   /** The encrypted space list; null = none yet, absent = older server. */
   spaceList: SpaceListDto.nullable().optional(),
+  /** False while the server still takes unsigned team changes from this account (SignsTeamChangesResponse); else absent. */
+  signsTeamChanges: z.boolean().optional(),
 });
 export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
 
@@ -685,6 +689,11 @@ export const RotateTeamRequest = z.object({
   rosterSeq: RosterSeq.optional(),
   /** Members this rotation removes (a signed removal). */
   removeUserIds: z.array(Uuid).max(MAX_TEAM_MEMBERS).optional(),
+  /**
+   * The new roster may take the place of ones this admin's own account added, which nobody can open: made with a stolen
+   * session. Only in a signed request.
+   */
+  replaceOwnRosters: z.boolean().optional(),
   /** The new key wrapped by the current one (the key chain). */
   keyLink: WrappedKeyIn,
   members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
@@ -700,6 +709,26 @@ export const RotateTeamRequest = z.object({
   folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(MAX_FOLDERS_PER_USER),
 });
 export const RotateTeamResponse = TeamDto;
+
+/**
+ * Header with the account's signature over a request that changes a team (core's signTeamChange): rotate, confirm,
+ * reconfirm, role change, rename, notes, IP allowlist and hold-writes. Once an account has sent one, the server
+ * refuses these from it without (`426 upgrade_required`).
+ */
+export const TEAM_SIGNATURE_HEADER = "X-Team-Signature";
+
+/**
+ * `POST /api/account/signs-team-changes`, signed: from now on this account's team changes are refused unsigned. The app
+ * sends it when the sync says `signsTeamChanges: false`.
+ */
+export const SignsTeamChangesResponse = Empty;
+
+/**
+ * `POST /api/teams/:id/hold-writes` (admin, always signed): for a short while only the caller can change the team, so
+ * that their key change can land. It ends by itself, or with that key change. `429` while another admin holds them, and
+ * for a while after a hold.
+ */
+export const HoldTeamWritesResponse = z.object({ until: Iso });
 
 /** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
 export const PutTeamNotesRequest = z.object({ notesEnc: NotesEncIn, keyVersion: z.number().int().positive() });
@@ -758,7 +787,13 @@ export const MemberPublicKeyResponse = z.object({
 });
 
 /** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
-export const TeamRosterDto = z.object({ seq: z.number().int().positive(), keyVersion: z.number().int().positive(), rosterEnc: EncString });
+export const TeamRosterDto = z.object({
+  seq: z.number().int().positive(),
+  keyVersion: z.number().int().positive(),
+  rosterEnc: EncString,
+  /** The caller's own account added it (only there when so). */
+  mine: z.boolean().optional(),
+});
 export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
 /** One page, oldest first. `more`: there are newer lists, ask again from the last `seq` (the api client does). */
 export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto), more: z.boolean().optional() });

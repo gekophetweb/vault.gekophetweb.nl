@@ -578,6 +578,7 @@ function IpRestrictedNotice() {
 /** The networks the team may be used from (admins, who are held to it too). Empty: any network. */
 function IpAllowlistBlock({ teamId }: { teamId: string }) {
   const session = useSession();
+  const account = useAccount();
   const id = useId();
   const [text, setText] = useState("");
   const [yourIp, setYourIp] = useState<string | null>(null);
@@ -609,7 +610,7 @@ function IpAllowlistBlock({ teamId }: { teamId: string }) {
     setError(null);
     const entries = text.split("\n").map((l) => l.trim()).filter(Boolean);
     try {
-      show(await session.api.setTeamIpAllowlist(teamId, { entries, previous: loaded }));
+      show(await session.api.setTeamIpAllowlist(teamId, { entries, previous: loaded }, account?.signTeamChange));
     } catch (err) {
       // The answer names the line that is wrong: the user's own words, without the comment.
       setError(describeError(err, entries.flatMap((l) => [l, l.split("#")[0]!.trim(), l.split("#")[0]!.trim().toLowerCase()])));

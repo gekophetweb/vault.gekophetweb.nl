@@ -1,6 +1,7 @@
 import {
   ApiError,
   type ApiClient,
+  type TeamChangeSigner,
   type InviteForMeDto,
   type PersonalSyncResponse,
   type TeamDto,
@@ -34,6 +35,7 @@ import {
   signEncryptionKey,
   signKeyHash,
   signRoster,
+  signTeamChange,
   teamKeyAnchor,
   toB64url,
   verifyEncryptionKey,
@@ -55,6 +57,7 @@ import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first
 import { RosterTrust, listedEntry, nextRoster, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
+import { withTeamSignatures } from "./team-signature.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
 import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
@@ -119,7 +122,8 @@ export type AccountApi = Pick<
   | "teamKeyLinks"
   | "putSpaceList"
   | "spaceLists"
->;
+> &
+  Partial<Pick<ApiClient, "signsTeamChanges" | "holdTeamWrites">>;
 
 export type AccountOptions = {
   api: AccountApi;
@@ -330,6 +334,8 @@ type TeamsList = Awaited<ReturnType<AccountApi["listTeams"]>>;
 
 /** Rotation attempts per `rotate()` call: the first one and two retries after a 409. */
 const MAX_ROTATE_ATTEMPTS = 5;
+/** After this many conflicts in one rotation, the team's writes are held for it: the first is often just a save. */
+const HOLD_AFTER_ATTEMPTS = 2;
 /** Space list uploads per call: the first one and two retries after a 409. */
 const MAX_LIST_ATTEMPTS = 3;
 
@@ -563,7 +569,13 @@ export class VaultAccount {
    * every team cached on this device. Nothing is synced yet: call `sync()`.
    */
   static async open(opts: AccountOptions): Promise<VaultAccount> {
-    const o = { ...opts, storage: new AccountStorage(opts.storage), api: withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1, opts.onKeyChanged) };
+    const self: { account?: VaultAccount } = {};
+    const signer: TeamChangeSigner = (r) => self.account?.signTeamChange(r) ?? Promise.resolve(null);
+    const o = {
+      ...opts,
+      storage: new AccountStorage(opts.storage),
+      api: withTeamSignatures(withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1, opts.onKeyChanged), signer),
+    };
     let dto = o.userKeys;
     let keys: UserKeys;
     if (dto) {
@@ -593,13 +605,15 @@ export class VaultAccount {
       keys.privateKey.fill(0);
       throw err;
     }
-    const self: { account?: VaultAccount } = {};
     const api: VaultApi = {
       ...spaceApi(o.api, null),
       // The team list rides on the personal sync: applied before the personal Vault sees the answer.
       sync: async (since, epoch) => {
         const res = await o.api.sync(since, epoch);
         if (self.account) await self.account.onPersonalSync(res);
+        // The server still takes unsigned team changes from this account. Told right away, not with the next real change: a
+        // stolen session could be used until then. When it fails, the next sync says so again.
+        if (res.signsTeamChanges === false && self.account?.sign) await o.api.signsTeamChanges?.(signer).catch(() => undefined);
         return res;
       },
     };
@@ -1315,6 +1329,7 @@ export class VaultAccount {
                   roster: list,
                   signer: { userId: this.userId, keys: this.signKeys() },
                   removeUserIds: [...(signedRemoving ?? [])],
+                  ...(s.ownListBroken ? { replaceOwn: true as const } : {}),
                   now: this.clock,
                   ...(labels ? { labels } : {}),
                   signKeyChecked: (entry: RosterMember) => this.signKeyChecked(teamId, list, teamKey!.key, entry),
@@ -1351,11 +1366,23 @@ export class VaultAccount {
         this.setError(s, e);
         return e;
       }
+      if (attempt === HOLD_AFTER_ATTEMPTS) await this.holdWrites(teamId);
       // The rows may differ because the server purged some from the trash, which this device only hears in a full pull.
       s.vault.pullAllNext();
       // Resync the team list (another admin may have rotated it) before the next attempt.
       await this.refreshTeams();
     }
+  }
+
+  /**
+   * Asks the server to let only this admin change the team for a moment: a member who saves every second would keep any
+   * key change from landing, and so keep people from being removed (security review 2026-12-25, eighth round). Without it
+   * (an older server, another hold just now) the rotation goes on as before.
+   */
+  private async holdWrites(teamId: string): Promise<void> {
+    await this.api.holdTeamWrites?.(teamId, this.signTeamChange).catch((e: unknown) => {
+      if (e instanceof ApiError && e.code === "unauthorized") throw e;
+    });
   }
 
   /** A rotation the server accepted: keep the new key (and its sealed copy) and hand it over. */
@@ -2779,6 +2806,7 @@ export class VaultAccount {
    * keypair design §3.2): whoever had the old account key holds that key, so a key change is owed whatever the
    * server says. The same while the team is on a key the space list says such a person may know (`teamKeyKnown`): a
    * hand-over puts the new encryption key in the list at the change itself, and a re-confirm does so for a member.
+   * And a team stuck behind a list of this account that nobody can open (`ownListBroken`): the key change replaces it.
    *
    * Accepted risk (voluntary leaves): a member's own leave reaches admins only through the server (`rotationPending`,
    * `pendingRemovals`). A server that hides a departure from the signed list is caught in `rotateWith`
@@ -2789,7 +2817,7 @@ export class VaultAccount {
   private owesRotation(s: TeamSpace | undefined): s is TeamSpace & { vault: Vault } {
     return (
       this.canRotate(s) &&
-      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || this.teamKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s))
+      (s.dto.rotationPending === true || this.vaultKeyKnown(s) || this.teamKeyKnown(s) || (this.removedMembers.get(s.id)?.size ?? 0) > 0 || this.listedWithFormerKey(s) || s.ownListBroken)
     );
   }
 
@@ -3488,6 +3516,13 @@ export class VaultAccount {
     if (!this.sign) throw new VaultError(SIGN_KEYS_UNAVAILABLE, "Your signing key couldn't be uploaded yet. Unlock again when online.");
     return this.sign;
   }
+
+  /**
+   * Signs a request that changes a team (the api's `sign`): with only a stolen session, someone could otherwise replace a
+   * team's key and items with junk for good (security review 2026-12-25, eighth round). Null while locked, or when the
+   * signing key couldn't be uploaded yet: it goes unsigned then, which the server refuses once the account has signed.
+   */
+  readonly signTeamChange: TeamChangeSigner = async (r) => (this.sign ? signTeamChange(this.sign, { userId: this.userId, ...r }) : null);
 
   /** Opens the keypair again and hands every space its key. `userKeys` null: the one opened before. */
   async unlock(accountKey: Uint8Array, userKeys: UserKeysDto | null): Promise<void> {

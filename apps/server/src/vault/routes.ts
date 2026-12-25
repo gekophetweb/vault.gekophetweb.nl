@@ -7,12 +7,13 @@ import * as S from "@vault/api-client";
 import type { AppDeps } from "../app.js";
 import { auditIn, auditReq, clientIp } from "../audit.js";
 import { SignedOut, requireAuth, signedInTx, stillSignedIn, type AuthEnv } from "../auth/middleware.js";
-import { folders, items, spaceMoves, users } from "../db/schema.js";
+import { folders, items, spaceMoves, userKeys, users } from "../db/schema.js";
 import { isUniqueViolation } from "../db/errors.js";
 import { DEFAULT_RATE_LIMITS, rateLimit } from "../security/rate-limit.js";
 import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
+import { heldAnswer, heldFor } from "../teams/hold.js";
 import { lookUpTeams, myTeams, spendTeamList } from "../teams/routes.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
@@ -53,6 +54,11 @@ class Reply {
 }
 const err = (status: 400 | 401 | 404 | 429, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
 const notFound = () => err(404, "not_found", "Not found");
+/** Refuses a write to a team another admin holds for their key change (teams/hold.ts), once the space is open. */
+const requireNotHeld = async (tx: Tx, space: Space, userId: string, now: Date): Promise<void> => {
+  const wait = space.kind === "team" ? await heldFor(tx, space.teamId, userId, now) : null;
+  if (wait !== null) throw new Reply(429, heldAnswer(wait));
+};
 const invalid = (message: string, field?: "folderId" | "parentId") =>
   new Reply(400, { code: "validation", message, ...(field ? { field } : {}) });
 /** For a team it names the key version: a client can't tell from a row it can't open whether the key changed (M2). */
@@ -160,6 +166,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         else if (isUniqueViolation(e)) reply = notFound();
         else throw e;
       }
+      const { retryAfter } = reply.body as { retryAfter?: number };
+      if (reply.status === 429 && retryAfter !== undefined) c.header("Retry-After", String(retryAfter));
       return c.json(reply.body as never, reply.status);
     });
 
@@ -182,6 +190,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
       if (opened === "not_found") throw notFound();
       const { rev, space } = opened;
+      await requireNotHeld(tx, space, c.get("userId"), deps.clock());
       const reply = await fn(tx, rev, space, deps.clock());
       if (space.kind === "team" && reply.commit && !deps.syncGate!.spendWrite(c.get("userId"), c.get("sessionId"), space.teamId, await syncCost(tx, space, rev - 1))) {
         throw err(429, "rate_limited", "Too many large changes to this team in the last hour");
@@ -238,8 +247,11 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
             .select({ revision: users.revision, purged: users.purgedRevision, epoch: users.syncEpoch,
               spaceListEnc: users.spaceListEnc,
               spaceListRevision: users.spaceListRevision,
+              signsTeamChanges: users.signsTeamChanges,
+              signPublicKey: userKeys.signPublicKey,
             })
             .from(users)
+            .leftJoin(userKeys, eq(userKeys.userId, users.id))
             .where(eq(users.id, userId))
             .limit(1);
           if (!u) return null;
@@ -258,6 +270,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
             teams: await myTeams(tx, userId, clientIp(c), notesOut),
             moved: await movedSince(tx, userId, d.base),
             spaceList: u.spaceListEnc === null ? null : { enc: u.spaceListEnc, revision: u.spaceListRevision },
+            // The app announces itself once (POST /account/signs-team-changes); until then unsigned changes are taken.
+            ...(u.signPublicKey !== null && !u.signsTeamChanges ? { signsTeamChanges: false } : {}),
           };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -385,6 +399,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
       const team = await openSpace(tx, userId, b.teamId, clientIp(c));
       if (typeof team === "string") return notFound();
+      await requireNotHeld(tx, team.space, userId, deps.clock());
       const cur = await getItem(tx, mine.space, id);
       if (!cur) {
         // Moved away already (another device was first): a conflict, so the client syncs and sees it in `moved`.

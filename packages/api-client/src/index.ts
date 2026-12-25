@@ -6,5 +6,6 @@ export {
   createApiClient,
   type ApiClient,
   type ApiClientOptions,
+  type TeamChangeSigner,
   type Tokens,
 } from "./client.js";
