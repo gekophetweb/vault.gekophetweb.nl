@@ -94,9 +94,9 @@ Take a manual backup first when a release contains a migration
 cron; see [Automatic updates](docs/deploy.md#automatic-updates).
 
 **A team locked out by its allowed networks:** admins are held to a team's IP allowlist too, so if
-every admin's address falls outside it (a changed home IP, IPv6 instead of IPv4, a host name that no longer resolves), nobody can fix it in
-the app. Clear the list (user and database as in `.env`; the team id is in the settings URL,
-`/teams/<id>/settings`):
+every admin's address falls outside it (a changed home IP, IPv6 instead of IPv4, a host name that no longer resolves), nobody can
+change the list in the app. (The team's last admin can still delete the team from any network, under its settings.) Clear the
+list (user and database as in `.env`; the team id is in the settings URL, `/teams/<id>/settings`):
 
 ```sh
 docker compose exec db psql -U <POSTGRES_USER> -d <POSTGRES_DB> -c "update teams set ip_allowlist = '{}' where id = '<team id>';"

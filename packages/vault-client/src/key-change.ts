@@ -22,6 +22,7 @@ export function withAccountKeyVersion(api: AccountApi, version: number, onKeyCha
     ...api,
     putSignKey: (b) => told(api.putSignKey({ ...b, ...v })),
     putSpaceList: (b) => told(api.putSpaceList({ ...b, ...v })),
+    emptyTrash: (b) => told(api.emptyTrash({ ...b, ...v })),
     putItem: (id, b) => told(api.putItem(id, b.teamId === undefined ? { ...b, ...v } : b)),
     putFolder: (id, b) => told(api.putFolder(id, b.teamId === undefined ? { ...b, ...v } : b)),
   };

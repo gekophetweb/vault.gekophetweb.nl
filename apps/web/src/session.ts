@@ -379,6 +379,11 @@ export class Session {
   private signIns = 0;
   /** Bumped by a sign-out, not by a lock: what still writes for that user removes it again. */
   private outGen = 0;
+  /**
+   * The session `endAtServer` is ending, as it was when that started: another tab may sign in as the same user
+   * meanwhile, and the stored tokens are that sign-in's then.
+   */
+  private leaving: { userId: string; mark: string | null; tokens: Tokens } | null = null;
   /** The recovery key a rotation made, until the user says they saved it (the screen showing it may remount). */
   private rotatedRecoveryKey: string | null = null;
   private stopTriggers: (() => void) | null = null;
@@ -400,7 +405,12 @@ export class Session {
       const key = (e as StorageEvent).key;
       const now = (e as StorageEvent).newValue;
       if ((key === LAST_USER_KEY || key === null) && now === null) {
-        void this.signedOutElsewhere((e as StorageEvent).oldValue);
+        const before = (e as StorageEvent).oldValue;
+        const whose = before === null ? null : lastUserOf(before);
+        // Someone else's sign-out, while this tab is finishing its own sign-in: not about that one (security review
+        // 2026-12-25, seventh round).
+        if (whose !== null && this.st.userId !== null && whose !== this.st.userId) return;
+        void this.signedOutElsewhere(whose);
       } else if (key === LAST_USER_KEY && now !== null && this.st.userId && lastUserOf(now) !== this.st.userId) {
         // Another tab signed in as someone else (eighth review): it removed this user's refresh token, and this tab
         // must not stay open under the old user.
@@ -630,6 +640,7 @@ export class Session {
   private async finishLogin(a: LoginAttempt, res: Awaited<ReturnType<ApiClient["login"]>>): Promise<void> {
     // From here the server holds a session for us: any failure below must end it again, or a
     // half-signed-in state (tokens stored, no vault) would be left behind.
+    const gen = this.endGen;
     this.signIns++;
     this.notice = null;
     this.newApi();
@@ -644,6 +655,12 @@ export class Session {
     if (res.signOutToken === undefined) this.deps.local.removeItem(signOutKey(res.userId));
     else this.deps.local.setItem(signOutKey(res.userId), res.signOutToken);
     for (const signOutToken of earlier) void this.api.endSession({ signOutToken }).catch(() => undefined);
+    // Cancelled here, or signed out in another tab, which removed the tokens and everything of this user: nothing may be
+    // written after that (security review 2026-12-25, seventh round).
+    const goOn = () => {
+      if (a.turn === this.turn && this.endGen === gen && this.deps.local.getItem(refreshKey(res.userId)) !== null) return;
+      throw new VaultError(LOGIN_CANCELLED, "This sign-in was cancelled. Sign in again.");
+    };
     try {
       assertKdfParams(res.kdf, this.kdfMin);
       assertLoginMatchesPrelogin(a, res);
@@ -660,7 +677,9 @@ export class Session {
         const accountKeyVersion = keyVersionOfRecord(res);
         // Not when another tab writes this user's cache: that tab signs in again by itself.
         this.foundKeyNote = null;
+        goOn();
         const keyIds = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
+        goOn();
         this.keyNoteAtSignIn(res.userId, a.email, this.foundKeyNote);
         if (keyIds) {
           await this.deps.storage.putAccount({
@@ -674,7 +693,7 @@ export class Session {
             keys: res.keys,
           });
         }
-        if (a.turn !== this.turn) throw new VaultError(LOGIN_CANCELLED, "This sign-in was cancelled. Sign in again.");
+        goOn();
         // One signed-in user per browser profile: drop other users' refresh tokens.
         this.removeRefreshTokens(res.userId);
         this.deps.local.setItem(LAST_USER_KEY, JSON.stringify({ userId: res.userId, email: a.email }));
@@ -684,6 +703,8 @@ export class Session {
         accountKey.fill(0);
       }
     } catch (e) {
+      // Signed out in another tab: the tokens that would end this session here went with it.
+      if (this.tokens() === null) this.endUnused(res);
       await this.abortLogin(res.userId);
       throw e;
     } finally {
@@ -816,8 +837,25 @@ export class Session {
     // Shown locked while the server is told (eighth review): no plaintext stays on screen for up to LOGOUT_WAIT_MS.
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     const signIns = this.signIns;
+    // Offline or already revoked: the local sign-out below still happens, and says so unless the session was over already.
+    const { ended, mark } = await this.endAtServer(userId);
+    if (this.signIns === signIns) await this.endSession(userId, ended ? null : SIGN_OUT_UNSURE_NOTICE, mark);
+    // Something else ended this session meanwhile and somebody signed in: only what is left of this user goes.
+    else if (this.st.userId !== userId) await this.wipeLocal(userId);
+    return true;
+  }
+
+  /**
+   * Asks the server to end this session, for LOGOUT_WAIT_MS at most (never rejects). `ended`: whether it surely is over.
+   * `mark` names the session: its sign-out token, for `replaced`.
+   */
+  private async endAtServer(userId: string): Promise<{ ended: boolean; mark: string | null }> {
     let ended = false;
+    let mark: string | null = null;
     try {
+      mark = this.deps.local.getItem(signOutKey(userId));
+      const tokens = this.tokens();
+      this.leaving = tokens && { userId, mark, tokens };
       await settleWithin(
         this.api.logout().then(() => {
           ended = true;
@@ -825,13 +863,22 @@ export class Session {
         LOGOUT_WAIT_MS,
       );
     } catch (e) {
-      // Offline or already revoked: the local sign-out below still happens, and says so unless the session was over already.
       ended = e instanceof ApiError && e.code === "unauthorized";
+    } finally {
+      this.leaving = null;
     }
-    if (this.signIns === signIns) await this.endSession(userId, ended ? null : SIGN_OUT_UNSURE_NOTICE);
-    // Something else ended this session meanwhile and somebody signed in: only what is left of this user goes.
-    else if (this.st.userId !== userId) await this.wipeLocal(userId);
-    return true;
+    return { ended, mark };
+  }
+
+  /**
+   * Whether this user signed in again since, in another tab: the stored sign-out token is of another session than
+   * `mark`'s (it stays the same as long as a session lives). What this browser holds for the user is that sign-in's then
+   * (security review 2026-12-25, seventh round).
+   */
+  private replaced(userId: string, mark: string | null): boolean {
+    if (mark === null) return false;
+    const now = this.deps.local.getItem(signOutKey(userId));
+    return now !== null && now !== mark;
   }
 
   /**
@@ -1071,8 +1118,12 @@ export class Session {
     return this.endSession(userId);
   }
 
-  /** The local half of signing out: stop timers, lock, clear the cache and every token. Each step is best effort. `notice`: for the sign-in page. */
-  private async endSession(userId: string, notice: string | null = null): Promise<boolean> {
+  /**
+   * The local half of signing out: stop timers, lock, clear the cache and the user's tokens. Each step is best effort.
+   * `notice`: for the sign-in page. `mark`: the session that ends; what a sign-in in another tab since then stored, of this
+   * user or another one, stays.
+   */
+  private async endSession(userId: string, notice: string | null = null, mark: string | null = null): Promise<boolean> {
     let clean = true;
     const attempt = async (fn: () => unknown) => {
       try {
@@ -1105,17 +1156,21 @@ export class Session {
         const spaces = spacesOf(account);
         account.close();
         await Promise.all(spaces.map((v) => v.idle()));
+        await account.written();
       });
     }
-    await attempt(() => this.deps.storage.clear(userId));
+    await attempt(() => (this.replaced(userId, mark) ? undefined : this.deps.storage.clear(userId)));
     await attempt(async () => {
       await this.releasing;
       this.releaseWriter();
     });
     this.otherTab = false;
     this.accessToken = null;
-    await attempt(() => this.removeRefreshTokens());
-    await attempt(() => this.deps.local.removeItem(LAST_USER_KEY));
+    await attempt(() => {
+      if (this.replaced(userId, mark)) return;
+      this.removeTokens(userId);
+      if ((this.lastUser()?.userId ?? userId) === userId) this.deps.local.removeItem(LAST_USER_KEY);
+    });
     this.set({ phase: "anon", userId: null, email: null });
     return clean;
   }
@@ -1419,6 +1474,7 @@ export class Session {
       await Promise.all(spaces.map((v) => v.idle()));
       account.close();
       await Promise.all(spaces.map((v) => v.idle()));
+      await account.written();
       // Not when a newer account of this session took the lock in the meantime.
       if (!this.openAccountOrNull()) this.releaseWriter();
     })();
@@ -1452,6 +1508,8 @@ export class Session {
 
   private tokens(): Tokens | null {
     const userId = this.st.userId;
+    const own = this.leaving;
+    if (own && own.userId === userId && this.replaced(userId, own.mark)) return own.tokens;
     const refreshToken = userId ? this.deps.local.getItem(refreshKey(userId)) : null;
     if (!refreshToken) return null;
     // No access token yet after a reload: send none, the 401 triggers a refresh.
@@ -1463,6 +1521,8 @@ export class Session {
     if (!userId) return;
     // A refresh answered after a sign-out in another tab (which removed the stored token) doesn't put one back.
     if (this.deps.local.getItem(refreshKey(userId)) === null) return;
+    // Nor does one of a session this user has replaced by a new sign-in in another tab.
+    if (this.replaced(userId, t.signOutToken ?? null)) return;
     this.accessToken = t.accessToken;
     this.deps.local.setItem(refreshKey(userId), t.refreshToken);
     if (t.signOutToken !== undefined) this.deps.local.setItem(signOutKey(userId), t.signOutToken);
@@ -1498,18 +1558,20 @@ export class Session {
   }
 
   /**
-   * Another tab signed out (`before`: the last user it removed) and cleared what this browser held. This tab closes too,
-   * and what it was still writing, a save or a re-encryption's new account record, goes again once that is done
-   * (security review 2026-12-24, fifth round). Not when someone signed in meanwhile: then it is that sign-in's.
+   * Another tab signed out (`whose`: the last user it removed) and cleared what this browser held. This tab closes too,
+   * and what it was still writing, a save, a re-encryption's new account record or a sign-in being finished, goes again
+   * once that is done (security review 2026-12-24, fifth round). Not when someone signed in meanwhile: then it is that
+   * sign-in's.
    */
-  private async signedOutElsewhere(before: string | null): Promise<void> {
-    const userId = this.st.userId ?? (before === null ? null : lastUserOf(before));
+  private async signedOutElsewhere(whose: string | null): Promise<void> {
+    const userId = this.st.userId ?? whose;
     const signIns = this.signIns;
     this.signedOutByServer();
-    if (!userId || (!this.rotating && !this.releasing)) return;
+    if (!userId || (!this.rotating && !this.releasing && !this.finishing)) return;
+    await this.finishing;
     await this.rotating;
     await this.releasing;
-    if (this.signIns !== signIns || this.lastUser()?.userId === userId) return;
+    if (this.signIns !== signIns || this.lastUser()?.userId === userId || this.deps.local.getItem(refreshKey(userId)) !== null) return;
     await this.deps.storage.clear(userId).catch(() => undefined);
   }
 
@@ -1531,15 +1593,12 @@ export class Session {
     this.vaultUser = null;
     if (this.st.phase === "unlocked") this.set({ ...this.st, phase: "locked" });
     const signIns = this.signIns;
-    try {
-      await settleWithin(this.api.logout(), LOGOUT_WAIT_MS);
-    } catch {
-      // A failed logout (offline, a server error) must not stop the rest: the token still goes (eighth review).
-    }
+    // A failed logout (offline, a server error) doesn't stop the rest: the token still goes (eighth review).
+    const { mark } = await this.endAtServer(userId);
     // Somebody signed in meanwhile (which removed other users' tokens): this session is theirs now.
     if (this.signIns !== signIns) return;
     this.accessToken = null;
-    this.removeTokens(userId);
+    if (!this.replaced(userId, mark)) this.removeTokens(userId);
     this.set({ phase: "anon", userId: null, email: null });
   }
 
@@ -1561,9 +1620,9 @@ export class Session {
   }
 
   /** Removes stored refresh and sign-out tokens, except `keep`'s. */
-  private removeRefreshTokens(keep?: string): void {
+  private removeRefreshTokens(keep: string): void {
     for (const k of this.storedKeys(REFRESH, SIGN_OUT)) {
-      if (keep === undefined || (k !== refreshKey(keep) && k !== signOutKey(keep))) this.deps.local.removeItem(k);
+      if (k !== refreshKey(keep) && k !== signOutKey(keep)) this.deps.local.removeItem(k);
     }
   }
 

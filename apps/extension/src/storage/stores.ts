@@ -119,6 +119,7 @@ export const local = {
     return (await read<{ userId: string; email: string }>("local", "lastUser")) ?? null;
   },
   setLastUser: (u: { userId: string; email: string }) => area.local.set({ lastUser: u }),
+  clearLastUser: () => area.local.remove("lastUser"),
 
   /**
    * The refresh token to send: the one in memory, or an older version's plaintext one (until the next unlock seals
@@ -180,6 +181,10 @@ export const local = {
   },
   async getSignOutToken(userId: string): Promise<string | null> {
     return (await read<Record<string, string>>("local", SIGN_OUT_DISK))?.[userId] ?? null;
+  },
+  /** The sign-out tokens of every session this browser knows, whoever's. */
+  async signOutTokens(): Promise<string[]> {
+    return Object.values((await read<Record<string, string>>("local", SIGN_OUT_DISK)) ?? {});
   },
   /** The token of the session this user has now; undefined (an older server) drops the one of a session before. */
   async setSignOutToken(userId: string, token: string | undefined): Promise<void> {

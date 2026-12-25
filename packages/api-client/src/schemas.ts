@@ -68,6 +68,8 @@ export const API_ERROR_CODES = [
   "would_lock_out",
   /** 409 on confirm: the member's keys changed after the admin fetched them; the check starts again. */
   "member_key_changed",
+  /** 403: ending a session that started after the calling one takes the password (`RevokeNewerSessionRequest`). */
+  "password_required",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -418,6 +420,20 @@ export const ListSessionsResponse = z.object({ sessions: z.array(SessionDto) });
 
 export const RevokeSessionRequest = Empty;
 export const RevokeSessionResponse = Empty;
+/** `POST /api/account/sessions/:id/revoke`: ends any session of the account, also one that started later than this one. */
+export const RevokeNewerSessionRequest = DeleteAccountRequest;
+
+/**
+ * `POST /api/account/empty-trash`: deletes the trash of My vault for good, and the items and folders named (ones no
+ * device can open: the server can't tell them from any other).
+ */
+export const EmptyTrashRequest = DeleteAccountRequest.extend({
+  itemIds: z.array(Uuid).max(MAX_ITEMS_PER_USER).optional(),
+  folderIds: z.array(Uuid).max(MAX_FOLDERS_PER_USER).optional(),
+  /** The account key the caller has, as in PutItemRequest: under another one it can't tell what opens. */
+  accountKeyVersion: z.number().int().positive().optional(),
+});
+export const EmptyTrashResponse = z.object({ removed: z.number().int().nonnegative() });
 
 // ---- sync / vault ----
 

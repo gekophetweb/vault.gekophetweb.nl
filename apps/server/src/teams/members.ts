@@ -13,7 +13,7 @@ import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { confirmedMail, inviteMail, removedMail, type TeamMail } from "../mail/team-mails.js";
 import { emailHash } from "../security/lockout.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, sessionRateLimit } from "../security/rate-limit.js";
-import { syncBusy } from "../security/sync-gate.js";
+import { inWriteTurn, syncBusy } from "../security/sync-gate.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
@@ -68,7 +68,7 @@ export async function dropInvitesBy(tx: Tx, teamId: string, sender: string, acto
 export type Actor = { userId: string; req: AuditReq };
 
 /** True when the team has an admin with access besides `userId`. */
-async function hasOtherAdmin(tx: Tx, teamId: string, userId: string): Promise<boolean> {
+export async function hasOtherAdmin(tx: Tx, teamId: string, userId: string): Promise<boolean> {
   const [others] = await tx
     .select({ n: count() })
     .from(teamMembers)
@@ -157,19 +157,23 @@ export async function sendMail(deps: AppDeps, m: TeamMail): Promise<void> {
   }
 }
 
-/** Runs `fn` in a transaction; a thrown Stop, or a session signed out meanwhile, rolls back and becomes the response. */
-async function inTx<T>(deps: AppDeps, c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> {
-  try {
-    return await deps.db.orm.transaction(async (tx) => {
-      const out = await fn(tx);
-      if (!(await stillSignedIn(tx, c))) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
-      return out;
-    });
-  } catch (e) {
-    if (e instanceof Stop) return e.res;
-    throw e;
-  }
-}
+/**
+ * Runs `fn` in a transaction, in the account's turn for writes: most of them wait for a team's row lock. A thrown Stop, or
+ * a session signed out meanwhile, rolls back and becomes the response.
+ */
+export const inTx = <T>(deps: AppDeps, c: Context<AuthEnv>, fn: (tx: Tx) => Promise<T>): Promise<T | Response> =>
+  inWriteTurn(deps.syncGate!, c, async () => {
+    try {
+      return await deps.db.orm.transaction(async (tx) => {
+        const out = await fn(tx);
+        if (!(await stillSignedIn(tx, c))) throw new Stop(fail(c, 401, "unauthorized", "Authentication required"));
+        return out;
+      });
+    } catch (e) {
+      if (e instanceof Stop) return e.res;
+      throw e;
+    }
+  });
 
 const uuidParam = (c: Context, name: string): string | null => {
   const v = c.req.param(name) ?? "";
@@ -399,6 +403,9 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await inTx(deps, c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
+      // Nothing to revoke: no lock for it.
+      const [open] = await t.select({ id: teamInvites.id }).from(teamInvites).where(and(eq(teamInvites.id, inviteId), eq(teamInvites.teamId, teamId)));
+      if (!open) throw new Stop(nf(c));
       // Again under the team row lock: a demotion that committed while this waited wins.
       await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(nf(c));
@@ -613,6 +620,10 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
         if (!again || again.suspendedAt !== null) throw new Stop(nf(c));
       } else {
+        await requireAdmin(c, t, userId, teamId);
+        // Nobody to remove: no lock for it, and no new revision.
+        const [there] = await t.select({ u: teamMembers.userId }).from(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
+        if (!there) throw new Stop(nf(c));
         await lockAsAdmin(c, t, userId, teamId);
         // Removing a confirmed member is a list change (only confirmed members are in signed lists);
         // with signing required it goes through rotate. Invited and accepted members stay plain removals.

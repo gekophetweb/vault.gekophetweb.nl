@@ -194,7 +194,8 @@ POST /api/auth/prelogin        POST /api/auth/register      POST /api/auth/verif
 POST /api/auth/login           POST /api/auth/refresh       POST /api/auth/logout
 POST /api/auth/end-session (the session's sign-out token, no sign-in)
 POST /api/account/password     POST /api/account/2fa        DELETE /api/account
-GET  /api/account/sessions     DELETE /api/account/sessions/:id
+GET  /api/account/sessions     DELETE /api/account/sessions/:id (this session or an older one)
+POST /api/account/sessions/:id/revoke (any, with the password)      POST /api/account/empty-trash (with the password)
 GET  /api/sync
 PUT  /api/folders/:id          DELETE /api/folders/:id
 PUT  /api/items/:id            DELETE /api/items/:id        POST /api/items/:id/restore
@@ -966,3 +967,45 @@ Teams:
 - **A conflict copy only names an item id.** Anything else in `vault:conflictOf` stopped the web app's list for the whole team.
 - **An import into a team leaves earlier passwords out,** as a move does, and the preview says so. A vault of one's own keeps them.
 - **The Android folder menu says which folders are a team's.**
+
+## Security review changes, 2026-12-25, seventh round: login and teams
+
+Report: `docs/audits/2026-12-25-security-audit-7.md`.
+
+Sign-in and sessions:
+
+- **Ending a newer session takes the password.** `DELETE /api/account/sessions/:id` ends this session or an older one, and answers
+  `403 password_required` for a newer one; `POST /api/account/sessions/:id/revoke` ends any, with the password and the 2FA code when
+  on. A stolen session could end every session its owner started.
+- **10 wrong passwords or codes end the session** that sent them (`SESSION_WRONG_SECRETS`), whatever network they came from, and the
+  owner is mailed. The email-wide count doesn't apply to signed-in requests, as it would lock the owner out.
+- **The device name is one plain line,** and a network is only remembered in the transaction that stores the session. A sign-in
+  that failed in between made the network a known one, and the next one sent no mail.
+- **The trash of My vault can be emptied** (`POST /api/account/empty-trash`, with the password). The app names the rows its key
+  doesn't open, not those of a newer app, to go along. The trash counts towards the vault's limits.
+- **An account that is closed writes nothing** (`AccountStorage`). Signing out waits for writes under way (`VaultAccount.written`) before
+  it clears the device. An answer that came late put the team record back, or an older one over a newer.
+- **An extension that locks during a sync stays locked.** Without a token to send, the server refused nothing. Another server
+  never gets a token of the one before, and a sign-in ends the session this browser had, as in the web app.
+- **Web: a sign-out only ends its own session.** The stored sign-out token says which session the tokens are of, as it stays the
+  same for as long as one lives. A sign-in in another tab meanwhile, of this user or another one, keeps its tokens and its data.
+- **Web: a sign-in stops when another tab signs out,** and what it had written goes.
+
+Teams:
+
+- **Every team write takes the account's turn for writes** (`inWriteTurn`), and so do the account's keys and space list. Requests that
+  waited for one row held a database connection each.
+- **What a session's writes may make a team fetch is per session,** with three times as much for the account, and so is the pause after a
+  refused one. *Residual:* three stolen sessions together still can.
+- **At most 32 levels in an item** (`MAX_PAYLOAD_DEPTH`). Deeper is unreadable, as other malformed items are, and can't be saved or
+  imported. One row that can't be compared no longer stops the pull of the others.
+- **The last active admin can delete the team from any network,** with the password and the 2FA code when on. Another admin could
+  allow only an address of their own and leave.
+- **A suspended member who changes their own key** no longer raises the team's revision, which refused the key change that removes them.
+- **A list whose signer isn't in it, who checks with whom, and removing an admin at their hand-over:** signed member lists design, §5.4.
+
+Apps:
+
+- **No "Open" for an address that hides its host** (`hidesHost`), in the extension and on Android, and the host it opens is shown below the
+  buttons.
+- **Android always says which folders are a team's,** also on the closed button and read aloud.

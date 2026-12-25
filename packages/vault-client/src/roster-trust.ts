@@ -37,6 +37,8 @@ export const ROSTER_UNTRUSTED = "roster_untrusted";
 export const UNAVAILABLE = "unavailable";
 /** `broken` reason: this account's own hand-over list changes more than this user's own entry; it was not taken. */
 export const HANDOVER_CHANGED = "handover_changed";
+/** `broken` reason: the admin who signed the list isn't in it; it was not taken. */
+export const SIGNER_LEFT_OUT = "signer_left_out";
 
 /** The check a list was rooted on: the same check is the same `a`, `k` and `at` (design §5.5). */
 const sameCheck = (x: TeamTrust, y: TeamTrust): boolean => x.a === y.a && x.k === y.k && x.at === y.at;
@@ -145,7 +147,7 @@ export class RosterTrust {
    * `broken` "unavailable" (R44). A gap or a missing key just stops the walk; one that stops
    * below `s` is `broken` "unavailable" (the team stays on what it trusts and tries again). Without
    * `trust`: waiting for the check. An admin's hand-over (`handoverStep`) stops the walk before it: `handover`, or
-   * `broken` "handover_changed" for this account's own one that changes more than its entry. A trust that names no list
+   * `broken` "handover_changed" for this account's own one that changes more than its entry, or "signer_left_out". A trust that names no list
    * yet is only rooted at a list above `floor`: where the walk ends says nothing, as a list from before the user left
    * may be one this account never saw.
    */
@@ -196,6 +198,7 @@ export class RosterTrust {
       const handover = this.handoverStep(cur, next);
       if (handover === "refused") return { state: "handover", admin: next.body.signer };
       if (handover === "changed") return { state: "broken", reason: HANDOVER_CHANGED };
+      if (handover === "left_out") return { state: "broken", reason: SIGNER_LEFT_OUT };
       if (next.body.keyVersion > cur.body.keyVersion) {
         const still = new Set(next.body.members.map((m) => m.userId.toLowerCase()));
         for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.set(m.userId.toLowerCase(), next.body.seq);
@@ -259,15 +262,17 @@ export class RosterTrust {
    * verifies under the old key, which whoever had the old account key holds too, so it is never taken on the list's
    * word ("refused": a check with the signer on the new key roots a list past it). Only this account's own hand-over
    * is taken, from a key it replaced (`ownFormer`) to the keys this device holds now, and only when it changes that
-   * entry and nothing else ("changed" otherwise: the old key could put anything else in it). Null: no hand-over, or
-   * one that is taken.
+   * entry and nothing else ("changed" otherwise: the old key could put anything else in it). A signer who isn't in
+   * their own list hands over to nobody ("left_out"): there is no key to check with them, so waiting for that closed the
+   * team for good (security review 2026-12-25, seventh round). Null: no hand-over, or one that is taken.
    */
-  private handoverStep(cur: SignedRoster, next: SignedRoster): "refused" | "changed" | null {
+  private handoverStep(cur: SignedRoster, next: SignedRoster): "refused" | "changed" | "left_out" | null {
     if (!this.ownFormer) return null;
     const signer = next.body.signer;
     const before = canonicalKey(cur.body.members.find((m) => m.userId === signer)?.signPublicKey);
     const after = canonicalKey(next.body.members.find((m) => m.userId === signer)?.signPublicKey);
     if (before === after) return null;
+    if (!next.body.members.some((m) => m.userId === signer)) return "left_out";
     if (signer !== this.me.userId || before === null || after === null || after !== canonicalKey(this.me.signPublicKey)) return "refused";
     if (![...this.ownFormer()].some((k) => canonicalKey(k) === before)) return "refused";
     return this.onlyOwnEntryChanged(cur, next) ? null : "changed";

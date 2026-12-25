@@ -1,4 +1,6 @@
 import type { Context } from "hono";
+import type { AuthEnv } from "../auth/middleware.js";
+import { fail } from "../http.js";
 import { ACCOUNT_LIMIT_FACTOR } from "./rate-limit.js";
 
 /**
@@ -16,9 +18,11 @@ import { ACCOUNT_LIMIT_FACTOR } from "./rate-limit.js";
 export const SYNCS_AT_ONCE = 4;
 export const SYNCS_WAITING = 64;
 /**
- * Writes to vaults one account has at once, all its spaces together; more wait their turn, without a database connection.
+ * Writes to vaults and teams one account has at once, all its spaces together; more wait their turn, without a database connection.
  * They follow each other on the row lock of the space anyway, and one that is refused costs the server as much as one that
- * goes in, so without this one account could take every connection (security review 2026-12-23).
+ * goes in, so without this one account could take every connection (security review 2026-12-23). The team routes take a
+ * turn as well (`inWriteTurn`): removing members, say, waited for the team's row with a connection each (security review
+ * 2026-12-25, seventh round).
  */
 export const WRITES_AT_ONCE = 2;
 export const WRITES_WAITING = 64;
@@ -30,17 +34,19 @@ export const SYNC_BYTES_PER_HOUR = 1024 * 1024 * 1024;
 export const SMALL_SYNC_BYTES = 1024 * 1024;
 export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
 /**
- * What the writes of one account to one team may make each of its members fetch again in an hour. A small request can
+ * What the writes of one session to one team may make each of its members fetch again in an hour, with ACCOUNT_LIMIT_FACTOR
+ * times as much for its account: a stolen session used up its owner's share, also after it was signed out (security review
+ * 2026-12-25, seventh round). A small request can
  * resend a lot (deleting a folder gives every item in it a new revision, trashing or restoring an item sends it again), so
  * repeating it would use up every other member's SYNC_BYTES_PER_HOUR for that team (security review 2026-12-23). It
- * fits a whole team (QUOTA_CHARS) several times.
+ * fits a whole team (QUOTA_CHARS) several times, and what one account gets stays below what a member may fetch.
  */
 export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
-/** How long an account's writes to a team wait after one was refused (SyncGate.writePaused). */
+/** How long a session's writes to a team wait after one was refused (SyncGate.writePaused). */
 export const WRITE_PAUSE_MS = 60_000;
 
 export type SyncGate = {
@@ -49,7 +55,7 @@ export type SyncGate = {
    * running. Null when too many already wait.
    */
   enter(userId: string): Promise<(() => void) | null>;
-  /** The same for one write to a vault: WRITES_AT_ONCE, and WRITES_WAITING. */
+  /** The same for one write to a vault or a team: WRITES_AT_ONCE, and WRITES_WAITING. Routes use `inWriteTurn`. */
   enterWrite(userId: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
@@ -58,13 +64,16 @@ export type SyncGate = {
    * small one over its reserve too (nothing is charged, and the answer isn't built).
    */
   spend(userId: string, sessionId: string, spaceId: string | null, bytes: number): boolean;
-  /** Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch; false over RESENT_BYTES_PER_HOUR. */
-  spendWrite(userId: string, teamId: string, bytes: number): boolean;
   /**
-   * True for WRITE_PAUSE_MS after spendWrite refused `userId` for `teamId`: what a write costs is only known once it is
+   * Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch, to them and their session; false over
+   * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account.
+   */
+  spendWrite(userId: string, sessionId: string, teamId: string, bytes: number): boolean;
+  /**
+   * True for WRITE_PAUSE_MS after spendWrite refused `sessionId` for `teamId`: what a write costs is only known once it is
    * done, so repeating a refused one would make the database do it, and undo it, every time (security review 2026-12-23).
    */
-  writePaused(userId: string, teamId: string): boolean;
+  writePaused(sessionId: string, teamId: string): boolean;
 };
 
 type Hourly = {
@@ -150,7 +159,7 @@ function turns(atOnce: number, mayWait: number): (userId: string) => Promise<(()
 export function syncGate(now: () => Date): SyncGate {
   const syncs = hourlyPerSession(now, SYNC_BYTES_PER_HOUR);
   const reserve = hourlyPerSession(now, SYNC_RESERVE_PER_HOUR);
-  const writes = hourly(now, RESENT_BYTES_PER_HOUR);
+  const writes = hourlyPerSession(now, RESENT_BYTES_PER_HOUR);
   const refused = new Map<string, number>();
 
   return {
@@ -161,16 +170,16 @@ export function syncGate(now: () => Date): SyncGate {
       const session = `${sessionId}\n${spaceId ?? "-"}`;
       return syncs(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(account, session, bytes));
     },
-    spendWrite(userId, teamId, bytes) {
-      const key = `${userId}\n${teamId}`;
-      if (writes.take(key, bytes)) return true;
+    spendWrite(userId, sessionId, teamId, bytes) {
+      const key = `${sessionId}\n${teamId}`;
+      if (writes(`${userId}\n${teamId}`, key, bytes)) return true;
       refused.delete(key);
       while (refused.size >= MAX_SPACES) refused.delete(refused.keys().next().value as string);
       refused.set(key, now().getTime());
       return false;
     },
-    writePaused(userId, teamId) {
-      const key = `${userId}\n${teamId}`;
+    writePaused(sessionId, teamId) {
+      const key = `${sessionId}\n${teamId}`;
       const at = refused.get(key);
       if (at === undefined) return false;
       if (now().getTime() - at < WRITE_PAUSE_MS) return true;
@@ -178,6 +187,20 @@ export function syncGate(now: () => Date): SyncGate {
       return false;
     },
   };
+}
+
+/** Runs `fn` in the account's turn for writes (SyncGate.enterWrite), or answers 429 when too many already wait for one. */
+export async function inWriteTurn<T>(gate: SyncGate, c: Context<AuthEnv>, fn: () => Promise<T>): Promise<T | Response> {
+  const done = await gate.enterWrite(c.get("userId"));
+  if (!done) {
+    c.header("Retry-After", "5");
+    return fail(c, 429, "rate_limited", "Too many changes at once");
+  }
+  try {
+    return await fn();
+  } finally {
+    done();
+  }
 }
 
 /** The answer when a sync has to wait for a later try. */

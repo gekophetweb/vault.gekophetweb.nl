@@ -1097,6 +1097,17 @@ export class FakeServer {
         this.suspend(userId, teamId, target, false);
         return {};
       },
+      emptyTrash: async (b) => {
+        log("emptyTrash");
+        if (b.itemIds || b.folderIds) underKey(b);
+        const space = u().personal;
+        let removed = 0;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) if ((r.deletedAt !== null || ids?.includes(id)) && rows.delete(id)) removed++;
+        }
+        if (removed > 0) space.purgedRevision = ++space.revision;
+        return { removed };
+      },
       emptyTeamTrash: async (teamId) => {
         log("emptyTeamTrash " + teamId);
         const { space } = this.access(userId, teamId, true);

@@ -32,7 +32,7 @@ const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payloa
 const byFavouriteThenName = (a: ItemRow, b: ItemRow) => Number(b.payload.favorite) - Number(a.payload.favorite) || byName(a, b);
 
 /** The lower-cased host of a URL-ish string, parsed by hand (as @vault/vault-client's `urlHost`). */
-function urlHost(url: string): string {
+export function urlHost(url: string): string {
   // Read like a browser does: tabs and line breaks are dropped, and a backslash counts as a slash (otherwise
   // "https://evil.example\@bank.example" would show bank.example and open evil.example).
   let s = url.replace(/[\t\n\r]/g, "").trim().toLowerCase();

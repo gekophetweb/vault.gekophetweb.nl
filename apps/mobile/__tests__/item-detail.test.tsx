@@ -144,6 +144,18 @@ describe("item details", () => {
     expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
   });
 
+  it("shows the host Open goes to (security review 2026-12-25, seventh round)", async () => {
+    await setup([fakeRow("m", { name: "Bank", urls: ["https://evil.example:8443/https://bank.example"] })]);
+    expect(screen.getByRole("button", { name: "Open" })).toBeTruthy();
+    expect(screen.getByText("Opens evil.example")).toBeTruthy();
+  });
+
+  it("offers no Open for an address that hides its host (security review 2026-12-25, seventh round)", async () => {
+    await setup([fakeRow("m", { name: "Bank", urls: ["https:///evil.example"] })]);
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
+    expect(screen.queryByText(/^Opens/)).toBeNull();
+  });
+
   it("offers no Open when no URL is http or https", async () => {
     await setup([fakeRow("m", { name: "Odd", urls: ["javascript:alert(1)", "intent://x#Intent;end", "file:///etc/passwd"] })]);
     expect(screen.queryByRole("button", { name: "Open" })).toBeNull();

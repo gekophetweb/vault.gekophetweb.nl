@@ -3,7 +3,7 @@ import { decrypt, encrypt, randomBytes } from "../crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "../crypto/encoding.js";
 import { DEFAULT_KDF, assertKdfParams, deriveMasterKey, type KdfParams } from "../crypto/kdf.js";
 import { ImportError, KdfParamsError, VaultError } from "../errors.js";
-import { ItemPayloadSchema, type ItemPayload } from "../item.js";
+import { ItemPayloadSchema, nestedTooDeep, type ItemPayload } from "../item.js";
 import { DEFAULT_IMPORT_LIMITS } from "../import/types.js";
 
 const AAD = utf8("vault-export");
@@ -124,7 +124,7 @@ export async function importEncrypted(json: string, password: string): Promise<E
     throw new ImportError("The export file's contents are corrupt");
   }
   const data = ExportDataSchema.safeParse(parsed);
-  if (!data.success) throw new ImportError("The export file's contents are corrupt");
+  if (!data.success || data.data.items.some((i) => nestedTooDeep(i.payload))) throw new ImportError("The export file's contents are corrupt");
   return data.data;
 }
 

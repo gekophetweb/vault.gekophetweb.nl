@@ -28,7 +28,7 @@ function world() {
     },
     enterWrite: async () => () => undefined,
     writePaused: () => max.paused,
-    spendWrite: (userId, spaceId, bytes) => {
+    spendWrite: (userId, _sessionId, spaceId, bytes) => {
       if (bytes > max.write) return false;
       writes.push({ userId, spaceId, bytes });
       return true;

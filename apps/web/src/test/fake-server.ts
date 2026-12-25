@@ -174,6 +174,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     items: new Map<string, Json>(),
     folders: new Map<string, Json>(),
     revision: 0,
+    purgedRevision: 0,
     /** Account state for the settings screens. */
     twoFactorEnabled: !!opts.totp,
     sessions: [
@@ -278,9 +279,12 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(204, null);
       case "/api/auth/refresh":
         return json(200, { accessToken: "access-2", refreshToken: "refresh-2" });
-      case "/api/sync":
+      case "/api/sync": {
         if (state.syncGate) await state.syncGate;
-        return json(200, { revision: state.revision, epoch: "epoch-0", reset: false, folders: [...state.folders.values()], items: [...state.items.values()] });
+        // After a purge every device starts over, like the real server.
+        const reset = Number(url.searchParams.get("since") ?? state.purgedRevision) < state.purgedRevision;
+        return json(200, { revision: state.revision, epoch: "epoch-0", reset, folders: [...state.folders.values()], items: [...state.items.values()] });
+      }
       case "/api/audit/export":
         return json(204, null);
       case "/api/account":
@@ -323,6 +327,16 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         return json(204, null);
       case "/api/account/sessions":
         return json(200, { sessions: state.sessions });
+      case "/api/account/empty-trash": {
+        if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+        if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+        let removed = 0;
+        for (const [rows, ids] of [[state.items, body.itemIds], [state.folders, body.folderIds]] as [Map<string, Json>, string[] | undefined][]) {
+          for (const [id, row] of [...rows]) if ((row.deletedAt || ids?.includes(id)) && rows.delete(id)) removed++;
+        }
+        if (removed > 0) state.purgedRevision = ++state.revision;
+        return json(200, { removed });
+      }
       case "/api/auth/recover/challenge":
         if (body.recoveryAuth !== state.recoveryAuth) return json(401, { code: "invalid_credentials", message: "bad" });
         return json(200, { wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery });
@@ -359,7 +373,17 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         }
         const sm = /^\/api\/account\/sessions\/([^/]+)$/.exec(url.pathname);
         if (sm && init?.method === "DELETE") {
+          const target = state.sessions.find((x) => x.id === sm[1]);
+          const own = state.sessions.find((x) => x.current);
+          if (target && own && String(target.createdAt) > String(own.createdAt)) return json(403, { code: "password_required", message: "password" });
           state.sessions = state.sessions.filter((x) => x.id !== sm[1]);
+          return json(204, null);
+        }
+        const rm = /^\/api\/account\/sessions\/([^/]+)\/revoke$/.exec(url.pathname);
+        if (rm && init?.method === "POST") {
+          if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+          if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
+          state.sessions = state.sessions.filter((x) => x.id !== rm[1]);
           return json(204, null);
         }
         if (url.pathname === "/api/account/key-rotation" && init?.method === "POST") {

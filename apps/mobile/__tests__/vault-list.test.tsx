@@ -97,8 +97,20 @@ describe("vault list", () => {
     ];
     await act(() => fake.changed());
     await fireEvent.press(screen.getByRole("button", { name: "Folder: All folders" }));
-    expect(within(screen.getByRole("button", { name: "Shared" })).getByText("Team: My vault")).toBeTruthy();
-    expect(within(screen.getByRole("button", { name: "Work" })).getByText("My vault")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: "Shared, Team: My vault" })).getByText("Team: My vault")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: "Work, My vault" })).getByText("My vault")).toBeTruthy();
+  });
+
+  it("says so too when every folder is one team's, also aloud and on the closed button (security review 2026-12-25, seventh round)", async () => {
+    const { fake } = await setup();
+    fake.options = [{ id: "personal", name: "My vault", kind: "mine" }, { id: "team1", name: "My vault", kind: "team" }];
+    fake.folderData = [{ id: "theirs", name: "Private", parentId: null, vault: "team1" }];
+    await act(() => fake.changed());
+    await fireEvent.press(screen.getByRole("button", { name: "Folder: All folders" }));
+    const theirs = screen.getByRole("button", { name: "Private, Team: My vault" });
+    expect(within(theirs).getByText("Team: My vault")).toBeTruthy();
+    await fireEvent.press(theirs);
+    expect(within(screen.getByRole("button", { name: "Folder: Private, Team: My vault" })).getByText("Folder: Private, Team: My vault")).toBeTruthy();
   });
 
   it("has an Add item button that opens the form", async () => {

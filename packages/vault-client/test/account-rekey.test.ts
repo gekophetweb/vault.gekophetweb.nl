@@ -1221,7 +1221,8 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
     // A confirms B's departure: the key change without B runs.
     await a.confirmDepartures(theirs, await a.departuresToConfirm(theirs));
     await c.sync();
-    expect(await a.membersAwaitingMyCheck(theirs)).toEqual([]);
+    // B, who let C in, is gone: if C's device ever needs a check, it is with A, who signed the newest list.
+    expect(await a.membersAwaitingMyCheck(theirs)).toEqual([C]);
     expect(await a.membersToRecheckAfterHandover(theirs)).toEqual([]);
 
     await change(w, a);

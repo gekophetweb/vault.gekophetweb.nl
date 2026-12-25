@@ -259,13 +259,25 @@ Every change to members or roles is a new signed list, made on an admin's device
   forged the sealed key), the team is closed as **"This team's key or member list can't be verified on this
   device."**, with nothing to do there; never "Waiting for your check" with oneself.
 - **If the chain breaks** (the device can't connect its stored starting point or trust to the newest
-  list, or finds a conflict, §5.5), the team goes back to "Waiting for your check" with the admin who
-  signed the newest list. After the check, that list is the new starting list if it is signed by them
-  and holds this member's own real keys (the "adds this member" rule doesn't apply to a re-check); the
-  new check replaces the stored trust. That list is never older than the one the account verified
+  list, or finds a conflict, §5.5), the team goes back to "Waiting for your check". After the check
+  the newest list is the new starting list if an admin in it signed it and it holds this member's own real
+  keys (the "adds this member" rule doesn't apply to a re-check); the new check replaces the stored trust.
+  **Who to check with** *(changed 2026-12-25)*: the admin whose hand-over closed the team, or the one checked
+  before; else the signer of the first list with this member; else the signer of the newest list: the first
+  of them that is still an admin in it (`TeamSpace.checkPartner`). The name shown, the check itself and the
+  admin's "Check with" (`membersAwaitingMyCheck`) follow this one rule. They each had their own, so a member
+  could be sent to an admin whose app didn't offer the check, or showed other digits. That list is never older than the one the account verified
   (`trust.s`, §5.5), and never one this user signed: the server could otherwise withhold the newer lists and
   have an honest check root the account on a list from before a removal, lowering its mark on every device
   (security review 2026-12-21). The check then waits until the newer lists are served.
+- **A list whose signer isn't in it is not taken** *(added 2026-12-25)*. It leaves no key to check with that
+  admin on, so waiting for the check closed the team for good. The team stays open on the last list trusted.
+- **Removing an admin at their hand-over** *(added 2026-12-25)*. Any admin can close the team for the others by
+  listing another signing key for themselves. Another admin can then remove them instead of checking with them
+  (`TeamAwaitingCheck.canRemove`): the team goes on from the last list trusted here, on which the key change
+  without them builds. *Limit:* not when they changed the team key too, or when another admin's list follows
+  theirs, as a list may be only one key version past the one before. Their access is then stopped (suspended),
+  but the team stays closed.
 - **Once per account, not per app.** The result goes into the synced space list (§5.5), so the
   user's other apps and devices open the team without asking again.
 

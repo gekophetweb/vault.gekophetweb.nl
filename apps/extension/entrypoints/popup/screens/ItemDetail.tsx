@@ -89,6 +89,7 @@ export function ItemDetail({
           <button
             type="button"
             className="btn btn-small"
+            aria-describedby="open-host"
             onClick={() => void browser.tabs.create({ url: openUrl })}
           >
             Open
@@ -101,6 +102,12 @@ export function ItemDetail({
           Delete
         </button>
       </div>
+      {/* The host as the browser reads it: the address below is shown as it was typed, by whoever shared the item. */}
+      {openUrl && (
+        <p id="open-host" className="hint">
+          Opens {new URL(openUrl).hostname}
+        </p>
+      )}
       {confirmDelete && (
         <div className="fill-ask" role="alertdialog" aria-label="Delete item">
           <p>Move this item to the trash?</p>

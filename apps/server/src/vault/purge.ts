@@ -1,7 +1,7 @@
-import { and, eq, inArray, isNotNull, lt, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
-import type { Tx } from "./revision.js";
+import { nextRevision, type Tx } from "./revision.js";
 
 export const TRASH_DAYS = 30;
 const DAY_MS = 86_400_000;
@@ -53,6 +53,22 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
 /** Hard-deletes a team's whole trash now, whatever its age. The caller holds the team's row lock. */
 export function purgeTeamTrash(tx: Tx, teamId: string): Promise<number> {
   return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => isNotNull(t.deletedAt));
+}
+
+/**
+ * Hard-deletes the trash of a personal vault now, whatever its age, and the live rows `also` names. The trash counts
+ * towards the vault's limits: without this, junk uploaded with a stolen session kept its owner from adding anything for
+ * TRASH_DAYS (security review 2026-12-25, seventh round). Every device's next sync is a full one. Returns how many went.
+ */
+export async function emptyPersonalTrash(tx: Tx, userId: string, also: { itemIds: readonly string[]; folderIds: readonly string[] }): Promise<number> {
+  const removed = await purgeSpace(tx, { col: "userId", id: userId }, (t) => {
+    const named = [...(t === items ? also.itemIds : also.folderIds)];
+    return named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named));
+  });
+  if (removed === 0) return 0;
+  const revision = await nextRevision(tx, userId);
+  if (revision !== null) await tx.update(users).set({ purgedRevision: revision }).where(eq(users.id, userId));
+  return removed;
 }
 
 async function purgeSpace(tx: Tx, o: Owner, expired: Expired): Promise<number> {

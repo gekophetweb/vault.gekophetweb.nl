@@ -74,7 +74,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
+import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -114,6 +114,7 @@ export type AccountApi = Pick<
   | "suspendMember"
   | "unsuspendMember"
   | "emptyTeamTrash"
+  | "emptyTrash"
   | "teamKeyLinks"
   | "putSpaceList"
 >;
@@ -293,6 +294,11 @@ export type TeamAwaitingCheck = {
   admin?: string;
   /** `admin`'s email, once the team's admins were fetched (on `sync`). Shown only. */
   adminEmail?: string;
+  /**
+   * Closed at a list in which `admin` gave themselves another signing key, and this user is an admin too: instead of
+   * checking with them, `remove` takes them out of the team, which opens it again.
+   */
+  canRemove?: true;
 };
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
@@ -407,7 +413,7 @@ export type AdminCheck = CheckSession & { admin: { userId: string; email: string
 export class VaultAccount {
   readonly personal: Vault;
   private readonly api: AccountApi;
-  private readonly storage: VaultStorage;
+  private readonly storage: AccountStorage;
   private readonly userId: string;
   private readonly clock: () => Date;
   private keysDto: UserKeysDto;
@@ -508,7 +514,7 @@ export class VaultAccount {
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
   private readonly adminEmails = new Map<string, ReadonlyMap<string, string>>();
 
-  private constructor(o: AccountOptions, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
+  private constructor(o: AccountOptions & { storage: AccountStorage }, keysDto: UserKeysDto, userKeys: UserKeys, sign: SignKeys | null, personal: Vault) {
     this.api = o.api;
     this.reloadUserKeys = o.reloadUserKeys;
     this.signedRosters = o.signedRosters ?? true;
@@ -533,7 +539,7 @@ export class VaultAccount {
    * every team cached on this device. Nothing is synced yet: call `sync()`.
    */
   static async open(opts: AccountOptions): Promise<VaultAccount> {
-    const o = { ...opts, api: withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1, opts.onKeyChanged) };
+    const o = { ...opts, storage: new AccountStorage(opts.storage), api: withAccountKeyVersion(opts.api, opts.accountKeyVersion ?? 1, opts.onKeyChanged) };
     let dto = o.userKeys;
     let keys: UserKeys;
     if (dto) {
@@ -712,10 +718,21 @@ export class VaultAccount {
       if (!s.confirmed || s.rejoin) continue;
       const state = s.trustState;
       if (state === "conflict" || ((state === "waiting_check" || state === "unverifiable") && !s.vault)) {
-        out.push({ id: s.id, trustState: state, ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin, ...this.emailOf(s.id, s.checkAdmin, "adminEmail") } : {}) });
+        const canRemove = s.handover?.replaceable && s.checkAdmin === s.handover.admin && this.adminBeforeHandover(s);
+        out.push({
+          id: s.id,
+          trustState: state,
+          ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin, ...this.emailOf(s.id, s.checkAdmin, "adminEmail") } : {}),
+          ...(canRemove ? { canRemove: true as const } : {}),
+        });
       }
     }
     return out;
+  }
+
+  /** Whether this user is an admin in the list trusted here, for a team closed at an admin's hand-over after it. */
+  private adminBeforeHandover(s: TeamSpace): boolean {
+    return s.roster?.current()?.body.members.find((m) => m.userId === this.userId)?.role === "admin";
   }
 
   /**
@@ -758,7 +775,8 @@ export class VaultAccount {
   /**
    * Members of a signed team's trusted list (not this user) whose check admin is this user (R38): the one who
    * signed the first list holding them, as their own device works it out (`seq 1` for the members of a team
-   * switched over, else the admin who confirmed them). The admin offers "Check with" only to them. Empty for a
+   * switched over, else the admin who confirmed them). The admin offers "Check with" only to them. When that one is no
+   * admin any more, it is whoever signed the newest list (the rule of `TeamSpace.checkPartner`). Empty for a
    * team without a trusted list here, or when this user isn't an admin in it; shown only (the check itself is
    * `checkMember`). Also those whose new encryption key stopped this device's key change until it checks them
    * (MEMBER_CHECK_NEEDED), whoever their check admin is; not with signing-key rotation on, where a stopped key change
@@ -775,9 +793,11 @@ export class VaultAccount {
     // With signing-key rotation on, `checkMember` can't end a stopped key change: those members go to `reconfirm`.
     const needed = this.rotateSignKey ? undefined : this.keyCheckNeeded.get(teamId);
     const again = await this.recheckAfterHandover(s, ctx, list, rosters);
+    const admins = new Set(list.body.members.filter((m) => m.role === "admin").map((m) => m.userId));
+    const noOther = (first: string | undefined) => list.body.signer === this.userId && first !== undefined && !admins.has(first);
     return list.body.members
       .map((m) => m.userId)
-      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || !!needed?.has(u) || again.has(u)))
+      .filter((u) => u !== this.userId && (firsts.get(u) === this.userId || noOther(firsts.get(u)) || !!needed?.has(u) || again.has(u)))
       .sort();
   }
 
@@ -1149,6 +1169,7 @@ export class VaultAccount {
       // A fresh device takes no first team key until another device (or the user) vouched for its view.
       unvouched: () => this.lists.unvouched(),
       vaultRekey: (id) => this.lists.vaultRekey(id),
+      removing: (id, u) => this.removedMembers.get(id)?.has(u.toLowerCase()) ?? false,
       droppedCounts: (id) => this.droppedCounts.get(id),
       countsTaken: (id) => void this.droppedCounts.delete(id),
       anchorConflict: (id) => this.lists.anchorConflicts().includes(id),
@@ -1670,10 +1691,10 @@ export class VaultAccount {
    * are off; `unknown_team` for a team the space list doesn't hold as a known team.
    *
    * A confirmed team closed for a check (`teamsAwaitingCheck`: a conflict, or a list that never started) is
-   * checked again with the admin who signed the newest list this device can open (design §5.4, "If the chain
-   * breaks"; the server's `confirmingAdmin` is only for accepted members): that list must hold this user's own
-   * keys and the admin as an admin (`verifyStartingList`, without "adds this member"), checked before anything
-   * is shown. A pass roots the team there: the new check, with that list as `s`/`h`, replaces the stored one
+   * checked again on the newest list this device can open (design §5.4, "If the chain breaks"; the server's
+   * `confirmingAdmin` is only for accepted members), with the admin `teamsAwaitingCheck` names (`TeamSpace.checkPartner`).
+   * That list must be signed by an admin in it and hold this user's own keys (`verifyStartingList`, without "adds this
+   * member") and the admin to check with as an admin, checked before anything is shown. A pass roots the team there: the new check, with that list as `s`/`h`, replaces the stored one
    * (it wins every merge, and ends the conflict).
    *
    * A confirmed member of a signed team who never checked (a team switched over to signed lists, design
@@ -1767,12 +1788,12 @@ export class VaultAccount {
   }
 
   /**
-   * `checkWithAdmin` for a confirmed team (see there), with the signer of the list `pick` names: the newest one
-   * (a re-check) or the first one that holds this user (never checked). The admin's code is tied to the newest list their
+   * `checkWithAdmin` for a confirmed team (see there), on the list `pick` names: the newest one (a re-check, with
+   * `TeamSpace.checkPartner`) or the first one that holds this user (never checked, with its signer). The admin's code is tied to the newest list their
    * device holds (`checkMember`: its number and hash), so it only matches when the lists served here end in that one too, and the team is
    * rooted on that newest list: a server can't have an honest check open the team as it was before a removal (security
    * review 2026-12-24, fifth round). When the newest list doesn't follow from the first one here (an admin's hand-over
-   * in between), the check is with the signer of the newest one.
+   * in between), the check is on the newest one.
    */
   private async checkAgain(
     teamId: string,
@@ -1787,7 +1808,6 @@ export class VaultAccount {
     const found = await s.openListOf(ctx, rosters, pick);
     const invalid = () => new VaultError(ROSTER_INVALID, "This team's newest member list can't be checked here");
     if (!found) throw invalid();
-    /** The list the check is with the signer of. */
     const { list } = found;
     // Never a list older than the one this account verified (trust.s): the server could withhold the newer ones
     // and have an honest check root the account on a list from before a removal, lowering its mark on every
@@ -1803,15 +1823,18 @@ export class VaultAccount {
       found.key.fill(0);
       throw new VaultError(ROSTER_INVALID, "This team's newest member list isn't available here yet. Sync, then try again.");
     }
-    const signer = list.body.members.find((m) => m.userId === list.body.signer);
+    const waitsFor = s.handover?.admin ?? this.lists.entry(teamId)?.trust?.a ?? s.checkAdmin;
+    const admin = pick === "newest" ? await s.checkPartner(ctx, list, waitsFor) : list.body.signer;
+    const entry = (u: string) => list.body.members.find((m) => m.userId === u);
+    const signer = entry(list.body.signer);
     let adminKey: Uint8Array;
     try {
-      adminKey = fromB64url(signer?.signPublicKey ?? "");
+      adminKey = fromB64url(entry(admin)?.signPublicKey ?? "");
       const ok =
         !!signer &&
         (
           await verifyStartingList(list, null, found.key, {
-            checkedAdmin: { userId: list.body.signer, signPublicKey: adminKey },
+            checkedAdmin: { userId: list.body.signer, signPublicKey: fromB64url(signer.signPublicKey) },
             me: { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) },
             mustAddMe: false,
           })
@@ -1822,7 +1845,6 @@ export class VaultAccount {
     } finally {
       found.key.fill(0);
     }
-    const admin = list.body.signer;
     const k = await signKeyHash(adminKey);
     const me = { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: toB64url(mine) };
     /** The list the code is tied to and the team is rooted on. */
@@ -2495,7 +2517,8 @@ export class VaultAccount {
    * is stopped first, in a request of its own: the rotation is refused each time the team changes while it is made,
    * so they could otherwise keep themselves in by writing all the time. When the rotation fails after that, they
    * stay listed as `suspended` (no access, not removed yet) and this throws; calling it again finishes it, and
-   * `giveAccessBack` calls it off. Someone not in it who isn't
+   * `giveAccessBack` calls it off. A team closed at an admin's hand-over (TeamSpace.handover) can still have that admin
+   * removed: it then goes on from the list before it. Someone not in it who isn't
    * confirmed (accepted: they never held the key) is a plain removal with no rotation; a confirmed member
    * missing from it (confirmed without being listed) is removed with a key change like a listed one.
    */
@@ -2513,6 +2536,7 @@ export class VaultAccount {
     if (s && this.signedTeam(s)) {
       this.requireUnlocked();
       const id = userId.toLowerCase();
+      if (s.handover?.admin.toLowerCase() === id && this.adminBeforeHandover(s)) return this.removeWithRotation(teamId, id, opts);
       const list = this.signedList(s, this.currentKey(teamId).ref)!;
       if (!list.body.members.some((m) => m.userId.toLowerCase() === id)) {
         // The id shown for someone isn't in the list while someone in the list isn't shown: it may be theirs, and a
@@ -2570,13 +2594,22 @@ export class VaultAccount {
     // Remembered on this device until a key change without them succeeds (or access is given back): the server
     // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
     await this.rememberRemoval(teamId, removing);
+    const notDone = (why: string) => (stopped ? `They can no longer open this team, but they aren't fully removed yet: ${why}` : why);
+    if (this.spaces.get(teamId)?.handover) {
+      // Their own hand-over closed the team: opened again on the list before it, now that they are being removed.
+      await this.exclusive(async () => {
+        const s = this.spaces.get(teamId);
+        if (s) await this.activate(s);
+      });
+      if (this.spaces.get(teamId)?.handover) {
+        throw new VaultError(TEAM_TRUST_CONFLICT, notDone("the team's key or member list was changed again since. Check the team with an admin first."));
+      }
+    }
     const before = this.rotating.get(teamId);
     if (before) await before.catch(() => undefined);
     const labels = new Map([...(opts.emails ?? [])].map(([k, v]) => [k.toLowerCase(), v]));
     const err = await this.track(teamId, this.rotateNow(teamId, removing, labels));
-    if (err) {
-      throw new VaultError(err.code, stopped ? `They can no longer open this team, but they aren't fully removed yet: ${err.message}` : err.message);
-    }
+    if (err) throw new VaultError(err.code, notDone(err.message));
     await this.forgetRemoval(teamId, id);
   }
 
@@ -2677,6 +2710,17 @@ export class VaultAccount {
     const s = this.spaces.get(teamId);
     if (s?.lastError && s.lastError.code !== TEAM_KEY_UNTRUSTED && s.lastError.code !== TEAM_KEY_ANCHOR_MISMATCH) s.lastError = null;
     await this.refreshTeams();
+  }
+
+  /**
+   * Deletes the trash of My vault for good, and the rows of `also` (see Vault.undecryptable); returns how many. With the
+   * password: a stolen session could otherwise destroy what its owner wants back.
+   */
+  async emptyPersonalTrash(auth: { authKey: string; totpCode?: string }, also?: { itemIds: string[]; folderIds: string[] }): Promise<number> {
+    const { removed } = await this.api.emptyTrash({ ...auth, ...also });
+    this.personal.pullAllNext();
+    await this.personal.sync();
+    return removed;
   }
 
   /** Deletes a team's trashed items and folders for good (admin); returns how many. */
@@ -3360,7 +3404,13 @@ export class VaultAccount {
     this.closed = true;
     this.personal.close();
     for (const s of this.spaces.values()) s.vault?.close();
+    this.storage.close();
     this.lock();
+  }
+
+  /** Resolves once nothing this account writes to storage is under way: after `close()`, before storage is cleared. */
+  written(): Promise<void> {
+    return this.storage.written();
   }
 
   // ---- internals ----

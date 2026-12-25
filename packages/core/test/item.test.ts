@@ -252,3 +252,40 @@ describe("folder names", () => {
     await expect(decryptFolderName(k, "f2", enc)).rejects.toBeInstanceOf(DecryptError);
   });
 });
+
+describe("a payload nested deeper than any app writes (security review 2026-12-25, seventh round)", () => {
+  const key = generateKey();
+  const id = "0190a0a0-0000-7000-8000-000000000001";
+  /** `n` objects or lists inside each other: comparing, copying or exporting those runs out of stack. */
+  const deep = (n: number, open = '{"0":', close = "}") => open.repeat(n) + "1" + close.repeat(n);
+  async function sealed(json: string) {
+    const itemKey = generateKey();
+    return { wrapped: await wrapKey(key, itemKey, utf8("item-key:" + id)), enc: await encrypt(itemKey, utf8(json), utf8("item:" + id)) };
+  }
+  const read = async (json: string) => {
+    const s = await sealed(json);
+    return decryptItem(key, id, s.wrapped, s.enc);
+  };
+
+  it("is unreadable, wherever the nesting is", async () => {
+    for (const json of [
+      `{"name":"P","x":${deep(4000)}}`,
+      `{"name":"P","x":${deep(4000, "[", "]")}}`,
+      `{"name":"P","x":${deep(40)}}`,
+      `{"name":"P","urls":[{"url":"https://a.example","x":${deep(2600)}}]}`,
+      `{"name":"P","totp":{"secret":"AAAA","x":${deep(2600)}}}`,
+    ]) {
+      await expect(read(json)).rejects.toBeInstanceOf(DecryptError);
+    }
+  });
+
+  it("isn't written either", async () => {
+    const x = JSON.parse(deep(4000)) as unknown;
+    await expect(encryptItem(key, id, { ...newItemPayload({ name: "P" }), x })).rejects.toBeInstanceOf(VaultError);
+  });
+
+  it("what a newer app may add, a few levels deep, stays readable and is kept", async () => {
+    const p = await read(`{"name":"P","x":${deep(20)}}`);
+    expect(JSON.stringify((p as Record<string, unknown>).x)).toBe(deep(20));
+  });
+});
