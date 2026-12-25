@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
-import { TEAM_SIGNATURE_HEADER } from "@vault/api-client";
+import { TEAM_SIGNATURE_HEADER, createApiClient } from "@vault/api-client";
 import { createSignKeys, encryptTeamItem, generateKey, newItemPayload, signEncryptionKey, signTeamChange, type SignKeys } from "@vault/core";
 import { newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
@@ -94,6 +94,27 @@ describe("someone with only an admin's session", () => {
     // The owner's app still can.
     expect((await signed(s, admin, w.keys, "PATCH", `${T}/members/${admin.userId}`, w.list(1))).status).toBe(204);
     expect((await signed(s, admin, w.keys, "POST", `${T}/rotate`, await w.rotation(2))).status).toBe(200);
+  });
+
+  it("the apps' own api client signs what this server checks", async () => {
+    const w = await world();
+    const { s, admin, team } = w;
+    const api = createApiClient({
+      baseUrl: "https://vault.test",
+      getTokens: () => ({ accessToken: admin.auth.authorization!.slice("Bearer ".length), refreshToken: "r" }),
+      setTokens: () => undefined,
+      onLoggedOut: () => undefined,
+      fetch: async (url, init) => s.app.request(new URL(String(url)).pathname, init),
+    });
+    const sign = (r: { method: string; path: string; accessToken: string; body: string }) => signTeamChange(w.keys, { userId: admin.userId, ...r });
+    await api.signsTeamChanges(sign);
+    await api.setMemberRole(team.id, w.member.userId, { role: "admin" }, sign);
+    await api.renameTeam(team.id, { nameEnc: junk(), keyVersion: 1 }, sign);
+    await api.setTeamIpAllowlist(team.id, { entries: [], previous: [] }, sign);
+    await api.holdTeamWrites(team.id, sign);
+    expect((await api.rotateTeam(team.id, { ...(await w.rotation(1)), removeUserIds: [] }, sign)).keyVersion).toBe(2);
+    await expect(api.putTeamNotes(team.id, { notesEnc: junk(), keyVersion: 2 })).rejects.toMatchObject({ code: "upgrade_required" });
+    await api.putTeamNotes(team.id, { notesEnc: junk(), keyVersion: 2 }, sign);
   });
 
   it("can't use a signature for another request, or under another session", async () => {
