@@ -9,6 +9,8 @@ import type { ProxyTrust } from "./security/proxy-trust.js";
 export type AuditEvent =
   | "login"
   | "login_failed"
+  /** The right master password, without the right 2FA code. `detail`: see codeMissing. */
+  | "login_code_missing"
   | "password_changed"
   | "recovery_key_changed"
   | "recovery_started"

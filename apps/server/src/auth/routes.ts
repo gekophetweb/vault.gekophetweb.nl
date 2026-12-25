@@ -18,6 +18,7 @@ import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
 import { inChangeTurn } from "../security/sync-gate.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
+import { codeMissing } from "./unfinished-sign-in.js";
 import {
   EMAIL_TOKEN_TTL_MS,
   REFRESH_GRACE_MS,
@@ -348,7 +349,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(emailEq(email), isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
       .limit(1);
     if (u) return c.json({ kdf: u.kdf as KdfParams, salt: u.salt });
-    // Deterministic fake salt: the same unknown email always gets the same answer.
+    // Deterministic fake salt: the same unknown email always gets the same answer. That hides an account from who asks
+    // once, not from who keeps asking: a real salt changes with the password, and when the address signs up. An accepted
+    // limit (security review 2026-12-25, eighth round): the app needs the real salt before it can prove anything.
     const salt = createHmac("sha256", config.preloginSecret).update(email).digest().subarray(0, 16);
     return c.json({ kdf: await fakeKdf(), salt: salt.toString("base64url") });
   });
@@ -382,12 +385,15 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (u.totpLoginSecretEnc) {
       if (b.totpCode === undefined) {
         await release(); // asking for the code is not a failed attempt
+        await codeMissing(deps, u.id, req, keys.pair);
         return fail(c, 401, "totp_required", "Two-factor code required");
       }
       const gate = await accountTotpGate(deps, c, u, email, b.totpCode, "login");
       if (gate) {
         if (gate.failed) await audit(db, u.id, "login_failed", req);
         else await release(); // locked: answered without trying the code
+        // With a code too, wrong or not looked at: sending any six digits along would otherwise keep it from the owner.
+        await codeMissing(deps, u.id, req, keys.pair);
         return gate.res;
       }
     }
