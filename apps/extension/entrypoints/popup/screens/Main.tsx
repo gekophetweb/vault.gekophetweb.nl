@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
 import { siteOrigin } from "@vault/core";
-import { send, type FolderRow, type ItemRow as Row, type ItemsView, type PopupState } from "../../../src/messages";
+import { send, type FolderRow, type ItemRow as FullRow, type ItemsView, type ListRow as Row, type PopupState } from "../../../src/messages";
 import { FolderTree } from "../components/FolderTree";
 import { ItemRow } from "../components/ItemRow";
 import { describeError } from "../errors";
@@ -9,7 +9,7 @@ import { VaultSwitcher } from "../components/VaultSwitcher";
 import { ItemDetail } from "./ItemDetail";
 import { ItemForm } from "./ItemForm";
 
-const EMPTY: ItemsView = { suggested: [], items: [] };
+const EMPTY: ItemsView = { suggested: [], items: [], more: 0 };
 
 type Layout = "folders" | "list";
 const LAYOUT_KEY = "vault.listLayout";
@@ -38,10 +38,18 @@ type Tab = { url: string | null; id: number | undefined };
 
 /**
  * Where Main is: the list, one item's details, or the add/edit form.
- * Details and the editor hold only the item's key; the row itself comes from the latest list, so
+ * Details and the editor hold only the item's key; the item itself is asked again after every change, so
  * they never show a stale password and fall back to the list when the item is gone.
  */
-type Screen = { kind: "list" } | { kind: "detail"; vault: string; id: string } | { kind: "form"; item: { vault: string; id: string } | null };
+type Key = { vault: string; id: string };
+type Screen = { kind: "list" } | ({ kind: "detail" } & Key) | { kind: "form"; item: Key | null };
+
+/** The item in full; null when it is gone or can't be had. */
+const fetchItem = (key: Key): Promise<FullRow | null> =>
+  send<FullRow | null>({ type: "item", vault: key.vault, id: key.id }).then(
+    (r) => r ?? null,
+    () => null,
+  );
 
 /** The active tab; `url` is null unless it is a web page (so no Fill, no suggestions). */
 function useActiveTab(): Tab | null {
@@ -82,6 +90,10 @@ export function Main({
   const [screen, setScreen] = useState<Screen>({ kind: "list" });
   const [query, setQuery] = useState("");
   const [view, setView] = useState<ItemsView>(EMPTY);
+  /** The item of the details or the form. */
+  const [current, setCurrent] = useState<FullRow | null>(null);
+  /** The last item asked for: an answer to an earlier request, or one from before a lock, opens nothing. */
+  const asked = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const unlocked = state.phase === "unlocked";
   const search = useRef<HTMLInputElement>(null);
@@ -121,6 +133,8 @@ export function Main({
       // Locked: nothing decrypted stays in memory here, whatever mounted this component.
       setView(EMPTY);
       setScreen({ kind: "list" });
+      setCurrent(null);
+      asked.current++;
       setError(null);
       return;
     }
@@ -143,9 +157,33 @@ export function Main({
     };
   }, [query, tab, state, unlocked]);
 
-  const find = (key: { vault: string; id: string } | null): Row | null =>
-    key && ([...view.items, ...view.suggested].find((r) => r.vault === key.vault && r.id === key.id) ?? null);
-  const current = screen.kind === "detail" ? find(screen) : screen.kind === "form" && screen.item ? find(screen.item) : null;
+  // The open item, asked again whenever the background's state changes (a sync).
+  const openKey = screen.kind === "detail" ? screen : screen.kind === "form" ? screen.item : null;
+  const seen = useRef(state);
+  const refreshed = useRef(0);
+  useEffect(() => {
+    if (seen.current === state) return;
+    seen.current = state;
+    if (!unlocked || !openKey) return;
+    // Not counted as an item asked for: a sync mustn't undo a click on Edit.
+    const [n, m] = [asked.current, ++refreshed.current];
+    void fetchItem(openKey).then((r) => n === asked.current && m === refreshed.current && setCurrent(r));
+  }, [state]);
+
+  /** Opens the details or the form once the item is here. */
+  const open = async (kind: "detail" | "form", key: Key) => {
+    const n = ++asked.current;
+    const r = await fetchItem(key);
+    if (n !== asked.current) return;
+    if (!r) {
+      setScreen({ kind: "list" });
+      setError("That item is no longer available.");
+      return;
+    }
+    setError(null);
+    setCurrent(r);
+    setScreen(kind === "detail" ? { kind, vault: key.vault, id: key.id } : { kind, item: { vault: key.vault, id: key.id } });
+  };
   // The item vanished (deleted or synced away): the details go back to the list. An open form keeps
   // the user's edits and says so itself.
   const gone = screen.kind === "detail" && current === null;
@@ -157,10 +195,17 @@ export function Main({
     if (screen.kind === "list") search.current?.focus();
   }, [screen.kind]);
 
-  const toList = () => setScreen({ kind: "list" });
-  // After a save, refresh the list first: a new item isn't in it yet, and a detail screen whose item
-  // isn't found would fall straight back to the list.
-  const showSaved = async (saved: { vault: string; id: string }) => {
+  const toList = () => {
+    asked.current++;
+    setCurrent(null);
+    setScreen({ kind: "list" });
+  };
+  const toAdd = () => {
+    toList();
+    setScreen({ kind: "form", item: null });
+  };
+  // After a save, refresh the list too: a new item isn't in it yet.
+  const showSaved = async (saved: Key) => {
     if (tab) {
       try {
         const v = await send<ItemsView>({ type: "items", query, tabUrl: tab.url });
@@ -169,7 +214,7 @@ export function Main({
         // The next refresh reports it; show the details with the list we have.
       }
     }
-    setScreen({ kind: "detail", ...saved });
+    await open("detail", saved);
   };
   if (!unlocked) return null;
   if (screen.kind === "detail" && current) {
@@ -180,7 +225,7 @@ export function Main({
         tabId={tab?.id}
         now={now}
         onBack={toList}
-        onEdit={() => setScreen({ kind: "form", item: { vault: current.vault, id: current.id } })}
+        onEdit={() => void open("form", current)}
       />
     );
   }
@@ -194,7 +239,7 @@ export function Main({
         tabUrl={tab?.url ?? null}
         vaults={state.vaults}
         vaultChoice={state.vaultChoice}
-        onBack={() => setScreen(screen.item ? { kind: "detail", ...screen.item } : { kind: "list" })}
+        onBack={() => (screen.item ? void open("detail", screen.item) : toList())}
         onSaved={showSaved}
       />
     );
@@ -211,8 +256,8 @@ export function Main({
         showVault={showVault}
         tabId={tab?.id}
         now={now}
-        onOpen={() => setScreen({ kind: "detail", vault: row.vault, id: row.id })}
-        onEdit={() => setScreen({ kind: "form", item: { vault: row.vault, id: row.id } })}
+        onOpen={() => void open("detail", row)}
+        onEdit={() => void open("form", row)}
       />
   );
 
@@ -233,7 +278,7 @@ export function Main({
             ⚙
           </button>
         )}
-        <button type="button" className="btn btn-small" aria-label="Add item" title="Add item" onClick={() => setScreen({ kind: "form", item: null })}>
+        <button type="button" className="btn btn-small" aria-label="Add item" title="Add item" onClick={toAdd}>
           +
         </button>
         <button type="button" className="btn btn-small" onClick={onSettings}>
@@ -294,6 +339,11 @@ export function Main({
           <FolderTree vaults={shownVaults} folders={folders} rows={view.items} searching={query.trim() !== ""} renderRow={(r) => rowOf(r, false)} />
         ) : (
           <ul className="plain-list">{rows(view.items, false)}</ul>
+        )}
+        {view.more > 0 && (
+          <p className="lead">
+            {view.more.toLocaleString("en-US")} more items aren't shown. Search, or choose a vault above, to find them.
+          </p>
         )}
       </section>
     </main>

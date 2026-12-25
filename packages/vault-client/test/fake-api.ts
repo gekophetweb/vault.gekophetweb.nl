@@ -27,9 +27,11 @@ import {
   type ItemDto,
   type TeamDto,
   type TeamMemberStatus,
+  type TeamChangeSigner,
   type TeamRole,
   type UserKeysDto,
 } from "@vault/api-client";
+import { verifyTeamChange } from "@vault/core";
 import type { AccountApi, KeyRotationApi, VaultApi } from "../src/index.js";
 import { SpaceListSync } from "../src/space-list-sync.js";
 
@@ -450,6 +452,8 @@ type FakeUser = {
   moves: { id: string; revision: number }[];
   /** The encrypted space list (null: none yet). */
   spaceList: { enc: string; revision: number } | null;
+  /** The lists it replaced, oldest first (all kept: which ones the server drops is tested there). */
+  spaceLists: { enc: string; revision: number; replacedAt: string }[];
   /** One higher with every account-key rotation; a personal write must name the current one. */
   accountKeyVersion: number;
   /** The password salt (prelogin). */
@@ -503,6 +507,8 @@ export class FakeServer {
   rostersFail = false;
   /** When > 0, that many putSpaceList calls fail with a network error. */
   failSpaceListPuts = 0;
+  /** "none": an older server, without earlier space lists; "offline": they can't be fetched now. */
+  earlierLists: "kept" | "none" | "offline" = "kept";
   /** When > 0, that many teamKeyLinks calls fail with a network error. */
   failKeyLinks = 0;
   /** Awaited inside teamKeyLinks before it answers (to land a lock while the links are fetched). */
@@ -527,7 +533,7 @@ export class FakeServer {
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
     const personal = new FakeApi();
-    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null, accountKeyVersion: 1, salt: "salt-1" });
+    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null, spaceLists: [], accountKeyVersion: 1, salt: "salt-1" });
     return personal;
   }
 
@@ -574,6 +580,25 @@ export class FakeServer {
   }
   /** Changes the answer to a rename (a hostile server). */
   renameAnswer: ((dto: TeamDto) => TeamDto) | null = null;
+  /** As a server that checks who signs team changes (teams/signed-change.ts); off, an older one, which ignores signatures. */
+  teamSignatures = false;
+  /** The accounts whose team changes are taken signed only. */
+  readonly signers = new Set<string>();
+  /** Checks a team change the way the server does. */
+  private async signed(userId: string, method: string, path: string, body: unknown, sign: TeamChangeSigner | undefined, always = false): Promise<boolean> {
+    if (!this.teamSignatures) return false;
+    const r = { method, path, accessToken: `token-${userId}`, body: JSON.stringify(body) };
+    const signature = await sign?.(r);
+    if (!signature) {
+      if (always || this.signers.has(userId)) throw this.verdict("upgrade_required", "Update the app to change this team", 426);
+      return false;
+    }
+    if (!(await verifyTeamChange(this.user(userId).keys?.signPublicKey ?? "", { userId, ...r }, signature))) throw this.verdict("signature_invalid", "Not signed", 403);
+    this.signers.add(userId);
+    return true;
+  }
+  /** Who holds a team's writes for a key change (POST …/hold-writes), until it lands. */
+  readonly held = new Map<string, string>();
   /** An older server, without the suspend route. */
   noSuspend = false;
   private notFound(): never {
@@ -663,7 +688,8 @@ export class FakeServer {
         log("sync");
         const r = await u().personal.sync(since, epoch);
         const moved = since === undefined || r.reset ? [] : u().moves.filter((m) => m.revision > since).map((m) => m.id);
-        return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}) };
+        const unsigned = this.teamSignatures && u().keys?.signPublicKey && !this.signers.has(userId);
+        return { ...r, teams: this.myTeams(userId), moved, ...(this.spaceLists ? { spaceList: clone(u().spaceList) } : {}), ...(unsigned ? { signsTeamChanges: false } : {}) };
       },
       startKeyRotation: async () => {
         log("startKeyRotation");
@@ -728,6 +754,7 @@ export class FakeServer {
         const rev = ++p.revision;
         for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
         for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
+        u().spaceLists = [];
         if (b.spaceList) u().spaceList = { enc: b.spaceList.enc, revision: list!.revision + 1 };
         u().keys = {
           ...keys!,
@@ -766,8 +793,15 @@ export class FakeServer {
         if (b.baseRevision !== (current?.revision ?? 0)) {
           throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
         }
+        if (current) u().spaceLists.push({ ...current, replacedAt: new Date().toISOString() });
         u().spaceList = { enc: b.enc, revision: (current?.revision ?? 0) + 1 };
         return { revision: u().spaceList!.revision };
+      },
+      spaceLists: async (before) => {
+        if (this.earlierLists !== "kept") throw this.earlierLists === "none" ? this.verdict("not_found", "Not found", 404) : new ApiError("network", "offline");
+        // One at a time, so paging is always used.
+        const l = u().spaceLists.filter((x) => before === undefined || x.revision < before).reverse();
+        return { lists: clone(l.slice(0, 1)), more: l.length > 1 };
       },
       teamSync: async (teamId, since, epoch) => {
         log("teamSync " + teamId);
@@ -776,6 +810,7 @@ export class FakeServer {
       putItem: async (id, b) => {
         log("putItem " + id);
         if (b.teamId === undefined) underKey(b);
+        if (b.teamId !== undefined && this.held.has(b.teamId) && this.held.get(b.teamId) !== userId) throw this.verdict("rate_limited", "Held", 429);
         return this.spaceOf(userId, b.teamId).putItem(id, b);
       },
       deleteItem: async (id, b) => {
@@ -868,8 +903,22 @@ export class FakeServer {
         this.teams.delete(teamId);
         return {};
       },
-      rotateTeam: async (teamId, b) => {
+      signsTeamChanges: async (sign) => {
+        log("signsTeamChanges");
+        await this.signed(userId, "POST", "/api/account/signs-team-changes", {}, sign, true);
+        return {};
+      },
+      holdTeamWrites: async (teamId, sign) => {
+        log("holdTeamWrites " + teamId);
+        if (!this.teamSignatures) this.notFound();
+        await this.signed(userId, "POST", `/api/teams/${teamId}/hold-writes`, {}, sign, true);
+        this.access(userId, teamId, true);
+        this.held.set(teamId, userId);
+        return { until: new Date(0).toISOString() };
+      },
+      rotateTeam: async (teamId, b, sign) => {
         log("rotateTeam " + teamId);
+        const signed = await this.signed(userId, "POST", `/api/teams/${teamId}/rotate`, b, sign);
         const t = this.access(userId, teamId, true);
         if (this.rotateGate) await this.rotateGate(teamId);
         if (this.failRotations > 0) {
@@ -898,9 +947,12 @@ export class FakeServer {
         if ([...t.members].some(([id, m]) => m.suspended && !removing.has(id))) this.conflict();
         if (b.baseRevision !== t.space.revision || b.keyVersion !== t.space.keyVersion + 1 || !covers) this.conflict();
         if (b.rosterSeq !== undefined && b.rosterSeq !== (t.rosterSeq ?? 0) + 1) {
-          // As the server: lists appended by the members this rotation removes may be replaced.
+          // As the server (appendRoster): lists by the members this rotation removes, or by someone who is no member, may be
+          // replaced, and in a signed request
+          // the caller's own when asked.
+          const by = new Set([...removing, ...(signed && b.replaceOwnRosters ? [userId] : [])]);
           const tail = t.rosters.filter((r) => r.seq >= b.rosterSeq!);
-          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && removing.has(r.by.toLowerCase()))) this.conflict();
+          if (b.rosterSeq < 1 || tail.length === 0 || !tail.every((r) => r.by !== undefined && (by.has(r.by.toLowerCase()) || !t.members.has(r.by.toLowerCase())))) this.conflict();
           t.rosters = t.rosters.filter((r) => r.seq < b.rosterSeq!);
         }
         for (const id of removing) t.members.delete(id);
@@ -909,6 +961,7 @@ export class FakeServer {
           t.rosterSeq = b.rosterSeq;
         }
         t.space.rotate(b.keyVersion, { items: b.items, folders: b.folders });
+        if (this.held.get(teamId) === userId) this.held.delete(teamId);
         for (const m of b.members) t.members.get(m.userId)!.wrappedTeamKey = m.wrappedTeamKey;
         t.nameEnc = b.nameEnc;
         t.notesEnc = b.notesEnc;
@@ -1033,7 +1086,8 @@ export class FakeServer {
         log("teamRosters " + teamId);
         const t = this.access(userId, teamId);
         if (this.rostersFail) throw this.verdict("internal", "Internal error", 500);
-        return { rosters: clone(t.rosters.filter((r) => r.seq > since)) };
+        const rosters = clone(t.rosters.filter((r) => r.seq > since));
+        return { rosters: this.teamSignatures ? rosters.map((r) => ({ ...r, ...(r.by === userId ? { mine: true } : {}) })) : rosters };
       },
       confirmMember: async (teamId, target, b) => {
         log("confirmMember " + teamId);
@@ -1070,11 +1124,16 @@ export class FakeServer {
         t.rosterEnc = b.rosterEnc;
         return {};
       },
-      setMemberRole: async (teamId, target, b) => {
+      setMemberRole: async (teamId, target, b, sign) => {
         log("setMemberRole " + teamId);
+        await this.signed(userId, "PATCH", `/api/teams/${teamId}/members/${target}`, b, sign);
         const t = this.access(userId, teamId, true);
         const m = t.members.get(target);
-        if (!m || m.status !== "confirmed") this.notFound();
+        // As the server: nobody who is being removed, and never the last admin with access.
+        if (!m || m.status !== "confirmed" || m.suspended) this.notFound();
+        if (m.role === "admin" && b.role === "member" && ![...t.members].some(([id, x]) => id !== target && x.role === "admin" && x.status === "confirmed" && !x.suspended)) {
+          throw this.verdict("last_admin", "A team needs at least one admin", 409);
+        }
         if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
           // A signed role change: applied only together with the next list (the seq compare-and-swap), at the
           // key version it names, which must still be the team's (R27).
@@ -1102,18 +1161,29 @@ export class FakeServer {
         if (b.itemIds || b.folderIds) underKey(b);
         const space = u().personal;
         let removed = 0;
-        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null }>, string[] | undefined][]) {
-          for (const [id, r] of [...rows]) if ((r.deletedAt !== null || ids?.includes(id)) && rows.delete(id)) removed++;
+        let kept = 0;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null; revision: number }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) {
+            if (r.deletedAt === null && !ids?.includes(id)) continue;
+            if (b.revision !== undefined && r.revision > b.revision) kept++;
+            else if (rows.delete(id)) removed++;
+          }
         }
         if (removed > 0) space.purgedRevision = ++space.revision;
-        return { removed };
+        return { removed, kept };
       },
-      emptyTeamTrash: async (teamId) => {
+      emptyTeamTrash: async (teamId, b = {}, sign) => {
         log("emptyTeamTrash " + teamId);
+        await this.signed(userId, "POST", `/api/teams/${teamId}/empty-trash`, b, sign);
         const { space } = this.access(userId, teamId, true);
+        const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
+        if (named && b.authKey === undefined) throw this.verdict("password_required", "Enter your master password", 403);
+        if (named && b.keyVersion !== space.keyVersion) throw this.verdict("conflict", "The team key has changed", 409);
         let removed = 0;
-        for (const rows of [space.itemRows, space.folderRows] as Map<string, { deletedAt: string | null }>[]) {
-          for (const [id, r] of [...rows]) if (r.deletedAt !== null && rows.delete(id)) removed++;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null; revision: number }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) {
+            if ((r.deletedAt !== null || ids?.includes(id)) && r.revision <= (b.revision ?? Infinity) && rows.delete(id)) removed++;
+          }
         }
         if (removed > 0) space.purgedRevision = ++space.revision;
         return { removed };

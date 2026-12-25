@@ -9,7 +9,7 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { hashSecret, verifySecret } from "../auth/password.js";
 import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
-import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { folders, items, keyRotationRows, keyRotations, sessions, spaceListHistory, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, teamAccess } from "../teams/access.js";
 import { appendRoster } from "../teams/rosters.js";
@@ -20,6 +20,7 @@ import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js
 import { accountTotpGate, checkNewMaterial, recoverySet } from "./routes.js";
 import { accountRateLimit, DEFAULT_RATE_LIMITS, sessionRateLimit } from "../security/rate-limit.js";
 import { SESSION_TTL_MS } from "../auth/tokens.js";
+import { inChangeTurn, inWriteTurn } from "../security/sync-gate.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A rotation not committed within this long is dropped by the maintenance job. */
@@ -84,7 +85,9 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/key-rotation", changes, async (c) => {
     const userId = c.get("userId");
     const sessionId = c.get("sessionId");
-    const id = await db.orm.transaction(async (tx) => {
+    // In a turn for writes, and the rows below too: they waited for the row a commit holds, which takes seconds for a full
+    // vault, with a connection each (security review 2026-12-25, eighth round). Neither takes the password.
+    const id = await inWriteTurn(deps.syncGate!, c, () => db.orm.transaction(async (tx) => {
       // The user row first, as the commit does: the two can't deadlock.
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
       const [held] = await tx
@@ -111,7 +114,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         .values({ userId, sessionId, createdAt: again ? held!.createdAt : now })
         .returning({ id: keyRotations.id });
       return r!.id;
-    });
+    }));
+    if (id instanceof Response) return id;
     if (id === null) {
       return fail(
         c,
@@ -141,7 +145,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       ...b.folders.map((r) => ({ rotationId: id, kind: "folder" as const, rowId: r.id, wrappedItemKey: null, enc: r.nameEnc })),
     ];
     if (values.length === 0) return c.body(null, 204);
-    const stored = await db.orm.transaction(async (tx) => {
+    const stored = await inWriteTurn(deps.syncGate!, c, () => db.orm.transaction(async (tx) => {
       // Locked, so batches sent at once are counted one after the other.
       const own = await tx.select({ id: keyRotations.id }).from(keyRotations).where(eq(keyRotations.id, id)).for("update");
       if (own.length === 0) return "gone" as const;
@@ -159,10 +163,11 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
         .where(and(eq(keyRotationRows.rotationId, id), eq(keyRotationRows.kind, "item")));
       if (Number(used?.n ?? 0) > QUOTA_CHARS) throw new OverQuota();
       return "ok" as const;
-    }).catch((e: unknown) => {
+    })).catch((e: unknown) => {
       if (e instanceof OverQuota) return "quota" as const;
       throw e;
     });
+    if (stored instanceof Response) return stored;
     if (stored === "gone") return fail(c, 404, "not_found", "Not found");
     if (stored === "quota") return fail(c, 400, "validation", "Invalid request: quota exceeded");
     return c.body(null, 204);
@@ -211,7 +216,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
       const recovery = await recoverySet(b.newRecovery);
       const req = auditReq(c, config.preloginSecret);
       try {
-        await db.orm.transaction(async (tx) => {
+        const busy = await inChangeTurn(deps.syncGate!, c, userId, () => db.orm.transaction(async (tx) => {
           // The row lock serializes this against every other write of the account: vault writes bump the revision,
           // credential writes check what they were verified against (lockUnchanged), as this one does.
           await lockUnchanged(tx, u, c.get("sessionId"));
@@ -292,7 +297,10 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           // Other devices hold the old key: they sign in again (an unlock there also sees the new salt).
           await endOtherAccess(tx, userId, c.get("sessionId"), deps.clock());
           await tx.delete(keyRotations).where(eq(keyRotations.id, id));
-        });
+          // Earlier space lists are under the old key: they open for nobody but whoever has that.
+          await tx.delete(spaceListHistory).where(eq(spaceListHistory.userId, userId));
+        }));
+        if (busy) return { res: busy, failed: false };
       } catch (e) {
         if (e instanceof Stale) {
           return { res: fail(c, 409, "conflict", "The vault changed meanwhile; start again"), failed: false };

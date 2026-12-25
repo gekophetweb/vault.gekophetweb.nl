@@ -16,7 +16,9 @@ const stop = (status: 409 | 426, code: string, message: string): Stop =>
  * this one: an admin can store a list nobody can open (the server can't tell), and the chain would be stuck behind it
  * for good, its removal included. So may lists by someone who is no longer a member at all (who left, or deleted
  * their account, after appending one): nobody can remove them any more. A list by a current member who stays is
- * never replaced, so this can't drop another admin's change. Without `replacing` (confirm, role change, create)
+ * never replaced, so this can't drop another admin's change. The caller's own go only when their app asks for it in a
+ * signed request (`replaceOwnRosters`): added with a stolen session, nobody can open them, and an admin can't remove
+ * themselves (security review 2026-12-25, eighth round). Without `replacing` (confirm, role change, create)
  * nothing is replaced.
  */
 export async function appendRoster(

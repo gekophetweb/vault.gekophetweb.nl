@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, lt, or, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, inArray, isNotNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
 import { nextRevision, type Tx } from "./revision.js";
@@ -50,25 +50,52 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   return total;
 }
 
-/** Hard-deletes a team's whole trash now, whatever its age. The caller holds the team's row lock. */
-export function purgeTeamTrash(tx: Tx, teamId: string): Promise<number> {
-  return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => isNotNull(t.deletedAt));
+/**
+ * Hard-deletes a team's whole trash now, whatever its age, and the live rows `also` names; with `revision` only what
+ * hasn't changed since. The caller holds the team's row lock.
+ */
+export function purgeTeamTrash(
+  tx: Tx,
+  teamId: string,
+  also: { itemIds?: readonly string[] | undefined; folderIds?: readonly string[] | undefined; revision?: number | undefined } = {},
+): Promise<number> {
+  return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => {
+    const named = [...((t === items ? also.itemIds : also.folderIds) ?? [])];
+    const going = named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named));
+    return also.revision === undefined ? going : and(going, lte(t.revision, also.revision));
+  });
 }
 
 /**
  * Hard-deletes the trash of a personal vault now, whatever its age, and the live rows `also` names. The trash counts
  * towards the vault's limits: without this, junk uploaded with a stolen session kept its owner from adding anything for
  * TRASH_DAYS (security review 2026-12-25, seventh round). Every device's next sync is a full one. Returns how many went.
+ * With `upTo` (what the device last synced) only rows unchanged since: a stolen session could move live items to the trash
+ * just before its owner emptied it, and another device could have repaired a named row (eighth round). `kept`: how many of
+ * the rows meant stayed for that.
  */
-export async function emptyPersonalTrash(tx: Tx, userId: string, also: { itemIds: readonly string[]; folderIds: readonly string[] }): Promise<number> {
-  const removed = await purgeSpace(tx, { col: "userId", id: userId }, (t) => {
+export async function emptyPersonalTrash(
+  tx: Tx,
+  userId: string,
+  also: { itemIds: readonly string[]; folderIds: readonly string[] },
+  upTo?: number,
+): Promise<{ removed: number; kept: number }> {
+  const meant = (t: typeof items | typeof folders) => {
     const named = [...(t === items ? also.itemIds : also.folderIds)];
-    return named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named));
-  });
-  if (removed === 0) return 0;
+    return (named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named)))!;
+  };
+  const removed = await purgeSpace(tx, { col: "userId", id: userId }, (t) => (upTo === undefined ? meant(t) : and(meant(t), lte(t.revision, upTo))!));
+  let kept = 0;
+  if (upTo !== undefined) {
+    for (const t of [items, folders]) {
+      const [n] = await tx.select({ n: count() }).from(t).where(and(eq(t.userId, userId), meant(t)));
+      kept += n?.n ?? 0;
+    }
+  }
+  if (removed === 0) return { removed, kept };
   const revision = await nextRevision(tx, userId);
   if (revision !== null) await tx.update(users).set({ purgedRevision: revision }).where(eq(users.id, userId));
-  return removed;
+  return { removed, kept };
 }
 
 async function purgeSpace(tx: Tx, o: Owner, expired: Expired): Promise<number> {

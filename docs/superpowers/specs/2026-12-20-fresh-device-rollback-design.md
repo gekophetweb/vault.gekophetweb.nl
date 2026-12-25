@@ -139,3 +139,11 @@ signed in; otherwise open the vault there".
    file turns that off with `autoVouchNewDevices(false)`. `test/fresh-device-rollback.test.ts` turns it off.
 
 No server change is needed.
+
+## Earlier lists (security review 2026-12-25, eighth round)
+
+A stolen session can overwrite the list with anything. The server therefore keeps lists that were replaced
+(`GET /api/account/space-lists`, thinned per day in `account/space-lists.ts`). A device without a list of its own takes
+the one with the highest version that opens, and says so (`SPACE_LIST_RESTORED`). This gives the server nothing new, as
+it could always send an old list as the newest: the device is just as unvouched afterwards, and its teams open only once
+another device or the user confirms it. A device that has a list never asks for earlier ones.

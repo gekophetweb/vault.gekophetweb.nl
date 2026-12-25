@@ -5,6 +5,7 @@ import type { BiometricFailure, BiometricRead, Secrets } from "./secrets";
 
 // SecureStore keys allow only [A-Za-z0-9._-]; user ids are UUIDs.
 const refreshKey = (userId: string): string => `refresh.${userId}`;
+const signOutKey = (userId: string): string => `signout.${userId}`;
 
 const FAILURES: readonly BiometricFailure[] = ["invalidated", "cancelled", "lockout", "unavailable", "missing"];
 
@@ -26,6 +27,18 @@ export class ExpoSecrets implements Secrets {
 
   deleteRefreshToken(userId: string): Promise<void> {
     return SecureStore.deleteItemAsync(refreshKey(userId));
+  }
+
+  getSignOutToken(userId: string): Promise<string | null> {
+    return SecureStore.getItemAsync(signOutKey(userId));
+  }
+
+  setSignOutToken(userId: string, token: string): Promise<void> {
+    return SecureStore.setItemAsync(signOutKey(userId), token);
+  }
+
+  deleteSignOutToken(userId: string): Promise<void> {
+    return SecureStore.deleteItemAsync(signOutKey(userId));
   }
 
   setBiometricKey(userId: string, key: Uint8Array): Promise<void> {

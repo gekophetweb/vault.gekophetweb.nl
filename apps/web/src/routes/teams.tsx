@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
 import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MemberCheck, MemberReconfirmCheck } from "../components/TeamCheck";
+import { OwnVaultsToAccept, TeamsThatDontOpen, useClosedTeams } from "../components/ClosedTeams";
 import { DeviceVouchBanner } from "../components/DeviceVouch";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
@@ -175,6 +176,7 @@ export function TeamsPage() {
   const account = useAccount();
   const teams = useTeams();
   const navigate = useNavigate();
+  const closedTeams = useClosedTeams(account);
   const [invites, setInvites] = useState<InviteForMeDto[] | null>(null);
   const [waiting, setWaiting] = useState<string[]>([]);
   const [rejoined, setRejoined] = useState<string[]>([]);
@@ -221,21 +223,23 @@ export function TeamsPage() {
   // Signed member lists (release B): teams closed for a check with an admin, and those that keep their old key
   // until the check. Nothing of this shows while signed lists are off.
   const signed = account.signedRosters;
+  // No check can open these: they have a block of their own.
+  const apart = new Set([...closedTeams.broken, ...closedTeams.own].map((t) => t.id));
   const closed = signed ? account.teamsAwaitingCheck() : [];
   const awaiting = signed
     ? [
-        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail, removable: t.canRemove ? t.admin : undefined }])),
+        ...closed.flatMap((t) => (t.trustState === "unverifiable" ? [] : [{ id: t.id, trustState: t.trustState, adminEmail: t.adminEmail, removable: t.canRemove ? t.handoverAdmin : undefined, removableEmail: t.handoverAdminEmail }])),
         ...teams
           .filter((t) => t.trustState === "waiting_check")
-          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail, removable: undefined })),
-      ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
+          .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail, removable: undefined, removableEmail: undefined })),
+      ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i && !apart.has(t.id))
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
   // On a device waiting to be confirmed (DeviceVouchBanner) its closed teams wait for that, not for a check.
   const unverifiable =
     signed && !account.deviceUnvouched()
       ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
-          (id, i, all) => all.indexOf(id) === i,
+          (id, i, all) => all.indexOf(id) === i && !apart.has(id),
         )
       : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
@@ -286,6 +290,8 @@ export function TeamsPage() {
       )}
 
       <DeviceVouchBanner account={account} />
+      <OwnVaultsToAccept account={account} vaults={closedTeams.own} onDone={closedTeams.reload} />
+      <TeamsThatDontOpen account={account} teams={closedTeams.broken} onDone={closedTeams.reload} />
 
       {checking && (
         <Block title="Safety-number check">
@@ -308,6 +314,8 @@ export function TeamsPage() {
               const name = nameOf(t.id);
               // By email once the account fetched the team's admins (R38).
               const admin = t.adminEmail ?? `an admin of ${name ?? "this team"}`;
+              // Who changed their key isn't always who to check with.
+              const changed = t.removableEmail ?? "the admin who changed their key";
               return (
                 <li key={t.id}>
                   <div>
@@ -322,8 +330,8 @@ export function TeamsPage() {
                         <span className="hint">Checking takes a minute and makes sure nobody can read the team in your place.</span>
                         {t.removable && (
                           <span className="hint">
-                            They changed their own key in this team. If you don&apos;t expect that, you can remove them instead: the team then opens again without
-                            them.
+                            {t.removableEmail ?? "An admin"} changed their own key in this team. If you don&apos;t expect that, you can remove them instead: the
+                            team then opens again without them.
                           </span>
                         )}
                       </>
@@ -337,12 +345,12 @@ export function TeamsPage() {
                       <button
                         type="button"
                         className="btn btn-small btn-quiet danger"
-                        aria-label={`Remove ${admin}`}
+                        aria-label={`Remove ${changed}`}
                         disabled={busy || checking !== null}
                         onClick={() => {
                           const who = t.removable!;
-                          if (!window.confirm(`Remove ${admin} from ${name ?? "this team"}?`)) return;
-                          void act(() => account.remove(t.id, who, t.adminEmail ? { emails: new Map([[who, t.adminEmail]]) } : {}));
+                          if (!window.confirm(`Remove ${changed} from ${name ?? "this team"}?`)) return;
+                          void act(() => account.remove(t.id, who, t.removableEmail ? { emails: new Map([[who, t.removableEmail]]) } : {}));
                         }}
                       >
                         Remove

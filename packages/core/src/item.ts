@@ -48,8 +48,49 @@ export const ItemPayloadSchema = z
 
 export type ItemPayload = z.infer<typeof ItemPayloadSchema>;
 
+/** Bytes of JSON all keys together may take that this app doesn't know (dropLargeUnknown). */
+export const MAX_UNKNOWN_BYTES = 8_192;
+
+const KNOWN = {
+  item: new Set(Object.keys(ItemPayloadSchema.shape)),
+  url: new Set(Object.keys(ItemPayloadSchema.shape.urls.unwrap().element.shape)),
+  totp: new Set(Object.keys(TotpConfigSchema.shape)),
+  field: new Set(Object.keys(ItemPayloadSchema.shape.fields.unwrap().element.shape)),
+  old: new Set(Object.keys(ItemPayloadSchema.shape.passwordHistory.unwrap().element.shape)),
+};
+
+/**
+ * Takes the unknown keys out of `payload` (freshly parsed, so this app's own copy) that are over MAX_UNKNOWN_BYTES
+ * together. No screen shows them, so a team member could fill an item with one up to the server's size limit, and
+ * nobody else could save it any more, not even with a new password after removing that member (security review
+ * 2026-12-25, eighth round). They count at the size they are written at: "1e20" is written as 21 digits. The smallest
+ * stay, so one large key doesn't cost what a newer app keeps here. The same on reading and writing, and depending on
+ * nothing but the payload: every device reads the same, and what a save wrote reads back equal (forkedSave).
+ */
+function dropLargeUnknown(payload: ItemPayload): ItemPayload {
+  const found: { at: Record<string, unknown>; key: string; size: number }[] = [];
+  const look = (at: Record<string, unknown>, known: ReadonlySet<string>) => {
+    for (const key of Object.keys(at)) {
+      if (!known.has(key)) found.push({ at, key, size: utf8(`${JSON.stringify(key)}:${JSON.stringify(at[key])},`).length });
+    }
+  };
+  look(payload, KNOWN.item);
+  for (const u of payload.urls) look(u, KNOWN.url);
+  if (payload.totp) look(payload.totp, KNOWN.totp);
+  for (const f of payload.fields) look(f, KNOWN.field);
+  for (const h of payload.passwordHistory) look(h, KNOWN.old);
+  let total = 0;
+  for (const { at, key, size } of found.sort((a, b) => a.size - b.size)) {
+    total += size;
+    if (total > MAX_UNKNOWN_BYTES) delete at[key];
+  }
+  return payload;
+}
+
 export function newItemPayload(input: z.input<typeof ItemPayloadSchema>): ItemPayload {
-  return ItemPayloadSchema.parse(input);
+  const payload = ItemPayloadSchema.parse(input);
+  // One nested too deep can't be measured; encrypting it is refused (parsePayload).
+  return nestedTooDeep(payload) ? payload : dropLargeUnknown(payload);
 }
 
 /** Objects and lists inside each other in a payload; apps use 3, so this leaves room for what a newer one adds. */
@@ -74,7 +115,7 @@ export function parsePayload(payload: ItemPayload): ItemPayload {
   if (nestedTooDeep(payload)) throw new VaultError("invalid_payload", "Item payload is nested too deeply");
   const r = ItemPayloadSchema.safeParse(payload);
   if (!r.success) throw new VaultError("invalid_payload", "Item payload failed validation: " + r.error.message);
-  return r.data;
+  return dropLargeUnknown(r.data);
 }
 
 /**
@@ -226,7 +267,7 @@ export function decodePayload(plaintext: Uint8Array): ItemPayload {
   if (nestedTooDeep(json)) throw new DecryptError("invalid payload");
   const parsed = ItemPayloadSchema.safeParse(json);
   if (!parsed.success) throw new DecryptError("invalid payload");
-  return parsed.data;
+  return dropLargeUnknown(parsed.data);
 }
 
 /**

@@ -332,7 +332,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });
         let removed = 0;
         for (const [rows, ids] of [[state.items, body.itemIds], [state.folders, body.folderIds]] as [Map<string, Json>, string[] | undefined][]) {
-          for (const [id, row] of [...rows]) if ((row.deletedAt || ids?.includes(id)) && rows.delete(id)) removed++;
+          for (const [id, row] of [...rows]) {
+            if (!row.deletedAt && !ids?.includes(id)) continue;
+            if (body.revision === undefined || Number(row.revision) <= Number(body.revision)) removed += rows.delete(id) ? 1 : 0;
+          }
         }
         if (removed > 0) state.purgedRevision = ++state.revision;
         return json(200, { removed });

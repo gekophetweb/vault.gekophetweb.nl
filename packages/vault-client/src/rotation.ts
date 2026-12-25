@@ -143,6 +143,8 @@ export type RotateInput = {
     roster: SignedRoster;
     signer: { userId: string; keys: SignKeys };
     removeUserIds: readonly string[];
+    /** The list may take the place of ones this account added after `roster` that nobody can open (`ownListBroken`). */
+    replaceOwn?: true;
     now: () => Date;
     /** Addresses of members being removed, by lowercased user id, for one the server no longer lists. */
     labels?: ReadonlyMap<string, string>;
@@ -407,7 +409,7 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
     teamKey.fill(0);
     throw e;
   }
-  let signedFields: { rosterSeq?: number; removeUserIds?: string[] } = {};
+  let signedFields: { rosterSeq?: number; removeUserIds?: string[]; replaceOwnRosters?: boolean } = {};
   if (i.signed) {
     const next = new Set(recipients.map((r) => r.userId.toLowerCase()));
     const entries: RosterMember[] = i.signed.roster.body.members
@@ -422,7 +424,7 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
         throw new VaultError(MEMBER_KEY_MISMATCH, "The new member list doesn't match who gets the new key — rotation stopped");
       }
       body.rosterEnc = await encryptSignedRoster(teamKey, newRef, list);
-      signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: [...i.signed.removeUserIds] } : {}) };
+      signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: [...i.signed.removeUserIds] } : {}), ...(i.signed.replaceOwn ? { replaceOwnRosters: true } : {}) };
     } catch (e) {
       teamKey.fill(0);
       throw e;

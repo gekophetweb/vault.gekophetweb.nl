@@ -79,11 +79,42 @@ function registrable(host: string): string | null {
   return getDomain(host, { allowPrivateDomains: true });
 }
 
+/**
+ * Characters that make a host read like another one: spaces and marks nobody sees (a browser drops some of them), marks
+ * that turn the text around, and signs that look like a dot or a slash (some count as a dot).
+ */
+const UNCLEAR_IN_HOST = new RegExp(
+  "[\\u034f\\u17b4\\u17b5\\u180b-\\u180f\\ufe00-\\ufe0f\\u0000-\\u0020\\u007f-\\u00a0\\u00ad\\u061c\\u115f\\u1160" +
+    "\\u2000-\\u206f\\u2215\\u29f8\\u3000-\\u3002\\u3164\\ufe52\\ufeff\\uff00-\\uff0f\\uff61\\uffa0\\ufff0-\\uffff]",
+);
+
+/**
+ * Whether a stored address reads like another one than a browser opens, so there should be no button that opens it: a
+ * backslash or a user name in it, a scheme without exactly "//" and a host after it ("https:///evil.example" opens
+ * evil.example), or a host with UNCLEAR_IN_HOST characters ("https://bank.example\n.evil.com" is one host). Items in a
+ * team are written by other people (security review 2026-12-25, seventh round).
+ */
+export function hidesHost(url: string): boolean {
+  const s = url.trim();
+  if (s.includes("\\")) return true;
+  // "https:8080" is a host and port, not a scheme.
+  const scheme = /^https?:(?!\d+(?:[/?#]|$))/i.exec(s)?.[0] ?? "";
+  if (scheme && !s.startsWith("//", scheme.length)) return true;
+  const host = s.slice(scheme ? scheme.length + 2 : 0).split(/[/?#]/)[0]!;
+  return host === "" || host.includes("@") || UNCLEAR_IN_HOST.test(host);
+}
+
+/**
+ * How well the page at `tabUrl` fits a stored address, or null. An address that reads like another one than it opens
+ * never fits: "https://github.com@evil.example" would be suggested, and filled without asking, on evil.example. Nor
+ * does a host with letters outside ASCII: a tab names its host in ASCII ("xn--..."), so all that could fit is an ASCII
+ * domain after them, as in "https://bank.example\u2571login.evil.com" (security review 2026-12-25, eighth round).
+ */
 export function matchUrl(tabUrl: string, itemUrl: string, rule: UrlRule): UrlMatch | null {
   if (rule === "never") return null;
   const tab = parse(tabUrl);
   const item = parse(itemUrl);
-  if (!tab || !item) return null;
+  if (!tab || !item || hidesHost(itemUrl) || /[^!-~]/.test(item.host)) return null;
   if (rule === "exact") {
     return tab.scheme === item.scheme && tab.host === item.host && tab.port === item.port && tab.path === item.path
       ? "exact"

@@ -1,9 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PopupError, send, type ItemRow as Row, type ItemsView } from "../../../src/messages";
+import { PopupError, send, type ItemRow as Row } from "../../../src/messages";
+import { listView } from "../../../src/views";
 import { Main } from "./Main";
-import { DEFAULT_SERVER, itemRow, popupState, stubTab } from "./test-helpers";
+import { DEFAULT_SERVER, answerRows, itemRow, popupState, stubTab } from "./test-helpers";
 
 vi.mock("../../../src/messages", async (orig) => ({ ...(await orig<object>()), send: vi.fn() }));
 const sendMock = vi.mocked(send);
@@ -18,15 +19,15 @@ const unlocked = (over = {}) =>
     ...over,
   });
 
+type ItemsView = { suggested: Row[]; items: Row[] };
 const github = itemRow("a", { payload: { name: "GitHub", username: "ann", password: "gh-pw", urls: [{ url: "https://github.com", match: "domain" }] }, match: "domain" });
 const gitlab = itemRow("b", { payload: { name: "GitLab", username: "bob", password: "gl-pw" } });
 const mail = itemRow("c", { vault: "t1", vaultName: "Team Blue", payload: { name: "Mail", username: "team", password: "m-pw" } });
 
 function answer(view: ItemsView, fill?: unknown) {
   sendMock.mockImplementation((async (req: { type: string }) => {
-    if (req.type === "items") return view;
     if (req.type === "fill") return fill;
-    return undefined;
+    return answerRows(view, req);
   }) as never);
 }
 
@@ -45,9 +46,8 @@ const FOLDERS = [
 
 function answerWithFolders(view: ItemsView) {
   sendMock.mockImplementation((async (req: { type: string; vault?: string }) => {
-    if (req.type === "items") return view;
     if (req.type === "folders") return req.vault === "personal" ? FOLDERS : [];
-    return undefined;
+    return answerRows(view, req);
   }) as never);
 }
 
@@ -112,8 +112,7 @@ describe("Main", () => {
     let choice = "all";
     sendMock.mockImplementation((async (req: { type: string; choice?: string }) => {
       if (req.type === "setVaultChoice") choice = req.choice!;
-      if (req.type === "items") return { suggested: [], items: choice === "t1" ? [mail] : [gitlab, mail] };
-      return undefined;
+      return answerRows({ suggested: [], items: choice === "t1" ? [mail] : [gitlab, mail] }, req);
     }) as never);
     const user = userEvent.setup();
     const { rerender } = render(<Main state={unlocked({ vaultChoice: "all" })} onSettings={() => undefined} />);
@@ -347,9 +346,9 @@ describe("Main", () => {
     const write = vi.spyOn(navigator.clipboard, "writeText");
     await user.click(await screen.findByRole("button", { name: "More for GitLab" }));
     await user.click(screen.getByRole("menuitem", { name: "Copy password" }));
-    expect(write).toHaveBeenCalledWith("gl-pw");
     expect(screen.queryByRole("menu")).toBeNull();
     expect(await screen.findByText("Password copied")).toBeTruthy();
+    expect(write).toHaveBeenCalledWith("gl-pw");
     await waitFor(() => expect(sendMock).toHaveBeenCalledWith({ type: "copied" }));
   });
 
@@ -475,7 +474,7 @@ describe("Main", () => {
     const user = userEvent.setup();
     render(<Main state={unlocked()} onSettings={() => undefined} />);
     await user.click(await screen.findByRole("button", { name: "GitLab" }));
-    expect(screen.getByRole("heading", { name: "GitLab" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "GitLab" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByRole("searchbox", { name: "Search" })).toBeTruthy();
   });
@@ -496,6 +495,7 @@ describe("Main", () => {
     const user = userEvent.setup();
     const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
     await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    await screen.findByRole("heading", { name: "GitLab" });
     expect(screen.getByText("bob")).toBeTruthy();
     const renamed = itemRow("b", { payload: { name: "GitLab", username: "robert", password: "new-pw" } });
     answer({ suggested: [], items: [renamed] });
@@ -512,6 +512,7 @@ describe("Main", () => {
     const user = userEvent.setup();
     const { rerender, container } = render(<Main state={unlocked()} onSettings={() => undefined} />);
     await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    await screen.findByRole("heading", { name: "GitLab" });
     rerender(<Main state={unlocked({ phase: "locked" })} onSettings={() => undefined} />);
     expect(container.textContent).toBe("");
     answer({ suggested: [], items: [] });
@@ -535,7 +536,7 @@ describe("Main", () => {
     const user = userEvent.setup();
     const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
     await user.click(await screen.findByRole("button", { name: "GitLab" }));
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
     const username = await screen.findByLabelText("Username");
     await user.clear(username);
     await user.type(username, "typing");
@@ -550,7 +551,7 @@ describe("Main", () => {
     const saved = itemRow("new-id", { payload: { name: "example.com", username: "ann", password: "pw" } });
     let items: Row[] = [gitlab];
     sendMock.mockImplementation((async (req: { type: string }) => {
-      if (req.type === "items") return { suggested: [], items };
+      if (req.type === "items" || req.type === "item") return answerRows({ suggested: [], items }, req);
       if (req.type === "folders") return [];
       if (req.type === "saveItem") {
         items = [gitlab, saved];
@@ -565,6 +566,39 @@ describe("Main", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByRole("heading", { name: "example.com" })).toBeTruthy();
     expect(screen.getByText("ann")).toBeTruthy();
+  });
+});
+
+describe("Main: what the list holds (security review 2026-12-25, eighth round)", () => {
+  it("says so when an item is gone by the time it is copied or opened", async () => {
+    sendMock.mockImplementation((async (req: { type: string }) => (req.type === "item" ? null : answerRows({ suggested: [], items: [gitlab] }, req))) as never);
+    const user = userEvent.setup();
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "More for GitLab" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy password" }));
+    expect(await screen.findByText("Can't copy the password")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "GitLab" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("That item is no longer available.");
+  });
+
+  it("doesn't open an item the answer for which comes after the vault locked", async () => {
+    let give: (r: Row) => void = () => undefined;
+    sendMock.mockImplementation(((req: { type: string }) =>
+      req.type === "item" ? new Promise<Row>((r) => (give = r)) : Promise.resolve(answerRows({ suggested: [], items: [gitlab] }, req))) as never);
+    const user = userEvent.setup();
+    const { rerender } = render(<Main state={unlocked()} onSettings={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: "GitLab" }));
+    rerender(<Main state={unlocked({ phase: "locked" })} onSettings={() => undefined} />);
+    rerender(<Main state={unlocked()} onSettings={() => undefined} />);
+    await act(async () => give(gitlab));
+    expect(screen.getByRole("searchbox", { name: "Search" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "GitLab" })).toBeNull();
+  });
+
+  it("says how many items the list leaves out", async () => {
+    sendMock.mockImplementation((async (req: { type: string }) => (req.type === "items" ? { ...listView({ suggested: [], items: [gitlab] }), more: 1234 } : undefined)) as never);
+    render(<Main state={unlocked()} onSettings={() => undefined} />);
+    expect(await screen.findByText(/^1,234 more items aren't shown/)).toBeTruthy();
   });
 });
 

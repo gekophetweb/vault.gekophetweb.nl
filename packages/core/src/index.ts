@@ -144,7 +144,7 @@ export {
   type RotateTeamInput,
   type RotateTeamBody,
 } from "./team.js";
-export { MATCH_RANK, isWebUrl, matchItem, matchUrl, samePort, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
+export { MATCH_RANK, hidesHost, isWebUrl, matchItem, matchUrl, samePort, siteOrigin, type UrlMatch, type UrlRule } from "./url-match.js";
 export {
   encryptSpaceList,
   decryptSpaceList,
@@ -169,9 +169,12 @@ export {
   openSignKeys,
   signEncryptionKey,
   signKeyHash,
+  signTeamChange,
   verifyEncryptionKey,
+  verifyTeamChange,
   type SignKeys,
   type SignKeysUpload,
+  type TeamChange,
 } from "./sign-keys.js";
 export { canonicalJson } from "./canonical-json.js";
 export {

@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, nothingHeld, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -216,7 +216,46 @@ export class MobileSession {
   private async deleteRefresh(userId: string): Promise<void> {
     this.refreshGen++;
     if (this.refresh?.userId === userId) this.refresh = null;
+    // The sign-out token is of the same session.
+    await this.deps.secrets.deleteSignOutToken(userId).catch(() => undefined);
     await this.deps.secrets.deleteRefreshToken(userId);
+  }
+
+  /** Keeps the token that can end this session and do nothing else; undefined (an older server) drops the one before. */
+  private async setSignOut(userId: string, token: string | undefined): Promise<void> {
+    const { secrets } = this.deps;
+    try {
+      if (token === undefined) await secrets.deleteSignOutToken(userId);
+      else if ((await secrets.getSignOutToken(userId)) !== token) await secrets.setSignOutToken(userId, token);
+    } catch {
+      // Best effort: only ending the session at a later sign-in or change of server needs it.
+    }
+  }
+
+  /**
+   * The request that ends the session this phone still has tokens of for `userId`, at `server`, or null when there is none.
+   * Read now, as the tokens go next; sent by the caller, who doesn't wait for it (best effort).
+   */
+  private async sessionEnd(userId: string, server: string): Promise<(() => void) | null> {
+    const { secrets } = this.deps;
+    const signOutToken = await secrets.getSignOutToken(userId).catch(() => null);
+    // Signed in with an older version of this app: only the refresh token can end that session.
+    let tokens: Tokens | null = null;
+    if (signOutToken === null) {
+      const refreshToken = await this.getRefresh(userId).catch(() => null);
+      if (refreshToken === null) return null;
+      tokens = { accessToken: "", refreshToken };
+    }
+    const api = createApiClient({
+      baseUrl: server,
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      getTokens: () => tokens,
+      setTokens: (t) => {
+        tokens = t;
+      },
+      onLoggedOut: () => undefined,
+    });
+    return () => void (signOutToken === null ? api.logout() : api.endSession({ signOutToken })).catch(() => undefined);
   }
 
   state(): SessionState {
@@ -264,6 +303,15 @@ export class MobileSession {
     if (this.st.phase !== "anon") throw new VaultError("signed_in", "Sign out before changing the server");
     // A login waiting for its 2FA code belongs to the old server: its credential must never go to this one.
     this.dropAttempt();
+    const { server, userId } = await this.deps.settings.get();
+    if (r.origin !== server || r.origin !== this.st.server) {
+      // Nor may a token of a session there that wasn't ended: this phone can look signed out while it still has one, when
+      // the secure storage didn't answer at the start (security review 2026-12-25, eighth round). The cache stays, with any
+      // changes that weren't sent yet, for the next sign-in as that user.
+      const end = userId ? await this.sessionEnd(userId, server) : null;
+      await this.forgetUsers(null);
+      end?.();
+    }
     await this.deps.settings.update({ server: r.origin });
     this.newApi(r.origin);
     this.set({ ...this.st, server: r.origin, totpRequired: false });
@@ -361,6 +409,7 @@ export class MobileSession {
     // From here the server holds a session for us: any failure below must end it again (unless
     // the server already ended it: then `epoch` moved on and its notice stays).
     const epoch = this.epoch;
+    let fresh = false;
     try {
       this.signingIn = res.userId;
       this.accessToken = res.accessToken;
@@ -368,15 +417,24 @@ export class MobileSession {
       this.st = { ...this.st, userId: res.userId, email: a.email, notice: null };
       // One signed-in user per phone: the previous user's refresh token goes. The user is stored
       // before its token, so a kill in between never leaves a token SecureStore can't list.
-      const previous = (await this.deps.settings.get()).userId;
+      const before = await this.deps.settings.get();
+      const previous = before.userId;
+      // The session this phone had before: its tokens go now, so no later sign-out could end it (the web app and the
+      // extension do the same). At its own server, should the settings have failed to load at the start.
+      const endEarlier = previous ? await this.sessionEnd(previous, before.server) : null;
       if (previous && previous !== res.userId) {
         await this.tokenWrite(() => this.deleteRefresh(previous));
         await this.bio.turnOff(previous, true);
       }
-      await this.deps.settings.update({ userId: res.userId });
-      await this.tokenWrite(() => this.setRefresh(res.userId, res.refreshToken));
+      await this.deps.settings.update({ userId: res.userId, server: this.st.server });
+      await this.tokenWrite(async () => {
+        await this.setSignOut(res.userId, res.signOutToken);
+        await this.setRefresh(res.userId, res.refreshToken);
+      });
+      endEarlier?.();
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      fresh = await nothingHeld(this.deps.storage, res.userId);
       // The server never removes a signing key: an answer without the one this device had is refused.
       assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
@@ -407,6 +465,11 @@ export class MobileSession {
       await this.passwordUsed();
     } catch (e) {
       if (epoch === this.epoch) await this.abortLogin();
+      if (fresh) {
+        // What this sign-in wrote goes, on a phone that held nothing of this user before.
+        await this.closing;
+        await this.deps.storage.wipeUser(res.userId).catch(() => undefined);
+      }
       throw e;
     } finally {
       this.signingIn = null;
@@ -1166,6 +1229,7 @@ export class MobileSession {
     if (this.st.phase !== "locked") this.accessToken = t.accessToken;
     await this.tokenWrite(async () => {
       if (signedIn()) await this.setRefresh(userId, t.refreshToken);
+      if (signedIn() && t.signOutToken !== undefined) await this.setSignOut(userId, t.signOutToken);
     });
   }
 

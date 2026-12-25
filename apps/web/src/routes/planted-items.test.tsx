@@ -171,4 +171,16 @@ describe("an item a member marked as a conflict copy of something that is no ite
     }
     w.session.dispose();
   });
+
+  it("shows such a field in the form, so what fills the item can be removed (security review 2026-12-25, eighth round)", async () => {
+    const w = await teamWorld();
+    const alpha = await sharedTeam(w, "Alpha");
+    const id = await w.b.team(alpha)!.vault.saveItem(null, newItemPayload({ name: "Planted", fields: [{ name: "vault:conflictOf", value: "A".repeat(1000), hidden: false }] }), null);
+    await w.b.sync();
+    await w.session.syncAndWait();
+    renderAt(w.session, `/vault/item/${id}?space=${alpha}`);
+    expect(await screen.findByDisplayValue("vault:conflictOf")).toBeTruthy();
+    expect(screen.getByDisplayValue("A".repeat(1000))).toBeTruthy();
+    w.session.dispose();
+  });
 });

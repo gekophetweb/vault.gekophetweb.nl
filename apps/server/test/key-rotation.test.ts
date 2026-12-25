@@ -450,6 +450,19 @@ describe("account-key rotation", () => {
     expect(Number(u!.r)).toBe(2);
   });
 
+  it("drops the earlier space lists: they are under the old account key (security review 2026-12-25, eighth round)", async () => {
+    const w = await world();
+    for (const n of [0, 1]) expect((await w.send("PUT", "/api/account/space-list", { enc: enc(`list${n}`), baseRevision: n })).status).toBe(200);
+    expect(await db.sql`select 1 from space_list_history`).toHaveLength(1);
+    const id = await start(w);
+    const refused = await commitBody(w, { spaceList: { enc: enc("newlist"), baseRevision: 1 } });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, refused.body)).status).toBe(409);
+    expect(await db.sql`select 1 from space_list_history`).toHaveLength(1);
+    const ok = await commitBody(w, { spaceList: { enc: enc("newlist"), baseRevision: 2 } });
+    expect((await w.send("POST", `/api/account/key-rotation/${id}/commit`, ok.body)).status).toBe(204);
+    expect(await db.sql`select 1 from space_list_history`).toHaveLength(0);
+  });
+
   it("refuses with 409 and changes nothing when a row is left out", async () => {
     const w = await world();
     const r = await seed(w);

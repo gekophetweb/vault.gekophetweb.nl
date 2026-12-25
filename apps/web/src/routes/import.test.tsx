@@ -238,14 +238,15 @@ describe("import scale and limits", () => {
       saveFolder: async () => "f",
       saveItem: async (_i: string | null, p: { name: string }) => {
         if (p.name === "Bad") throw new VaultError("invalid_payload", "nope");
+        if (p.name === "Big") throw new VaultError("item_too_large", "nope");
         saved.push(p.name);
         return p.name;
       },
     };
-    const items = ["A", "Bad", "C"].map((n) => ({ payload: newItemPayload({ name: n }) }));
+    const items = ["A", "Bad", "Big", "C"].map((n) => ({ payload: newItemPayload({ name: n }) }));
     const out = await runImport(vault as never, { folders: [], items, warnings: [] });
     expect(saved).toEqual(["A", "C"]);
-    expect(out.skipped).toEqual([expect.stringContaining("Bad")]);
+    expect(out.skipped).toEqual([expect.stringContaining("Bad"), '"Big" was skipped because it is too large for one item.']);
     expect(out.cancelled).toBe(false);
   });
 

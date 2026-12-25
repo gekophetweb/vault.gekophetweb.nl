@@ -321,7 +321,7 @@ async function newKeypair(
   } catch (e) {
     if (!(e instanceof DecryptError)) throw e;
     // A team key sealed to a key that isn't this account's: it couldn't be carried over, and the server takes all or none.
-    throw new VaultError(ROTATION_REFUSED, "One of your teams' keys doesn't open with your key, so nothing was changed. Ask that team's admin to check your membership, then try again.");
+    throw new VaultError(ROTATION_REFUSED, "One of your teams doesn't open with your key, so nothing was changed. The Teams page in the web app lists it under \"Teams that don't open\", where you can delete or leave it. If it isn't there, a team you use sent you a wrong key: ask its admin to remove you and invite you again. Then try again.");
   }
 }
 
