@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FolderRow, VaultOption } from "../../../src/messages";
 import { render } from "@testing-library/react";
-import type { ItemRow } from "../../../src/messages";
+import type { ListRow } from "../../../src/messages";
 import { buildTree, folderLabels, FolderTree } from "./FolderTree";
 
 const vault = { id: "personal", name: "My vault", kind: "main" } as VaultOption;
@@ -16,7 +16,7 @@ describe("buildTree", () => {
 
   // A member of a team can nest folders without end (security review 2026-12-23).
   const chain = (n: number) => Array.from({ length: n }, (_, i) => folder(`f${i}`, `F${i}`, i === 0 ? null : `f${i - 1}`));
-  const deepest = (n: number) => ({ id: "x", vault: "personal", folderId: `f${n - 1}` }) as unknown as ItemRow;
+  const deepest = (n: number) => ({ id: "x", vault: "personal", folderId: `f${n - 1}` }) as unknown as ListRow;
 
   it("5,000 levels build and count, and get labels for the picker, without running out of stack", () => {
     const root = buildTree(vault, chain(5000), [deepest(5000)]);

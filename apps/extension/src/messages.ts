@@ -26,6 +26,7 @@ export type Request =
   | { type: "renameVault"; id: string; name: string }
   | { type: "deleteVault"; id: string; password: string; totpCode?: string }
   | { type: "items"; query: string; tabUrl: string | null }
+  | { type: "item"; vault: string; id: string }
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
   | { type: "deleteItem"; id: string; vault: string }
@@ -38,11 +39,11 @@ export type Request =
  * count as use of the extension. Otherwise an open popup would keep the vault from ever locking. The popup sends
  * "activity" for the user's own input.
  */
-export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", "items", "folders", "pendingCount", "regions"]);
+export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", "items", "item", "folders", "pendingCount", "regions"]);
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "dismissNotice", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "item", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
 ]);
 
 export function isRequest(m: unknown): m is Request {
@@ -93,6 +94,7 @@ export type PopupState = SessionState & {
 /** The version of an item an edit was made from; a save on top of a newer one becomes a conflict copy. */
 export type BuiltOn = { id: string; revision: number; version: string; updatedAt: string; folderId: string | null; payload: ItemPayload };
 
+/** An item in full, as the background answers "item" (null: it is gone). */
 export type ItemRow = {
   id: string;
   vault: string;
@@ -106,7 +108,19 @@ export type ItemRow = {
   payload: ItemPayload;
   match: UrlMatch | null;
 };
-export type ItemsView = { suggested: ItemRow[]; items: ItemRow[] };
+/**
+ * What the list shows of an item. Not the item itself: with every payload in it, the message could pass the 64 MiB a
+ * browser allows, and one team member with a few hundred full items left the popup without any list (security review
+ * 2026-12-25, eighth round). `password` and `totp`: whether there is one to copy.
+ */
+export type ListRow = Pick<ItemRow, "id" | "vault" | "vaultName" | "team" | "folderId" | "match"> & {
+  name: string;
+  username: string;
+  password: boolean;
+  totp: boolean;
+};
+/** `more`: how many items that fit the search are left out of `items`. */
+export type ItemsView = { suggested: ListRow[]; items: ListRow[]; more: number };
 export type FolderRow = { id: string; name: string; parentId: string | null };
 
 export type FillResult =

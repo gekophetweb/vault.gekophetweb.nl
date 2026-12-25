@@ -3,7 +3,7 @@ import { browser } from "wxt/browser";
 import { newItemPayload } from "@vault/core";
 import { CONFLICT_FIELD, type Vault } from "@vault/vault-client";
 import { handle, serverMessage } from "./handlers";
-import type { BuiltOn, ItemsView, PopupState, Request } from "./messages";
+import type { BuiltOn, ItemRow, ItemsView, PopupState, Request } from "./messages";
 import { ExtensionSession } from "./session";
 import { IdbStorage } from "./storage/idb";
 import { local } from "./storage/stores";
@@ -94,7 +94,10 @@ describe("handle", () => {
     const view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: "https://example.com/x" });
     expect(view.items.map((r) => r.id)).toEqual([id]);
     expect(view.suggested[0]).toMatchObject({ id, vault: "personal", vaultName: "My vault", match: "domain" });
+    expect(await ask<ItemRow>(s, { type: "item", vault: "personal", id })).toMatchObject({ id, vaultName: "My vault", payload: { name: "Example" } });
     await ask(s, { type: "deleteItem", id, vault: "personal" });
+    expect(await ask(s, { type: "item", vault: "personal", id })).toBeNull();
+    expect(await ask(s, { type: "item", vault: "gone", id })).toBeNull();
     expect((await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null })).items).toEqual([]);
     const folders = await ask<unknown[]>(s, { type: "folders", vault: "personal" });
     expect(folders).toEqual([]);
@@ -358,7 +361,7 @@ describe("handle", () => {
     await a.account()!.personal.sync();
     await b.account()!.personal.sync();
     // The popup opens the item on A ...
-    const row = (await ask<ItemsView>(a, { type: "items", query: "", tabUrl: null })).items.find((r) => r.id === id)!;
+    const row = await ask<ItemRow>(a, { type: "item", vault: "personal", id });
     const builtOn: BuiltOn = { id, revision: row.revision, version: row.version, updatedAt: row.updatedAt, folderId: row.folderId, payload: row.payload };
     // ... a remote edit from B lands and A pulls it ...
     await ask(b, { type: "saveItem", id, vault: "personal", folderId: null, payload: newItemPayload({ name: "Bank", password: "from-b" }) });
@@ -368,7 +371,8 @@ describe("handle", () => {
     await ask(a, { type: "saveItem", id, vault: "personal", folderId: null, payload: newItemPayload({ name: "Bank", password: "draft-a" }), builtOn });
     await a.account()!.personal.sync();
     await a.account()!.personal.sync();
-    const items = (await ask<ItemsView>(a, { type: "items", query: "", tabUrl: null })).items;
+    const listed = (await ask<ItemsView>(a, { type: "items", query: "", tabUrl: null })).items;
+    const items = await Promise.all(listed.map((r) => ask<ItemRow>(a, { type: "item", vault: r.vault, id: r.id })));
     expect(items.find((r) => r.id === id)!.payload.password).toBe("from-b");
     const copies = items.filter((r) => r.payload.fields.some((f) => f.name === CONFLICT_FIELD && f.value === id));
     expect(copies.map((c) => c.payload.password)).toEqual(["draft-a"]);
@@ -391,7 +395,7 @@ describe("handle", () => {
     ]);
     await ask(s, { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "Mine" }) });
     let view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items.map((r) => [r.payload.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team: Team One"]]);
+    expect(view.items.map((r) => [r.name, r.vaultName])).toEqual([["Mine", "My vault"], ["Team item", "Team: Team One"]]);
     const broadcast = vi.spyOn(browser.runtime, "sendMessage").mockResolvedValue(undefined);
     await ask(s, { type: "setVaultChoice", choice: "personal" });
     expect(await local.getVaultChoice()).toBe("personal");
@@ -399,10 +403,10 @@ describe("handle", () => {
     expect(broadcast).toHaveBeenCalledWith({ type: "changed" });
     broadcast.mockRestore();
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items.map((r) => r.payload.name)).toEqual(["Mine"]);
+    expect(view.items.map((r) => r.name)).toEqual(["Mine"]);
     await ask(s, { type: "setVaultChoice", choice: "t1" });
     view = await ask<ItemsView>(s, { type: "items", query: "", tabUrl: null });
-    expect(view.items.map((r) => r.payload.name)).toEqual(["Team item"]);
+    expect(view.items.map((r) => r.name)).toEqual(["Team item"]);
   });
 
   it("cancels a sign-in that waits for its 2FA code", async () => {
@@ -459,6 +463,7 @@ describe("handle", () => {
     const touch = vi.spyOn(s, "touch");
     await ask(s, { type: "state" });
     await ask(s, { type: "items", query: "", tabUrl: null });
+    await ask(s, { type: "item", vault: "personal", id: "a" });
     await ask(s, { type: "pendingCount" });
     expect(touch).not.toHaveBeenCalled();
     await ask(s, { type: "activity" });
@@ -523,6 +528,7 @@ describe("handle: confirmation and locked states", () => {
     await ask(s, { type: "lock" });
     const reqs: Request[] = [
       { type: "items", query: "", tabUrl: null },
+      { type: "item", vault: "personal", id: "a" },
       { type: "folders", vault: "personal" },
       { type: "saveItem", id: null, vault: "personal", folderId: null, payload: newItemPayload({ name: "X" }) },
       { type: "deleteItem", id: "a", vault: "personal" },

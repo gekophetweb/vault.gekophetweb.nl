@@ -1,10 +1,12 @@
 import { MATCH_RANK, matchItem, siteOrigin } from "@vault/core";
 import { filterItems, type DecryptedItem } from "@vault/vault-client";
-import type { ItemRow, ItemsView } from "./messages";
+import type { ItemRow, ItemsView, ListRow } from "./messages";
 
 const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });
 const byFavouriteThenName = (a: ItemRow, b: ItemRow) =>
   Number(b.payload.favorite) - Number(a.payload.favorite) || byName(a, b);
+
+type FullView = { suggested: ItemRow[]; items: ItemRow[] };
 
 /** Adapts a row to what `filterItems` reads, so search keeps one definition. */
 function asItem(r: ItemRow): DecryptedItem {
@@ -17,7 +19,7 @@ function asItem(r: ItemRow): DecryptedItem {
  * full list (favourites first, then by name). `rows` are live items of the chosen vaults; `query`
  * filters both. Only web pages get suggestions.
  */
-export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: string | null): ItemsView {
+export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: string | null): FullView {
   const web = tabUrl !== null && siteOrigin(tabUrl) !== null;
   const withMatch = rows.map((r) => ({ ...r, match: web ? matchItem(tabUrl, r.payload.urls) : null }));
   const rowOf = new Map<DecryptedItem, ItemRow>(withMatch.map((r) => [asItem(r), r]));
@@ -26,6 +28,39 @@ export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: 
     .filter((r) => r.match !== null)
     .sort((a, b) => Number(a.team) - Number(b.team) || MATCH_RANK[b.match!] - MATCH_RANK[a.match!] || byFavouriteThenName(a, b));
   return { suggested, items: [...shown].sort(byFavouriteThenName) };
+}
+
+/** Rows in one list, and the characters of a name in it: together they keep it far below 64 MiB, whatever is in the items. */
+export const MAX_LIST_ROWS = 10_000;
+const MAX_SUGGESTED = 1_000;
+const MAX_SHOWN_CHARS = 150;
+
+const cut = (s: string): string => (s.length > MAX_SHOWN_CHARS ? `${s.slice(0, MAX_SHOWN_CHARS).replace(/[\ud800-\udbff]$/, "")}…` : s);
+
+const listRow = ({ id, vault, vaultName, team, folderId, match, payload: p }: ItemRow): ListRow => ({
+  id,
+  vault,
+  vaultName: cut(vaultName),
+  team,
+  folderId,
+  match,
+  name: cut(p.name),
+  username: cut(p.username ?? ""),
+  password: !!p.password,
+  totp: !!p.totp,
+});
+
+/**
+ * `view` as it goes to the popup (see ListRow). Over MAX_LIST_ROWS, items of teams are left out before the user's own:
+ * other people decide how many there are. The search, done on the items in full, still finds each of them.
+ */
+export function listView(view: FullView): ItemsView {
+  let items = view.items;
+  if (items.length > MAX_LIST_ROWS) {
+    const kept = new Set([...items.filter((r) => !r.team), ...items.filter((r) => r.team)].slice(0, MAX_LIST_ROWS));
+    items = items.filter((r) => kept.has(r));
+  }
+  return { suggested: view.suggested.slice(0, MAX_SUGGESTED).map(listRow), items: items.map(listRow), more: view.items.length - items.length };
 }
 
 /**

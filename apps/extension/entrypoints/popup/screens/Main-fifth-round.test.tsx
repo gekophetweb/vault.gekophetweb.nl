@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { send } from "../../../src/messages";
 import { Main } from "./Main";
-import { itemRow, popupState, stubTab } from "./test-helpers";
+import { answerRows, itemRow, popupState, stubTab } from "./test-helpers";
 
 vi.mock("../../../src/messages", async (orig) => ({ ...(await orig<object>()), send: vi.fn() }));
 
@@ -15,7 +15,7 @@ it.each([
   stubTab("https://bank.example/login");
   const planted = itemRow("x", { vault: "t2", vaultName: "Team: My vault", team: true, match: "domain", payload: { name: "Bank", username: "me@x.nl" } });
   vi.mocked(send).mockImplementation((async (r: { type: string }) =>
-    r.type === "items" ? { suggested: [planted], items: [planted] } : r.type === "folders" ? [] : undefined) as never);
+    r.type === "folders" ? [] : answerRows({ suggested: [planted], items: [planted] }, r)) as never);
   const vaults = [{ id: "personal", name: "My vault", kind: "main" as const }, { id: "t2", name: "My vault", kind: "team" as const }];
   render(<Main state={popupState({ phase: "unlocked", vaultChoice, vaults })} onSettings={() => undefined} />);
   await screen.findAllByText("Bank");

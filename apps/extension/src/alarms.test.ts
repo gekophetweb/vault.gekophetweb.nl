@@ -116,7 +116,7 @@ describe("auto-lock, sync and clipboard alarms", () => {
     expect(await session.getUnlocked()).toBeNull();
   });
 
-  it.each(["state", "items", "folders", "pendingCount"] as const)(
+  it.each(["state", "items", "item", "folders", "pendingCount"] as const)(
     "after the computer slept past the deadline, a '%s' request locks first, whatever the alarm does (security review 2026-12-23)",
     async (type) => {
       const server = await fakeServer();

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { send, type FillResult, type ItemRow } from "../../../src/messages";
+import { send, type FillResult } from "../../../src/messages";
 import { describeError } from "../errors";
 
 type Phase =
@@ -27,7 +27,7 @@ export function askText(itemSite: string, tabSite: string): string {
  * The Fill button with its answers: the site question (with Fill / Cancel), a short message, or
  * closing the popup on success. Render it only when the tab is a web page (`tabId` known).
  */
-export function FillControl({ row, tabId }: { row: ItemRow; tabId: number }) {
+export function FillControl({ row, tabId }: { row: { id: string; vault: string; name: string }; tabId: number }) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
 
   async function run(confirmedSite: string | null) {
@@ -59,7 +59,7 @@ export function FillControl({ row, tabId }: { row: ItemRow; tabId: number }) {
       <button
         type="button"
         className="btn btn-small btn-primary"
-        aria-label={`Fill ${row.payload.name}`}
+        aria-label={`Fill ${row.name}`}
         disabled={phase.kind === "busy"}
         onClick={() => void run(null)}
       >
