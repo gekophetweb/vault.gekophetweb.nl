@@ -17,6 +17,7 @@ import {
   createTeamKey,
   createSignKeys,
   createUserKeys,
+  decryptTeamName,
   decryptTeamNotes,
   decryptTeamRoster,
   encryptSignedRoster,
@@ -117,6 +118,7 @@ export type AccountApi = Pick<
   | "emptyTrash"
   | "teamKeyLinks"
   | "putSpaceList"
+  | "spaceLists"
 >;
 
 export type AccountOptions = {
@@ -232,6 +234,21 @@ export type MismatchedTeam = {
   canCheckAgain: boolean;
   heldKeyMismatch: boolean;
 };
+
+/**
+ * A confirmed team whose sealed key doesn't open with this user's key (`teamsThatDontOpen`): the server's own words, as
+ * nothing of it can be read. `way`: what the user can do; null when the team's admins couldn't be fetched.
+ */
+export type TeamThatDoesntOpen = {
+  id: string;
+  role: TeamRole;
+  memberCount: number | null;
+  createdAt: string | null;
+  way: "delete" | "leave" | null;
+};
+
+/** A vault only this user is in, closed because the account's list doesn't know it any more (`ownVaultsToAccept`). */
+export type OwnVaultToAccept = { id: string; name: string; createdAt: string | null };
 
 /** A team the user is a confirmed member of, with its space. */
 export type TeamView = {
@@ -979,7 +996,7 @@ export class VaultAccount {
         await this.lists.receive(
           spaceList,
           { known: this.known, dropped: this.tombstones, personal: this.personalIds },
-          { witnessedAll },
+          { witnessedAll, earlier: (before) => this.api.spaceLists(before) },
         );
       } else if (teams) {
         // Every server has the space list. One that leaves it out could be hiding what it says about these teams, so
@@ -2737,10 +2754,11 @@ export class VaultAccount {
 
   /**
    * Deletes the trash of My vault for good, and the rows of `also` (see Vault.undecryptable); returns how many. With the
-   * password: a stolen session could otherwise destroy what its owner wants back.
+   * password: a stolen session could otherwise destroy what its owner wants back. Only what this device has seen: rows
+   * changed after its last sync stay (security review 2026-12-25, eighth round), so sync, and show what there is, first.
    */
   async emptyPersonalTrash(auth: { authKey: string; totpCode?: string }, also?: { itemIds: string[]; folderIds: string[] }): Promise<number> {
-    const { removed } = await this.api.emptyTrash({ ...auth, ...also });
+    const { removed } = await this.api.emptyTrash({ ...auth, ...also, revision: this.personal.syncedRevision() });
     this.personal.pullAllNext();
     await this.personal.sync();
     return removed;
@@ -2895,6 +2913,92 @@ export class VaultAccount {
     await this.uploadSpaceList();
     // A rejoined team's space opens empty: fetch it now.
     await this.spaces.get(teamId)?.vault?.sync();
+  }
+
+  /**
+   * Confirmed teams that stay closed because the sealed key the server has for this user doesn't open: nobody can use
+   * them, they count towards the team limit and they stop an account-key change (a stolen session can make them: security
+   * review 2026-12-25, eighth round). Never one that is closed for another reason (a check, the IP allowlist, a device
+   * that isn't confirmed). Asks the server: a device whose account key was replaced elsewhere is signed out, so its
+   * old key never makes a good team look like this.
+   */
+  async teamsThatDontOpen(): Promise<TeamThatDoesntOpen[]> {
+    const me = this.requireUnlocked();
+    const ready = this.unlockedSince();
+    const { teams } = await this.api.listTeams();
+    const out: TeamThatDoesntOpen[] = [];
+    for (const d of teams) {
+      if (d.status !== "confirmed" || !d.wrappedTeamKey || d.keyVersion === null || d.ipRestricted) continue;
+      if (this.spaces.get(d.id)?.vault) continue;
+      const opens = await openTeamKey(me, d.wrappedTeamKey, { teamId: d.id, keyVersion: d.keyVersion }, this.userId).then(
+        (k) => (k.fill(0), true),
+        (e: unknown) => !(e instanceof DecryptError),
+      );
+      ready();
+      if (opens) continue;
+      let way: TeamThatDoesntOpen["way"] = "leave";
+      if (d.role === "admin") {
+        // Its only admin can't leave.
+        const admins = await this.api.teamAdmins(d.id).then((r) => r.admins, () => null);
+        way = admins === null ? null : admins.some((a) => a.userId !== this.userId) ? "leave" : "delete";
+      }
+      out.push({ id: d.id, role: d.role, memberCount: d.memberCount, createdAt: d.createdAt ?? null, way });
+    }
+    return out;
+  }
+
+  /**
+   * Vaults only this user is in, whose key opens with theirs, that stay closed because the account's list of teams and
+   * vaults has no key for them: that list was lost (a stolen session can overwrite it: security review 2026-12-25,
+   * eighth round), and there is no one to check with. Only `acceptOwnVault` opens one: the server, or that session, could make up a vault,
+   * and seal a key it knows, just as well.
+   */
+  async ownVaultsToAccept(): Promise<OwnVaultToAccept[]> {
+    const out: OwnVaultToAccept[] = [];
+    for (const s of [...this.spaces.values()]) {
+      const key = await this.lostVaultKey(s);
+      if (!key) continue;
+      const name = s.dto.nameEnc ? await decryptTeamName(key, { teamId: s.id, keyVersion: s.version }, s.dto.nameEnc).catch(() => null) : null;
+      key.fill(0);
+      if (name !== null) out.push({ id: s.id, name, createdAt: s.dto.createdAt ?? null });
+    }
+    return out;
+  }
+
+  /** The key of a vault `ownVaultsToAccept` lists; null for anything else. The caller wipes it. */
+  private async lostVaultKey(s: TeamSpace): Promise<Uint8Array | null> {
+    const me = this.requireUnlocked();
+    const d = s.dto;
+    const anchor = this.lists.entry(s.id)?.anchor;
+    if (!this.lists.received() || this.lists.unvouched() || s.trustState !== "waiting_check" || s.vault || s.rejoin || s.anchorMismatch) return null;
+    if (s.sealed.size > 0 || (anchor && !("reset" in anchor)) || this.lists.vaultRekey(s.id) || this.teamTrust(s.id) || s.seenSigned) return null;
+    if (d.status !== "confirmed" || d.role !== "admin" || d.memberCount !== 1 || (d.rosterSeq ?? null) !== null || d.ipRestricted || !d.wrappedTeamKey) return null;
+    return openTeamKey(me, d.wrappedTeamKey, { teamId: s.id, keyVersion: s.version }, this.userId).catch(() => null);
+  }
+
+  /**
+   * The user says a vault `ownVaultsToAccept` lists is theirs, after a warning: the account trusts the key it has now,
+   * and it opens on every device.
+   */
+  async acceptOwnVault(id: string): Promise<void> {
+    this.requireUnlocked();
+    await this.exclusive(async () => {
+      const s = this.spaces.get(id);
+      const key = s ? await this.lostVaultKey(s) : null;
+      if (!s || !key) throw new VaultError("unknown_team", "That vault isn't waiting for this any more");
+      const anchor = { v: s.version, h: await teamKeyAnchor(key, { teamId: id, keyVersion: s.version }), at: this.clock().toISOString() };
+      key.fill(0);
+      this.known.add(id);
+      this.personalIds.add(id);
+      this.keepFloor(id);
+      this.tombstones.delete(id);
+      this.lists.set(id, { state: "known", kind: "personal", anchor });
+      await this.activate(s);
+      await this.saveCache();
+      this.emit();
+    });
+    await this.uploadSpaceList();
+    await this.spaces.get(id)?.vault?.sync();
   }
 
   /**

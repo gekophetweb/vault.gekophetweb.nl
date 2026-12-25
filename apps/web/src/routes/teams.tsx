@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
 import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MemberCheck, MemberReconfirmCheck } from "../components/TeamCheck";
+import { OwnVaultsToAccept, TeamsThatDontOpen, useClosedTeams } from "../components/ClosedTeams";
 import { DeviceVouchBanner } from "../components/DeviceVouch";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { describeError, describeSpaceError } from "../errors";
@@ -175,6 +176,7 @@ export function TeamsPage() {
   const account = useAccount();
   const teams = useTeams();
   const navigate = useNavigate();
+  const closedTeams = useClosedTeams(account);
   const [invites, setInvites] = useState<InviteForMeDto[] | null>(null);
   const [waiting, setWaiting] = useState<string[]>([]);
   const [rejoined, setRejoined] = useState<string[]>([]);
@@ -221,6 +223,8 @@ export function TeamsPage() {
   // Signed member lists (release B): teams closed for a check with an admin, and those that keep their old key
   // until the check. Nothing of this shows while signed lists are off.
   const signed = account.signedRosters;
+  // No check can open these: they have a block of their own.
+  const apart = new Set([...closedTeams.broken, ...closedTeams.own].map((t) => t.id));
   const closed = signed ? account.teamsAwaitingCheck() : [];
   const awaiting = signed
     ? [
@@ -228,14 +232,14 @@ export function TeamsPage() {
         ...teams
           .filter((t) => t.trustState === "waiting_check")
           .map((t) => ({ id: t.id, trustState: "waiting_check" as const, adminEmail: t.checkAdminEmail, removable: undefined, removableEmail: undefined })),
-      ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i)
+      ].filter((t, i, all) => all.findIndex((x) => x.id === t.id) === i && !apart.has(t.id))
     : [];
   // Teams this device can't verify, with nobody to check with (R37): listed, nothing to do.
   // On a device waiting to be confirmed (DeviceVouchBanner) its closed teams wait for that, not for a check.
   const unverifiable =
     signed && !account.deviceUnvouched()
       ? [...closed.filter((t) => t.trustState === "unverifiable").map((t) => t.id), ...teams.filter((t) => t.trustState === "unverifiable").map((t) => t.id)].filter(
-          (id, i, all) => all.indexOf(id) === i,
+          (id, i, all) => all.indexOf(id) === i && !apart.has(id),
         )
       : [];
   const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
@@ -286,6 +290,8 @@ export function TeamsPage() {
       )}
 
       <DeviceVouchBanner account={account} />
+      <OwnVaultsToAccept account={account} vaults={closedTeams.own} onDone={closedTeams.reload} />
+      <TeamsThatDontOpen account={account} teams={closedTeams.broken} onDone={closedTeams.reload} />
 
       {checking && (
         <Block title="Safety-number check">

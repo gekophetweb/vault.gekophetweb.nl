@@ -1,4 +1,4 @@
-import { ApiError, SpaceListConflictBody, type SpaceListDto } from "@vault/api-client";
+import { ApiError, SpaceListConflictBody, type SpaceListDto, type SpaceListsResponse } from "@vault/api-client";
 import {
   VAULT_KEY_PREFIX,
   TEAM_KEY_KNOWN_PREFIX,
@@ -26,6 +26,13 @@ import type { SyncError } from "./vault.js";
 export const SPACE_LIST_ROLLBACK = "space_list_rollback";
 /** `SyncError` code: the server left the space list out of its answer. Every server has it, so this is never normal. */
 export const SPACE_LIST_MISSING = "space_list_missing";
+
+/** `SyncError` code: the newest space list couldn't be used, and an earlier one the server kept took its place. */
+export const SPACE_LIST_RESTORED = "space_list_restored";
+/** How long that is said: the next sync would take it away before anyone read it. */
+const RESTORED_SHOWN_MS = 7 * 86_400_000;
+/** Pages of earlier lists read at most (the server keeps far fewer): one that never ends can't keep a sync busy. */
+const MAX_EARLIER_PAGES = 64;
 
 /*
  * Device vouching (fresh-device rollback design, 2026-12-20). A brand-new device has nothing of its own to compare
@@ -63,6 +70,8 @@ export type ReceiveOptions = {
    * With no list on the server as well, this is the account's first device: it vouches for itself.
    */
   witnessedAll?: boolean;
+  /** Fetches the earlier lists the server kept, newest first (`ApiClient.spaceLists`). */
+  earlier?: (before?: number) => Promise<SpaceListsResponse>;
 };
 
 /**
@@ -177,6 +186,8 @@ export class SpaceListSync {
    * new account key ends that.
    */
   private outdated = false;
+  /** When an earlier list took the place of the newest one here (cached; SPACE_LIST_RESTORED). */
+  private restoredAt: string | null = null;
   /** Device vouching (see `VouchState`; cached). */
   private vouch: VouchState = "unknown";
   /** The nonce this unvouched device asked the others to answer (cached). */
@@ -200,6 +211,7 @@ export class SpaceListSync {
     this.outdated = cached.spaceListOutdated ?? false;
     this.conflicts = new Map((cached.anchorConflicts ?? []).map((c) => [c.teamId, c.at]));
     this.trustConflictIds = new Map((cached.trustConflicts ?? []).map((c) => [c.teamId, c.at]));
+    this.restoredAt = cached.spaceListRestoredAt ?? null;
     const v = cached;
     // A cache from before vouching that took a list has a history of its own: it is not a fresh device.
     this.vouch = v.spaceListVouch ?? (this.got ? "vouched" : "unknown");
@@ -215,6 +227,7 @@ export class SpaceListSync {
     | "pendingSpaceList"
     | "spaceListReceived"
     | "spaceListOutdated"
+    | "spaceListRestoredAt"
     | "anchorConflicts"
     | "trustConflicts"
   > &
@@ -229,6 +242,7 @@ export class SpaceListSync {
       pendingSpaceList: this.pending,
       spaceListReceived: this.got,
       ...(this.outdated ? { spaceListOutdated: true as const } : {}),
+      ...(this.restoredAt !== null ? { spaceListRestoredAt: this.restoredAt } : {}),
       anchorConflicts: this.anchorConflicts().map((teamId) => ({ teamId, at: this.conflicts.get(teamId)! })),
       trustConflicts: this.trustConflicts().map((teamId) => ({ teamId, at: this.trustConflictIds.get(teamId)! })),
     };
@@ -330,7 +344,14 @@ export class SpaceListSync {
 
   lastError(): SyncError | null {
     const e = this.uploadError ?? this.receiveError;
-    return e ? { ...e } : null;
+    if (e) return { ...e };
+    if (this.restoredAt === null || !(Date.parse(this.restoredAt) > this.clock().getTime() - RESTORED_SHOWN_MS)) return null;
+    return {
+      code: SPACE_LIST_RESTORED,
+      message:
+        "The newest list of your teams and vaults was damaged or replaced, so this device went back to an earlier one. Check that your teams and vaults are all there. If you didn't expect this, someone may have been signed in to your account: change your master password and sign out your other devices.",
+      at: this.restoredAt,
+    };
   }
 
   /** The highest list version taken from the server or uploaded (0: none). */
@@ -416,6 +437,10 @@ export class SpaceListSync {
    * server's list, the merged one goes back up. On the first list this device ever sees, its local
    * trust (`local`) missing from the list is added (at now) and uploaded.
    * Nothing happens while locked.
+   *
+   * A device with no list of its own (or only one from before an account-key change) has nothing to send back up: it
+   * goes through the earlier lists the server kept (`fromEarlier`; security review 2026-12-25, eighth round). That gives
+   * the server nothing: it could have sent that list as the newest. The device is as unvouched as after any first list.
    */
   async receive(dto: SpaceListDto | null, local: LocalTrust, opts: ReceiveOptions = {}): Promise<void> {
     const crypto = this.crypto;
@@ -423,6 +448,8 @@ export class SpaceListSync {
     const firstRun = this.revision === undefined;
     this.revision = dto?.revision ?? 0;
     let remote: SpaceList | null = null;
+    const alone = (firstRun && this.accepted === 0) || this.outdated;
+    let restored = false;
     if (dto) {
       let refused: SyncError | null = null;
       try {
@@ -432,6 +459,27 @@ export class SpaceListSync {
         }
       } catch (err) {
         refused = this.errorOf(err);
+      }
+      if (alone && opts.earlier && (refused || firstRun)) {
+        const best = await this.fromEarlier(crypto, opts.earlier, dto.revision);
+        if (this.crypto !== crypto) {
+          // Locked meanwhile: the next sync starts over.
+          if (firstRun) this.revision = undefined;
+          return;
+        }
+        if (best === "failed" && refused) {
+          // Not known yet whether there is one: this device's own (empty) list must not go up in its place. Tried again.
+          if (firstRun) this.revision = undefined;
+          this.receiveError = refused;
+          return;
+        }
+        if (best !== null && best !== "failed" && best.version >= this.accepted && (refused || !remote || best.version > remote.version)) {
+          // One that opens but is older than what was there before it: an old one put back, or the start of a device
+          // that found nothing it could open. What only that one has comes along.
+          remote = refused || !remote ? best : mergeLists(best, remote).list;
+          refused = null;
+          restored = true;
+        }
       }
       if (refused) {
         // Ignored: this device's own list goes back up (with its local trust on a first run).
@@ -459,7 +507,8 @@ export class SpaceListSync {
     if (remote) this.accepted = Math.max(this.accepted, remote.version);
     if (firstRun) next = this.withLocal(next, local);
     // Local changes, or the server has none while this device does: ours goes up.
-    if (next !== remote && Object.keys(next.entries).length > 0) this.pending = true;
+    if (restored || (next !== remote && Object.keys(next.entries).length > 0)) this.pending = true;
+    if (restored) this.restoredAt = this.now();
     this.list = next;
     this.noteConflicts(conflicts);
     for (const id of trustConflicts) this.noteTrustConflict(id);
@@ -467,6 +516,35 @@ export class SpaceListSync {
     this.receiveError = null;
     this.vouchStep(remote, opts, dto === null);
     await this.apply(prev, this.list);
+  }
+
+  /**
+   * The list with the highest version among the earlier ones that open (the newest of those): all of them are looked at,
+   * as a stolen session can put any number in between, or an old one back. Null: none opens, or an older server.
+   */
+  private async fromEarlier(
+    crypto: SpaceListCrypto,
+    earlier: NonNullable<ReceiveOptions["earlier"]>,
+    revision: number,
+  ): Promise<SpaceList | null | "failed"> {
+    let best: SpaceList | null = null;
+    let before = revision;
+    try {
+      for (let i = 0; i < MAX_EARLIER_PAGES; i++) {
+        const { lists, more } = await earlier(before);
+        for (const l of lists) {
+          const list = await crypto.decrypt(l.enc).catch(() => null);
+          if (list && (best === null || list.version > best.version)) best = list;
+        }
+        const last = lists.at(-1)?.revision;
+        if (!more || last === undefined || last >= before) break;
+        before = last;
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "unauthorized") throw err;
+      if (!(err instanceof ApiError && err.status === 404)) return "failed";
+    }
+    return best;
   }
 
   /**

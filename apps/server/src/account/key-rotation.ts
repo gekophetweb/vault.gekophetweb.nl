@@ -9,7 +9,7 @@ import { requireAuth, type AuthEnv } from "../auth/middleware.js";
 import { hashSecret, verifySecret } from "../auth/password.js";
 import type { Db } from "../db/client.js";
 import { fromB64url, verifyEncryptionKey } from "@vault/core";
-import { folders, items, keyRotationRows, keyRotations, sessions, teamMembers, teams, userKeys, users } from "../db/schema.js";
+import { folders, items, keyRotationRows, keyRotations, sessions, spaceListHistory, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, teamAccess } from "../teams/access.js";
 import { appendRoster } from "../teams/rosters.js";
@@ -297,6 +297,8 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           // Other devices hold the old key: they sign in again (an unlock there also sees the new salt).
           await endOtherAccess(tx, userId, c.get("sessionId"), deps.clock());
           await tx.delete(keyRotations).where(eq(keyRotations.id, id));
+          // Earlier space lists are under the old key: they open for nobody but whoever has that.
+          await tx.delete(spaceListHistory).where(eq(spaceListHistory.userId, userId));
         }));
         if (busy) return { res: busy, failed: false };
       } catch (e) {

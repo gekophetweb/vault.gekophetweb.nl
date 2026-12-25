@@ -450,6 +450,8 @@ type FakeUser = {
   moves: { id: string; revision: number }[];
   /** The encrypted space list (null: none yet). */
   spaceList: { enc: string; revision: number } | null;
+  /** The lists it replaced, oldest first (all kept: which ones the server drops is tested there). */
+  spaceLists: { enc: string; revision: number; replacedAt: string }[];
   /** One higher with every account-key rotation; a personal write must name the current one. */
   accountKeyVersion: number;
   /** The password salt (prelogin). */
@@ -503,6 +505,8 @@ export class FakeServer {
   rostersFail = false;
   /** When > 0, that many putSpaceList calls fail with a network error. */
   failSpaceListPuts = 0;
+  /** "none": an older server, without earlier space lists; "offline": they can't be fetched now. */
+  earlierLists: "kept" | "none" | "offline" = "kept";
   /** When > 0, that many teamKeyLinks calls fail with a network error. */
   failKeyLinks = 0;
   /** Awaited inside teamKeyLinks before it answers (to land a lock while the links are fetched). */
@@ -527,7 +531,7 @@ export class FakeServer {
 
   addUser(userId: string, email: string, keys: UserKeysDto | null = null): FakeApi {
     const personal = new FakeApi();
-    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null, accountKeyVersion: 1, salt: "salt-1" });
+    this.users.set(userId, { email, keys, personal, moves: [], spaceList: null, spaceLists: [], accountKeyVersion: 1, salt: "salt-1" });
     return personal;
   }
 
@@ -728,6 +732,7 @@ export class FakeServer {
         const rev = ++p.revision;
         for (const [id, row] of p.itemRows) p.itemRows.set(id, { ...row, ...r.items.get(id)!, revision: rev });
         for (const [id, row] of p.folderRows) p.folderRows.set(id, { ...row, nameEnc: r.folders.get(id)!, revision: rev });
+        u().spaceLists = [];
         if (b.spaceList) u().spaceList = { enc: b.spaceList.enc, revision: list!.revision + 1 };
         u().keys = {
           ...keys!,
@@ -766,8 +771,15 @@ export class FakeServer {
         if (b.baseRevision !== (current?.revision ?? 0)) {
           throw this.verdict("conflict", "The server has a different version", 409, { current: clone(current) });
         }
+        if (current) u().spaceLists.push({ ...current, replacedAt: new Date().toISOString() });
         u().spaceList = { enc: b.enc, revision: (current?.revision ?? 0) + 1 };
         return { revision: u().spaceList!.revision };
+      },
+      spaceLists: async (before) => {
+        if (this.earlierLists !== "kept") throw this.earlierLists === "none" ? this.verdict("not_found", "Not found", 404) : new ApiError("network", "offline");
+        // One at a time, so paging is always used.
+        const l = u().spaceLists.filter((x) => before === undefined || x.revision < before).reverse();
+        return { lists: clone(l.slice(0, 1)), more: l.length > 1 };
       },
       teamSync: async (teamId, since, epoch) => {
         log("teamSync " + teamId);
@@ -1106,11 +1118,16 @@ export class FakeServer {
         if (b.itemIds || b.folderIds) underKey(b);
         const space = u().personal;
         let removed = 0;
-        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null }>, string[] | undefined][]) {
-          for (const [id, r] of [...rows]) if ((r.deletedAt !== null || ids?.includes(id)) && rows.delete(id)) removed++;
+        let kept = 0;
+        for (const [rows, ids] of [[space.itemRows, b.itemIds], [space.folderRows, b.folderIds]] as [Map<string, { deletedAt: string | null; revision: number }>, string[] | undefined][]) {
+          for (const [id, r] of [...rows]) {
+            if (r.deletedAt === null && !ids?.includes(id)) continue;
+            if (b.revision !== undefined && r.revision > b.revision) kept++;
+            else if (rows.delete(id)) removed++;
+          }
         }
         if (removed > 0) space.purgedRevision = ++space.revision;
-        return { removed };
+        return { removed, kept };
       },
       emptyTeamTrash: async (teamId) => {
         log("emptyTeamTrash " + teamId);

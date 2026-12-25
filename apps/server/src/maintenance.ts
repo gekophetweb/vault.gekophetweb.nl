@@ -3,6 +3,7 @@ import type { Db } from "./db/client.js";
 import { SESSION_TTL_MS } from "./auth/tokens.js";
 import { sessions } from "./db/schema.js";
 import { purgeKeyRotations } from "./account/key-rotation.js";
+import { purgeSpaceLists } from "./account/space-lists.js";
 import { purgeSignups } from "./auth/routes.js";
 import { purgeAudit } from "./audit.js";
 import { purgeLoginAttempts } from "./security/lockout.js";
@@ -63,7 +64,8 @@ export function startMaintenance(deps: { db: Db; clock: () => Date }, intervalMs
       const s = await job("purgeSignups", () => purgeSignups(deps.db, deps.clock()));
       const l = await job("purgeAudit", () => purgeAudit(deps.db, deps.clock()));
       const n = await job("purgeSessions", () => purgeSessions(deps.db, deps.clock()));
-      return a && b && k && s && l && n;
+      const h = await job("purgeSpaceLists", () => purgeSpaceLists(deps.db, deps.clock()));
+      return a && b && k && s && l && n && h;
     } finally {
       running = false;
     }

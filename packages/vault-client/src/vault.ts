@@ -578,6 +578,11 @@ export class Vault {
     return this.closed;
   }
 
+  /** The server's revision as of the last sync: everything shown is at most this new. Works while locked. */
+  syncedRevision(): number {
+    return this.revision;
+  }
+
   /** Works while locked (holds no secrets). */
   status(): VaultStatus {
     const returned = this.returnedOlder();

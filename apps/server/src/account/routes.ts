@@ -11,7 +11,8 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
-import { inChangeTurn, inWriteTurn } from "../security/sync-gate.js";
+import { inChangeTurn, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { keepSpaceList, spaceListPage, spaceListsOf } from "./space-lists.js";
 import type { Tx } from "../vault/revision.js";
 import { emptyPersonalTrash } from "../vault/purge.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
@@ -291,6 +292,10 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;
+      const [cur] = await tx.select({ revision: users.spaceListRevision }).from(users).where(eq(users.id, userId));
+      if (cur?.revision !== b.baseRevision) return null;
+      // A stolen session can put anything here: what it replaces stays for a device that has no list of its own.
+      await keepSpaceList(tx, userId, deps.clock());
       const [row] = await tx
         .update(users)
         .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
@@ -315,6 +320,23 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       },
       409,
     );
+  });
+
+  /** Earlier space lists, newest first, for a device that can't open the newest and holds none (see space-lists.ts). */
+  app.get("/space-lists", auth, async (c) => {
+    const userId = c.get("userId");
+    const raw = c.req.query("before");
+    if (raw !== undefined && !/^\d{1,15}$/.test(raw)) return fail(c, 400, "validation", "Invalid request: before");
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      const page = await spaceListPage(db.orm, userId, raw === undefined ? undefined : Number(raw));
+      // Charged before the lists are read, like a sync.
+      if (!deps.syncGate!.spend(userId, c.get("sessionId"), "space-lists", page.chars)) return syncBusy(c);
+      return c.json({ lists: await spaceListsOf(db.orm, userId, page.revisions), more: page.more });
+    } finally {
+      done();
+    }
   });
 
   app.get("/sessions", auth, async (c) => {
@@ -404,7 +426,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /** Empties the trash of My vault now, with the items and folders named: with the password, as nothing brings them back. */
   app.post("/empty-trash", auth, changes, async (c) => {
-    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion } = await parseBody(c, S.EmptyTrashRequest);
+    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion, revision } = await parseBody(c, S.EmptyTrashRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
@@ -416,13 +438,15 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       // lockUnchanged holds the version for the transaction. A device with the old key would name every item it has.
       const bad = itemIds.length + folderIds.length > 0 ? accountKeyRefusal(u.accountKeyVersion, accountKeyVersion) : null;
       if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
-      const removed = await changeTx(deps, c, u.id, async (tx) => {
+      const emptied = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds });
+        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds }, revision);
       });
-      if (removed instanceof Response) return { res: removed, failed: false };
+      if (emptied instanceof Response) return { res: emptied, failed: false };
+      const { removed, kept } = emptied;
       if (removed > 0) await audit(db, u.id, "trash_emptied", auditReq(c, config.preloginSecret));
-      return { res: c.json({ removed }), failed: false };
+      // `kept` only for who named a revision: the answer to older apps stays as it was.
+      return { res: c.json(revision === undefined ? { removed } : { removed, kept }), failed: false };
     }, SIGNED_IN);
   });
 
@@ -457,7 +481,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         throw e;
       });
       if (dropped instanceof Response) return { res: dropped, failed: false };
-      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams first"), failed: false };
+      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams, or delete them, first. The Teams page in the web app shows them all, also one that doesn't open."), failed: false };
       try {
         await deps.mailer.send(
           u.email,
