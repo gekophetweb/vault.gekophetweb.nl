@@ -1172,8 +1172,9 @@ export class FakeServer {
         if (removed > 0) space.purgedRevision = ++space.revision;
         return { removed, kept };
       },
-      emptyTeamTrash: async (teamId, b = {}) => {
+      emptyTeamTrash: async (teamId, b = {}, sign) => {
         log("emptyTeamTrash " + teamId);
+        await this.signed(userId, "POST", `/api/teams/${teamId}/empty-trash`, b, sign);
         const { space } = this.access(userId, teamId, true);
         const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
         if (named && b.authKey === undefined) throw this.verdict("password_required", "Enter your master password", 403);

@@ -9,5 +9,6 @@ export const withTeamSignatures = (api: AccountApi, sign: TeamChangeSigner): Acc
   rotateTeam: (id, b) => api.rotateTeam(id, b, sign),
   confirmMember: (id, userId, b) => api.confirmMember(id, userId, b, sign),
   reconfirmMember: (id, userId, b) => api.reconfirmMember(id, userId, b, sign),
+  emptyTeamTrash: (id, b) => api.emptyTeamTrash(id, b, sign),
   setMemberRole: (id, userId, b) => api.setMemberRole(id, userId, b, sign),
 });

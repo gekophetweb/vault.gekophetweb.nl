@@ -363,7 +363,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
    * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later. Also the live
    * rows named: junk that no key opens, which a member's session can upload up to those limits, and which stayed when
    * that member was removed (security review 2026-12-25, eighth round). Those take the password (and the 2FA code when
-   * on), as in My vault: the server can't tell them from any other row.
+   * on), as in My vault: the server can't tell them from any other row. Signed like the other team changes: with only a
+   * session, someone could move every item to the trash and then empty it.
    */
   // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
   const emptyTrashes = sessionRateLimit("team-empty-trash", {
@@ -378,6 +379,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!teamId) return notFound(c);
     // An older app sends nothing, or {}.
     const b: z.infer<typeof S.EmptyTeamTrashRequest> = (await c.req.text()) === "" ? {} : await parseBody(c, S.EmptyTeamTrashRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
     const userId = c.get("userId");
     /** `u`: the account the password was checked against, when it was. */
@@ -389,6 +392,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (revision === null) throw new Stop(notFound(c));
         const access = await teamAccess(t, userId, teamId, clientIp(c));
         if (access?.role !== "admin") throw new Stop(notFound(c));
+        await requireNotHeld(t, teamId, userId, deps.clock());
         // A device with an older key opens none of the team's rows, and would name them all.
         if (named && b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
         const removed = await purgeTeamTrash(t, teamId, b);

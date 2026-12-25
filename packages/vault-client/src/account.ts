@@ -2818,18 +2818,21 @@ export class VaultAccount {
   /**
    * Deletes a team's trashed items and folders for good (admin); returns how many. `also` (from `undecryptable`) goes
    * with them, with the password: junk that a member's session put there, which no app shows (security review 2026-12-25,
-   * eighth round). Only what still doesn't open right after a sync; the server keeps what changed since.
+   * eighth round). Only what still doesn't open right after a sync. Whatever changed after what this device shows now
+   * stays: nobody saw it in the trash here.
    */
   async emptyTrash(teamId: string, auth?: { authKey: string; totpCode?: string }, also?: { itemIds: string[]; folderIds: string[] }): Promise<number> {
-    const named = also && also.itemIds.length + also.folderIds.length > 0 ? await this.stillClosed(teamId, also) : {};
-    const { removed } = await this.api.emptyTeamTrash(teamId, { ...auth, ...named });
     const vault = this.spaces.get(teamId)?.vault;
+    // Before the sync below, which can bring more.
+    const revision = vault?.syncedRevision();
+    const named = also && also.itemIds.length + also.folderIds.length > 0 ? await this.stillClosed(teamId, also) : {};
+    const { removed } = await this.api.emptyTeamTrash(teamId, { ...auth, ...named, ...(revision === undefined ? {} : { revision }) });
     vault?.pullAllNext();
     await vault?.sync();
     return removed;
   }
 
-  /** What of `also` this device still can't open after a sync, with the key version and revision that holds for. */
+  /** What of `also` this device still can't open after a sync, with the key version that holds for. */
   private async stillClosed(teamId: string, also: { itemIds: string[]; folderIds: string[] }) {
     const sure = () => {
       const vault = this.judgingVault(teamId);
@@ -2842,10 +2845,10 @@ export class VaultAccount {
     const vault = sure();
     if (vault !== before || vault.pullsDone() === pulls) throw new VaultError("not_synced", "Can't reach the server. Nothing was deleted; try again when you're online.");
     const { keyVersion } = this.currentKey(teamId).ref;
-    const { revision } = vault.serverRows();
+    vault.serverRows(); // throws when they are from before a key change
     const now = vault.undecryptable();
     const both = (a: string[], b: string[]) => a.filter((id) => b.includes(id));
-    return { itemIds: both(now.itemIds, also.itemIds), folderIds: both(now.folderIds, also.folderIds), keyVersion, revision };
+    return { itemIds: both(now.itemIds, also.itemIds), folderIds: both(now.folderIds, also.folderIds), keyVersion };
   }
 
   /**

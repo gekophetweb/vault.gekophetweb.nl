@@ -82,6 +82,8 @@ describe("someone with only an admin's session", () => {
       ["PATCH", T, { nameEnc: junk(), keyVersion: 1 }],
       ["PUT", `${T}/notes`, { notesEnc: junk(), keyVersion: 1 }],
       ["PUT", `${T}/ip-allowlist`, { entries: [], previous: [] }],
+      // With it, whatever a session moved to the trash would be gone for good.
+      ["POST", `${T}/empty-trash`, {}],
     ];
     const before = await db.sql`select * from teams`;
     for (const [m, p, b] of all) {
@@ -246,5 +248,15 @@ describe("a member who keeps saving", () => {
     // The same hold each time, until the hour's share is used up.
     for (let i = 0; i < 13; i++) got.push((await hold(w)).status);
     expect(got).toEqual([...Array<number>(12).fill(200), 429]);
+  });
+});
+
+describe("emptying a team's trash", () => {
+  it("waits while another admin holds the team for a key change", async () => {
+    const w = await world();
+    expect((await call(w.s, "PATCH", `${w.T}/members/${w.member.userId}`, w.admin.auth, { role: "admin" })).status).toBe(204);
+    expect((await signed(w.s, w.admin, w.keys, "POST", `${w.T}/hold-writes`)).status).toBe(200);
+    expect(await code(await call(w.s, "POST", `${w.T}/empty-trash`, w.member.auth, {}))).toBe("429 rate_limited");
+    expect((await signed(w.s, w.admin, w.keys, "POST", `${w.T}/empty-trash`)).status).toBe(200);
   });
 });

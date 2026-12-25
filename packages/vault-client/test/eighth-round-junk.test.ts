@@ -122,3 +122,36 @@ describe("rows of a team that no key opens", () => {
     expect(w.space.itemRows.size).toBe(1);
   });
 });
+
+describe("emptying a team's trash", () => {
+  it("deletes only what this device showed, and is signed", async () => {
+    const w = await world();
+    const saved: string[] = [];
+    for (const name of ["Old", "Live"]) saved.push(await w.vault(w.a).saveItem(null, newItemPayload({ name }), null));
+    const [old, live] = saved as [string, string];
+    await w.a.sync();
+    await w.vault(w.a).deleteItem(old);
+    await w.a.sync();
+    await w.x.sync();
+    // Someone else moves a live item to the trash; this device hasn't heard of it.
+    await w.vault(w.x).deleteItem(live);
+    await w.x.sync();
+    w.server.teamSignatures = true;
+    expect(await w.a.emptyTrash(w.teamId)).toBe(1);
+    expect(w.server.signers.has(A)).toBe(true);
+    expect(w.space.itemRows.has(old)).toBe(false);
+    expect(w.space.itemRows.has(live)).toBe(true);
+  });
+
+  it("with rows that don't open neither", async () => {
+    const w = await world();
+    const live = await w.vault(w.a).saveItem(null, newItemPayload({ name: "Live" }), null);
+    await w.junk(1);
+    await w.a.sync();
+    await w.x.sync();
+    await w.vault(w.x).deleteItem(live);
+    await w.x.sync();
+    expect(await w.a.emptyTrash(w.teamId, AUTH, w.a.undecryptable(w.teamId))).toBe(2);
+    expect(w.space.itemRows.has(live)).toBe(true);
+  });
+});
