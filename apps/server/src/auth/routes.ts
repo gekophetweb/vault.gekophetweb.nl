@@ -8,15 +8,17 @@ import type { AppDeps } from "../app.js";
 import { audit, auditReq, auditUnawaited, clientIp } from "../audit.js";
 import type { Db } from "../db/client.js";
 import { lockOn } from "../db/locks.js";
-import { auditLog, emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
+import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
-import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, isKnownNetwork, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
+import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
+import { inChangeTurn } from "../security/sync-gate.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
+import { codeMissing } from "./unfinished-sign-in.js";
 import {
   EMAIL_TOKEN_TTL_MS,
   REFRESH_GRACE_MS,
@@ -92,13 +94,13 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   }
 
-  /** Tells the owner about a sign-in from a network their account hasn't signed in from lately. */
-  async function notifyNewSignIn(to: string, deviceName: string, at: Date): Promise<void> {
+  /** Tells the owner about a sign-in from a network their account hasn't signed in from lately, or not since devices there were signed out. */
+  async function notifyNewSignIn(to: string, deviceName: string, at: Date, why: "new" | "again"): Promise<void> {
     const device = deviceName.slice(0, 80);
     await sendMail(
       to,
       "New sign-in to your vault",
-      `Your vault was signed in to from a network it wasn't used from lately, on "${device}" at ${at.toISOString().replace("T", " ").slice(0, 16)} UTC.\n\nIf this was you, you can ignore this message. If it wasn't, someone has your master password: sign in, change it under Settings > Security, sign out the device under Settings > Devices, and turn on two-factor sign-in.`,
+      `Your vault was signed in to from a network ${why === "new" ? "it wasn't used from lately" : "where a device was signed out of it before (one by one, or by a changed password or key)"}, on "${device}" at ${at.toISOString().replace("T", " ").slice(0, 16)} UTC.\n\nIf this was you, you can ignore this message. If it wasn't, someone has your master password: sign in, change it under Settings > Security, sign out the device under Settings > Devices, and turn on two-factor sign-in.`,
     );
   }
 
@@ -347,7 +349,9 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(emailEq(email), isNull(users.deletedAt), isNotNull(users.emailVerifiedAt)))
       .limit(1);
     if (u) return c.json({ kdf: u.kdf as KdfParams, salt: u.salt });
-    // Deterministic fake salt: the same unknown email always gets the same answer.
+    // Deterministic fake salt: the same unknown email always gets the same answer. That hides an account from who asks
+    // once, not from who keeps asking: a real salt changes with the password, and when the address signs up. An accepted
+    // limit (security review 2026-12-25, eighth round): the app needs the real salt before it can prove anything.
     const salt = createHmac("sha256", config.preloginSecret).update(email).digest().subarray(0, 16);
     return c.json({ kdf: await fakeKdf(), salt: salt.toString("base64url") });
   });
@@ -381,23 +385,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (u.totpLoginSecretEnc) {
       if (b.totpCode === undefined) {
         await release(); // asking for the code is not a failed attempt
+        await codeMissing(deps, u.id, req, keys.pair);
         return fail(c, 401, "totp_required", "Two-factor code required");
       }
       const gate = await accountTotpGate(deps, c, u, email, b.totpCode, "login");
       if (gate) {
         if (gate.failed) await audit(db, u.id, "login_failed", req);
         else await release(); // locked: answered without trying the code
+        // With a code too, wrong or not looked at: sending any six digits along would otherwise keep it from the owner.
+        await codeMissing(deps, u.id, req, keys.pair);
         return gate.res;
       }
     }
     await clearAttempts(db, keys);
-    // Tenth review: a sign-in from a network this email hasn't signed in from lately is mailed to the owner (not the
-    // account's very first sign-in), so a phished password used elsewhere doesn't go unseen. Only reachable with the
-    // right password (and code), so it tells nobody else anything.
-    const newNetwork = !(await isKnownNetwork(db, keys.pair, deps.clock()));
-    const signedInBefore = newNetwork
-      ? (await db.orm.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.userId, u.id), eq(auditLog.event, "login"))).limit(1)).length > 0
-      : false;
 
     const now = deps.clock();
     const sessionId = uuidv7();
@@ -405,7 +405,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const deviceName = plainDeviceName(b.deviceName);
     // Only while the account is still what this sign-in was checked against: a password change, 2FA going on or a
     // re-encryption that landed meanwhile signed out every session, and must not miss this one.
-    await db.orm.transaction(async (tx) => {
+    const news = await inChangeTurn(deps.syncGate!, c, u.id, () => db.orm.transaction(async (tx) => {
       await lockUnchanged(tx, u);
       await tx.insert(sessions).values({
         id: sessionId,
@@ -415,13 +415,24 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         refreshTokenHash: refresh.hash,
         createdAt: now,
         lastSeenAt: now,
+        networkHash: keys.pair,
       });
       // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts). Only
       // with the session: a sign-in that failed here made the network a known one, and the next, real one went out
       // without a mail (security review 2026-12-25, seventh round).
-      await rememberNetwork(tx, keys.pair, now);
-    });
-    if (newNetwork && signedInBefore) await notifyNewSignIn(u.email, deviceName, now);
+      const network = await rememberNetwork(tx, keys.pair, now);
+      const first = await tx
+        .update(users)
+        .set({ signedInBefore: true })
+        .where(and(eq(users.id, u.id), eq(users.signedInBefore, false)))
+        .returning({ id: users.id });
+      return first.length > 0 ? null : network;
+    }));
+    if (news instanceof Response) return news;
+    // Tenth review: a sign-in from a network this email hasn't signed in from lately is mailed to the owner (not the
+    // account's very first sign-in), so a phished password used elsewhere doesn't go unseen. Only reachable with the
+    // right password (and code), so it tells nobody else anything.
+    if (news) await notifyNewSignIn(u.email, deviceName, now, news);
     await audit(db, u.id, "login", req);
     const [k] = await db.orm
       .select({

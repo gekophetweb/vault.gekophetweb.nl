@@ -8,6 +8,7 @@ import { SignedOut, requireAuth, signedInTx, type AuthEnv } from "../auth/middle
 import { feedbackMessages, feedbackThreads, users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, rateLimit, type RateLimitSpec } from "../security/rate-limit.js";
+import { inWriteTurn } from "../security/sync-gate.js";
 import type { Tx } from "../vault/revision.js";
 import { notifyFeedback } from "./notify.js";
 import { addMessage, threadEntries, userUnread } from "./store.js";
@@ -83,7 +84,7 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
     const b = await parseBody(c, S.CreateFeedbackRequest);
     const userId = c.get("userId");
     const now = deps.clock();
-    const out = await signedInTx(deps, c, async (tx) => {
+    const out = await inWriteTurn(deps.syncGate!, c, () => signedInTx(deps, c, async (tx) => {
       // The user row lock serializes this user's creates, so the open-thread cap cannot be raced.
       await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
       const [open] = await tx
@@ -107,7 +108,8 @@ export function feedbackRoutes(deps: AppDeps): Hono<AuthEnv> {
       await addMessage(tx, row!.id, "user", userId, b.body, now);
       const send = await notifyFeedback(deps, tx, { kind: "created", threadId: row!.id, actorId: userId });
       return { dto: await threadDto(tx, userId, row!, false), send };
-    });
+    }));
+    if (out instanceof Response) return out;
     if (!out) return fail(c, 409, "too_many_open", "Too many open feedback threads");
     await out.send();
     return c.json(out.dto, 201);

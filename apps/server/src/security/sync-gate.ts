@@ -26,6 +26,14 @@ export const SYNCS_WAITING = 64;
  */
 export const WRITES_AT_ONCE = 2;
 export const WRITES_WAITING = 64;
+/**
+ * Changes of the account itself (password, 2FA, account key, signing a device out, a new sign-in): these hold the user's
+ * row, and each waited for it with a connection of its own (security review 2026-12-25, eighth round). A turn apart from
+ * the one for writes: that queue can be filled with a session alone, this one takes the password (or the recovery key),
+ * so a stolen session can't keep the owner's password change waiting. The password is checked before the turn.
+ */
+export const CHANGES_AT_ONCE = 1;
+export const CHANGES_WAITING = 64;
 export const SYNC_BYTES_PER_HOUR = 1024 * 1024 * 1024;
 /**
  * An answer of at most SMALL_SYNC_BYTES still goes when those bytes are used up, from a reserve of its own: whatever used
@@ -57,6 +65,8 @@ export type SyncGate = {
   enter(userId: string): Promise<(() => void) | null>;
   /** The same for one write to a vault or a team: WRITES_AT_ONCE, and WRITES_WAITING. Routes use `inWriteTurn`. */
   enterWrite(userId: string): Promise<(() => void) | null>;
+  /** The same for one change of the account: CHANGES_AT_ONCE, and CHANGES_WAITING. Routes use `inChangeTurn`; never inside a turn for writes, or the other way around. */
+  enterChange(userId: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
    * "<team id>:rosters" for its member lists, "<team id>:links" for its key links) to `userId` and their session; false
@@ -165,6 +175,7 @@ export function syncGate(now: () => Date): SyncGate {
   return {
     enter: turns(SYNCS_AT_ONCE, SYNCS_WAITING),
     enterWrite: turns(WRITES_AT_ONCE, WRITES_WAITING),
+    enterChange: turns(CHANGES_AT_ONCE, CHANGES_WAITING),
     spend(userId, sessionId, spaceId, bytes) {
       const account = `${userId}\n${spaceId ?? "-"}`;
       const session = `${sessionId}\n${spaceId ?? "-"}`;
@@ -190,8 +201,15 @@ export function syncGate(now: () => Date): SyncGate {
 }
 
 /** Runs `fn` in the account's turn for writes (SyncGate.enterWrite), or answers 429 when too many already wait for one. */
-export async function inWriteTurn<T>(gate: SyncGate, c: Context<AuthEnv>, fn: () => Promise<T>): Promise<T | Response> {
-  const done = await gate.enterWrite(c.get("userId"));
+export const inWriteTurn = <T>(gate: SyncGate, c: Context<AuthEnv>, fn: () => Promise<T>): Promise<T | Response> =>
+  inTurn(gate.enterWrite(c.get("userId")), c, fn);
+
+/** Runs `fn` in the turn for changes of account `userId` (SyncGate.enterChange), or answers 429 when too many already wait for one. */
+export const inChangeTurn = <T>(gate: SyncGate, c: Context, userId: string, fn: () => Promise<T>): Promise<T | Response> =>
+  inTurn(gate.enterChange(userId), c, fn);
+
+async function inTurn<T>(turn: Promise<(() => void) | null>, c: Context, fn: () => Promise<T>): Promise<T | Response> {
+  const done = await turn;
   if (!done) {
     c.header("Retry-After", "5");
     return fail(c, 429, "rate_limited", "Too many changes at once");
