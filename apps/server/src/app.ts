@@ -63,6 +63,13 @@ export function createApp(given: AppDeps): Hono {
     await next();
   });
 
+  // No answer of the API is for a browser to keep, unless it says so itself: they hold addresses, names of devices and
+  // ciphertext, and stayed in the disk cache after signing out (security review 2026-12-25, ninth round).
+  app.use("/api/*", async (c, next) => {
+    await next();
+    if (!c.res.headers.has("Cache-Control")) c.res.headers.set("Cache-Control", "no-store");
+  });
+
   app.use("/api/auth/*", jsonOnly);
   // Auth and account bodies are small (the space list, up to 256 KiB, is the largest): a cap keeps a stream of
   // huge JSON bodies from being buffered and parsed, also on routes with no rate limit.

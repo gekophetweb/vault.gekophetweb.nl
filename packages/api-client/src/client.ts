@@ -432,13 +432,13 @@ export function createApiClient(opts: ApiClientOptions) {
     ): Promise<Out<typeof S.SetMemberRoleResponse>> =>
       call("PATCH", `/api/teams/${enc(id)}/members/${enc(userId)}`, b, S.SetMemberRoleResponse, true, sign),
     /** Removes a member (admin) or, with your own id, leaves the team. */
-    removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
-      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
+    removeMember: (id: string, userId: string, sign?: TeamChangeSigner): Promise<Out<typeof S.RemoveMemberResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true, sign),
     /** Stops a confirmed member's access (admin), ahead of the rotation that removes them. */
-    suspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, {}, S.SuspendMemberResponse, true),
-    unsuspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
-      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, undefined, S.SuspendMemberResponse, true),
+    suspendMember: (id: string, userId: string, sign?: TeamChangeSigner): Promise<Out<typeof S.SuspendMemberResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, {}, S.SuspendMemberResponse, true, sign),
+    unsuspendMember: (id: string, userId: string, sign?: TeamChangeSigner): Promise<Out<typeof S.SuspendMemberResponse>> =>
+      call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, undefined, S.SuspendMemberResponse, true, sign),
     /** Deletes the team's trash for good (admin), and the rows `b` names. */
     emptyTeamTrash: (id: string, b: In<typeof S.EmptyTeamTrashRequest> = {}, sign?: TeamChangeSigner): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
       call("POST", `/api/teams/${enc(id)}/empty-trash`, b, S.EmptyTeamTrashResponse, true, sign),

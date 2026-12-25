@@ -187,7 +187,9 @@ describe("addresses that go on guessing one account's password", () => {
     const keys = lockKeys(SECRET, OWNER, HOME, new Date(t));
     expect("held" in (await reserveAttempts(db, keys, new Date(t)))).toBe(true);
     await clearAttempts(db, keys);
-    await db.orm.transaction((tx) => rememberNetwork(tx, keys.pair, new Date(t)));
+    const [u] = await db.sql`select id from users limit 1`;
+    const id = (u?.id as string | undefined) ?? (await newUser(setup(db), "someone@example.com")).userId;
+    await db.orm.transaction((tx) => rememberNetwork(tx, id, keys.pair, new Date(t)));
   };
 
   /** Every `every` ms nine new addresses join (45 tries, below the lock) and the old ones go on. How many still get a try at the end? */

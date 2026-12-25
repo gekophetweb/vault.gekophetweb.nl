@@ -7,7 +7,7 @@ import type { Mailer } from "../mail/mailer.js";
 import { KNOWN_NETWORK_DAYS } from "../security/lockout.js";
 
 /**
- * Sign-ins with the right master password that stop at the 2FA code. Someone who had the password learned there that it is
+ * Sign-ins, and account changes behind a session, with the right master password that stop at the 2FA code. Someone who had the password learned there that it is
  * right, and the owner never heard of it (security review 2026-12-25, eighth round). An honest sign-in on a new device
  * passes here too, just before the code is typed: so each is logged, and mailed only when no sign-in from that network
  * followed. That is looked at every few minutes from the activity log, so a restart loses nothing.
@@ -26,6 +26,14 @@ export async function codeMissing(deps: AppDeps, userId: string, req: AuditReq, 
     .from(loginKnownNetworks)
     .where(and(eq(loginKnownNetworks.pairHash, pair), knownSince(deps.clock())));
   await auditIn(deps.db.orm, userId, "login_code_missing", req, undefined, known.length > 0 ? undefined : { detail: pair });
+}
+
+/** The code came after all, from the same network `pair`: what `codeMissing` logged there needs no mail. */
+export async function codeGiven(deps: AppDeps, userId: string, pair: string): Promise<void> {
+  await deps.db.orm
+    .update(auditLog)
+    .set({ detail: null })
+    .where(and(eq(auditLog.userId, userId), eq(auditLog.event, "login_code_missing"), eq(auditLog.detail, pair)));
 }
 
 /** Mails the owners of the sign-ins that never got past the code, each at most once a day. */
@@ -65,7 +73,7 @@ export async function mailUnfinishedSignIns(db: Db, mailer: Mailer, now: Date): 
       await mailer.send(
         email,
         "Someone entered your master password",
-        "Someone entered your master password on a network your vault isn't used from, but didn't finish signing in: the two-factor code was missing or wrong. Your vault was not opened.\n\nIf this was you, you can ignore this message. If it wasn't, someone knows your master password: sign in and change it under Settings > Security, and never give your two-factor code to anyone who asks for it.",
+        "Someone entered your master password on a network your vault isn't used from, but didn't get further: the two-factor code was missing or wrong. Nothing was opened or changed.\n\nIf this was you, you can ignore this message. If it wasn't, someone knows your master password: sign in and change it under Settings > Security, and never give your two-factor code to anyone who asks for it.",
       );
     } catch (err) {
       console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

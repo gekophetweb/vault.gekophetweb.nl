@@ -16,7 +16,7 @@ import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAt
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
-import { inChangeTurn } from "../security/sync-gate.js";
+import { inChangeTurn, inSignupTurn } from "../security/sync-gate.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
 import { codeMissing } from "./unfinished-sign-in.js";
 import {
@@ -154,17 +154,19 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     const ip = clientIp(c);
     const recipient = emailHash(config.preloginSecret, `signup\n${email}`);
     const network = emailHash(config.preloginSecret, `signup\n${signupNetwork(ip)}`);
-    const out = await db.orm.transaction(async (tx): Promise<{ link: string } | "has_account" | "no_mail"> => {
+    const out = await inSignupTurn(deps.syncGate!, c, recipient, () => db.orm.transaction(async (tx): Promise<{ link: string } | "has_account" | "no_mail"> => {
       // Sign-ups of one address go one at a time: the mail count and "is there an account" hold until this commits.
       await lockOn(tx, recipient);
       // Over the limit nothing is kept either: a link nobody gets can't be confirmed. The answer says so, whether or not
       // the address has an account (both count alike), so someone signing up doesn't wait for a mail that won't come.
       if (!(await maySendSignupMail(tx, recipient, network, deps.clock()))) return "no_mail";
-      const [existing] = await tx
-        .select({ id: users.id, verified: users.emailVerifiedAt })
-        .from(users)
-        .where(emailEq(email))
-        .for("update");
+      // Without its lock first: an account's row can be held for long by its owner's own changes, and a sign-up has
+      // nothing to write there (security review 2026-12-25, ninth round).
+      const found = () => tx.select({ id: users.id, verified: users.emailVerifiedAt }).from(users).where(emailEq(email));
+      const [seen] = await found();
+      if (seen?.verified) return "has_account";
+      // Locked: its link may be confirmed, or the abandoned sign-up purged, right now.
+      const [existing] = seen ? await found().for("update") : [];
       if (existing?.verified) return "has_account";
       if (existing) {
         // Counts as new again: the purge of abandoned sign-ups must not take it from under this one.
@@ -181,7 +183,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning({ id: users.id });
       if (b.keys) await tx.insert(userKeys).values({ userId: row!.id, ...b.keys });
       return { link: await newVerification(tx, row!.id) };
-    });
+    }));
+    if (out instanceof Response) return out;
     if (out === "has_account") {
       await sendMail(
         email,
@@ -420,7 +423,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
       // This network now signs in for this email: the email-wide lock no longer refuses it (see reserveAttempts). Only
       // with the session: a sign-in that failed here made the network a known one, and the next, real one went out
       // without a mail (security review 2026-12-25, seventh round).
-      const network = await rememberNetwork(tx, keys.pair, now);
+      const network = await rememberNetwork(tx, u.id, keys.pair, now);
       const first = await tx
         .update(users)
         .set({ signedInBefore: true })

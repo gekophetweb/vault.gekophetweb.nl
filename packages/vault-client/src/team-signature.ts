@@ -10,5 +10,8 @@ export const withTeamSignatures = (api: AccountApi, sign: TeamChangeSigner): Acc
   confirmMember: (id, userId, b) => api.confirmMember(id, userId, b, sign),
   reconfirmMember: (id, userId, b) => api.reconfirmMember(id, userId, b, sign),
   emptyTeamTrash: (id, b) => api.emptyTeamTrash(id, b, sign),
+  removeMember: (id, userId) => api.removeMember(id, userId, sign),
+  suspendMember: (id, userId) => api.suspendMember(id, userId, sign),
+  unsuspendMember: (id, userId) => api.unsuspendMember(id, userId, sign),
   setMemberRole: (id, userId, b) => api.setMemberRole(id, userId, b, sign),
 });
