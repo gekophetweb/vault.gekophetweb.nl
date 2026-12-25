@@ -149,7 +149,7 @@ export function OwnVaultsToAccept({ account, vaults, onDone }: { account: VaultA
               {asking === v.id && (
                 <div role="alertdialog" aria-labelledby={`own-${v.id}`}>
                   <p id={`own-${v.id}`} className="notice notice-danger">
-                    Only continue if you made this vault yourself. This device can&apos;t tell: whoever runs the server could have made it up, with a name you
+                    Only continue if you made this vault yourself. This device can&apos;t tell: whoever runs the server, or someone who was signed in to your account, could have made it up, with a name you
                     know, and would then read everything you save in it. Once it is open, check that the items you expect are there before you save anything.
                   </p>
                   <div className="actions actions-tight">

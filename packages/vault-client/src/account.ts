@@ -2927,7 +2927,7 @@ export class VaultAccount {
   /**
    * Vaults only this user is in, whose key opens with theirs, that stay closed because the account's list of teams and
    * vaults has no key for them: that list was lost (a stolen session can overwrite it: security review 2026-12-25,
-   * eighth round), and there is no one to check with. Only `acceptOwnVault` opens one: the server could make up a vault,
+   * eighth round), and there is no one to check with. Only `acceptOwnVault` opens one: the server, or that session, could make up a vault,
    * and seal a key it knows, just as well.
    */
   async ownVaultsToAccept(): Promise<OwnVaultToAccept[]> {
