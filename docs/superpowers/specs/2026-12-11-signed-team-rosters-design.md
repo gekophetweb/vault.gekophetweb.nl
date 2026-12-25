@@ -409,7 +409,9 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   left holds the current key (same as today, teams spec §6.5.3).
 - **A removed admin with a hostile server.** A device that was never shown the list that removed an admin still
   trusts that admin's signature, so the two together can sign more lists for that device alone. It ends when
-  the device sees the real list (a conflict, and a new check). The same holds for a check: the right digits prove
+  the device sees the real list: the list that removed the admin takes the place of one they signed, which is a conflict and
+  asks for a new check. A device recognises this up to 100 lists back. One that took such a list before this was added
+  (December 2026) and restarted since has to sign out and in, and check again. The same holds for a check: the right digits prove
   who a person is, not that they are still an admin. The apps warn when the admin to check with wasn't an admin
   in the last list verified on the device, isn't the one the account checked with before, or is that one while nothing
   on the device connects the check to the list the account verified last (`trust.s`/`h`): also when the server only
@@ -588,3 +590,21 @@ sets `REQUIRE_SIGNED_ROSTERS=true` once 0.1.23 is deployed (docs/deploy.md).
   being removed. The member only saw "Waiting for an admin to check your new key". Now their device says the list has a
   key for them that isn't theirs (LISTED_WITH_OTHER_KEYS), doesn't call it waiting, and takes no new team key. The key it
   holds stays usable. A former key of the user's own stays a normal state.
+
+## Security review changes, 2026-12-25, eighth round
+
+Changes §5.4 and §8.
+
+- **Who a member checks with is one rule,** also for a member who never checked (`checkPartner`): the admin the team waits for or was
+  checked with before, else the signer of the first list with this member, else the signer of the newest list; the first of them who
+  is still an admin in the newest list.
+- **A removal first stops the person's access, then fetches the lists again,** so the key change builds on their last list. The server
+  still lets a removal replace lists by the person removed.
+- **A device that had taken such a replaced list closes the team as a conflict** and asks for a new check (`forkedFrom`). Only for a list
+  that opens, is a valid signed step from a list it knows by hash, changes the team key and leaves out the signer of the list it
+  replaces. It never takes the other list by itself, and junk closes nothing. For that check the newest list may have a lower
+  number than the one verified before, but not lower than where the two histories part.
+- **Lists after an admin's hand-over that don't open don't prevent their removal.** The server refuses to replace a list by someone who
+  stays. The admin to remove is shown apart from the one to check with.
+- **An account's own unreadable lists** (made with a stolen session) are replaced by its next signed key change (`ownListBroken`), never
+  below the list the account verified last.

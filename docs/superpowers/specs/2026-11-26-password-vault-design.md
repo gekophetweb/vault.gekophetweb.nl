@@ -196,6 +196,7 @@ POST /api/auth/end-session (the session's sign-out token, no sign-in)
 POST /api/account/password     POST /api/account/2fa        DELETE /api/account
 GET  /api/account/sessions     DELETE /api/account/sessions/:id (this session or an older one)
 POST /api/account/sessions/:id/revoke (any, with the password)      POST /api/account/empty-trash (with the password)
+GET  /api/account/space-lists (earlier ones)                        POST /api/account/signs-team-changes (signed)
 GET  /api/sync
 PUT  /api/folders/:id          DELETE /api/folders/:id
 PUT  /api/items/:id            DELETE /api/items/:id        POST /api/items/:id/restore
@@ -446,7 +447,9 @@ have had the vault open or held the recovery key. The master password stays.
   every message under ZIP-215, never verifies.
 - **Accepted limit: pre-login settings.** Pre-login answers an unknown email with the default KDF settings and a
   made-up salt that stays the same for that email. An account whose settings differ from the default (made with older
-  or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away.
+  or stronger ones) can be told apart from an unknown email that way. The salt gives nothing away to who asks once. Who asks
+  now and then sees a real one change with the password, or appear at the sign-up *(eighth round, 2026-12-25)*: the app needs
+  it before it can prove anything, so this is accepted.
 - **Accepted limit: Argon2 cost.** The client refuses settings below its floor, but within it the cost is the
   server's choice: a hostile server can keep it at the floor.
 
@@ -1009,3 +1012,53 @@ Apps:
 - **No "Open" for an address that hides its host** (`hidesHost`), in the extension and on Android, and the host it opens is shown below the
   buttons.
 - **Android always says which folders are a team's,** also on the closed button and read aloud.
+
+## Security review changes, 2026-12-25, eighth round: login and teams
+
+Report: `docs/audits/2026-12-25-security-audit-8.md`. Migration `0029`.
+
+Sign-in and sessions:
+
+- **One change of an account at a time** (`inChangeTurn`): password, recovery, 2FA, ending sessions, emptying the trash, deleting the
+  account, the commit of a key change and the sign-in itself. They lock the user's row, and waiting for it held a database connection
+  each. Argon2 runs before the turn. It isn't the turn for writes, which a session without the password could fill, and the two never
+  nest.
+- **"New sign-in" mails.** `users.signed_in_before` says whether it is the first; the activity log is only kept for a year. A session
+  remembers its network (`network_hash`), and ending it from another one, or a password or key change, marks that network
+  (`login_known_networks.mail_again`): the next sign-in there is mailed. It stays exempt from the email-wide lock, or this could keep
+  the owner out.
+- **A weekly total of tries per email** (`LockKeys.total`), next to the email-wide count, that a sign-in doesn't start over. From 50
+  on, a network that used up its own share gets one try per 24 hours of rest. One that didn't is never refused by it, so an outsider
+  can't use it against the owner's new network. *Residual:* an owner who typed five wrong passwords there falls under it.
+- **The right password without the right 2FA code** is logged (`login_code_missing`). Every five minutes the server looks for ones older
+  than 15 minutes, from a network the owner doesn't use, that no sign-in followed, and mails at most once a day.
+- **A failed or cancelled sign-in removes what it wrote** when the device held nothing of that user (`nothingHeld`). Otherwise all of it
+  stays, queued changes included.
+- **Android forgets the former server's tokens** at a change of server, keeps the sign-out token, and ends the session before at a sign-in.
+- **Web: a sign-out also ends the session whose tokens it removes,** and waits for an unlock under way.
+
+Stolen sessions:
+
+- **Changes to a team are signed** (`X-Team-Signature`, `signTeamChange`): key change, confirm, re-confirm, role, name, notes, allowed networks
+  and emptying the trash. The Ed25519 signature is over a fixed label, the user, method, path, and the hashes of the access token and
+  the body, so a copied request ends with its token. The first valid one sets `users.signs_team_changes`; from then on an unsigned one
+  gets `426 upgrade_required` and a wrong one `403 signature_invalid`. The app sends that first one at its first sync
+  (`POST /api/account/signs-team-changes`). A signed key change may replace lists the caller's own account added
+  (`replaceOwnRosters`), which is how an admin's app gets past a junk one.
+- **Earlier space lists are kept:** see the fresh-device rollback design. `acceptOwnVault` opens a vault only the user is in when its list is
+  lost, only after they say it is theirs: the server could have made it up.
+- **Teams that don't open** (`teamsThatDontOpen`) are listed with Delete or Leave, only when the sealed key is there and fails.
+- **Emptying the trash names the revision the device saw** (`revision`); rows changed after it stay.
+
+Teams and items:
+
+- **Rows of a team that no key opens** can be named by an admin when emptying its trash, with the password and the team's current key
+  version. Only a device that trusts the team, on that key and just synced, names any.
+- **An admin can hold a team's writes** (`POST /api/teams/:id/hold-writes`, always signed) after a second refused key change: 30 seconds, more
+  for a big team, a minute's gap after it, 12 an hour. Others get `429 rate_limited`, which every app retries.
+- **Who checks, replaced lists and removing an admin:** signed member lists design, §5.4 and §8.
+- **At most 8 KB of unknown fields in an item** (`MAX_UNKNOWN_BYTES`), at their written size, the smallest first, the same on reading and
+  writing. A save that doesn't fit is refused at once (`item_too_large`), after leaving out the largest old passwords if that helps.
+- **The extension's list holds no secrets** and at most 10,000 rows, the user's own first. `item` fetches one in full.
+- **An address that hides its host never matches a site** (`hidesHost`, now in `core`), nor does one with letters outside ASCII. Android shows and
+  opens such a host as `xn--`.
