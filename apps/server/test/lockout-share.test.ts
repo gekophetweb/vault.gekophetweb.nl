@@ -6,7 +6,9 @@ const { db } = withTestDb();
 const START = 2900 * EMAIL_WEEK_MS;
 
 describe("what a network adds to the email-wide lock in a week (security review 2026-12-23)", () => {
-  const counted = async () => (await db.sql`select counted from login_email_shares`).map((r) => r.counted as number);
+  /** Without the week's total of all networks (LockKeys.total), which is kept next to them. */
+  const totals = [START, START + EMAIL_WEEK_MS].map((at) => lockKeys("secret", "a@example.com", undefined, new Date(at)).total);
+  const counted = async () => (await db.sql`select counted from login_email_shares where share_hash <> all(${totals})`).map((r) => r.counted as number);
   const attempt = (ip: string, at: number) => reserveAttempts(db, lockKeys("secret", "a@example.com", ip, new Date(at)), new Date(at));
 
   it("a try that is given back isn't counted; the rest stop at the network's own limit, also with a day in between", async () => {

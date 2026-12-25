@@ -15,7 +15,7 @@ import { inChangeTurn, inWriteTurn } from "../security/sync-gate.js";
 import type { Tx } from "../vault/revision.js";
 import { emptyPersonalTrash } from "../vault/purge.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
-import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { LOCK_AFTER, clearFailures, emailHash, lockedFor, mailAgainFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
@@ -131,10 +131,7 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       const busy = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u);
         await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
-        await tx
-          .update(sessions)
-          .set({ revokedAt: deps.clock() })
-          .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
+        await endOtherAccess(tx, u.id, null, deps.clock());
       });
       if (busy) return { res: busy, failed: false };
       // Also when the challenge step was skipped (no recovery_started): the owner hears the recovery key was used.
@@ -345,6 +342,16 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
+  /** Ends session `id` from session `by`; false when it was over already. The next sign-in from its network is mailed again. */
+  const endSession = async (tx: Tx, id: string, userId: string, by: string): Promise<boolean> => {
+    const [ended] = await tx.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, userId)).returning({ network: sessions.networkHash });
+    if (!ended) return false;
+    if (id === by) return true;
+    const [own] = await tx.select({ network: sessions.networkHash }).from(sessions).where(eq(sessions.id, by));
+    await mailAgainFor(tx, [ended.network], own?.network ?? null);
+    return true;
+  };
+
   const noSession = (c: Context) => fail(c, 404, "not_found", "Session not found");
   const ofUser = (id: string, userId: string) => and(eq(sessions.id, id), eq(sessions.userId, userId), isNull(sessions.revokedAt));
 
@@ -365,8 +372,8 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (target.createdAt.getTime() > own.createdAt.getTime()) {
       return fail(c, 403, "password_required", "That device signed in after this one: enter your master password to sign it out");
     }
-    const rows = await db.orm.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, userId)).returning({ id: sessions.id });
-    if (rows.length === 0) return noSession(c);
+    // Doesn't touch the user's row, so it needs no turn: signing a device out never waits behind other requests.
+    if (!(await db.orm.transaction((tx) => endSession(tx, id.toLowerCase(), userId, c.get("sessionId"))))) return noSession(c);
     await audit(db, userId, "session_revoked", auditReq(c, config.preloginSecret));
     return c.body(null, 204);
   });
@@ -386,10 +393,10 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       const ended = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return tx.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, u.id)).returning({ id: sessions.id });
+        return endSession(tx, id.toLowerCase(), u.id, c.get("sessionId"));
       });
       if (ended instanceof Response) return { res: ended, failed: false };
-      if (ended.length === 0) return { res: noSession(c), failed: false };
+      if (!ended) return { res: noSession(c), failed: false };
       await audit(db, u.id, "session_revoked", auditReq(c, config.preloginSecret));
       return { res: c.body(null, 204), failed: false };
     }, SIGNED_IN);
