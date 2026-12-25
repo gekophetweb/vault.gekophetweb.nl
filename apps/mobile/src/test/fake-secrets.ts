@@ -24,6 +24,16 @@ export class FakeSecrets implements Secrets {
     this.values.delete(`refresh.${userId}`);
   };
 
+  getSignOutToken = async (userId: string): Promise<string | null> => this.values.get(`signout.${userId}`) ?? null;
+
+  setSignOutToken = async (userId: string, token: string): Promise<void> => {
+    this.values.set(`signout.${userId}`, token);
+  };
+
+  deleteSignOutToken = async (userId: string): Promise<void> => {
+    this.values.delete(`signout.${userId}`);
+  };
+
   /** setBiometricKey calls, and whether they fail (after deleting the old key, as the native module does). */
   setCalls = 0;
   failSet = false;

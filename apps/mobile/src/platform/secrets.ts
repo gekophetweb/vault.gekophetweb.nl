@@ -11,6 +11,10 @@ export interface Secrets {
   getRefreshToken(userId: string): Promise<string | null>;
   setRefreshToken(userId: string, token: string): Promise<void>;
   deleteRefreshToken(userId: string): Promise<void>;
+  /** The session's sign-out token: it can end that session at the server and do nothing else. */
+  getSignOutToken(userId: string): Promise<string | null>;
+  setSignOutToken(userId: string, token: string): Promise<void>;
+  deleteSignOutToken(userId: string): Promise<void>;
 
   /**
    * Stores `key` encrypted with a Keystore key that only a strong (class 3) biometric unlocks, for
