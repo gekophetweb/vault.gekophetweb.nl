@@ -12,7 +12,6 @@ export {
   VAULT_KEY_CHANGE_NEEDED,
   VaultStorageError,
   filterItems,
-  hidesHost,
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,
@@ -24,6 +23,7 @@ export {
   type VaultOptions,
   type VaultStatus,
 } from "./vault.js";
+export { hidesHost } from "@vault/core";
 export { personalCrypto, spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 export {
   MemoryStorage,
