@@ -75,7 +75,15 @@ Settings > Security, with the password and the 2FA code. A device that had a sig
 
 ## Tested
 
-TESTED
+Each fix has regression tests, 19 new test files in all. Every one of these passed on the final code:
+
+- 3,259 unit and integration tests: server 722, web 493, extension 381, Android 390, `vault-client` 756, `core` 462, `api-client` 55
+- 214 tests of the Android screens
+- type checks, lint, the React version check, and the Chrome, Firefox, web and server builds
+
+Not all in one run: with everything running at once, slow tests of the server, `vault-client` and the web app ran out of time. They passed when
+run again with less at the same time. The 12 tests of `static.test.ts` need symlinks, which this Windows account may not make, and ran in
+a Linux container.
 
 ## Not covered
 

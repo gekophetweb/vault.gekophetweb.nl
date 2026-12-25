@@ -14,7 +14,8 @@ import type { Tx } from "../vault/revision.js";
 export const SPACE_LISTS_KEPT_MS = 35 * 86_400_000;
 /**
  * Kept of each day (UTC) of what each session wrote, so what a stolen one writes never takes the place of the owner's own
- * lists (security review 2026-12-25, ninth round; a new session takes the password): the first FIRST_OF_DAY lists that were replaced, which nothing that comes later pushes out, and
+ * lists (security review 2026-12-25, ninth round; a new session takes the password): the first FIRST_OF_DAY lists that
+ * were replaced, which nothing that comes later pushes out, and
  * the LONGEST_OF_DAY that were the current one longest, so the last list of a busy day isn't lost to a burst after it.
  */
 export const FIRST_OF_DAY = 4;
