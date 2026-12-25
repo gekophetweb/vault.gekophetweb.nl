@@ -295,10 +295,17 @@ export type TeamAwaitingCheck = {
   /** `admin`'s email, once the team's admins were fetched (on `sync`). Shown only. */
   adminEmail?: string;
   /**
-   * Closed at a list in which `admin` gave themselves another signing key, and this user is an admin too: instead of
-   * checking with them, `remove` takes them out of the team, which opens it again.
+   * Closed at a list in which `handoverAdmin` gave themselves another signing key, and this user is an admin too: instead
+   * of the check, `remove` takes them out of the team, which opens it again.
    */
   canRemove?: true;
+  /**
+   * Whom `canRemove` is about. Not always `admin`: such a list can also say they are no admin any more, and the check is
+   * then with somebody else (security review 2026-12-25, eighth round).
+   */
+  handoverAdmin?: string;
+  /** `handoverAdmin`'s email, like `adminEmail`. */
+  handoverAdminEmail?: string;
 };
 
 type MembersList = Awaited<ReturnType<AccountApi["listMembers"]>>;
@@ -718,12 +725,12 @@ export class VaultAccount {
       if (!s.confirmed || s.rejoin) continue;
       const state = s.trustState;
       if (state === "conflict" || ((state === "waiting_check" || state === "unverifiable") && !s.vault)) {
-        const canRemove = s.handover?.replaceable && s.checkAdmin === s.handover.admin && this.adminBeforeHandover(s);
+        const removable = s.handover?.replaceable && s.handover.admin !== this.userId && this.adminBeforeHandover(s) ? s.handover.admin : undefined;
         out.push({
           id: s.id,
           trustState: state,
           ...(s.checkAdmin !== undefined ? { admin: s.checkAdmin, ...this.emailOf(s.id, s.checkAdmin, "adminEmail") } : {}),
-          ...(canRemove ? { canRemove: true as const } : {}),
+          ...(removable !== undefined ? { canRemove: true as const, handoverAdmin: removable, ...this.emailOf(s.id, removable, "handoverAdminEmail") } : {}),
         });
       }
     }
@@ -1850,6 +1857,9 @@ export class VaultAccount {
     /** The list the code is tied to and the team is rooted on. */
     const newest = pick === "newest" ? list : await s.newestFrom(ctx, rosters, list, new RosterTrust(teamId, me, this.ownFormer));
     if (!newest) return this.checkAgain(teamId, mine, gen, "newest");
+    // One rule for who checks (TeamSpace.checkPartner): once the admin of the first list is gone, it is whoever signed the
+    // newest, whose app offers this member the check (security review 2026-12-25, eighth round).
+    if (pick === "first_with_me" && (await s.checkPartner(ctx, newest, admin)) !== admin) return this.checkAgain(teamId, mine, gen, "newest");
     const { seq } = newest.body;
     const h = await rosterHash(newest);
     // The team's admins by email (R38); "" when they can't be fetched now.
@@ -1873,6 +1883,7 @@ export class VaultAccount {
           if (!this.lists.setTrust(teamId, trust)) throw new VaultError("unknown_team", "Accept the invite to this team first");
           space.roster ??= new RosterTrust(teamId, me, this.ownFormer);
           space.roster.rootAt(newest, trust);
+          await space.linksFrom(ctx, trust, rosters);
           await this.activate(space);
           await this.saveCache();
           this.emit();
@@ -1903,7 +1914,11 @@ export class VaultAccount {
 
   /** Whether a list of `seq` is older than the newest one this account verified for the team (`trust.s`, or before a new check: `teamListFloor`). */
   private belowVerified(teamId: string, seq: number): boolean {
-    const s = this.lists.entry(teamId)?.trust?.s;
+    const trust = this.lists.entry(teamId)?.trust;
+    // An admin signed another list in the place of one verified here (TeamSpace.fork), which can leave fewer of them: the
+    // check, tied to the newest by its hash, says which history is the team's.
+    const fork = this.spaces.get(teamId)?.fork;
+    const s = fork && fork.at === trust?.at && trust.s !== undefined ? Math.min(fork.seq, trust.s) : trust?.s;
     const floor = this.lists.teamListFloor(teamId);
     return s === undefined ? floor > 0 && seq <= floor : seq < Math.max(s, floor);
   }
@@ -2595,6 +2610,14 @@ export class VaultAccount {
     // can't make an unfinished removal vanish by giving them access back and saying no key change is owed.
     await this.rememberRemoval(teamId, removing);
     const notDone = (why: string) => (stopped ? `They can no longer open this team, but they aren't fully removed yet: ${why}` : why);
+    // Stopped, they add no more lists. The one they added last may not be known here yet: the key change builds on it. In its
+    // place instead, it left whoever had taken that list on the old team key (security review 2026-12-25, eighth round).
+    if (stopped) {
+      await this.refreshTeams().catch((e: unknown) => {
+        if (!(e instanceof ApiError) || e.code === "unauthorized") throw e;
+        throw new VaultError(e.code, notDone(e.message));
+      });
+    }
     if (this.spaces.get(teamId)?.handover) {
       // Their own hand-over closed the team: opened again on the list before it, now that they are being removed.
       await this.exclusive(async () => {
@@ -3111,9 +3134,13 @@ export class VaultAccount {
     const signed = s.seenSigned;
     // Nor does it end the wait for a check with an admin who handed over.
     const handover = s.handover;
+    // Nor the one after another list took the place of a trusted one.
+    const { fork, links } = s;
     await s.wipe(this.storage, this.userId);
     s.seenSigned = signed;
     s.handover = handover;
+    s.fork = fork;
+    s.links = links;
     s.vault = null;
     s.vaultVersion = null;
     s.anchorMismatch = false;
@@ -3494,6 +3521,8 @@ export class VaultAccount {
       for (const id of seenSigned) if (!held.has(id)) this.droppedSigned.add(id);
       const handovers = new Map((cached.handovers ?? []).map(({ teamId, ...mark }) => [teamId, mark]));
       for (const [id, mark] of handovers) if (!held.has(id)) this.droppedHandovers.set(id, mark);
+      const links = new Map((cached.listLinks ?? []).map(({ teamId, ...l }) => [teamId, l]));
+      const forks = new Map((cached.forks ?? []).map(({ teamId, ...f }) => [teamId, f]));
       const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
       for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
       this.checkLevels.load(cached.checkLevels ?? []);
@@ -3507,6 +3536,8 @@ export class VaultAccount {
         s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
         s.seenSigned = seenSigned.has(d.id);
         s.handover = handovers.get(d.id) ?? null;
+        s.links = links.get(d.id) ?? null;
+        s.fork = forks.get(d.id) ?? null;
         s.ownEntryError = ownErrors.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
@@ -3580,6 +3611,8 @@ export class VaultAccount {
         ...[...this.droppedHandovers].map(([teamId, mark]) => ({ teamId, ...mark })),
         ...[...this.spaces.values()].flatMap((s) => (s.handover ? [{ teamId: s.id, ...s.handover }] : [])),
       ],
+      listLinks: [...this.spaces.values()].flatMap((s) => (s.links ? [{ teamId: s.id, ...s.links }] : [])),
+      forks: [...this.spaces.values()].flatMap((s) => (s.fork ? [{ teamId: s.id, ...s.fork }] : [])),
       ownEntryErrors: [
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),

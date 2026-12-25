@@ -18,10 +18,24 @@ import {
   type TeamTrust,
   type UserKeys,
 } from "@vault/core";
-import { ROSTER_UNTRUSTED, RosterTrust, UNAVAILABLE, canonicalKey, listedEntry, openList, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
+import {
+  HANDOVER_CHANGED,
+  ROSTER_UNTRUSTED,
+  RosterTrust,
+  SIGNER_LEFT_OUT,
+  UNAVAILABLE,
+  canonicalKey,
+  listedEntry,
+  openList,
+  type RosterListDto,
+  type RosterTrustResult,
+} from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { DroppedRow, HandoverMark, VaultStorage } from "./storage.js";
+import type { DroppedRow, ForkMark, HandoverMark, ListLinks, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
+
+/** How many lists back from the trusted one are remembered (TeamSpace.links): more than an admin plausibly adds in a row. */
+const MAX_LINKS = 100;
 
 /**
  * What a team's list says wrong about this user's own keys. `list`: the one that raised it, when no check vouches for the
@@ -287,6 +301,19 @@ export class TeamSpace {
    * is none or it doesn't list this user. Shown only (VaultAccount.teamsAwaitingReconfirm): nothing is trusted from it.
    */
   handover: HandoverMark | null = null;
+  /**
+   * The trusted list and the ones before it by their hashes, each vouched for by the next one's `prevHash`: how this device
+   * recognises where another list branches off (`forkedFrom`). Persisted (CachedTeams.listLinks).
+   */
+  links: ListLinks | null = null;
+  /**
+   * Closed ("conflict"): an admin signed another list in the place of one trusted here, as a removal does with the last
+   * lists of the admin it removes. Neither history is taken over the other until the user's next check. Persisted
+   * (CachedTeams.forks).
+   */
+  fork: ForkMark | null = null;
+  /** Who a member without a check is told to check with, and the newest list and key offer that was worked out from. */
+  private partner: { of: string; admin: string } | null = null;
   /** Requests for the member lists in a row that broke off right after the server had answered. */
   private listsDropped = 0;
   /** Closed: no key held here and the device isn't vouched for yet (ActivateContext.unvouched). */
@@ -565,6 +592,10 @@ export class TeamSpace {
     // The account's own check, or none: a list this account signed itself can root the team (R37).
     const mine = !trust || trust.a === ctx.userId;
     try {
+      if (this.fork) {
+        if (trust?.at === this.fork.at) return this.setForked(this.fork, at());
+        this.fork = null;
+      }
       if (sc.conflict(this.id)) {
         // Against the account's own check, a list it signed itself that reaches `s` clears it (R44).
         if (!(trust && mine && (await this.selfRootClears(ctx, sc, trust, keyFor)))) return this.trustConflict(trust, at(), ctx.userId);
@@ -612,21 +643,115 @@ export class TeamSpace {
     return isAdmin(first) ? first : newest.body.signer;
   }
 
-  /** True when every list of `lists` from `seq` on opens here and is signed by `admin`. */
+  /**
+   * True when `admin` signed every list of `lists` from `seq` on that opens here. One that doesn't open under its key is
+   * theirs or another admin's, which only the server can tell: it refuses a key change in the place of a list by someone who
+   * stays. Counted as someone else's, one unreadable list kept its admin from ever being removed (security review
+   * 2026-12-25, eighth round).
+   */
   private async allSignedBy(admin: string, lists: readonly RosterListDto[], seq: number, keyFor: (v: number) => Promise<Uint8Array | null>): Promise<boolean> {
     for (const l of lists) {
       if (l.seq < seq) continue;
       const key = await keyFor(l.keyVersion);
-      if ((key ? await openList(this.id, l, key) : null)?.body.signer !== admin) return false;
+      if (!key) return false;
+      const list = await openList(this.id, l, key);
+      if (list && list.body.signer !== admin) return false;
     }
     return true;
+  }
+
+  /** Closed at another history an admin signed (`fork`). */
+  private setForked(fork: ForkMark, at: string): void {
+    this.trustState = "conflict";
+    this.checkAdmin = fork.with;
+    if (this.lastError?.code !== TEAM_TRUST_CONFLICT) this.lastError = { code: TEAM_TRUST_CONFLICT, message: TRUST_CONFLICT_MESSAGE, at };
+  }
+
+  /** Keeps where the trusted list came from (`links`), as far back as `lists` and what was kept before show it. */
+  private async keepLinks(trust: TeamTrust, lists: readonly RosterListDto[], keyFor: (v: number) => Promise<Uint8Array | null>): Promise<void> {
+    const now = this.roster?.current();
+    if (!now) return;
+    const { seq, prevHash, signer } = now.body;
+    const hash = await rosterHash(now);
+    const old = this.links?.at === trust.at ? this.links : null;
+    if (old?.seq === seq && old.lists[0]?.h === hash) return;
+    const links: ListLinks["lists"] = [{ h: hash, by: signer }];
+    for (let k = seq - 1, h = prevHash; h !== null && k > 0 && links.length < MAX_LINKS; k--) {
+      const i = old ? old.seq - k : -1;
+      if (i >= 0 && old!.lists[i]?.h === h) {
+        links.push(...old!.lists.slice(i, i + MAX_LINKS - links.length));
+        break;
+      }
+      const l = lists.find((x) => x.seq === k);
+      const key = l && (await keyFor(l.keyVersion));
+      const list = l && key ? await openList(this.id, l, key) : null;
+      if (!list || (await rosterHash(list)) !== h) {
+        links.push({ h });
+        break;
+      }
+      links.push({ h, by: list.body.signer });
+      h = list.body.prevHash;
+    }
+    this.links = { at: trust.at, seq, lists: links };
+  }
+
+  /** `keepLinks` for a list just rooted by a check, from the `lists` it was made on (VaultAccount.checkAgain). */
+  async linksFrom(ctx: ActivateContext, trust: TeamTrust, lists: readonly RosterListDto[]): Promise<void> {
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const derived = new Map<number, Uint8Array>();
+    try {
+      await this.keepLinks(trust, lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null));
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
+   * Whether the server has another list than one trusted here, signed by an admin of the list both come from: the mark to
+   * close the team with, else null. The server lets a removal take the place of the removed admin's last lists, and a device
+   * that had taken those stayed on the old team key for good, without a word (security review 2026-12-25, eighth round).
+   * Only a list that opens and is a valid step from one this device knows by its hash (`links`) counts, which nobody can
+   * make without an admin's signing key: junk, or a list that follows from nothing, closes no team (R43, R44). And only one
+   * that changes the team key and leaves out who signed the list it replaces, as the server lets nothing else take its place:
+   * a list a removed admin still signs can't take the place of the one that removed them.
+   */
+  private async forkedFrom(
+    ctx: ActivateContext,
+    sc: SignedContext,
+    trust: TeamTrust,
+    keyFor: (v: number) => Promise<Uint8Array | null>,
+  ): Promise<ForkMark | null> {
+    const links = this.links;
+    if (!links || links.at !== trust.at) return null;
+    const lists = await sc.rosters(this.id, Math.max(0, links.seq - links.lists.length)).catch(() => null);
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    let before: SignedRoster | null = null;
+    for (const l of [...(lists ?? [])].sort((x, y) => x.seq - y.seq)) {
+      const trusted = links.lists[links.seq - l.seq];
+      if (trusted === undefined) continue;
+      const key = await keyFor(l.keyVersion);
+      const list = key ? await openList(this.id, l, key) : null;
+      if (!list) return null;
+      if ((await rosterHash(list)) === trusted.h) {
+        before = list;
+        continue;
+      }
+      if (!before || trusted.by === undefined || listedEntry(list, trusted.by) || list.body.keyVersion === before.body.keyVersion) return null;
+      if (!(await verifyRosterStep(before, list, key!)).ok) return null;
+      const newest = await this.openListOf(ctx, lists!, "newest");
+      newest?.key.fill(0);
+      const admin = await this.checkPartner(ctx, newest?.list ?? list, trust.a);
+      return { seq: l.seq, at: trust.at, ...(admin === ctx.userId ? {} : { with: admin }) };
+    }
+    return null;
   }
 
   /**
    * No check for the team yet. A list this account signed itself roots it (`selfRoot`): the trust it gives is
    * recorded (`selfRooted`, at SELF_ROOT_AT) and returned. Else (design §5.6.3–§5.6.4, a member of a team switched over): a key
    * held here stays usable, nothing new is taken, and the admin to check with signed the first list that holds
-   * this user (named here only to be shown; the check itself verifies that list). When that admin would be this
+   * this user, or, once that one is no admin any more, the newest (`checkPartner`; named here only to be shown, the
+   * check itself verifies the lists). When that admin would be this
    * user, there is nobody to check with: "unverifiable". Returns undefined when the team isn't rooted.
    */
   private async rootWithoutCheck(
@@ -657,8 +782,28 @@ export class TeamSpace {
     }
     rt.clear();
     const signer = await this.startingSigner(ctx, sc, lists);
-    this.setWaiting(signer, ctx.userId);
+    this.setWaiting(await this.firstPartner(ctx, sc, signer, lists), ctx.userId);
     return undefined;
+  }
+
+  /**
+   * `checkPartner` for a member who never checked, whose first list `signer` signed: a member whose first admin was gone
+   * was sent to them all the same, while the app of the admin who is left offered the check (security review 2026-12-25,
+   * eighth round). Worked out again when the server names a newer list; `signer` while that can't be read.
+   */
+  private async firstPartner(ctx: ActivateContext, sc: SignedContext, signer: string | undefined, fetched: RosterListDto[] | null): Promise<string | undefined> {
+    if (signer === undefined || signer === ctx.userId) return signer;
+    const of = `${this.dto.rosterSeq ?? 0}:${this.pending?.keyVersion ?? 0}`;
+    if (this.partner?.of === of) return this.partner.admin;
+    const lists = fetched ?? (await sc.rosters(this.id, 0).catch(() => null));
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    const newest = lists && (await this.openListOf(ctx, lists, "newest"));
+    if (!newest) return signer;
+    newest.key.fill(0);
+    const admin = await this.checkPartner(ctx, newest.list, signer);
+    if (admin === ctx.userId) return signer;
+    this.partner = { of, admin };
+    return admin;
   }
 
   /**
@@ -928,9 +1073,17 @@ export class TeamSpace {
         return;
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      await this.keepLinks(trust, lists, keyFor);
+      // Nothing here follows from what is trusted, or commits to the key offered: another list may have taken its place.
+      const stuck =
+        result.state === "broken"
+          ? result.reason !== "unreadable" && result.reason !== SIGNER_LEFT_OUT && result.reason !== HANDOVER_CHANGED
+          : result.state === "trusted" && d !== null && rt.commitFor(d.keyVersion ?? 0) === undefined;
+      if (stuck) this.fork = await this.forkedFrom(ctx, sc, trust, keyFor);
       // However the walk ended, and also a list that isn't the newest any more: the team's key of that time went to the
       // keys it held.
       for (const l of rt.lastTaken()) this.sentToOldKey(sc, l);
+      if (this.fork) return this.setForked(this.fork, at());
       if (result.state === "conflict") {
         sc.noteConflict(this.id);
         this.trustConflict(trust, at(), ctx.userId);
@@ -1589,6 +1742,9 @@ export class TeamSpace {
     this.checkedAnchor = null;
     this.seenSigned = false;
     this.handover = null;
+    this.links = null;
+    this.fork = null;
+    this.partner = null;
     this.selfConflict = false;
     this.roster = null;
     this.trustState = "legacy";
