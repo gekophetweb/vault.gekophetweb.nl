@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { and, eq, lt, lte, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import type { Tx } from "../vault/revision.js";
 import { loginAttempts, loginEmailShares, loginKnownNetworks } from "../db/schema.js";
@@ -28,6 +28,12 @@ export const MAX_LOCK_S = 3600;
  * LOCK_AFTER to it, an IPv6 site LOCK_AFTER_SITE. Without that week, a few networks taking turns would each start over
  * after DECAY_HOURS while the email-wide counter never did, and six addresses could keep an owner locked out of every new
  * network (security review 2026-12-23). Now reaching the lock takes ten addresses (four sites), and holding it dozens.
+ *
+ * The owner's sign-in starts that counter over, so an outsider can't hold the lock against an owner who signs in now and
+ * then. The week's total (`LockKeys.total`) isn't started over: from LOCK_AFTER_EMAIL on, a network that used up its own
+ * part of it gets one more try after each DECAY_HOURS of rest, no longer one an hour. Without that, nine more addresses
+ * could join after every sign-in, and every week, and all of them went on guessing (security review 2026-12-25, eighth
+ * round). Networks that didn't use up their part, such as a new one of the owner's, are never refused by the total.
  */
 export const EMAIL_WEEK_MS = 7 * 86_400_000;
 /** The counter restarts when the last counted attempt is older than this. */
@@ -125,9 +131,9 @@ export async function purgeLoginAttempts(db: Db, now: Date): Promise<number> {
 /**
  * The counters one attempt goes against: this email from this network, from this IPv6 site (null for IPv4 and for an
  * unknown address, where it would be the network again), and from anywhere this week. `share`: what this network (or
- * site) added to the last one this week.
+ * site) added to the last one this week; `total`: what all of them did, which a sign-in doesn't start over.
  */
-export type LockKeys = { pair: string; site: string | null; email: string; share: string; weekEnds: Date };
+export type LockKeys = { pair: string; site: string | null; email: string; share: string; total: string; weekEnds: Date };
 
 export function lockKeys(secret: string, normalizedEmail: string, ip: string | undefined, now: Date): LockKeys {
   const site = ip ? ipNetwork(ip) : "";
@@ -135,6 +141,7 @@ export function lockKeys(secret: string, normalizedEmail: string, ip: string | u
   return {
     email: emailHash(secret, `${normalizedEmail}\nweek ${week}`),
     share: emailHash(secret, `${normalizedEmail}\nweek ${week}\n${site || "unknown"}`),
+    total: emailHash(secret, `${normalizedEmail}\nweek ${week}\ntotal`),
     weekEnds: new Date((week + 1) * EMAIL_WEEK_MS),
     site: site.endsWith("::/48") ? emailHash(secret, `${normalizedEmail}\n${site}`) : null,
     // A newline can't be part of an email address, so no email/network pair collides with another.
@@ -144,23 +151,45 @@ export function lockKeys(secret: string, normalizedEmail: string, ip: string | u
 
 export type HeldAttempt = { keys: LockKeys; pair: Reservation; site: Reservation | null; email: Reservation | null };
 
+const isRecent = (lastOkAt: Date, now: Date): boolean => lastOkAt.getTime() > now.getTime() - KNOWN_NETWORK_DAYS * 86_400_000;
+
 /** True when this email signed in from this network (`pair`) within KNOWN_NETWORK_DAYS. */
 export async function isKnownNetwork(db: Db, pair: string, now: Date): Promise<boolean> {
-  const since = new Date(now.getTime() - KNOWN_NETWORK_DAYS * 86_400_000);
   const [row] = await db.orm
     .select({ lastOkAt: loginKnownNetworks.lastOkAt })
     .from(loginKnownNetworks)
     .where(eq(loginKnownNetworks.pairHash, pair))
     .limit(1);
-  return !!row && row.lastOkAt.getTime() > since.getTime();
+  return !!row && isRecent(row.lastOkAt, now);
 }
 
-/** A sign-in from this network, in the transaction that stores its session: exempt from the email-wide lock for the next KNOWN_NETWORK_DAYS. */
-export async function rememberNetwork(tx: Tx, pair: string, now: Date): Promise<void> {
+/** What the owner should hear about this network: nothing, that it is new, or that devices there were signed out since (`mailAgainFor`). */
+export type NetworkNews = "new" | "again" | null;
+
+/**
+ * A sign-in from this network, in the transaction that stores its session: exempt from the email-wide lock for the next
+ * KNOWN_NETWORK_DAYS. Tells what it was until now.
+ */
+export async function rememberNetwork(tx: Tx, pair: string, now: Date): Promise<NetworkNews> {
+  // Locked, so a device signed out at the same time still counts for the next sign-in.
+  const [was] = await tx.select().from(loginKnownNetworks).where(eq(loginKnownNetworks.pairHash, pair)).for("update");
   await tx
     .insert(loginKnownNetworks)
     .values({ pairHash: pair, lastOkAt: now })
-    .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now } });
+    .onConflictDoUpdate({ target: loginKnownNetworks.pairHash, set: { lastOkAt: now, mailAgain: false } });
+  if (!was || !isRecent(was.lastOkAt, now)) return "new";
+  return was.mailAgain ? "again" : null;
+}
+
+/**
+ * The owner signed devices out that had signed in from these networks (null: from before that was kept): the next
+ * sign-in from one is mailed again. A thief's network stayed a known one, so once the owner had acted on the first mail
+ * they never heard of it again (security review 2026-12-25, eighth round). Not `own`, the network of the session that
+ * did it. Only the mail: the network stays exempt from the email-wide lock, or this could lock the owner out.
+ */
+export async function mailAgainFor(tx: Tx, networks: (string | null)[], own: string | null): Promise<void> {
+  const hashes = [...new Set(networks)].filter((n): n is string => n !== null && n !== own);
+  if (hashes.length > 0) await tx.update(loginKnownNetworks).set({ mailAgain: true }).where(inArray(loginKnownNetworks.pairHash, hashes));
 }
 
 /** Counts one attempt towards what this network may add to the email-wide counter this week; false when that is used up. */
@@ -174,14 +203,25 @@ async function takeShare(db: Db, keys: LockKeys): Promise<boolean> {
       setWhere: lt(loginEmailShares.counted, keys.site ? LOCK_AFTER_SITE : LOCK_AFTER),
     })
     .returning({ counted: loginEmailShares.counted });
-  return rows.length > 0;
+  if (rows.length === 0) return false;
+  await db.orm
+    .insert(loginEmailShares)
+    .values({ shareHash: keys.total, counted: 1, expiresAt: keys.weekEnds })
+    .onConflictDoUpdate({ target: loginEmailShares.shareHash, set: { counted: sql`${loginEmailShares.counted} + 1` } });
+  return true;
+}
+
+/** True once all networks together counted LOCK_AFTER_EMAIL tries this week, however often the owner signed in since. */
+async function weekUsedUp(db: Db, keys: LockKeys): Promise<boolean> {
+  const [row] = await db.orm.select({ counted: loginEmailShares.counted }).from(loginEmailShares).where(eq(loginEmailShares.shareHash, keys.total));
+  return (row?.counted ?? 0) >= LOCK_AFTER_EMAIL;
 }
 
 async function returnShare(db: Db, keys: LockKeys): Promise<void> {
   await db.orm
     .update(loginEmailShares)
     .set({ counted: sql`greatest(${loginEmailShares.counted} - 1, 0)` })
-    .where(eq(loginEmailShares.shareHash, keys.share));
+    .where(inArray(loginEmailShares.shareHash, [keys.share, keys.total]));
 }
 
 /**
@@ -190,7 +230,8 @@ async function returnShare(db: Db, keys: LockKeys): Promise<void> {
  *
  * Email-wide, a network counts only up to its own lock (LOCK_AFTER, LOCK_AFTER_SITE for an IPv6 site), and no more than
  * that in a week (EMAIL_WEEK_MS). Its later tries are still refused while the email is locked but add nothing: else one
- * patient network, or a few taking turns, would reach that lock in a day or two, and could then hold it.
+ * patient network, or a few taking turns, would reach that lock in a day or two, and could then hold it. Once the week's
+ * total is used up they are refused as well, but for one a day (see EMAIL_WEEK_MS).
  *
  * The site and email-wide counters are skipped for a network where the email signed in lately (`isKnownNetwork`), and with
  * `emailWide: false` (recovery: a 256-bit secret nobody guesses): spread over many networks, someone who only knows
@@ -215,9 +256,13 @@ export async function reserveAttempts(
     if (keys.site && site) await releaseAttempt(db, keys.site, site.tookLock);
     return { locked };
   };
-  if (pair.failed > LOCK_AFTER || (site && site.failed > LOCK_AFTER_SITE) || !(await takeShare(db, keys))) {
+  // Also one that is over its own lock: it counts again in every new week, or it would go on unseen in all of them.
+  if (!(await takeShare(db, keys))) {
     const locked = await lockedFor(db, keys.email, now);
-    return locked === null ? { held: { keys, pair, site, email: null } } : refused(locked);
+    if (locked !== null) return refused(locked);
+    // The first of a count: it rested for DECAY_HOURS. For an IPv6 site its own count tells, as it has many /64s.
+    if ((site ?? pair).failed > 1 && (await weekUsedUp(db, keys))) return refused(DECAY_HOURS * 3600);
+    return { held: { keys, pair, site, email: null } };
   }
   const email = await reserveAttempt(db, keys.email, now, LOCK_AFTER_EMAIL);
   if (!email) {
@@ -237,7 +282,7 @@ export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
   }
 }
 
-/** A success: the counters start over. */
+/** A success: the counters start over, but for the week's total (see EMAIL_WEEK_MS). */
 export async function clearAttempts(db: Db, keys: LockKeys): Promise<void> {
   await clearFailures(db, keys.pair);
   if (keys.site) await clearFailures(db, keys.site);

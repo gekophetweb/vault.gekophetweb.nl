@@ -88,6 +88,19 @@ export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (It
  */
 export type HandoverMark = { admin: string; seq: number; at: string; own: string | null; with?: string; replaceable?: true };
 
+/**
+ * The list trusted here (`seq`) and the ones it came from, newest first (TeamSpace.links), under the check made at `at`:
+ * after a restart the lists themselves may be gone from the server. Each by its hash `h` and who signed it (`by`, absent
+ * when the list couldn't be read).
+ */
+export type ListLinks = { at: string; seq: number; lists: { h: string; by?: string }[] };
+
+/**
+ * An admin signed another list in the place of one trusted here (TeamSpace.fork): the `seq` it took, the `at` of the check
+ * the account had then, and who to check with.
+ */
+export type ForkMark = { seq: number; at: string; with?: string };
+
 /** Up to which signed list someone being removed is known to be a member still; null: no signed list then. */
 export type RemovalMark = { seq: number; keyVersion: number } | null;
 
@@ -164,6 +177,8 @@ export type CachedTeams = {
   spaceListReceived?: boolean;
   /** The list is from before an account-key change made on another device (SpaceListSync.outdate). */
   spaceListOutdated?: true;
+  /** When this device went back to an earlier list the server kept (SPACE_LIST_RESTORED). */
+  spaceListRestoredAt?: string;
   /**
    * Device vouching (fresh-device rollback design): "unvouched" while this device waits for another of the account's
    * devices to answer its question, "vouched" after. Absent: not decided yet, or a cache from before it (a cache that
@@ -197,6 +212,10 @@ export type CachedTeams = {
   signedTeams?: string[];
   /** Teams closed at an admin's hand-over (TeamSpace.handover) until a check with them, dropped teams included. */
   handovers?: ({ teamId: string } & HandoverMark)[];
+  /** Per team, where the list trusted here came from (TeamSpace.links). */
+  listLinks?: ({ teamId: string } & ListLinks)[];
+  /** Teams closed as an admin signed another list in the place of one trusted here (TeamSpace.fork), until a check. */
+  forks?: ({ teamId: string } & ForkMark)[];
   /** What a team's list said wrong about this user's own keys (TeamSpace.ownEntryError), dropped teams included. */
   ownEntryErrors?: { teamId: string; message: string; at: string; list?: { seq: number; h: string } }[];
   /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */

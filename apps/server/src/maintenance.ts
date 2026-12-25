@@ -3,10 +3,13 @@ import type { Db } from "./db/client.js";
 import { SESSION_TTL_MS } from "./auth/tokens.js";
 import { sessions } from "./db/schema.js";
 import { purgeKeyRotations } from "./account/key-rotation.js";
+import { purgeSpaceLists } from "./account/space-lists.js";
 import { purgeSignups } from "./auth/routes.js";
 import { purgeAudit } from "./audit.js";
 import { purgeLoginAttempts } from "./security/lockout.js";
 import { purgeDeleted } from "./vault/purge.js";
+import { mailUnfinishedSignIns } from "./auth/unfinished-sign-in.js";
+import type { Mailer } from "./mail/mailer.js";
 
 const DAY_MS = 86_400_000;
 
@@ -61,7 +64,8 @@ export function startMaintenance(deps: { db: Db; clock: () => Date }, intervalMs
       const s = await job("purgeSignups", () => purgeSignups(deps.db, deps.clock()));
       const l = await job("purgeAudit", () => purgeAudit(deps.db, deps.clock()));
       const n = await job("purgeSessions", () => purgeSessions(deps.db, deps.clock()));
-      return a && b && k && s && l && n;
+      const h = await job("purgeSpaceLists", () => purgeSpaceLists(deps.db, deps.clock()));
+      return a && b && k && s && l && n && h;
     } finally {
       running = false;
     }
@@ -80,5 +84,22 @@ export function startMaintenance(deps: { db: Db; clock: () => Date }, intervalMs
     clearInterval(timer);
     clearTimeout(retry);
     await current.catch(() => undefined);
+  };
+}
+
+const SIGN_IN_CHECK_MS = 5 * 60_000;
+
+/** Looks every few minutes for sign-ins that stopped at the 2FA code (mailUnfinishedSignIns). Returns a stop function. */
+export function startSignInChecks(deps: { db: Db; clock: () => Date; mailer: Mailer }, intervalMs = SIGN_IN_CHECK_MS): () => Promise<void> {
+  let current: Promise<void> | null = null;
+  const timer = setInterval(() => {
+    current ??= mailUnfinishedSignIns(deps.db, deps.mailer, deps.clock())
+      .catch((err: unknown) => console.error("sign-in check failed:", err instanceof Error ? err.name : "unknown"))
+      .finally(() => (current = null));
+  }, intervalMs);
+  timer.unref();
+  return async () => {
+    clearInterval(timer);
+    await current;
   };
 }

@@ -4,7 +4,7 @@ import { loadConfig } from "./config.js";
 import { createDb } from "./db/client.js";
 import { migrate } from "./db/migrate.js";
 import { SmtpMailer } from "./mail/smtp.js";
-import { startMaintenance } from "./maintenance.js";
+import { startMaintenance, startSignInChecks } from "./maintenance.js";
 
 const config = loadConfig(process.env);
 if (config.production && config.trustedProxies.length === 0) {
@@ -33,6 +33,7 @@ const server = serve({ fetch: app.fetch, port: config.port });
 // A request must arrive in full within this (Node's default is 5 minutes): a key change gets 60 s of it (eighth review).
 (server as import("node:http").Server).requestTimeout = 120_000;
 const stopMaintenance = startMaintenance({ db, clock: () => new Date() });
+const stopSignInChecks = startSignInChecks({ db, clock: () => new Date(), mailer });
 console.log(`vault server listening on :${config.port}`);
 
 // Graceful shutdown (docker stop sends SIGTERM): stop taking connections, let the pool drain, exit.
@@ -47,7 +48,7 @@ async function shutdown(signal: string): Promise<void> {
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   // A cleanup under way finishes before the database closes (the 10 s above still bounds it).
-  const maintenanceDone = stopMaintenance();
+  const maintenanceDone = Promise.all([stopMaintenance(), stopSignInChecks()]);
   await new Promise<void>((resolve) => {
     server.close(() => resolve());
     (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();

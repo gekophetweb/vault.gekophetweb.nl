@@ -69,6 +69,7 @@ describe("teams", () => {
         memberCount: 1,
         notesEnc: null,
         rosterEnc: t.body.rosterEnc,
+        createdAt: expect.any(String),
       },
     ]);
     // The roster is stored as sent: ciphertext the creator alone could have built.

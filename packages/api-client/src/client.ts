@@ -51,6 +51,11 @@ export type ApiClientOptions = {
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
+/**
+ * Signs one request as it goes out (TEAM_SIGNATURE_HEADER). Null: this device can't sign now, and it is sent without.
+ */
+export type TeamChangeSigner = (r: { method: string; path: string; accessToken: string; body: string }) => Promise<string | null>;
+
 /** After a `refresh_superseded`, how long to wait for the other tab to store its new tokens. */
 const SUPERSEDED_WAIT_MS = 500;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -65,15 +70,20 @@ export function createApiClient(opts: ApiClientOptions) {
     path: string,
     body: unknown,
     access: string | null,
+    sign?: TeamChangeSigner,
   ): Promise<Response> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (access) headers.Authorization = `Bearer ${access}`;
+    const text = body !== undefined ? JSON.stringify(body) : undefined;
+    // Signed for each try: the signature is for the access token it goes with.
+    const signature = sign && access && text !== undefined ? await sign({ method, path, accessToken: access, body: text }) : null;
+    if (signature) headers[S.TEAM_SIGNATURE_HEADER] = signature;
     try {
       return await doFetch(base + path, {
         method,
         headers,
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(text !== undefined ? { body: text } : {}),
       });
     } catch {
       throw new ApiError("network", "Network error");
@@ -173,6 +183,7 @@ export function createApiClient(opts: ApiClientOptions) {
     body: unknown,
     res: Res,
     authed: boolean,
+    sign?: TeamChangeSigner,
   ): Promise<z.infer<Res>> {
     const tokens = authed ? await opts.getTokens() : null;
     if (authed && !tokens) {
@@ -180,12 +191,12 @@ export function createApiClient(opts: ApiClientOptions) {
       throw new ApiError("unauthorized", "Not signed in", 401);
     }
     let access = tokens?.accessToken ?? null;
-    let response = await send(method, path, body, access);
+    let response = await send(method, path, body, access, sign);
 
     if (authed && (await isUnauthorized(response))) {
       await refreshOnce(access);
       access = (await opts.getTokens())?.accessToken ?? null;
-      response = await send(method, path, body, access);
+      response = await send(method, path, body, access, sign);
     }
 
     if (!response.ok) throw await toError(response);
@@ -296,6 +307,12 @@ export function createApiClient(opts: ApiClientOptions) {
     /** 409 (ApiError) on a stale baseRevision; its body carries `current`. */
     putSpaceList: (b: In<typeof S.PutSpaceListRequest>): Promise<Out<typeof S.PutSpaceListResponse>> =>
       call("PUT", "/api/account/space-list", b, S.PutSpaceListResponse, true),
+    /** Earlier space lists, newest first; from below revision `before`. */
+    spaceLists: (before?: number): Promise<Out<typeof S.SpaceListsResponse>> =>
+      call("GET", `/api/account/space-lists${before === undefined ? "" : `?before=${before}`}`, undefined, S.SpaceListsResponse, true),
+    /** Tells the server this account signs its team changes from now on. */
+    signsTeamChanges: (sign: TeamChangeSigner): Promise<Out<typeof S.SignsTeamChangesResponse>> =>
+      call("POST", "/api/account/signs-team-changes", {}, S.SignsTeamChangesResponse, true, sign),
     listSessions: ():Promise<Out<typeof S.ListSessionsResponse>> =>
       call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
@@ -343,21 +360,24 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", "/api/teams", b, S.CreateTeamResponse, true),
     listTeams: (): Promise<Out<typeof S.ListTeamsResponse>> =>
       call("GET", "/api/teams", undefined, S.ListTeamsResponse, true),
-    renameTeam: (id: string, b: In<typeof S.RenameTeamRequest>): Promise<Out<typeof S.RenameTeamResponse>> =>
-      call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true),
+    renameTeam: (id: string, b: In<typeof S.RenameTeamRequest>, sign?: TeamChangeSigner): Promise<Out<typeof S.RenameTeamResponse>> =>
+      call("PATCH", `/api/teams/${enc(id)}`, b, S.RenameTeamResponse, true, sign),
     /** The team's IP allowlist (admin). */
     teamIpAllowlist: (id: string): Promise<Out<typeof S.TeamIpAllowlistResponse>> =>
       call("GET", `/api/teams/${enc(id)}/ip-allowlist`, undefined, S.TeamIpAllowlistResponse, true),
     /** Replaces the team's IP allowlist (admin); `400 would_lock_out` when it leaves out the caller's address. */
-    setTeamIpAllowlist: (id: string, b: In<typeof S.SetTeamIpAllowlistRequest>): Promise<Out<typeof S.TeamIpAllowlistResponse>> =>
-      call("PUT", `/api/teams/${enc(id)}/ip-allowlist`, b, S.TeamIpAllowlistResponse, true),
+    setTeamIpAllowlist: (id: string, b: In<typeof S.SetTeamIpAllowlistRequest>, sign?: TeamChangeSigner): Promise<Out<typeof S.TeamIpAllowlistResponse>> =>
+      call("PUT", `/api/teams/${enc(id)}/ip-allowlist`, b, S.TeamIpAllowlistResponse, true, sign),
     deleteTeam: (id: string, b: In<typeof S.DeleteTeamRequest>): Promise<Out<typeof S.DeleteTeamResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}`, b, S.DeleteTeamResponse, true),
     /** Re-keys the team in one request; `409 conflict` when the team changed since `baseRevision`. */
-    rotateTeam: (id: string, b: In<typeof S.RotateTeamRequest>): Promise<Out<typeof S.RotateTeamResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/rotate`, b, S.RotateTeamResponse, true),
-    putTeamNotes: (id: string, b: In<typeof S.PutTeamNotesRequest>): Promise<Out<typeof S.PutTeamNotesResponse>> =>
-      call("PUT", `/api/teams/${enc(id)}/notes`, b, S.PutTeamNotesResponse, true),
+    rotateTeam: (id: string, b: In<typeof S.RotateTeamRequest>, sign?: TeamChangeSigner): Promise<Out<typeof S.RotateTeamResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/rotate`, b, S.RotateTeamResponse, true, sign),
+    /** Only this account can change the team for a short while, so that its key change can land (admin). */
+    holdTeamWrites: (id: string, sign: TeamChangeSigner): Promise<Out<typeof S.HoldTeamWritesResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/hold-writes`, {}, S.HoldTeamWritesResponse, true, sign),
+    putTeamNotes: (id: string, b: In<typeof S.PutTeamNotesRequest>, sign?: TeamChangeSigner): Promise<Out<typeof S.PutTeamNotesResponse>> =>
+      call("PUT", `/api/teams/${enc(id)}/notes`, b, S.PutTeamNotesResponse, true, sign),
 
     inviteMember: (id: string, b: In<typeof S.InviteMemberRequest>): Promise<Out<typeof S.InviteMemberResponse>> =>
       call("POST", `/api/teams/${enc(id)}/invites`, b, S.InviteMemberResponse, true),
@@ -391,20 +411,23 @@ export function createApiClient(opts: ApiClientOptions) {
       id: string,
       userId: string,
       b: In<typeof S.ConfirmMemberRequest>,
+      sign?: TeamChangeSigner,
     ): Promise<Out<typeof S.ConfirmMemberResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true),
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/confirm`, b, S.ConfirmMemberResponse, true, sign),
     reconfirmMember: (
       id: string,
       userId: string,
       b: In<typeof S.ReconfirmMemberRequest>,
+      sign?: TeamChangeSigner,
     ): Promise<Out<typeof S.ReconfirmMemberResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/reconfirm`, b, S.ReconfirmMemberResponse, true),
+      call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/reconfirm`, b, S.ReconfirmMemberResponse, true, sign),
     setMemberRole: (
       id: string,
       userId: string,
       b: In<typeof S.SetMemberRoleRequest>,
+      sign?: TeamChangeSigner,
     ): Promise<Out<typeof S.SetMemberRoleResponse>> =>
-      call("PATCH", `/api/teams/${enc(id)}/members/${enc(userId)}`, b, S.SetMemberRoleResponse, true),
+      call("PATCH", `/api/teams/${enc(id)}/members/${enc(userId)}`, b, S.SetMemberRoleResponse, true, sign),
     /** Removes a member (admin) or, with your own id, leaves the team. */
     removeMember: (id: string, userId: string): Promise<Out<typeof S.RemoveMemberResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}`, undefined, S.RemoveMemberResponse, true),
@@ -413,9 +436,9 @@ export function createApiClient(opts: ApiClientOptions) {
       call("POST", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, {}, S.SuspendMemberResponse, true),
     unsuspendMember: (id: string, userId: string): Promise<Out<typeof S.SuspendMemberResponse>> =>
       call("DELETE", `/api/teams/${enc(id)}/members/${enc(userId)}/suspend`, undefined, S.SuspendMemberResponse, true),
-    /** Deletes the team's trash for good (admin). */
-    emptyTeamTrash: (id: string): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
-      call("POST", `/api/teams/${enc(id)}/empty-trash`, {}, S.EmptyTeamTrashResponse, true),
+    /** Deletes the team's trash for good (admin), and the rows `b` names. */
+    emptyTeamTrash: (id: string, b: In<typeof S.EmptyTeamTrashRequest> = {}, sign?: TeamChangeSigner): Promise<Out<typeof S.EmptyTeamTrashResponse>> =>
+      call("POST", `/api/teams/${enc(id)}/empty-trash`, b, S.EmptyTeamTrashResponse, true, sign),
     /** Every key chain link above `since` (oldest first), to check a newly sealed team key: the server sends them in pages. */
     teamKeyLinks: async (id: string, since: number): Promise<Out<typeof S.TeamKeyLinksResponse>> => {
       const links: Out<typeof S.TeamKeyLinksResponse>["links"] = [];

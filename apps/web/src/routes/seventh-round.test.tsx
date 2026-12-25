@@ -129,7 +129,7 @@ describe("a team closed at an admin's list with another signing key for themselv
     expect(screen.queryByRole("button", { name: "Remove b@example.com" })).toBeNull();
     page.unmount();
 
-    waiting.mockReturnValue([{ ...row, canRemove: true }]);
+    waiting.mockReturnValue([{ ...row, canRemove: true, handoverAdmin: row.admin, handoverAdminEmail: row.adminEmail }]);
     renderAt(w.session, "/teams");
     fireEvent.click(await screen.findByRole("button", { name: "Remove b@example.com" }));
     expect(remove).not.toHaveBeenCalled();

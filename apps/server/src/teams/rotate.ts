@@ -6,6 +6,7 @@ import { nextTeamRevision, type Tx } from "../vault/revision.js";
 import { QUOTA_CHARS } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
+import { endHold } from "./hold.js";
 import { removeMemberIn } from "./members.js";
 import { appendRoster, needsUpgrade } from "./rosters.js";
 
@@ -115,6 +116,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   // rotations of a signed team (flag off) still store teams.roster_enc below and leave the chain alone.
   if (b.rosterSeq !== undefined) {
     const removing = new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()));
+    if (b.replaceOwnRosters) removing.add(userId);
     await appendRoster(tx, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId, removing);
   }
   const kv = b.keyVersion;
@@ -143,6 +145,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     .update(teams)
     .set({ keyVersion: kv, nameEnc: b.nameEnc, notesEnc: b.notesEnc, rosterEnc: b.rosterEnc, rotationPending: false, pendingRemovals: [] })
     .where(eq(teams.id, teamId));
+  await endHold(tx, teamId, userId);
   // A link for this version can only be left over if versions were reused; the PK refuses that.
   await tx.insert(teamKeyLinks).values({ teamId, keyVersion: kv, linkEnc: b.keyLink });
   return "ok";

@@ -284,6 +284,7 @@ POST   /api/teams/:id/members/:userId/confirm   sealed team key + new roster, bu
 PATCH  /api/teams/:id/members/:userId     change role (admin)
 DELETE /api/teams/:id/members/:userId     remove (admin) or leave (self)
 POST   /api/teams/:id/rotate              new key version + all re-wrapped rows, roster and key link (admin)
+POST   /api/teams/:id/hold-writes         only this admin may change the team for a moment (admin, signed)
 PUT    /api/teams/:id/notes               the "passwords to change" list (admin)
 GET    /api/teams/:id/audit               team log (admin)
 
@@ -424,7 +425,8 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 - **Folder loops.** The server refuses a folder under itself whatever the case of the ids, the database has a check for
   it, and clients stop at a loop in what the server sends.
 - **Emptying the trash.** `POST /api/teams/:id/empty-trash` (admin) deletes the team's trash for good, with a full pull for
-  every member after it. Logged as `team_trash_emptied`.
+  every member after it. Logged as `team_trash_emptied`. *(Eighth round, 2026-12-25: signed, only what the device had synced, and with
+  the password also live rows that no key opens. Main design, "eighth round: login and teams".)*
 - **Invite mails.** One person can send an address two invite mails a day, so nobody can use up the address's limit.
 
 ## Security review changes, fourth round (2026-12-14)

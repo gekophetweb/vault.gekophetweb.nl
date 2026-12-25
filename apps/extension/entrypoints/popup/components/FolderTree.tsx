@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { FolderRow, ItemRow as Row, VaultOption } from "../../../src/messages";
+import type { FolderRow, ListRow as Row, VaultOption } from "../../../src/messages";
 import { compareFolderNames } from "@vault/core";
 import { vaultLabel } from "@vault/vault-client";
 

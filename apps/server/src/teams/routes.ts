@@ -3,6 +3,7 @@ import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
+import type { z } from "zod";
 import * as S from "@vault/api-client";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
 import { accountTotpGate } from "../account/routes.js";
@@ -25,12 +26,16 @@ import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } fr
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, hasOtherAdmin, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
+import { holdWrites, requireNotHeld } from "./hold.js";
 import { appendRoster } from "./rosters.js";
 import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
+import { teamSignature } from "./signed-change.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** `PUT /:id/notes`: room for a notesEnc at its schema maximum. */
 const NOTES_BODY_BYTES = S.MAX_NOTES_CHARS + 64 * 1024;
+/** `POST /:id/empty-trash`: room for the id of every row a team can have. */
+const EMPTY_TRASH_BODY_BYTES = (S.MAX_ITEMS_PER_USER + S.MAX_FOLDERS_PER_USER) * 40 + 4 * 1024;
 /**
  * Bytes of key change bodies the server may be reading at once, all accounts together (eighth review): each reserves its
  * team's body limit before a byte is read, so neither a few big teams nor many small ones can make it buffer more.
@@ -57,6 +62,7 @@ type DtoRow = {
   rosterSeq: number | null;
   memberCount: number;
   ipAllowlist: string[];
+  createdAt: Date;
 };
 
 /** Columns of one membership row joined with its team; accepted and confirmed members both count. */
@@ -72,6 +78,7 @@ const dtoColumns = {
   rosterEnc: teams.rosterEnc,
   rosterSeq: teams.rosterSeq,
   ipAllowlist: teams.ipAllowlist,
+  createdAt: teams.createdAt,
   memberCount: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
 };
 
@@ -102,6 +109,7 @@ function toDto(r: DtoRow, ip: string | undefined): S.TeamDto {
     // shape stays byte-identical for release A) and for an accepted member, like the other team fields.
     ...(confirmed && r.rosterSeq !== null ? { rosterSeq: r.rosterSeq } : {}),
     ...(blocked ? { ipRestricted: true } : {}),
+    ...(confirmed ? { createdAt: r.createdAt.toISOString() } : {}),
   };
 }
 
@@ -274,6 +282,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.PutTeamNotesRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
@@ -281,6 +291,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
+      await requireNotHeld(t, teamId, userId, deps.clock());
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -317,6 +328,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RotateTeamRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
+    // A list is only dropped for someone who has the account's key, never for just a session.
+    if (!signed) b.replaceOwnRosters = false;
     const userId = c.get("userId");
     // Removing yourself is leaving, which has its own route; refuse before anything changes.
     if ((b.removeUserIds ?? []).some((x) => x.toLowerCase() === userId)) {
@@ -341,6 +356,70 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (!out) return notFound(c);
     for (const r of removed) await sendMail(deps, removedMail(r.email));
     return c.json(out);
+  });
+
+  /**
+   * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
+   * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later. Also the live
+   * rows named: junk that no key opens, which a member's session can upload up to those limits, and which stayed when
+   * that member was removed (security review 2026-12-25, eighth round). Those take the password (and the 2FA code when
+   * on), as in My vault: the server can't tell them from any other row. Signed like the other team changes: with only a
+   * session, someone could move every item to the trash and then empty it.
+   */
+  // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
+  const emptyTrashes = sessionRateLimit("team-empty-trash", {
+    ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
+    ...deps.rateLimits?.teamEmptyTrash,
+    now: deps.clock,
+    refund: blockedByIp,
+  });
+
+  app.post("/:id/empty-trash", emptyTrashes, adminFirst, deps.uploads!(EMPTY_TRASH_BODY_BYTES, tooLarge), async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    // An older app sends nothing, or {}.
+    const b: z.infer<typeof S.EmptyTeamTrashRequest> = (await c.req.text()) === "" ? {} : await parseBody(c, S.EmptyTeamTrashRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
+    const named = (b.itemIds?.length ?? 0) + (b.folderIds?.length ?? 0) > 0;
+    const userId = c.get("userId");
+    /** `u`: the account the password was checked against, when it was. */
+    const empty = async (u?: typeof users.$inferSelect): Promise<Response> => {
+      const out = await inTx(c, async (t) => {
+        if (u) await lockUnchanged(t, u, c.get("sessionId"));
+        if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+        const revision = await nextTeamRevision(t, teamId);
+        if (revision === null) throw new Stop(notFound(c));
+        const access = await teamAccess(t, userId, teamId, clientIp(c));
+        if (access?.role !== "admin") throw new Stop(notFound(c));
+        await requireNotHeld(t, teamId, userId, deps.clock());
+        // A device with an older key opens none of the team's rows, and would name them all.
+        if (named && b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+        const removed = await purgeTeamTrash(t, teamId, b);
+        // Every member's next sync is a full one, so the trash goes from their devices too.
+        if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
+        await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
+        return removed;
+      });
+      return out instanceof Response ? out : c.json({ removed: out });
+    };
+    const { authKey } = b;
+    if (authKey === undefined) return named ? fail(c, 403, "password_required", "Enter your master password to delete these items") : empty();
+    const [u] = await db.orm.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!u || u.deletedAt) return fail(c, 401, "unauthorized", "Authentication required");
+    return guardedByEmail(deps, c, u.email, u.id, async () => {
+      if (!(await verifySecret(u.authHash, authKey))) {
+        return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
+      }
+      const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
+      if (gate) return gate;
+      try {
+        return { res: await empty(u), failed: false };
+      } catch (e) {
+        if (e instanceof AccountChanged) return { res: fail(c, 409, "conflict", ACCOUNT_CHANGED), failed: false };
+        throw e;
+      }
+    }, SIGNED_IN);
   });
 
   app.use("*", deps.uploads!(MAX_BODY_BYTES, tooLarge));
@@ -416,37 +495,6 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     } finally {
       done();
     }
-  });
-
-  /**
-   * Deletes the team's trashed items and folders for good (admin). They count towards the team's limits, so without
-   * this a member who fills the trash keeps anyone from adding anything until the purge, 30 days later.
-   */
-  // Per account, before anything is looked up (ninth review): each one makes every member's next sync a reset.
-  const emptyTrashes = sessionRateLimit("team-empty-trash", {
-    ...DEFAULT_RATE_LIMITS.teamEmptyTrash,
-    ...deps.rateLimits?.teamEmptyTrash,
-    now: deps.clock,
-    refund: blockedByIp,
-  });
-
-  app.post("/:id/empty-trash", emptyTrashes, async (c) => {
-    const teamId = idParam(c);
-    if (!teamId) return notFound(c);
-    const userId = c.get("userId");
-    const out = await inTx(c, async (t) => {
-      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
-      const revision = await nextTeamRevision(t, teamId);
-      if (revision === null) throw new Stop(notFound(c));
-      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
-      const removed = await purgeTeamTrash(t, teamId);
-      // Every member's next sync is a full one, so the trash goes from their devices too.
-      if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
-      await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
-      return removed;
-    });
-    if (out instanceof Response) return out;
-    return c.json({ removed: out });
   });
 
   /** One team's rows, with the personal sync's delta and reset rules on the team's own cursor. */
@@ -533,6 +581,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.RenameTeamRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const userId = c.get("userId");
     const out = await inTx(c, async (t) => {
       // Admin-only; a member or an outsider is answered exactly like a missing team.
@@ -543,6 +593,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // The role too: a demotion that committed while this waited wins.
       const cur = await teamAccess(t, userId, teamId, clientIp(c));
       if (cur?.role !== "admin") throw new Stop(notFound(c));
+      await requireNotHeld(t, teamId, userId, deps.clock());
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -551,6 +602,33 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (out instanceof Response) return out;
     if (!out) return notFound(c);
     return c.json(out);
+  });
+
+  // Always signed: with only a session, someone could keep stopping everybody else's saves. Each one ends by itself, and
+  // there is a gap before the next (hold.ts).
+  const holds = sessionRateLimit("team-hold-writes", {
+    ...DEFAULT_RATE_LIMITS.teamHoldWrites,
+    ...deps.rateLimits?.teamHoldWrites,
+    now: deps.clock,
+    refund: blockedByIp,
+  });
+  app.post("/:id/hold-writes", holds, async (c) => {
+    const teamId = idParam(c);
+    if (!teamId) return notFound(c);
+    const signed = await teamSignature(deps, c, true);
+    if (signed instanceof Response) return signed;
+    const userId = c.get("userId");
+    const out = await inTx(c, async (t) => {
+      if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+      // The lock without the revision: raising it would refuse a key change that is on its way.
+      const [locked] = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
+      if (!locked || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
+      return holdWrites(t, teamId, userId, deps.clock());
+    });
+    if (out instanceof Response) return out;
+    if ("until" in out) return c.json({ until: out.until.toISOString() });
+    c.header("Retry-After", String(out.retryAfter));
+    return c.json({ code: "rate_limited", message: "The team was held for a key change just now", retryAfter: out.retryAfter }, 429);
   });
 
   // ---- IP allowlist (admins; admins are held to it too) ----
@@ -572,6 +650,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
     const b = await parseBody(c, S.SetTeamIpAllowlistRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     const ip = clientIp(c);
     const userId = c.get("userId");
     // Before any host name is looked up: only this team's admins may have the server ask DNS.

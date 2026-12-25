@@ -1,7 +1,7 @@
 import { ApiError, createApiClient, type ApiClient, type RegionsInfo, type Tokens, type UserKeysDto } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
 import { clearClipboardIfPending } from "./clipboard";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, nothingHeld, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { AccountRecord, IdbStorage } from "./storage/idb";
 import { browser } from "wxt/browser";
 import { isAllowedServer } from "./server-url";
@@ -304,6 +304,7 @@ export class ExtensionSession {
     // From here the server holds a session for us: any failure below must end it again (unless
     // the server already ended it: then `epoch` moved on and its notice stays).
     const epoch = this.epoch;
+    let fresh = false;
     const stillWanted = () => {
       if (this.cancels !== turn) throw new LoginCancelled();
     };
@@ -324,6 +325,7 @@ export class ExtensionSession {
       stillWanted();
       assertKdfParams(res.kdf, KDF_MIN);
       assertLoginMatchesPrelogin(a, res);
+      fresh = await nothingHeld(this.deps.storage, res.userId);
       // The server never removes a signing key: an answer without the one this device had is refused.
       assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
       let accountKey: Uint8Array;
@@ -358,12 +360,20 @@ export class ExtensionSession {
       }
     } catch (e) {
       if (epoch === this.epoch) await this.abortLogin();
+      if (fresh) await this.forgetSignIn(res.userId).catch(() => undefined);
       throw e;
     } finally {
       this.signingIn = null;
       a.wrapKey.fill(0);
       for (const k of a.oldWrapKeys ?? []) k.fill(0);
     }
+  }
+
+  /** What a failed or cancelled sign-in wrote goes, in a browser that held nothing of this user before (`nothingHeld`). */
+  private async forgetSignIn(userId: string): Promise<void> {
+    await this.closing;
+    if ((await local.getLastUser())?.userId === userId) await local.clearLastUser();
+    await this.deps.storage.wipeUser(userId);
   }
 
   /**

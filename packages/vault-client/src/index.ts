@@ -2,6 +2,8 @@ export {
   CONFLICT_FIELD,
   FOLDER_DELETED_MESSAGE,
   FORKED_SAVE,
+  ITEM_TOO_LARGE,
+  ITEM_TOO_LARGE_MESSAGE,
   STALE_KEY_MESSAGE,
   OLDER_KEY_RESTORE_MESSAGE,
   NO_TEAM_ACCESS_MESSAGE,
@@ -12,7 +14,6 @@ export {
   VAULT_KEY_CHANGE_NEEDED,
   VaultStorageError,
   filterItems,
-  hidesHost,
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,
@@ -24,6 +25,7 @@ export {
   type VaultOptions,
   type VaultStatus,
 } from "./vault.js";
+export { hidesHost } from "@vault/core";
 export { personalCrypto, spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
 export {
   MemoryStorage,
@@ -49,6 +51,8 @@ export {
   USER_KEYS_CHANGED,
   VaultAccount,
   type AccountApi,
+  type OwnVaultToAccept,
+  type TeamThatDoesntOpen,
   type AccountOptions,
   type MismatchedTeam,
   type TeamAwaitingCheck,
@@ -56,7 +60,7 @@ export {
   type AdminCheckWarning,
   type TeamView,
 } from "./account.js";
-export { SPACE_LIST_MISSING, SPACE_LIST_ROLLBACK, type VouchState } from "./space-list-sync.js";
+export { SPACE_LIST_MISSING, SPACE_LIST_RESTORED, SPACE_LIST_ROLLBACK, type VouchState } from "./space-list-sync.js";
 export { FIRST_LIST_BLOCKED, type BlockedMember, type FirstListDraft, type FirstListEntry } from "./first-list.js";
 export { MEMBER_CHECK_NEEDED, MEMBER_KEY_MISMATCH, MEMBER_REKEY_NEEDED, MemberCheckNeededError, PERSONAL_VAULT_SHARED, RECONFIRM_NEEDED, ReconfirmNeededError, REMOVAL_UNFINISHED, REMOVED_MEMBER_BACK, REMOVED_MEMBER_LISTED, ROSTER_MISSING, SELF_NOT_IN_ROTATION, TRUSTED_MEMBER_MISSING, DEPARTURE_UNCONFIRMED } from "./rotation.js";
 export { isTeamWarning } from "./team-warning.js";
@@ -97,4 +101,4 @@ export {
   type RotateAccountKeyInput,
   type RotatedAccount,
 } from "./account-rekey.js";
-export { unsyncedCount, vaultLabel, type OpenVaults } from "./unsynced.js";
+export { nothingHeld, unsyncedCount, vaultLabel, type OpenVaults } from "./unsynced.js";

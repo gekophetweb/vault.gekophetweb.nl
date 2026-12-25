@@ -6,5 +6,13 @@
   "signPublicKey": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
   "signPrivateKeyEnc": "v1.cHFyc3R1dnd4eXp7.dbUMn9bMVKIZ2kw_ssXUuK9bDkiLF9KIsyxnGhZxSz2YixgvJVT2S2YNeYaNhzwF",
   "keySig": "PPnkaKi0J4mPyJTyjxxJoXR4b2hxUkdvrhpr3V39U9_XUC2IbRTCWWb9jH0S2Ap0Uu3K6Lz2-D5IKTC7W-xfAQ",
-  "signKeyHash": "yUXL8qVgIAIUHi-50XBU1soGmVHfc_SdH4rKh_mHj2A"
+  "signKeyHash": "yUXL8qVgIAIUHi-50XBU1soGmVHfc_SdH4rKh_mHj2A",
+  "teamChange": {
+    "userId": "user-1",
+    "method": "POST",
+    "path": "/api/teams/0190a0a0-0000-7000-8000-0000000000a1/rotate",
+    "accessToken": "header.payload.signature",
+    "body": "{\"name\":\"café\"}"
+  },
+  "teamChangeSig": "F-1nBcDawWAShzH9u_QwSr6sVvXvSsKG7ImBhgtDMtjoB7k2uli2GM-7ZfshH0G9J0kWVrfzMn0vemUe_Bg3DQ"
 }

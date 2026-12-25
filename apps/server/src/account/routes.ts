@@ -11,11 +11,13 @@ import { SESSION_TTL_MS } from "../auth/tokens.js";
 import { auditLog, sessions, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { dropMembershipsIn } from "../teams/members.js";
-import { inWriteTurn } from "../security/sync-gate.js";
+import { teamSignature } from "../teams/signed-change.js";
+import { inChangeTurn, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { keepSpaceList, spaceListPage, spaceListsOf } from "./space-lists.js";
 import type { Tx } from "../vault/revision.js";
 import { emptyPersonalTrash } from "../vault/purge.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
-import { LOCK_AFTER, clearFailures, emailHash, lockedFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
+import { LOCK_AFTER, clearFailures, emailHash, lockedFor, mailAgainFor, releaseAttempt, reserveAttempt } from "../security/lockout.js";
 import { ACCOUNT_CHANGED, AccountChanged, accountKeyRefusal, lockUnchanged } from "./account-key.js";
 import { verifyLoginTotp } from "./two-factor.js";
 import { DEFAULT_RATE_LIMITS, accountRateLimit, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
@@ -62,6 +64,10 @@ export const recoverySet = async (r: { recoveryAuth: string; wrappedAccountKeyRe
   recoveryAuthHash: await hashSecret(r.recoveryAuth),
   wrappedAccountKeyRecovery: r.wrappedAccountKeyRecovery,
 });
+
+/** A transaction that starts with the user's row (lockUnchanged), in the account's turn for changes: a Response when too many wait. */
+const changeTx = <T>(deps: AppDeps, c: Context, userId: string, fn: (tx: Tx) => Promise<T>): Promise<T | Response> =>
+  inChangeTurn(deps.syncGate!, c, userId, () => deps.db.orm.transaction(fn));
 
 /** Unauthenticated recovery, step 1 and 2. Both share one 10/hour per-IP limit and the email lockout. */
 export function recoveryRoutes(deps: AppDeps): Hono {
@@ -124,14 +130,12 @@ export function recoveryRoutes(deps: AppDeps): Hono {
       // The recovery key just used is replaced in the same step (newRecovery, required): it may be why the account
       // needed recovering.
       const recovery = await recoverySet(b.newRecovery);
-      await db.orm.transaction(async (tx) => {
+      const busy = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u);
         await tx.update(users).set({ ...materialSet(b, authHash), ...recovery }).where(eq(users.id, u.id));
-        await tx
-          .update(sessions)
-          .set({ revokedAt: deps.clock() })
-          .where(and(eq(sessions.userId, u.id), isNull(sessions.revokedAt)));
+        await endOtherAccess(tx, u.id, null, deps.clock());
       });
+      if (busy) return { res: busy, failed: false };
       // Also when the challenge step was skipped (no recovery_started): the owner hears the recovery key was used.
       await audit(db, u.id, "recovery_completed", auditReq(c, config.preloginSecret));
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
@@ -186,11 +190,12 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const authHash = await hashSecret(b.authKey);
-      await db.orm.transaction(async (tx) => {
+      const busy = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set(materialSet(b, authHash)).where(eq(users.id, u.id));
         await endOtherAccess(tx, u.id, c.get("sessionId"), deps.clock());
       });
+      if (busy) return { res: busy, failed: false };
       await audit(db, u.id, "password_changed", auditReq(c, config.preloginSecret));
       await notifyPasswordChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
@@ -212,10 +217,11 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       const gate = await accountTotpGate(deps, c, u, u.email, b.totpCode, "account");
       if (gate) return gate;
       const recovery = await recoverySet(b);
-      await db.orm.transaction(async (tx) => {
+      const busy = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         await tx.update(users).set(recovery).where(eq(users.id, u.id));
       });
+      if (busy) return { res: busy, failed: false };
       await audit(db, u.id, "recovery_key_changed", auditReq(c, config.preloginSecret));
       await notifyRecoveryKeyChanged(deps, u.email);
       return { res: c.body(null, 204), failed: false };
@@ -279,6 +285,15 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     return fail(c, 409, "conflict", "Signing key already exists");
   });
 
+  /**
+   * The account's app signs its team changes: from now on unsigned ones are refused (teams/signed-change.ts). Signed
+   * itself, so someone with only a session can't lock the owner's older app out of their teams with it.
+   */
+  app.post("/signs-team-changes", auth, async (c) => {
+    const signed = await teamSignature(deps, c, true);
+    return signed instanceof Response ? signed : c.body(null, 204);
+  });
+
   /** Replaces the encrypted space list when `baseRevision` is the stored revision; otherwise 409 with the current one. */
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
@@ -287,6 +302,10 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
       if (bad) return bad;
+      const [cur] = await tx.select({ revision: users.spaceListRevision }).from(users).where(eq(users.id, userId));
+      if (cur?.revision !== b.baseRevision) return null;
+      // A stolen session can put anything here: what it replaces stays for a device that has no list of its own.
+      await keepSpaceList(tx, userId, deps.clock());
       const [row] = await tx
         .update(users)
         .set({ spaceListEnc: b.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` })
@@ -311,6 +330,23 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       },
       409,
     );
+  });
+
+  /** Earlier space lists, newest first, for a device that can't open the newest and holds none (see space-lists.ts). */
+  app.get("/space-lists", auth, async (c) => {
+    const userId = c.get("userId");
+    const raw = c.req.query("before");
+    if (raw !== undefined && !/^\d{1,15}$/.test(raw)) return fail(c, 400, "validation", "Invalid request: before");
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      const page = await spaceListPage(db.orm, userId, raw === undefined ? undefined : Number(raw));
+      // Charged before the lists are read, like a sync.
+      if (!deps.syncGate!.spend(userId, c.get("sessionId"), "space-lists", page.chars)) return syncBusy(c);
+      return c.json({ lists: await spaceListsOf(db.orm, userId, page.revisions), more: page.more });
+    } finally {
+      done();
+    }
   });
 
   app.get("/sessions", auth, async (c) => {
@@ -338,6 +374,16 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     });
   });
 
+  /** Ends session `id` from session `by`; false when it was over already. The next sign-in from its network is mailed again. */
+  const endSession = async (tx: Tx, id: string, userId: string, by: string): Promise<boolean> => {
+    const [ended] = await tx.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, userId)).returning({ network: sessions.networkHash });
+    if (!ended) return false;
+    if (id === by) return true;
+    const [own] = await tx.select({ network: sessions.networkHash }).from(sessions).where(eq(sessions.id, by));
+    await mailAgainFor(tx, [ended.network], own?.network ?? null);
+    return true;
+  };
+
   const noSession = (c: Context) => fail(c, 404, "not_found", "Session not found");
   const ofUser = (id: string, userId: string) => and(eq(sessions.id, id), eq(sessions.userId, userId), isNull(sessions.revokedAt));
 
@@ -358,8 +404,8 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (target.createdAt.getTime() > own.createdAt.getTime()) {
       return fail(c, 403, "password_required", "That device signed in after this one: enter your master password to sign it out");
     }
-    const rows = await db.orm.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, userId)).returning({ id: sessions.id });
-    if (rows.length === 0) return noSession(c);
+    // Doesn't touch the user's row, so it needs no turn: signing a device out never waits behind other requests.
+    if (!(await db.orm.transaction((tx) => endSession(tx, id.toLowerCase(), userId, c.get("sessionId"))))) return noSession(c);
     await audit(db, userId, "session_revoked", auditReq(c, config.preloginSecret));
     return c.body(null, 204);
   });
@@ -377,11 +423,12 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const gate = await accountTotpGate(deps, c, u, u.email, totpCode, "account");
       if (gate) return gate;
-      const ended = await db.orm.transaction(async (tx) => {
+      const ended = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return tx.update(sessions).set({ revokedAt: deps.clock() }).where(ofUser(id, u.id)).returning({ id: sessions.id });
+        return endSession(tx, id.toLowerCase(), u.id, c.get("sessionId"));
       });
-      if (ended.length === 0) return { res: noSession(c), failed: false };
+      if (ended instanceof Response) return { res: ended, failed: false };
+      if (!ended) return { res: noSession(c), failed: false };
       await audit(db, u.id, "session_revoked", auditReq(c, config.preloginSecret));
       return { res: c.body(null, 204), failed: false };
     }, SIGNED_IN);
@@ -389,7 +436,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /** Empties the trash of My vault now, with the items and folders named: with the password, as nothing brings them back. */
   app.post("/empty-trash", auth, changes, async (c) => {
-    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion } = await parseBody(c, S.EmptyTrashRequest);
+    const { authKey, totpCode, itemIds = [], folderIds = [], accountKeyVersion, revision } = await parseBody(c, S.EmptyTrashRequest);
     const u = await loadUser(c.get("userId"));
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
     return guardedByEmail(deps, c, u.email, u.id, async () => {
@@ -401,12 +448,15 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       // lockUnchanged holds the version for the transaction. A device with the old key would name every item it has.
       const bad = itemIds.length + folderIds.length > 0 ? accountKeyRefusal(u.accountKeyVersion, accountKeyVersion) : null;
       if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
-      const removed = await db.orm.transaction(async (tx) => {
+      const emptied = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds });
+        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds }, revision);
       });
+      if (emptied instanceof Response) return { res: emptied, failed: false };
+      const { removed, kept } = emptied;
       if (removed > 0) await audit(db, u.id, "trash_emptied", auditReq(c, config.preloginSecret));
-      return { res: c.json({ removed }), failed: false };
+      // `kept` only for who named a revision: the answer to older apps stays as it was.
+      return { res: c.json(revision === undefined ? { removed } : { removed, kept }), failed: false };
     }, SIGNED_IN);
   });
 
@@ -422,7 +472,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (gate) return gate;
       // Team memberships go first (as removals, or the team itself when they are its only member); the
       // user row lock serializes this against that user's concurrent accepts.
-      const dropped = await db.orm.transaction(async (tx) => {
+      const dropped = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
         if (!(await dropMembershipsIn(tx, u.id, u.email, deps.clock(), auditReq(c, config.preloginSecret)))) {
           throw new LastAdmin();
@@ -440,7 +490,8 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (e instanceof LastAdmin) return false;
         throw e;
       });
-      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams first"), failed: false };
+      if (dropped instanceof Response) return { res: dropped, failed: false };
+      if (!dropped) return { res: fail(c, 409, "last_admin", "Hand over the admin role of your teams, or delete them, first. The Teams page in the web app shows them all, also one that doesn't open."), failed: false };
       try {
         await deps.mailer.send(
           u.email,

@@ -70,6 +70,8 @@ export const API_ERROR_CODES = [
   "member_key_changed",
   /** 403: ending a session that started after the calling one takes the password (`RevokeNewerSessionRequest`). */
   "password_required",
+  /** 403: a team change whose signature (TEAM_SIGNATURE_HEADER) isn't by the account's signing key. */
+  "signature_invalid",
 ] as const;
 export const ApiErrorCode = z.enum(API_ERROR_CODES);
 export type ApiErrorCode = z.infer<typeof ApiErrorCode>;
@@ -231,6 +233,13 @@ export const SpaceListConflictBody = z.object({
   message: z.string(),
   current: SpaceListDto.nullable(),
 });
+
+/**
+ * `GET /api/account/space-lists?before=`: earlier space lists the server kept, newest first, for a device that can't open
+ * the newest one and holds none itself. `more`: ask again with `before` the last revision. Not on older servers (404).
+ */
+export const SpaceListsResponse = z.object({ lists: z.array(SpaceListDto.extend({ replacedAt: Iso })), more: z.boolean() });
+export type SpaceListsResponse = z.infer<typeof SpaceListsResponse>;
 
 export const RegisterRequest = z.object({
   email: z.string().email(),
@@ -432,8 +441,11 @@ export const EmptyTrashRequest = DeleteAccountRequest.extend({
   folderIds: z.array(Uuid).max(MAX_FOLDERS_PER_USER).optional(),
   /** The account key the caller has, as in PutItemRequest: under another one it can't tell what opens. */
   accountKeyVersion: z.number().int().positive().optional(),
+  /** The revision the caller last synced: rows changed after it stay, as the caller never saw them there. Absent in older apps. */
+  revision: z.number().int().nonnegative().optional(),
 });
-export const EmptyTrashResponse = z.object({ removed: z.number().int().nonnegative() });
+/** `kept`: rows in the trash (or named) that stayed because they changed after `revision`; absent on older servers. */
+export const EmptyTrashResponse = z.object({ removed: z.number().int().nonnegative(), kept: z.number().int().nonnegative().optional() });
 
 // ---- sync / vault ----
 
@@ -595,6 +607,8 @@ export const TeamDto = z.object({
    * action answers 403 ip_restricted. Absent otherwise (and on older servers).
    */
   ipRestricted: z.boolean().optional(),
+  /** When the team was made: tells teams without a readable name apart. Absent until confirmed (and on older servers). */
+  createdAt: Iso.optional(),
 });
 export type TeamDto = z.infer<typeof TeamDto>;
 
@@ -626,6 +640,8 @@ export const PersonalSyncResponse = SyncResponse.extend({
   moved: z.array(Uuid).optional(),
   /** The encrypted space list; null = none yet, absent = older server. */
   spaceList: SpaceListDto.nullable().optional(),
+  /** False while the server still takes unsigned team changes from this account (SignsTeamChangesResponse); else absent. */
+  signsTeamChanges: z.boolean().optional(),
 });
 export type PersonalSyncResponse = z.infer<typeof PersonalSyncResponse>;
 
@@ -673,6 +689,11 @@ export const RotateTeamRequest = z.object({
   rosterSeq: RosterSeq.optional(),
   /** Members this rotation removes (a signed removal). */
   removeUserIds: z.array(Uuid).max(MAX_TEAM_MEMBERS).optional(),
+  /**
+   * The new roster may take the place of ones this admin's own account added, which nobody can open: made with a stolen
+   * session. Only in a signed request.
+   */
+  replaceOwnRosters: z.boolean().optional(),
   /** The new key wrapped by the current one (the key chain). */
   keyLink: WrappedKeyIn,
   members: z.array(z.object({ userId: Uuid, wrappedTeamKey: SealedIn })).max(MAX_TEAM_MEMBERS),
@@ -688,6 +709,26 @@ export const RotateTeamRequest = z.object({
   folders: z.array(z.object({ id: Uuid, nameEnc: EncStringIn.refine((s) => s.length <= MAX_NAME_CHARS) })).max(MAX_FOLDERS_PER_USER),
 });
 export const RotateTeamResponse = TeamDto;
+
+/**
+ * Header with the account's signature over a request that changes a team (core's signTeamChange): rotate, confirm,
+ * reconfirm, role change, rename, notes, IP allowlist and hold-writes. Once an account has sent one, the server
+ * refuses these from it without (`426 upgrade_required`).
+ */
+export const TEAM_SIGNATURE_HEADER = "X-Team-Signature";
+
+/**
+ * `POST /api/account/signs-team-changes`, signed: from now on this account's team changes are refused unsigned. The app
+ * sends it when the sync says `signsTeamChanges: false`.
+ */
+export const SignsTeamChangesResponse = Empty;
+
+/**
+ * `POST /api/teams/:id/hold-writes` (admin, always signed): for a short while only the caller can change the team, so
+ * that their key change can land. It ends by itself, or with that key change. `429` while another admin holds them, and
+ * for a while after a hold.
+ */
+export const HoldTeamWritesResponse = z.object({ until: Iso });
 
 /** `PUT /api/teams/:id/notes` (admin): the "passwords to change" list, encrypted under `keyVersion`. */
 export const PutTeamNotesRequest = z.object({ notesEnc: NotesEncIn, keyVersion: z.number().int().positive() });
@@ -746,7 +787,13 @@ export const MemberPublicKeyResponse = z.object({
 });
 
 /** `GET /api/teams/:id/rosters?since=<seq>` (confirmed members): the rosters above `since`, oldest first. */
-export const TeamRosterDto = z.object({ seq: z.number().int().positive(), keyVersion: z.number().int().positive(), rosterEnc: EncString });
+export const TeamRosterDto = z.object({
+  seq: z.number().int().positive(),
+  keyVersion: z.number().int().positive(),
+  rosterEnc: EncString,
+  /** The caller's own account added it (only there when so). */
+  mine: z.boolean().optional(),
+});
 export type TeamRosterDto = z.infer<typeof TeamRosterDto>;
 /** One page, oldest first. `more`: there are newer lists, ask again from the last `seq` (the api client does). */
 export const TeamRostersResponse = z.object({ rosters: z.array(TeamRosterDto), more: z.boolean().optional() });
@@ -826,7 +873,21 @@ export const RemoveMemberResponse = Empty;
  * the key change that removes them, or gives it back. While anyone is suspended a rotation must remove them.
  */
 export const SuspendMemberResponse = Empty;
-/** `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good. */
+/**
+ * `POST /api/teams/:id/empty-trash` (admin): deletes the team's trashed items and folders for good, and the live ones
+ * named (ones no device can open, as in EmptyTrashRequest). Naming any takes the password, the 2FA code when on, and the
+ * team's current key version. Older servers delete the trash only.
+ */
+export const EmptyTeamTrashRequest = z.object({
+  authKey: AuthKey.optional(),
+  totpCode: z.string().max(16).optional(),
+  itemIds: z.array(Uuid).max(MAX_ITEMS_PER_USER).optional(),
+  folderIds: z.array(Uuid).max(MAX_FOLDERS_PER_USER).optional(),
+  /** The team key the caller has: under another one it can't tell what opens. */
+  keyVersion: z.number().int().positive().optional(),
+  /** What the caller saw: rows changed after this revision stay. */
+  revision: z.number().int().nonnegative().optional(),
+});
 export const EmptyTeamTrashResponse = z.object({ removed: z.number().int().nonnegative() });
 
 export const TeamAuditEventDto = z.object({

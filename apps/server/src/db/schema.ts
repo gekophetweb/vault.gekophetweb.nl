@@ -61,6 +61,12 @@ export const users = pgTable(
     deletedAt: ts("deleted_at"),
     /** Set only from the operator CLI (never by an API route); gates the feedback inbox. */
     isOperator: boolean("is_operator").notNull().default(false),
+    /** Signed in at least once: the activity log, which said so before, is only kept for a year. */
+    signedInBefore: boolean("signed_in_before").notNull().default(false),
+    /** The last mail about a right master password that came without a 2FA code (at most one a day). */
+    totpPromptMailedAt: ts("totp_prompt_mailed_at"),
+    /** Set by the account's first signed team change; from then on unsigned ones are refused. */
+    signsTeamChanges: boolean("signs_team_changes").notNull().default(false),
   },
   (t) => [uniqueIndex("users_email_lower_idx").on(sql`lower(${t.email})`)],
 );
@@ -80,6 +86,23 @@ export const userKeys = pgTable("user_keys", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
+/**
+ * Earlier space lists of an account (users.space_list_enc holds the newest), for a device that can't open the newest:
+ * a stolen session can overwrite it with anything. Opaque to the server.
+ */
+export const spaceListHistory = pgTable(
+  "space_list_history",
+  {
+    userId: userRef(),
+    revision: bigint("revision", { mode: "number" }).notNull(),
+    enc: text("enc").notNull(),
+    accountKeyVersion: integer("account_key_version").notNull(),
+    /** When a newer list took its place. */
+    replacedAt: ts("replaced_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.revision] })],
+);
+
 export const sessions = pgTable(
   "sessions",
   {
@@ -97,6 +120,8 @@ export const sessions = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
     lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
     revokedAt: ts("revoked_at"),
+    /** The login_known_networks row of the network it signed in from; null for sessions from before this column. */
+    networkHash: text("network_hash"),
   },
   (t) => [
     index("sessions_refresh_token_hash_idx").on(t.refreshTokenHash),
@@ -124,6 +149,9 @@ export const teams = pgTable("teams", {
   rosterEnc: text("roster_enc"),
   /** The `seq` of the current signed roster (see team_rosters); null while the team has no signed list. */
   rosterSeq: integer("roster_seq"),
+  /** Until when only `writesHeldBy` may write, so that saves can't keep a key change from landing. */
+  writesHeldUntil: ts("writes_held_until"),
+  writesHeldBy: uuid("writes_held_by"),
   /**
    * Networks the team may be used from (normalized CIDRs or host names, each with an optional
    * `# comment`; see teams/ip-allowlist.ts); empty means any. Confirmed
@@ -383,6 +411,8 @@ export const loginAttempts = pgTable("login_attempts", {
 export const loginKnownNetworks = pgTable("login_known_networks", {
   pairHash: text("pair_hash").primaryKey(),
   lastOkAt: ts("last_ok_at").notNull(),
+  /** The owner ended a session from here, or changed the password since: the next sign-in is mailed again. */
+  mailAgain: boolean("mail_again").notNull().default(false),
 });
 
 /**
