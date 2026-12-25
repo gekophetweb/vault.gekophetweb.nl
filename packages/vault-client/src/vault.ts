@@ -3,6 +3,7 @@ import {
   ConflictKeyVersion,
   FolderConflictBody,
   ItemConflictBody,
+  MAX_PAYLOAD_CHARS,
   type ApiClient,
   type FolderDto,
   type ItemDto,
@@ -247,6 +248,34 @@ const conflictCopy = (edit: ItemPayload, id: string, now: Date): ItemPayload =>
     name: `${edit.name} (conflict ${now.toISOString()})`,
     fields: [...edit.fields.filter((f) => f.name !== CONFLICT_FIELD), { name: CONFLICT_FIELD, value: id, hidden: false }],
   });
+
+/** VaultError code of a save that doesn't fit in what the server takes for one item. */
+export const ITEM_TOO_LARGE = "item_too_large";
+export const ITEM_TOO_LARGE_MESSAGE =
+  "This item is too large to save. Shorten its notes, or make its fields and addresses shorter or fewer, and save it again.";
+
+const tooLarge = (body: { payloadEnc: string }): boolean => body.payloadEnc.length > MAX_PAYLOAD_CHARS;
+
+/**
+ * Encrypts `payload`; one that is too large goes without its largest old passwords, if it fits then. No form can remove
+ * those, so a team member could fill an item with them and nobody could give it a new password (security review
+ * 2026-12-25, eighth round). Without an outcome that fits: all of it, too large.
+ */
+async function encryptToFit<E extends { payloadEnc: string }>(payload: ItemPayload, encrypt: (p: ItemPayload) => Promise<E>): Promise<{ payload: ItemPayload; enc: E }> {
+  const enc = await encrypt(payload);
+  if (!tooLarge(enc)) return { payload, enc };
+  // Four characters of ciphertext are three bytes; a character of JSON is at least one.
+  let over = Math.ceil(((enc.payloadEnc.length - MAX_PAYLOAD_CHARS) * 3) / 4) + 2;
+  const drop = new Set<object>();
+  for (const h of [...payload.passwordHistory].sort((a, b) => JSON.stringify(b).length - JSON.stringify(a).length)) {
+    if (over <= 0) break;
+    drop.add(h);
+    over -= JSON.stringify(h).length;
+  }
+  if (over > 0) return { payload, enc };
+  const less = newItemPayload({ ...payload, passwordHistory: payload.passwordHistory.filter((h) => !drop.has(h)) });
+  return { payload: less, enc: await encrypt(less) };
+}
 
 /** A name as a notice quotes it. */
 const shortName = (name: string): string => (name.length > 60 ? `${name.slice(0, 60)}…` : name);
@@ -832,7 +861,7 @@ export class Vault {
       // A cached row from before a rotation has its item key wrapped by an older team key: it gets
       // a fresh item key under the current one instead, and the content of the server row it is
       // built on is remembered, so the rotated row's 409 can be told apart from a remote edit.
-      enc = await key.reencryptItem(itemId, existing.wrappedItemKey, next).catch(async (e: unknown) => {
+      ({ payload: next, enc } = await encryptToFit(next, (p) => key.reencryptItem(itemId, existing.wrappedItemKey, p).catch(async (e: unknown) => {
         if (!(this.previous.length > 0 && e instanceof VaultError && e.code === "decrypt")) throw e;
         const srvOld = this.srvItems.get(itemId);
         if (srvOld) {
@@ -841,12 +870,14 @@ export class Vault {
           ).catch(() => null);
           if (was) builtOnOld = { revision: srvOld.revision, json: JSON.stringify(was) };
         }
-        return key.encryptItem(itemId, next);
-      });
+        return key.encryptItem(itemId, p);
+      })));
     } else {
       next = newItemPayload({ ...next, editSeq: this.countAboveDropped("i:" + itemId) });
-      enc = await key.encryptItem(itemId, next);
+      ({ payload: next, enc } = await encryptToFit(next, (p) => key.encryptItem(itemId, p)));
     }
+    // Queued, the server would refuse it, and the edit would wait on this device only.
+    if (tooLarge(enc)) throw new VaultError(ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE);
     // A crypto swapped by unlock() is not a lock: the body is brought to the new key before its push.
     const locked = this.lockGen !== gen || !this.key;
     if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
@@ -1170,7 +1201,7 @@ export class Vault {
           }
           return this.onItemConflict(w, body, e.body);
         }
-        if (isPermanent(e)) return this.reject(w, serverSaid(e));
+        if (isPermanent(e)) return this.reject(w, tooLarge(body) ? ITEM_TOO_LARGE_MESSAGE : serverSaid(e));
         throw e;
       }
     }
@@ -1422,8 +1453,7 @@ export class Vault {
     const edit = await opener.decryptItem(w.id, body.wrappedItemKey, body.payloadEnc);
     const now = this.clock();
     const newId = uuidv7();
-    const payload = lostTo === null ? edit : conflictCopy(edit, w.id, now);
-    const enc = await key.encryptItem(newId, payload);
+    const { payload, enc } = await encryptToFit(lostTo === null ? edit : conflictCopy(edit, w.id, now), (p) => key.encryptItem(newId, p));
     if (this.lockGen !== gen || !this.key) throw new VaultLockedError();
 
     this.drop(w);
@@ -2174,7 +2204,7 @@ export class Vault {
         // The same id and content on every device that held this save: one copy, not one each, which others would then
         // fork again (security review 2026-12-23, third round). Whoever gets there second finds its own copy (sameSave).
         const id = uuidv5(`${this.spaceId}:${held.payloadEnc}`, held.id);
-        const enc = await key!.encryptItem(id, conflictCopy(mine, held.id, new Date(held.updatedAt)));
+        const { enc } = await encryptToFit(conflictCopy(mine, held.id, new Date(held.updatedAt)), (p) => key!.encryptItem(id, p));
         if (this.key !== key) return new Map();
         const body = { folderId: null, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc, ...keyVersionOf(key!) };
         out.set(held.id, { held, name: mine.name, write: { op: "putItem", id, body, baseRevision: null, queuedAt: now.toISOString() } });

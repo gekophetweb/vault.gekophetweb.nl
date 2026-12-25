@@ -1,5 +1,5 @@
 import { VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
-import type { Vault } from "@vault/vault-client";
+import { ITEM_TOO_LARGE, type Vault } from "@vault/vault-client";
 // The server's per-user caps (rows that are not purged yet, trash included).
 import { MAX_FOLDERS_PER_USER, MAX_ITEMS_PER_USER } from "@vault/api-client";
 
@@ -186,8 +186,9 @@ export async function runImport(
           outcome.ids.push(await vault.saveItem(null, o.shared ? { ...it.payload, passwordHistory: [] } : it.payload, folderId));
           outcome.items++;
         } catch (e) {
-          if (!(e instanceof VaultError && e.code === "invalid_payload")) throw e;
-          outcome.skipped.push(`"${it.payload?.name || "Untitled"}" was skipped because its data is not valid.`);
+          if (!(e instanceof VaultError && (e.code === "invalid_payload" || e.code === ITEM_TOO_LARGE))) throw e;
+          const why = e.code === ITEM_TOO_LARGE ? "it is too large for one item" : "its data is not valid";
+          outcome.skipped.push(`"${it.payload?.name || "Untitled"}" was skipped because ${why}.`);
         }
         step();
       }

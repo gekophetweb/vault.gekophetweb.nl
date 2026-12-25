@@ -29,6 +29,10 @@ type Draft = {
   folderId: string | null;
 };
 
+/** The field that marks a conflict copy. One that marks nothing stays in the form: a member could fill the item with it. */
+const conflictMark = (item: DecryptedItem | null) =>
+  item?.conflictOf === undefined ? undefined : item.payload.fields.find((f) => f.name === CONFLICT_FIELD);
+
 function toDraft(item: DecryptedItem | null, folderId: string | null): Draft {
   const p = item?.payload;
   return {
@@ -38,15 +42,16 @@ function toDraft(item: DecryptedItem | null, folderId: string | null): Draft {
     urls: p ? p.urls.map((u) => ({ ...u })) : [],
     totp: p?.totp,
     notes: p?.notes ?? "",
-    fields: p ? p.fields.filter((f) => f.name !== CONFLICT_FIELD).map((f) => ({ ...f })) : [],
+    fields: p ? p.fields.filter((f) => f !== conflictMark(item)).map((f) => ({ ...f })) : [],
     favorite: p?.favorite ?? false,
     folderId: item ? item.folderId : folderId,
   };
 }
 
 /** The payload to save: the edited fields on top of the stored payload (unknown keys survive). */
-function toPayload(d: Draft, base: ItemPayload | undefined): ItemPayload {
-  const reserved = base?.fields.filter((f) => f.name === CONFLICT_FIELD) ?? [];
+function toPayload(d: Draft, item: DecryptedItem | null): ItemPayload {
+  const base = item?.payload;
+  const mark = conflictMark(item);
   const opt = (s: string) => (s === "" ? undefined : s);
   return newItemPayload({
     ...base,
@@ -56,7 +61,7 @@ function toPayload(d: Draft, base: ItemPayload | undefined): ItemPayload {
     urls: d.urls.filter((u) => u.url.trim() !== "").map((u) => ({ ...u, url: u.url.trim() })),
     totp: d.totp,
     notes: opt(d.notes),
-    fields: [...reserved, ...d.fields.filter((f) => f.name.trim() !== "" || f.value !== "")],
+    fields: [...(mark ? [mark] : []), ...d.fields.filter((f) => f.name.trim() !== "" || f.value !== "")],
     favorite: d.favorite,
   });
 }
@@ -348,7 +353,7 @@ function ItemEditor({ id }: { id: string | null }) {
     try {
       const newId = await vault.saveItem(
         id,
-        toPayload(draft, item?.payload),
+        toPayload(draft, item),
         draft.folderId,
         start ? { builtOn: start } : {},
       );

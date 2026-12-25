@@ -1,5 +1,6 @@
 import {
   ApiError,
+  MAX_PAYLOAD_CHARS,
   type ApiClient,
   type InviteForMeDto,
   type PersonalSyncResponse,
@@ -76,7 +77,7 @@ import {
 } from "./team-check.js";
 import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type HandoverMark, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
-import { DISCARDED_PREFIX, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
+import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
 /** The part of the api client a VaultAccount needs (lets tests pass an in-memory fake). */
 export type AccountApi = Pick<
@@ -3309,6 +3310,7 @@ export class VaultAccount {
       // keeps the history.
       const payload = this.team(teamId)?.kind === "personal" ? item.payload : { ...item.payload, passwordHistory: [] };
       const enc = await encryptTeamItem(key, ref, itemId, payload);
+      if (enc.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new VaultError(ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE);
       ready();
       if (this.spaces.get(teamId)?.vault !== vault) throw new VaultError("not_found", "No such team");
       await this.api.moveItemToTeam(itemId, {
