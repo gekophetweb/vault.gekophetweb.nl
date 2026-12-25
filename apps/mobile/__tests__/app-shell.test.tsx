@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
-import { AppState, Text, View } from "react-native";
+import { Appearance, AppState, Text, View } from "react-native";
 
 import { FakeSession, fakeGuard } from "../src/test/fake-session";
 import { AppShell } from "../src/ui/app-shell";
@@ -36,6 +36,17 @@ describe("AppShell", () => {
     await act(() => handler?.("inactive"));
     await act(() => handler?.("active"));
     expect(fake.onAppState.mock.calls).toEqual([["background"], ["active"]]);
+  });
+
+  it("puts the chosen appearance on the app, and gives it back to the phone", async () => {
+    const set = jest.spyOn(Appearance, "setColorScheme").mockImplementation(() => undefined);
+    const fake = await setup();
+    expect(set).not.toHaveBeenCalled();
+    await act(() => fake.set({ appearance: "dark" }));
+    expect(set).toHaveBeenLastCalledWith("dark");
+    await act(() => fake.set({ appearance: "system" }));
+    expect(set).toHaveBeenLastCalledWith("auto");
+    expect(set).toHaveBeenCalledTimes(2);
   });
 
   it("forwards touches", async () => {

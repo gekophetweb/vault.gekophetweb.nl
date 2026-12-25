@@ -7,6 +7,10 @@ export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
 export type AutoLockChoice = "immediately" | 1 | 5 | 15 | 60 | "never";
 export const AUTO_LOCK_CHOICES: readonly AutoLockChoice[] = ["immediately", 1, 5, 15, 60, "never"];
 
+/** Light or dark, or as the phone is set. */
+export type AppearanceChoice = "system" | "light" | "dark";
+export const APPEARANCE_CHOICES: readonly AppearanceChoice[] = ["system", "light", "dark"];
+
 /** "all", "personal" or a team id. */
 export type VaultChoice = "all" | "personal" | (string & {});
 
@@ -32,6 +36,7 @@ export type SettingsValues = {
   userId: string | null;
   autoLock: AutoLockChoice;
   vaultChoice: VaultChoice;
+  appearance: AppearanceChoice;
   generator: GeneratorSettings;
   biometric: BiometricPrefs;
   /** The last region list fetched, with the server it came from. */
@@ -43,6 +48,7 @@ export const DEFAULT_SETTINGS: SettingsValues = {
   userId: null,
   autoLock: 5,
   vaultChoice: "all",
+  appearance: "system",
   generator: DEFAULT_GENERATOR_SETTINGS,
   biometric: { enabled: false, lastPasswordUnlockAt: null, offered: false },
   regions: null,
@@ -91,6 +97,7 @@ function sanitize(raw: unknown): SettingsValues {
     userId: typeof v["userId"] === "string" && v["userId"] ? v["userId"] : null,
     autoLock: AUTO_LOCK_CHOICES.find((c) => c === v["autoLock"]) ?? d.autoLock,
     vaultChoice: typeof v["vaultChoice"] === "string" && v["vaultChoice"] ? v["vaultChoice"] : d.vaultChoice,
+    appearance: APPEARANCE_CHOICES.find((c) => c === v["appearance"]) ?? d.appearance,
     generator: {
       mode: gen["mode"] === "passphrase" ? "passphrase" : "password",
       password: sameTypes(d.generator.password, gen["password"]),

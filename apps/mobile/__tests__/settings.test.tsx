@@ -54,6 +54,26 @@ describe("account details", () => {
   });
 });
 
+describe("appearance", () => {
+  it("offers the phone's setting (the default), light and dark, and sets the choice", async () => {
+    const { fake } = await setup();
+    const options = within(screen.getByLabelText("Appearance")).getAllByRole("radio");
+    expect(options.map((o) => o.props.accessibilityLabel)).toEqual(["Same as phone", "Light", "Dark"]);
+    expect(options.map((o) => o.props.accessibilityState.checked)).toEqual([true, false, false]);
+    await fireEvent.press(screen.getByRole("radio", { name: "Dark" }));
+    expect(fake.setAppearance).toHaveBeenCalledWith("dark");
+    expect(screen.getByRole("radio", { name: "Dark" }).props.accessibilityState.checked).toBe(true);
+  });
+
+  it("keeps the old choice and says so when it cannot be saved", async () => {
+    const { fake } = await setup();
+    fake.setAppearance.mockRejectedValue(coded("storage", "The disk is full"));
+    await fireEvent.press(screen.getByRole("radio", { name: "Dark" }));
+    expect(await screen.findByText("The disk is full")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Same as phone" }).props.accessibilityState.checked).toBe(true);
+  });
+});
+
 describe("auto-lock", () => {
   it("lists exactly the six choices with 5 minutes selected by default", async () => {
     await setup();
