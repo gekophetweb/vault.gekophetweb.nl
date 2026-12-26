@@ -42,7 +42,7 @@ export type Theme = typeof LIGHT;
 /** Radii and type sizes of the web app (--r-small, --r, --step-*), in dp. */
 export const SIZES = { rSmall: 6, r: 10, rLarge: 16, text: 15, small: 13, h1: 22, h2: 18 } as const;
 
-/** Puts the chosen appearance on the whole app, dialogs and the keyboard included; `useTheme` follows it. */
+/** Puts the chosen appearance on the whole app, dialogs included (the keyboard keeps its own); `useTheme` follows it. */
 export function useAppearance(choice: AppearanceChoice): void {
   const applied = useRef<AppearanceChoice>("system");
   useEffect(() => {

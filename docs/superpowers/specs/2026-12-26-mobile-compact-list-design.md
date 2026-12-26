@@ -4,7 +4,8 @@
 with the keyboard open no search result was visible. Goal: results above the keyboard, and more rows while browsing.
 
 **Approaches** (shown to the user as mockups, 2026-12-26):
-- **A, compact top bar (picked):** the vault is the title, search is one row under it, "Add item" floats. Most results (8).
+- **A, compact top bar (picked):** the vault is the title, search is one row under it, "Add item" floats. Most results (8 by the mockup's sizes;
+  7 and a half on the emulator, whose keyboard is taller).
 - B, search at the bottom: 7 results; less common on Android and must follow the keyboard exactly.
 - C, vaults in a sideways strip with a search icon: 7 results; one tap more to search, a crowded top bar.
 
