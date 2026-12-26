@@ -1,7 +1,7 @@
 import { Link, useRouter } from "expo-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Linking, Pressable, ScrollView, Switch, Text, View } from "react-native";
-import type { AutoLockChoice } from "../../src/platform/settings";
+import type { AppearanceChoice, AutoLockChoice } from "../../src/platform/settings";
 import { Button, ErrorText, Hint, LinkText } from "../../src/ui/components";
 import { describeError } from "../../src/ui/errors";
 import { useSession } from "../../src/ui/session-context";
@@ -19,6 +19,12 @@ const AUTO_LOCK_OPTIONS: { value: AutoLockChoice; label: string }[] = [
   { value: 15, label: "15 minutes" },
   { value: 60, label: "1 hour" },
   { value: "never", label: "Never" },
+];
+
+const APPEARANCE_OPTIONS: { value: AppearanceChoice; label: string }[] = [
+  { value: "system", label: "Same as phone" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
 ];
 
 const WEB_LINKS: { title: string; page: WebPage }[] = [
@@ -53,12 +59,52 @@ function Row({ label, value, mono }: { label: string; value: string; mono?: bool
   );
 }
 
-/** Auto-lock choices as radio buttons; the stored one is selected (5 minutes until one is set). */
+/** Choices as radio buttons; none is selected while `value` is null. */
+function Choices<T extends string | number>({ label, options, value, onPick }: { label: string; options: { value: T; label: string }[]; value: T | null; onPick: (value: T) => Promise<void> }) {
+  const t = useTheme();
+  const [error, setError] = useState<string | null>(null);
+  const pick = async (next: T) => {
+    setError(null);
+    try {
+      await onPick(next);
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+  return (
+    <View style={{ gap: 8 }}>
+      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {options.map((o) => {
+          const on = o.value === value;
+          return (
+            <Pressable
+              key={String(o.value)}
+              accessibilityRole="radio"
+              accessibilityLabel={o.label}
+              accessibilityState={{ checked: on }}
+              onPress={() => void pick(o.value)}
+              style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 14, borderRadius: SIZES.r, borderWidth: 1.5, borderColor: on ? t.accent : t.line, backgroundColor: on ? t.accentSoft : t.surface }}
+            >
+              <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: on ? "700" : "400" }}>{o.label}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {error && <ErrorText>{error}</ErrorText>}
+    </View>
+  );
+}
+
+/** Light, dark or as the phone; it changes at once and stays on this phone. */
+function AppearancePicker() {
+  const { session, state } = useSession();
+  return <Choices label="Appearance" options={APPEARANCE_OPTIONS} value={state.appearance} onPick={(c) => session.setAppearance(c)} />;
+}
+
+/** The auto-lock choices; the stored one is selected (5 minutes until one is set). */
 function AutoLockPicker() {
   const { session } = useSession();
-  const t = useTheme();
   const [choice, setChoice] = useState<AutoLockChoice | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -72,37 +118,10 @@ function AutoLockPicker() {
   }, [session]);
 
   const pick = async (next: AutoLockChoice) => {
-    setError(null);
-    try {
-      await session.setAutoLock(next);
-      setChoice(next);
-    } catch (e) {
-      setError(describeError(e));
-    }
+    await session.setAutoLock(next);
+    setChoice(next);
   };
-
-  return (
-    <View style={{ gap: 8 }}>
-      <View accessibilityRole="radiogroup" accessibilityLabel="Auto-lock" style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {AUTO_LOCK_OPTIONS.map(({ value, label }) => {
-          const on = value === choice;
-          return (
-            <Pressable
-              key={String(value)}
-              accessibilityRole="radio"
-              accessibilityLabel={label}
-              accessibilityState={{ checked: on }}
-              onPress={() => void pick(value)}
-              style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 14, borderRadius: SIZES.r, borderWidth: 1.5, borderColor: on ? t.accent : t.line, backgroundColor: on ? t.accentSoft : t.surface }}
-            >
-              <Text style={{ color: t.ink, fontSize: SIZES.text, fontWeight: on ? "700" : "400" }}>{label}</Text>
-            </Pressable>
-          );
-        })}
-      </View>
-      {error && <ErrorText>{error}</ErrorText>}
-    </View>
-  );
+  return <Choices label="Auto-lock" options={AUTO_LOCK_OPTIONS} value={choice} onPick={pick} />;
 }
 
 /** Opt-in biometric unlock (class 3 only). Hidden when the phone has none, unless it is on (so it can be turned off). */
@@ -197,6 +216,10 @@ export default function SettingsScreen() {
         <AutoLockPicker />
         <BiometricSwitch />
         <Button title="Lock" primary onPress={() => void session.lock()} />
+      </Section>
+
+      <Section title="Appearance">
+        <AppearancePicker />
       </Section>
 
       <Section title="On the web">

@@ -13,7 +13,7 @@ import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLogin
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
-import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSettings, type Settings, type VaultChoice } from "./platform/settings";
+import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AppearanceChoice, type AutoLockChoice, type GeneratorSettings, type Settings, type VaultChoice } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
@@ -39,6 +39,8 @@ export type SessionState = {
   offerBiometrics: boolean;
   /** The vault the list shows: "all", "personal" or a team id. Survives lock and restart. */
   vaultChoice: VaultChoice;
+  /** Light, dark or as the phone: the phone's setting, kept through a lock, a sign-out and a restart. */
+  appearance: AppearanceChoice;
 };
 
 export type SessionDeps = {
@@ -135,6 +137,7 @@ export class MobileSession {
     biometric: "off",
     offerBiometrics: false,
     vaultChoice: DEFAULT_SETTINGS.vaultChoice,
+    appearance: DEFAULT_SETTINGS.appearance,
   };
   private api!: ApiClient;
   private epoch = 0;
@@ -1010,6 +1013,11 @@ export class MobileSession {
     return this.autoLock.hold();
   }
 
+  async setAppearance(choice: AppearanceChoice): Promise<void> {
+    await this.deps.settings.update({ appearance: choice });
+    this.set({ ...this.st, appearance: choice });
+  }
+
   async setAutoLock(choice: AutoLockChoice): Promise<void> {
     await this.deps.settings.update({ autoLock: choice });
     this.autoLock.setChoice(choice);
@@ -1057,7 +1065,7 @@ export class MobileSession {
     this.newApi(settings.server);
     this.autoLock.setChoice(settings.autoLock);
     this.bio.load(settings.biometric);
-    this.st = { ...this.st, server: settings.server, vaultChoice: settings.vaultChoice };
+    this.st = { ...this.st, server: settings.server, vaultChoice: settings.vaultChoice, appearance: settings.appearance };
     const userId = settings.userId;
     const refresh = userId ? await this.getRefresh(userId) : null;
     if (!userId || !refresh) {

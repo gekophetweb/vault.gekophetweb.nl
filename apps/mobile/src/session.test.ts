@@ -1382,6 +1382,21 @@ describe("MobileSession: vault data for the screens", () => {
     expect(again.state().vaultChoice).toBe("personal");
   });
 
+  it("keeps the appearance through a lock, a sign-out and a restart", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    expect(s.state().appearance).toBe("system");
+    await s.setAppearance("dark");
+    await s.lock();
+    expect(s.state().appearance).toBe("dark");
+    await s.signOut();
+    expect(s.state()).toMatchObject({ phase: "anon", appearance: "dark" });
+
+    const again = newSession({ fetch: server.fetch });
+    await again.ready;
+    expect(again.state()).toMatchObject({ phase: "anon", appearance: "dark" });
+  });
+
   it("rows, folders, item, delete and the sync status come from the open account", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

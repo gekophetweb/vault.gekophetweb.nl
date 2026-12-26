@@ -22,6 +22,7 @@ describe("FileSettings", () => {
       userId: null,
       autoLock: 5,
       vaultChoice: "all",
+      appearance: "system",
       generator: DEFAULT_GENERATOR_SETTINGS,
       biometric: { enabled: false, lastPasswordUnlockAt: null, offered: false },
       regions: null,
@@ -35,6 +36,14 @@ describe("FileSettings", () => {
     await a.update({ vaultChoice: "personal" });
     const b = await new FileSettings(new NodeFs(), path).get();
     expect(b).toMatchObject({ server: "https://other.example", userId: "U", autoLock: "never", vaultChoice: "personal" });
+  });
+
+  it("keeps the chosen appearance, and follows the phone for one it doesn't know", async () => {
+    const s = new FileSettings(new NodeFs(), path);
+    await s.update({ appearance: "dark" });
+    expect((await new FileSettings(new NodeFs(), path).get()).appearance).toBe("dark");
+    await writeFile(path, JSON.stringify({ appearance: "sepia" }));
+    expect((await s.get()).appearance).toBe("system");
   });
 
   it("applies concurrent updates one after the other", async () => {

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native";
+import { BackHandler, Keyboard, StyleSheet } from "react-native";
 
 import VaultScreen from "../app/(vault)/index";
 import { FakeSession, fakeGuard, fakeRow } from "../src/test/fake-session";
@@ -6,7 +7,10 @@ import { ClipboardProvider } from "../src/ui/clipboard-context";
 import { SessionProvider } from "../src/ui/session-context";
 
 const mockPush = jest.fn();
-jest.mock("expo-router", () => ({ useRouter: () => ({ push: mockPush, back: jest.fn() }) }));
+let mockFocused = true;
+jest.mock("expo-router", () => ({ useRouter: () => ({ push: mockPush, back: jest.fn() }), useNavigation: () => ({ isFocused: () => mockFocused }) }));
+
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 40, bottom: 24, left: 0, right: 0 }) }));
 
 const MAIL = fakeRow("m", { name: "Mail", username: "jan", password: "pw-mail", totp: true });
 const BANK = fakeRow("b", { name: "bank", username: "jan@bank.nl", password: "pw-bank", urls: ["https://login.bank.nl"] });
@@ -26,6 +30,8 @@ async function setup(opts: { rows?: typeof MAIL[]; patch?: Parameters<typeof Fak
   );
   return { fake, guard, ...view };
 }
+
+const openPicker = async () => fireEvent.press(screen.getByRole("button", { name: /^Vault: / }));
 
 const rowNames = () => screen.getAllByTestId("item-name").map((n) => n.props.children);
 
@@ -55,8 +61,15 @@ describe("vault list", () => {
 
   it("switching the vault calls setVaultChoice", async () => {
     const { fake } = await setup();
+    await openPicker();
+    expect(screen.getByRole("radio", { name: "All vaults" }).props.accessibilityState).toMatchObject({ checked: true });
     await fireEvent.press(screen.getByRole("radio", { name: "Crew" }));
     expect(fake.setVaultChoice).toHaveBeenCalledWith("team1");
+    // The sheet closes, and the title says it is a team.
+    expect(screen.queryByRole("radio", { name: "Crew" })).toBeNull();
+    expect(screen.getByText("Team: Crew")).toBeTruthy();
+    expect(screen.getByLabelText("Search").props.placeholder).toBe("Search Team: Crew");
+    await openPicker();
     expect(screen.getByRole("radio", { name: "Crew" }).props.accessibilityState).toMatchObject({ checked: true });
     expect(fake.rows).toHaveBeenLastCalledWith("team1");
   });
@@ -85,7 +98,11 @@ describe("vault list", () => {
     await fireEvent.press(screen.getByRole("button", { name: "Folder: All folders" }));
     await fireEvent.press(screen.getByRole("button", { name: "Work" }));
     expect(rowNames()).toEqual(["InSub"]);
-    expect(screen.getByRole("button", { name: "Folder: Work" })).toBeTruthy();
+    // The filter is on in plain sight, and one tap turns it off.
+    expect(screen.getByText("Folder: Work")).toBeTruthy();
+    await fireEvent.press(screen.getByRole("button", { name: "Show all folders" }));
+    expect(rowNames()).toEqual(["InSub", "Mail"]);
+    expect(screen.getByRole("button", { name: "Folder: All folders" })).toBeTruthy();
   });
 
   it("says which folders are a team's, whatever the team is called (security review 2026-12-24, sixth round)", async () => {
@@ -298,6 +315,7 @@ describe("space switcher", () => {
       { id: "team1", name: "Crew", kind: "team" },
     ];
     await act(() => fake.changed());
+    await openPicker();
     expect(screen.getByText("Vaults")).toBeTruthy();
     expect(screen.getByText("Teams")).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Hobby" })).toBeTruthy();
@@ -305,24 +323,143 @@ describe("space switcher", () => {
 
   it("New vault and New team open the create form", async () => {
     await setup();
+    await openPicker();
     await fireEvent.press(screen.getByRole("button", { name: "New vault" }));
     expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-new", params: { kind: "vault" } });
+    // The sheet is gone when the form is closed again.
+    expect(screen.queryByRole("button", { name: "New team" })).toBeNull();
+    await openPicker();
     await fireEvent.press(screen.getByRole("button", { name: "New team" }));
     expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-new", params: { kind: "team" } });
   });
 
-  it("a personal vault picked offers its settings; My vault and teams do not", async () => {
-    const { fake } = await setup({ patch: { vaultChoice: "v1" } });
+  it("offers the settings of a personal vault; My vault and teams have none", async () => {
+    const { fake } = await setup();
     fake.options = [
       { id: "personal", name: "My vault", kind: "mine" },
       { id: "v1", name: "Hobby", kind: "vault" },
       { id: "team1", name: "Crew", kind: "team" },
     ];
     await act(() => fake.changed());
-    await fireEvent.press(screen.getByRole("button", { name: "Vault settings" }));
+    await openPicker();
+    expect(screen.getAllByRole("button", { name: /^Vault settings/ })).toHaveLength(1);
+    await fireEvent.press(screen.getByRole("button", { name: "Vault settings: Hobby" }));
     expect(mockPush).toHaveBeenLastCalledWith({ pathname: "/space-settings", params: { id: "v1" } });
-    await act(() => fake.set({ vaultChoice: "team1" }));
-    expect(screen.queryByRole("button", { name: "Vault settings" })).toBeNull();
+  });
+
+  it("keeps the sheet open and says so when the vault can't be chosen", async () => {
+    const { fake } = await setup();
+    fake.setVaultChoice.mockRejectedValueOnce(new Error("Can't save that"));
+    await openPicker();
+    await fireEvent.press(screen.getByRole("radio", { name: "Crew" }));
+    expect(await screen.findByText("Can't save that")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Crew" })).toBeTruthy();
+  });
+
+  it("a chosen vault that is gone shows as All vaults", async () => {
+    await setup({ patch: { vaultChoice: "gone" } });
+    expect(screen.getByText("All vaults")).toBeTruthy();
+    expect(screen.getByLabelText("Search").props.placeholder).toBe("Search all vaults");
+  });
+});
+
+describe("searching", () => {
+  const search = () => screen.getByLabelText("Search");
+  const addButton = () => screen.queryByRole("button", { name: "Add item" });
+
+  it("makes room for the results: only the search row stays", async () => {
+    const { fake } = await setup();
+    fake.status = { ...fake.status, warnings: ["Ops: older"] };
+    await act(() => fake.changed());
+    await fireEvent(search(), "focus");
+    expect(screen.queryByRole("button", { name: /^Vault: / })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Lock" })).toBeNull();
+    expect(screen.queryByText("Ops: older")).toBeNull();
+    expect(addButton()).toBeNull();
+  });
+
+  it("ends the list at the keyboard", async () => {
+    const shown: ((e: unknown) => void)[] = [];
+    const spy = jest.spyOn(Keyboard, "addListener").mockImplementation(((event: string, fn: (e: unknown) => void) => {
+      if (/^keyboard(Did|Will)Show$|ChangeFrame$/.test(event)) shown.push(fn);
+      return { remove: () => undefined };
+    }) as never);
+    try {
+      await setup();
+      const root = screen.getByTestId("vault-screen");
+      await fireEvent(root, "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 412, height: 915 } }, persist: () => undefined });
+      await act(async () => shown.forEach((fn) => fn({ duration: 0, easing: "keyboard", endCoordinates: { screenX: 0, screenY: 615, width: 412, height: 276 } })));
+      await waitFor(() => expect(StyleSheet.flatten(screen.getByTestId("vault-screen").props.style).paddingBottom).toBe(300));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("the back arrow ends the search and shows everything again", async () => {
+    await setup();
+    await fireEvent(search(), "focus");
+    await fireEvent.changeText(search(), "bank");
+    expect(rowNames()).toEqual(["bank"]);
+    await fireEvent.press(screen.getByRole("button", { name: "Stop searching" }));
+    expect(rowNames()).toEqual(["Zed", "bank", "Mail"]);
+    expect(addButton()).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Lock" })).toBeTruthy();
+  });
+
+  it("the clear button empties the search and goes on searching", async () => {
+    await setup();
+    await fireEvent(search(), "focus");
+    expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
+    await fireEvent.changeText(search(), "bank");
+    await fireEvent.press(screen.getByRole("button", { name: "Clear search" }));
+    expect(search().props.value).toBe("");
+    expect(screen.getByRole("button", { name: "Stop searching" })).toBeTruthy();
+  });
+
+  it("closing the keyboard ends an empty search, and keeps one with text", async () => {
+    const hidden: (() => void)[] = [];
+    const spy = jest.spyOn(Keyboard, "addListener").mockImplementation(((event: string, fn: () => void) => {
+      if (event === "keyboardDidHide") hidden.push(fn);
+      return { remove: () => void hidden.splice(hidden.indexOf(fn), 1) };
+    }) as never);
+    try {
+      await setup();
+      await fireEvent(search(), "focus");
+      await fireEvent.changeText(search(), "bank");
+      await act(() => hidden.forEach((fn) => fn()));
+      expect(screen.getByRole("button", { name: "Stop searching" })).toBeTruthy();
+      expect(rowNames()).toEqual(["bank"]);
+      await fireEvent.changeText(search(), "");
+      await act(() => hidden.forEach((fn) => fn()));
+      expect(screen.queryByRole("button", { name: "Stop searching" })).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("the phone's back button ends the search first, and is the system's otherwise", async () => {
+    const handlers: ((e: never) => boolean | null | undefined)[] = [];
+    const spy = jest.spyOn(BackHandler, "addEventListener").mockImplementation((_event, fn) => {
+      handlers.push(fn);
+      return { remove: () => void handlers.splice(handlers.indexOf(fn), 1) };
+    });
+    try {
+      await setup();
+      expect(handlers).toHaveLength(0);
+      await fireEvent(search(), "focus");
+      expect(handlers).toHaveLength(1);
+      // An item opened from the results is on top: back closes that, and the search is still there.
+      mockFocused = false;
+      expect(handlers[0]!(undefined as never)).toBe(false);
+      expect(screen.getByRole("button", { name: "Stop searching" })).toBeTruthy();
+      mockFocused = true;
+      await act(() => void expect(handlers[0]!(undefined as never)).toBe(true));
+      expect(screen.queryByRole("button", { name: "Stop searching" })).toBeNull();
+      expect(handlers).toHaveLength(0);
+    } finally {
+      mockFocused = true;
+      spy.mockRestore();
+    }
   });
 });
 

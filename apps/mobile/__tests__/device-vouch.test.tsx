@@ -6,7 +6,9 @@ import { ClipboardProvider } from "../src/ui/clipboard-context";
 import { DEVICE_VOUCH_COPY, DEVICE_VOUCH_WARNING } from "../src/ui/DeviceVouchBanner";
 import { SessionProvider } from "../src/ui/session-context";
 
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock("expo-router", () => ({
+  useNavigation: () => ({ isFocused: () => true }),
   useRouter: () => ({ push: jest.fn(), back: jest.fn() }),
   useLocalSearchParams: () => ({}),
 }));

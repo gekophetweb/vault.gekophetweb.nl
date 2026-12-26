@@ -1,4 +1,6 @@
-import { useColorScheme } from "react-native";
+import { useEffect, useRef } from "react";
+import { Appearance, useColorScheme } from "react-native";
+import type { AppearanceChoice } from "../platform/settings";
 
 // Colour tokens copied from apps/web/src/styles.css (the apps share no code outside packages/*).
 const LIGHT = {
@@ -39,6 +41,16 @@ export type Theme = typeof LIGHT;
 
 /** Radii and type sizes of the web app (--r-small, --r, --step-*), in dp. */
 export const SIZES = { rSmall: 6, r: 10, rLarge: 16, text: 15, small: 13, h1: 22, h2: 18 } as const;
+
+/** Puts the chosen appearance on the whole app, dialogs included (the keyboard keeps its own); `useTheme` follows it. */
+export function useAppearance(choice: AppearanceChoice): void {
+  const applied = useRef<AppearanceChoice>("system");
+  useEffect(() => {
+    if (applied.current === choice) return;
+    applied.current = choice;
+    Appearance.setColorScheme(choice === "system" ? "auto" : choice);
+  }, [choice]);
+}
 
 export function useTheme(): Theme {
   return useColorScheme() === "dark" ? DARK : LIGHT;

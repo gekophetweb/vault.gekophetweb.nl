@@ -63,7 +63,15 @@ function Routes() {
     );
   }
   return (
-    <Stack screenOptions={{ headerShown: false }}>
+    <Stack
+      screenOptions={{
+        headerShown: false,
+        headerStyle: { backgroundColor: t.surface },
+        headerTitleStyle: { color: t.ink },
+        headerTintColor: t.ink,
+        contentStyle: { backgroundColor: t.bg },
+      }}
+    >
       <Stack.Protected guard={state.phase === "anon"}>
         <Stack.Screen name="sign-in" />
       </Stack.Protected>
