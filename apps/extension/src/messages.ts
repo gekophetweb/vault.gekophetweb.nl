@@ -62,6 +62,8 @@ export type Broadcast = { type: "changed" };
 export type VaultOption = { id: string; name: string; kind: "main" | "personal" | "team" };
 
 export type PopupState = SessionState & {
+  /** The version of the background that answers (APP_VERSION); missing up to 0.1.45. The popup only reads the rest when it is its own. */
+  version: string;
   autoLockMinutes: number;
   vaultChoice: VaultChoice;
   vaults: VaultOption[];
