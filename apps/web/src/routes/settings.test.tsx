@@ -209,6 +209,26 @@ describe("settings: devices", () => {
     session.dispose();
   });
 
+  it("shows the older devices on request (security review 2026-12-26, tenth round)", async () => {
+    const server = await fakeServer();
+    const device = (n: number) => ({ ...server.state.sessions[1]!, id: `0190a000-0000-7000-8000-0000000001${n}0`, deviceName: `Device ${n}` });
+    server.state.sessions.push(device(1), device(2), device(3));
+    server.state.sessionsPerPage = 2;
+    const { session } = await signedIn(server);
+    renderAt(session, "/vault/settings");
+    const r = within(await screen.findByRole("region", { name: "Devices" }));
+    await r.findByText("Old phone");
+    expect(r.queryByText("Device 1")).toBeNull();
+    const user = userEvent.setup();
+    await user.click(r.getByRole("button", { name: "Show more devices" }));
+    expect(await r.findByText("Device 2")).toBeTruthy();
+    await user.click(r.getByRole("button", { name: "Show more devices" }));
+    expect(await r.findByText("Device 3")).toBeTruthy();
+    expect(r.queryByRole("button", { name: "Show more devices" })).toBeNull();
+    expect(r.getAllByRole("listitem")).toHaveLength(5);
+    session.dispose();
+  });
+
   it("revoking this device signs out locally", async () => {
     const { server, session, region, user } = await setup();
     vi.spyOn(window, "confirm").mockReturnValue(true);

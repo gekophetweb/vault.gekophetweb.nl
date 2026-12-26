@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -104,6 +104,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     return o ? vaultLabel(o.name, o.kind === "team") : "A vault";
   };
   if (account) {
+    if (account.signKeyNotOurs()) warnings.push(SIGN_KEY_NOT_OURS_WARNING);
     for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: t.name });
     for (const id of account.rejoinedTeams()) if (!teamsToConfirm.some((t) => t.id === id)) teamsToConfirm.push({ id, name: null });
     for (const [id, v] of vaults) {

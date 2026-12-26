@@ -72,6 +72,8 @@ export type CachedVault = {
   dropped?: [string, DroppedRow][];
   /** Refused saves the user discarded, likewise (see Vault.discarded). */
   discarded?: [string, DroppedRow][];
+  /** Ids of `items` the server says are in a team, while no team has them (see Vault.strays). */
+  strays?: string[];
 };
 
 /**

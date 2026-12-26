@@ -11,7 +11,7 @@ const PAYLOAD = 60_000;
 
 /** A gate that refuses any answer over `max.bytes`, and every turn while `max.full`. */
 function world() {
-  const max = { bytes: Number.POSITIVE_INFINITY, write: Number.POSITIVE_INFINITY, full: false, paused: false };
+  const max = { bytes: Number.POSITIVE_INFINITY, write: Number.POSITIVE_INFINITY, full: false, paused: null as string | null };
   const writes: { userId: string; spaceId: string; bytes: number }[] = [];
   const spent: { userId: string; spaceId: string | null; bytes: number }[] = [];
   let open = 0;
@@ -29,7 +29,7 @@ function world() {
     enterWrite: async () => () => undefined,
     enterChange: async () => () => undefined,
     enterSignup: async () => () => undefined,
-    writePaused: () => max.paused,
+    writePaused: (_sessionId, spaceId) => max.paused === spaceId,
     spendWrite: (userId, _sessionId, spaceId, bytes) => {
       if (bytes > max.write) return false;
       writes.push({ userId, spaceId, bytes });
@@ -64,23 +64,24 @@ describe("a write to a team counts what it makes the members fetch (security rev
     expect(await state()).toEqual(before);
 
     max.write = Number.POSITIVE_INFINITY;
-    writes.length = 0;
     // While its writes pause nothing is even looked up; the personal vault goes on.
-    max.paused = true;
+    max.paused = team.id;
     const paused = await call(s, "DELETE", `/api/folders/${uuid()}`, admin.auth, { teamId: team.id });
     expect(paused.status).toBe(429);
     expect(paused.headers.get("retry-after")).toBe("60");
     expect((await call(s, "PUT", `/api/folders/${uuid()}`, admin.auth, { baseRevision: null, parentId: null, nameEnc: enc(8), accountKeyVersion: 1 })).status).toBe(201);
-    max.paused = false;
+    max.paused = null;
+    writes.length = 0;
     expect((await call(s, "DELETE", `/api/items/${ids[0]}`, admin.auth, { teamId: team.id })).status).toBe(200);
     expect((await call(s, "POST", `/api/items/${ids[0]}/restore`, admin.auth, { teamId: team.id })).status).toBe(200);
+    // The items of a folder are counted before they are written again, the folder itself after it.
     expect((await call(s, "DELETE", `/api/folders/${folder}`, admin.auth, { teamId: team.id })).status).toBe(200);
-    expect(writes.map((w) => Math.round(w.bytes / PAYLOAD))).toEqual([1, 1, 2]);
+    expect(writes.map((w) => Math.round(w.bytes / PAYLOAD))).toEqual([1, 1, 2, 0]);
     expect(writes.every((w) => w.userId === admin.userId && w.spaceId === team.id)).toBe(true);
-    // The personal vault is only synced by its owner.
+    // The personal vault counts apart: only its owner syncs it, but the database writes it again too (security review 2026-12-26).
     writes.length = 0;
     await call(s, "PUT", `/api/folders/${uuid()}`, admin.auth, { baseRevision: null, parentId: null, nameEnc: enc(8), accountKeyVersion: 1 });
-    expect(writes).toEqual([]);
+    expect(writes).toMatchObject([{ userId: admin.userId, spaceId: "personal" }]);
   });
 });
 

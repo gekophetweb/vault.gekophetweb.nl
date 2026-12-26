@@ -8,7 +8,8 @@ import { teamRotateBodyLimit } from "./rotate.js";
 /**
  * A key change is made from the team as it is, and refused when the team changed meanwhile: a member who saved every
  * second could keep any from landing, and so keep people from being removed. An admin whose key change was refused holds
- * the team's writes for a moment (security review 2026-12-25, eighth round).
+ * the team's writes for a moment (security review 2026-12-25, eighth round). It is the session that holds them, not the
+ * account: a stolen session of that same admin went on writing (security review 2026-12-26, tenth round).
  */
 const HOLD_MS = 30_000;
 /** More for a big team, whose key change takes longer to make and send: about a second for each MiB of it. */
@@ -18,24 +19,30 @@ const HOLD_GAP_MS = 60_000;
 
 export type Hold = { until: Date } | { retryAfter: number };
 
-/** Holds the team's writes for `userId`, an admin, under the team row lock the caller took. A hold is never made longer. */
-export async function holdWrites(tx: Tx, teamId: string, userId: string, now: Date): Promise<Hold> {
-  const [t] = await tx.select({ until: teams.writesHeldUntil, by: teams.writesHeldBy }).from(teams).where(eq(teams.id, teamId));
+/** Who asks: an account, and its session. */
+export type Holder = { userId: string; sessionId: string };
+
+const holdOf = async (tx: Tx, teamId: string) =>
+  (await tx.select({ until: teams.writesHeldUntil, by: teams.writesHeldBy, session: teams.writesHeldSession }).from(teams).where(eq(teams.id, teamId)))[0];
+
+/** Holds the team's writes for `who`, an admin, under the team row lock the caller took. A hold is never made longer. */
+export async function holdWrites(tx: Tx, teamId: string, who: Holder, now: Date): Promise<Hold> {
+  const t = await holdOf(tx, teamId);
   if (t?.until) {
-    if (t.until > now && t.by === userId) return { until: t.until };
+    if (t.until > now && t.by === who.userId && t.session === who.sessionId) return { until: t.until };
     const free = t.until.getTime() + HOLD_GAP_MS - now.getTime();
     if (free > 0) return { retryAfter: Math.ceil(free / 1000) };
   }
   const mib = (await teamRotateBodyLimit(tx, teamId)) / (1024 * 1024);
   const until = new Date(now.getTime() + HOLD_MS + Math.ceil(mib) * HOLD_MS_PER_MIB);
-  await tx.update(teams).set({ writesHeldUntil: until, writesHeldBy: userId }).where(eq(teams.id, teamId));
+  await tx.update(teams).set({ writesHeldUntil: until, writesHeldBy: who.userId, writesHeldSession: who.sessionId }).where(eq(teams.id, teamId));
   return { until };
 }
 
-/** Seconds until `userId` can change the team again, null when nobody else holds it. Under the team row lock. */
-export async function heldFor(tx: Tx, teamId: string, userId: string, now: Date): Promise<number | null> {
-  const [t] = await tx.select({ until: teams.writesHeldUntil, by: teams.writesHeldBy }).from(teams).where(eq(teams.id, teamId));
-  if (!t?.until || t.by === userId || t.until <= now) return null;
+/** Seconds until `who` can change the team again, null when no other session holds it. Under the team row lock. */
+export async function heldFor(tx: Tx, teamId: string, who: Holder, now: Date): Promise<number | null> {
+  const t = await holdOf(tx, teamId);
+  if (!t?.until || t.until <= now || (t.by === who.userId && t.session === who.sessionId)) return null;
   return Math.ceil((t.until.getTime() - now.getTime()) / 1000);
 }
 
@@ -46,13 +53,13 @@ export const heldAnswer = (retryAfter: number): S.ApiErrorBody & { retryAfter: n
   retryAfter,
 });
 
-/** Stops a change to the team by anyone but the admin who holds it. */
-export async function requireNotHeld(tx: Tx, teamId: string, userId: string, now: Date): Promise<void> {
-  const wait = await heldFor(tx, teamId, userId, now);
+/** Stops a change to the team by anyone but the session that holds it. */
+export async function requireNotHeld(tx: Tx, teamId: string, who: Holder, now: Date): Promise<void> {
+  const wait = await heldFor(tx, teamId, who, now);
   if (wait !== null) throw new Stop(Response.json(heldAnswer(wait), { status: 429, headers: { "Retry-After": String(wait) } }));
 }
 
-/** Ends a hold by `userId`: their key change landed, or they are no longer an admin. */
+/** Ends a hold by `userId`, whichever session has it: their key change landed, or they are no longer an admin. */
 export async function endHold(tx: Tx, teamId: string, userId: string): Promise<void> {
-  await tx.update(teams).set({ writesHeldUntil: sql`null`, writesHeldBy: sql`null` }).where(and(eq(teams.id, teamId), eq(teams.writesHeldBy, userId)));
+  await tx.update(teams).set({ writesHeldUntil: sql`null`, writesHeldBy: sql`null`, writesHeldSession: sql`null` }).where(and(eq(teams.id, teamId), eq(teams.writesHeldBy, userId)));
 }

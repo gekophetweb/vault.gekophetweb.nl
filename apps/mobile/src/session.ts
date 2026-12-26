@@ -9,7 +9,7 @@ import {
   type UserKeysDto,
 } from "@vault/api-client";
 import { DecryptError, KDF_MIN, VaultError, assertKdfParams, deriveLoginKeys, openAccountKey, type KdfParams } from "@vault/core";
-import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, nothingHeld, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
+import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLoginMatchesPrelogin, assertSignKeyKept, assertSignKeyOurs, PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, USER_KEYS_CHANGED, Vault, VaultAccount, cacheIsStale, compareAccountKey, followKeyChange, keyChangeNotice, keyVersionOfRecord, otherKeyRecords, rememberKeyId, nothingHeld, unsyncedCount, wrapKeysForRecords, type KeyChangeAnswer } from "@vault/vault-client";
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
@@ -441,7 +441,8 @@ export class MobileSession {
       assertLoginMatchesPrelogin(a, res);
       fresh = await nothingHeld(this.deps.storage, res.userId);
       // The server never removes a signing key: an answer without the one this device had is refused.
-      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
+      const hadKeys = (await this.deps.storage.getAccount(res.userId))?.keys;
+      assertSignKeyKept(hadKeys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -450,6 +451,7 @@ export class MobileSession {
         throw e;
       }
       try {
+        await assertSignKeyOurs(accountKey, hadKeys, res.keys);
         const accountKeyVersion = keyVersionOfRecord(res);
         const { notice, keyIds } = await this.followKey(res.userId, accountKeyVersion, a, accountKey);
         await this.deps.storage.putAccount({

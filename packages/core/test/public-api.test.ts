@@ -34,6 +34,7 @@ const EXPECTED_RUNTIME_EXPORTS = [
   "assertKdfParams",
   "base32Decode",
   "base32Encode",
+  "canSealTo",
   "canonicalJson",
   "checkGroups",
   "checkQrPayload",

@@ -19,6 +19,7 @@ import {
   LOGIN_EXPIRED_MESSAGE,
   assertLoginMatchesPrelogin,
   assertSignKeyKept,
+  assertSignKeyOurs,
   PASSWORD_CHANGED_ELSEWHERE,
   PASSWORD_CHANGED_MESSAGE,
   ROTATION_UNCERTAIN,
@@ -677,7 +678,8 @@ export class Session {
       assertLoginMatchesPrelogin(a, res);
       fresh = await nothingHeld(this.deps.storage, res.userId);
       // The server never removes a signing key: an answer without the one this device had is refused.
-      assertSignKeyKept((await this.deps.storage.getAccount(res.userId))?.keys, res.keys);
+      const hadKeys = (await this.deps.storage.getAccount(res.userId))?.keys;
+      assertSignKeyKept(hadKeys, res.keys);
       let accountKey: Uint8Array;
       try {
         accountKey = await openAccountKey(a.wrapKey, res.wrappedAccountKey);
@@ -686,6 +688,7 @@ export class Session {
         throw e;
       }
       try {
+        await assertSignKeyOurs(accountKey, hadKeys, res.keys);
         const accountKeyVersion = keyVersionOfRecord(res);
         // Not when another tab writes this user's cache: that tab signs in again by itself.
         this.foundKeyNote = null;

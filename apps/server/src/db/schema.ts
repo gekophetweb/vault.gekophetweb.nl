@@ -153,9 +153,10 @@ export const teams = pgTable("teams", {
   rosterEnc: text("roster_enc"),
   /** The `seq` of the current signed roster (see team_rosters); null while the team has no signed list. */
   rosterSeq: integer("roster_seq"),
-  /** Until when only `writesHeldBy` may write, so that saves can't keep a key change from landing. */
+  /** Until when only session `writesHeldSession` of `writesHeldBy` may write, so that saves can't keep a key change from landing. */
   writesHeldUntil: ts("writes_held_until"),
   writesHeldBy: uuid("writes_held_by"),
+  writesHeldSession: uuid("writes_held_session"),
   /**
    * Networks the team may be used from (normalized CIDRs or host names, each with an optional
    * `# comment`; see teams/ip-allowlist.ts); empty means any. Confirmed
@@ -302,6 +303,8 @@ export const folders = pgTable(
   (t) => [
     index("folders_user_revision_idx").on(t.userId, t.revision),
     index("folders_team_revision_idx").on(t.teamId, t.revision),
+    // For the foreign key below: without it every folder that goes made Postgres read the whole vault.
+    index("folders_parent_idx").on(t.parentId),
     check("folders_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
     check("folders_not_own_parent_check", sql`${t.parentId} <> ${t.id}`),
     // Targets of the same-space foreign keys below and on items.
@@ -330,6 +333,8 @@ export const items = pgTable(
     index("items_user_revision_idx").on(t.userId, t.revision),
     index("items_team_revision_idx").on(t.teamId, t.revision),
     index("items_created_by_idx").on(t.createdBy),
+    // As folders_parent_idx.
+    index("items_folder_idx").on(t.folderId),
     check("items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
     // An item's folder is in its own space (see folders).
     foreignKey({ name: "items_folder_team_fk", columns: [t.folderId, t.teamId], foreignColumns: [folders.id, folders.teamId] }),
@@ -346,7 +351,11 @@ export const spaceMoves = pgTable(
     revision: bigint("revision", { mode: "number" }).notNull(),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [primaryKey({ columns: [t.itemId, t.userId, t.revision] })],
+  (t) => [
+    primaryKey({ columns: [t.itemId, t.userId, t.revision] }),
+    // Every delta sync asks for one user's.
+    index("space_moves_user_revision_idx").on(t.userId, t.revision),
+  ],
 );
 
 export const auditLog = pgTable(

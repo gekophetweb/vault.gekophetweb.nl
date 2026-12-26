@@ -103,6 +103,8 @@ describe("settings: a signing key that isn't the user's", () => {
     renderAt(w.session, "/vault/settings");
     const r = within(await screen.findByRole("region", { name: "Security" }));
     expect(r.getByRole("alert").textContent).toContain("isn't yours");
+    expect(r.getByRole("alert").textContent).toContain("Don't save anything in a team");
+    expect(r.getByRole("alert").textContent).not.toContain("Your items are safe");
     await user.type(r.getByLabelText("Master password"), w.server.password);
     await user.click(r.getByRole("button", { name: "Replace signing key" }));
     expect((await r.findByRole("status")).textContent).toContain("was replaced");

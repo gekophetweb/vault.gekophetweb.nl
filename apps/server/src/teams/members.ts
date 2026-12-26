@@ -179,6 +179,9 @@ export const inTx = <T>(deps: AppDeps, c: Context<AuthEnv>, fn: (tx: Tx) => Prom
     }
   });
 
+/** Whose request it is, for a hold on the team's writes (hold.ts). */
+export const holder = (c: Context<AuthEnv>) => ({ userId: c.get("userId"), sessionId: c.get("sessionId") });
+
 const uuidParam = (c: Context, name: string): string | null => {
   const v = c.req.param(name) ?? "";
   return UUID.test(v) ? v.toLowerCase() : null;
@@ -437,17 +440,30 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const access = await db.orm.transaction((t) => teamAccess(t, userId, teamId, clientIp(c)));
     if (access?.role !== "admin") return nf(c);
     const [row] = await db.orm
-      .select({ publicKey: userKeys.publicKey, signPublicKey: userKeys.signPublicKey, keySig: userKeys.keySig })
+      .select({
+        publicKey: userKeys.publicKey,
+        signPublicKey: userKeys.signPublicKey,
+        keySig: userKeys.keySig,
+        adminId: teamMembers.confirmingAdminId,
+        adminSeq: teamMembers.confirmingListSeq,
+      })
       .from(teamMembers)
       .innerJoin(userKeys, eq(userKeys.userId, teamMembers.userId))
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
     if (!row) return nf(c);
     // Remember who looked at this key to confirm the member: the member asks for that admin's
     // signing key to check the safety number (GET /confirming-admin), and for the list that admin's code is tied to.
-    await db.orm
-      .update(teamMembers)
-      .set({ confirmingAdminId: userId, confirmingListSeq: listSeq })
-      .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
+    // In a turn, and only when it changes something: it waits for the admin's own row, which emptying their trash holds
+    // (security review 2026-12-26, tenth round).
+    if (row.adminId !== userId || row.adminSeq !== listSeq) {
+      const kept = await inWriteTurn(deps.syncGate!, c, async () => {
+        await db.orm
+          .update(teamMembers)
+          .set({ confirmingAdminId: userId, confirmingListSeq: listSeq })
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), eq(teamMembers.status, "accepted")));
+      });
+      if (kept instanceof Response) return kept;
+    }
     return c.json({
       publicKey: row.publicKey,
       ...(row.signPublicKey && row.keySig ? { signPublicKey: row.signPublicKey, keySig: row.keySig } : {}),
@@ -481,7 +497,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       await t.select({ id: users.id }).from(users).where(eq(users.id, target)).for("no key update");
       const [k] = await t.select({ publicKey: userKeys.publicKey }).from(userKeys).where(eq(userKeys.userId, target));
       await lockAsAdmin(c, t, userId, teamId);
-      await requireNotHeld(t, teamId, userId, now);
+      await requireNotHeld(t, teamId, holder(c), now);
       const [m] = await t
         .select({
           email: users.email,
@@ -536,7 +552,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
-      await requireNotHeld(t, teamId, userId, deps.clock());
+      await requireNotHeld(t, teamId, holder(c), deps.clock());
       // Nobody re-confirms themselves: the check is another admin's.
       if (target === userId) throw new Stop(fail(c, 400, "validation", "Invalid request: you cannot re-confirm yourself"));
       const [m] = await t
@@ -572,7 +588,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
     const userId = c.get("userId");
     const out = await inTx(deps, c, async (t) => {
       await lockAsAdmin(c, t, userId, teamId);
-      await requireNotHeld(t, teamId, userId, deps.clock());
+      await requireNotHeld(t, teamId, holder(c), deps.clock());
       const [team] = await t
         .select({ keyVersion: teams.keyVersion, rosterSeq: teams.rosterSeq })
         .from(teams)
@@ -635,6 +651,8 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
           .from(teamMembers)
           .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
         if (!again || again.suspendedAt !== null) throw new Stop(nf(c));
+        // An admin is changing the team's key: this would make them start over (security review 2026-12-26, tenth round).
+        await requireNotHeld(t, teamId, holder(c), now);
       } else {
         await requireAdmin(c, t, userId, teamId);
         // Nobody to remove: no lock for it, and no new revision.
@@ -906,6 +924,8 @@ export function teamInviteRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (!inv) throw new Stop(nf(c));
         // Locks the team: member-count checks and admin changes are serialized behind this.
         if ((await nextTeamRevision(t, inv.teamId)) === null) throw new Stop(nf(c));
+        // As in leaving: joining waits until the key change is done.
+        await requireNotHeld(t, inv.teamId, holder(c), now);
         const gone = await t
           .delete(teamInvites)
           .where(eq(teamInvites.id, inviteId))

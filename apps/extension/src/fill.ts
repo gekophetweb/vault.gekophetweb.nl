@@ -13,7 +13,9 @@ export function fillLogin(
   expectedOrigin: string,
 ): "filled" | "no_form" | "wrong_site" {
   // The page may have navigated since the popup checked the tab: never fill another origin.
-  if (location.origin !== expectedOrigin) return "wrong_site";
+  // Nor a page the site keeps apart from itself with a sandbox header (files others uploaded, say): its address is the site's, but
+  // its own origin is "null" (security review 2026-12-26, tenth round).
+  if (location.origin !== expectedOrigin || self.origin !== expectedOrigin) return "wrong_site";
   const usable = (el: HTMLInputElement): boolean => {
     if (el.type === "hidden" || el.disabled || el.readOnly) return false;
     // Real browsers only (jsdom has neither): reject opacity:0, closed <details>, clipped/zero-size honeypots.

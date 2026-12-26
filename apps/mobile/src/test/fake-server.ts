@@ -245,6 +245,10 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (state.keysConflict) return json(409, { code: "conflict", message: "Keys exist" });
         state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
         return json(200, {});
+      case "/api/account/sign-key":
+        if (state.keys?.signPublicKey) return json(409, { code: "conflict", message: "Signing key exists" });
+        state.keys = { ...state.keys!, signPublicKey: body.signPublicKey, signPrivateKeyEnc: body.signPrivateKeyEnc, keySig: body.keySig };
+        return json(204, null);
       case "/api/auth/logout":
         return json(204, null);
       case "/api/auth/refresh":
