@@ -8,6 +8,7 @@ import { fillTab } from "./fill-handler";
 import { PASSIVE_REQUESTS, type FolderRow, type ItemRow, type ItemsView, type PopupState, type Request, type Response, type VaultOption } from "./messages";
 import type { ExtensionSession } from "./session";
 import { local } from "./storage/stores";
+import { APP_VERSION } from "./version";
 import { awaitingCheckRows, buildItemsView, listView } from "./views";
 
 export const PERSONAL = "personal";
@@ -151,6 +152,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   if (deviceUnvouched) teamsAwaitingCheck = teamsAwaitingCheck.filter((t) => t.trustState !== "unverifiable");
   return {
     ...session.state(),
+    version: APP_VERSION,
     autoLockMinutes: await local.getAutoLockMinutes(),
     vaultChoice: await local.getVaultChoice(),
     vaults: options,

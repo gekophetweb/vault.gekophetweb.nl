@@ -9,6 +9,7 @@ import { IdbStorage } from "./storage/idb";
 import { local } from "./storage/stores";
 import { fakeServer, installFastArgon2 } from "./test/fake-server";
 import { CLIPBOARD_ALARM } from "./alarm-names";
+import { APP_VERSION } from "./version";
 
 let db = 0;
 const EMAIL = "a@example.com";
@@ -76,7 +77,7 @@ describe("handle", () => {
     const server = await fakeServer();
     const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
     const st = await ask<PopupState>(s, { type: "state" });
-    expect(st).toMatchObject({ phase: "anon", autoLockMinutes: 15, vaultChoice: "all", teamsToConfirm: [] });
+    expect(st).toMatchObject({ version: APP_VERSION, phase: "anon", autoLockMinutes: 15, vaultChoice: "all", teamsToConfirm: [] });
     expect(st.vaults).toEqual([]);
   });
 

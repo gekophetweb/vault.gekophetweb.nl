@@ -3,11 +3,13 @@ import { vi } from "vitest";
 import { newItemPayload } from "@vault/core";
 import type { ItemRow, PopupState, Request } from "../../../src/messages";
 import { listView } from "../../../src/views";
+import { APP_VERSION } from "../../../src/version";
 
 export const DEFAULT_SERVER = "https://vault.gekophetweb.nl";
 
 export function popupState(over: Partial<PopupState> = {}): PopupState {
   return {
+    version: APP_VERSION,
     phase: "anon",
     userId: null,
     email: null,
