@@ -25,7 +25,7 @@ import { hangUp, keepBody, paced, readEnded } from "../security/uploads.js";
 import { ACCOUNT_LIMIT_FACTOR, DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
-import { Stop, UUID, activeMemberships, hasOtherAdmin, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
+import { Stop, UUID, activeMemberships, hasOtherAdmin, holder, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
 import { holdWrites, requireNotHeld } from "./hold.js";
 import { appendRoster } from "./rosters.js";
 import { rotateTeamIn, teamRotateBodyLimit } from "./rotate.js";
@@ -291,7 +291,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if ((await nextTeamRevision(t, teamId)) === null) throw new Stop(notFound(c));
       const access = await teamAccess(t, userId, teamId, clientIp(c));
       if (access?.role !== "admin") throw new Stop(notFound(c));
-      await requireNotHeld(t, teamId, userId, deps.clock());
+      await requireNotHeld(t, teamId, holder(c), deps.clock());
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -397,7 +397,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         if (revision === null) throw new Stop(notFound(c));
         const access = await teamAccess(t, userId, teamId, clientIp(c));
         if (access?.role !== "admin") throw new Stop(notFound(c));
-        await requireNotHeld(t, teamId, userId, deps.clock());
+        await requireNotHeld(t, teamId, holder(c), deps.clock());
         // A device with an older key opens none of the team's rows, and would name them all.
         if (named && b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
         const removed = await purgeTeamTrash(t, teamId, b);
@@ -598,7 +598,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // The role too: a demotion that committed while this waited wins.
       const cur = await teamAccess(t, userId, teamId, clientIp(c));
       if (cur?.role !== "admin") throw new Stop(notFound(c));
-      await requireNotHeld(t, teamId, userId, deps.clock());
+      await requireNotHeld(t, teamId, holder(c), deps.clock());
       if (b.keyVersion !== cur.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
       await t.update(teams).set({ nameEnc: b.nameEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_renamed", auditReq(c, deps.config.preloginSecret), teamId);
@@ -628,7 +628,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       // The lock without the revision: raising it would refuse a key change that is on its way.
       const [locked] = await t.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
       if (!locked || (await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
-      return holdWrites(t, teamId, userId, deps.clock());
+      return holdWrites(t, teamId, holder(c), deps.clock());
     });
     if (out instanceof Response) return out;
     if ("until" in out) return c.json({ until: out.until.toISOString() });

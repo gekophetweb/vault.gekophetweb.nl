@@ -25,6 +25,7 @@ import {
 } from "@vault/core";
 import { SIGN_KEYS_UNAVAILABLE } from "./account.js";
 import { materialApplied, replyLost } from "./key-change.js";
+import { namesTwice } from "./repeated.js";
 import { personalCrypto } from "./space.js";
 import { FORMER_SIGN_KEY_PREFIX } from "./space-list-sync.js";
 
@@ -186,6 +187,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
     for (let attempt = 1; ; attempt++) {
       const { rotationId } = await i.api.startKeyRotation();
       const s = await i.api.sync();
+      if (namesTwice(s)) throw new VaultError(ROTATION_REFUSED, "The server's copy of your vault has an item twice. Nothing was changed. Sync this device and try again.");
       const held = i.held?.();
       if (held) await checkHeld(i, held, s);
       if (s.spaceList) await checkPersonalVaults(i, s.spaceList.enc, s.teams ?? []);

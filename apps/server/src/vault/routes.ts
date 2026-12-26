@@ -1,4 +1,5 @@
 import { WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { trimMoves } from "./purge.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -15,6 +16,7 @@ import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
 import { heldAnswer, heldFor } from "../teams/hold.js";
 import { lookUpTeams, myTeams, spendTeamList } from "../teams/routes.js";
+import { teamSignature } from "../teams/signed-change.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
 import type { Tx } from "./revision.js";
 import {
@@ -27,6 +29,7 @@ import {
   syncBase,
   syncCost,
   syncQuery,
+  itemBytes,
   syncSpace,
   wouldCycle,
   type Space,
@@ -54,9 +57,9 @@ class Reply {
 }
 const err = (status: 400 | 401 | 404 | 429, code: S.ApiErrorCode, message: string) => new Reply(status, { code, message });
 const notFound = () => err(404, "not_found", "Not found");
-/** Refuses a write to a team another admin holds for their key change (teams/hold.ts), once the space is open. */
-const requireNotHeld = async (tx: Tx, space: Space, userId: string, now: Date): Promise<void> => {
-  const wait = space.kind === "team" ? await heldFor(tx, space.teamId, userId, now) : null;
+/** Refuses a write to a team that is held for a key change by another session (teams/hold.ts), once the space is open. */
+const requireNotHeld = async (tx: Tx, space: Space, c: Context<AuthEnv>, now: Date): Promise<void> => {
+  const wait = space.kind === "team" ? await heldFor(tx, space.teamId, { userId: c.get("userId"), sessionId: c.get("sessionId") }, now) : null;
   if (wait !== null) throw new Reply(429, heldAnswer(wait));
 };
 const invalid = (message: string, field?: "folderId" | "parentId") =>
@@ -173,28 +176,35 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
 
   /**
    * One write to a space (the personal vault without `teamId`, else that team): first bumps the
-   * space's revision, serializing its writes. A team the caller can't reach answers 404. In a team, the rows it gave that
-   * revision, which every member fetches again, count towards the session's RESENT_BYTES_PER_HOUR.
+   * space's revision, serializing its writes. A team the caller can't reach answers 404. The rows it gave that revision
+   * count towards the session's RESENT_BYTES_PER_HOUR: every member of a team fetches them again, and in any vault the
+   * database writes them again, so without it one account could fill the disk (security review 2026-12-26, tenth round).
+   * `charge`: for a write that touches many rows, to count them before it does; what it charged isn't counted twice.
    */
   const write = async (
     c: Context<AuthEnv>,
     teamId: string | undefined,
-    fn: (tx: Tx, rev: number, space: Space, now: Date) => Promise<Reply>,
+    fn: (tx: Tx, rev: number, space: Space, now: Date, charge: (bytes: number) => void) => Promise<Reply>,
   ): Promise<Response> => {
-    if (teamId !== undefined && deps.syncGate!.writePaused(c.get("sessionId"), teamId.toLowerCase())) {
+    const key = teamId?.toLowerCase() ?? "personal";
+    const tooMuch = `Too many large changes to ${teamId === undefined ? "your vault" : "this team"} in the last hour`;
+    if (deps.syncGate!.writePaused(c.get("sessionId"), key)) {
       c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
-      return fail(c, 429, "rate_limited", "Too many large changes to this team in the last hour");
+      return fail(c, 429, "rate_limited", tooMuch);
     }
     const res = await run(c, async (tx) => {
       const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
       if (opened === "not_found") throw notFound();
       const { rev, space } = opened;
-      await requireNotHeld(tx, space, c.get("userId"), deps.clock());
-      const reply = await fn(tx, rev, space, deps.clock());
-      if (space.kind === "team" && reply.commit && !deps.syncGate!.spendWrite(c.get("userId"), c.get("sessionId"), space.teamId, await syncCost(tx, space, rev - 1))) {
-        throw err(429, "rate_limited", "Too many large changes to this team in the last hour");
-      }
+      await requireNotHeld(tx, space, c, deps.clock());
+      let charged = 0;
+      const charge = (bytes: number): void => {
+        if (!deps.syncGate!.spendWrite(c.get("userId"), c.get("sessionId"), key, bytes)) throw err(429, "rate_limited", tooMuch);
+        charged += bytes;
+      };
+      const reply = await fn(tx, rev, space, deps.clock(), charge);
+      if (reply.commit) charge(Math.max(0, (await syncCost(tx, space, rev - 1)) - charged));
       return reply;
     });
     if (res.status === 429 && !res.headers.has("Retry-After")) res.headers.set("Retry-After", "600");
@@ -219,7 +229,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     const userId = c.get("userId");
     const req = auditReq(c, deps.config.preloginSecret);
     const team = teamId?.toLowerCase();
-    const logged = await signedInTx(deps, c, async (tx) => {
+    // In a turn: its log row waits for the user's row, which emptying the trash holds (security review 2026-12-26, tenth round).
+    const logged = await inWriteTurn(deps.syncGate!, c, () => signedInTx(deps, c, async (tx) => {
       if (team === undefined) {
         await auditIn(tx, userId, kind === "plain" ? "export_plain" : "export_encrypted", req);
         return true;
@@ -227,7 +238,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if ((await teamAccess(tx, userId, team, clientIp(c)))?.role !== "admin") return false;
       await auditIn(tx, userId, kind === "plain" ? "team_export_plain" : "team_export_encrypted", req, team);
       return true;
-    });
+    }));
+    if (logged instanceof Response) return logged;
     return logged ? c.body(null, 204) : fail(c, 404, "not_found", "Not found");
   });
 
@@ -387,11 +399,14 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
    * Moves a personal item into a team in one transaction: both revisions are bumped (user row, then
    * team row: the lock order of every other path), the row keeps its id and takes the team's key
    * and space, and a space_moves row at the new personal revision tells the owner's other devices
-   * to drop their personal copy.
+   * to drop their personal copy. Signed like a change to a team: with a session alone, someone could move every item
+   * into a team of their own with junk in its place (security review 2026-12-26, tenth round).
    */
   app.post("/items/:id/move-to-team", async (c) => {
     const id = idParam(c);
     const b = await parseBody(c, S.MoveItemToTeamRequest);
+    const signed = await teamSignature(deps, c);
+    if (signed instanceof Response) return signed;
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
     const userId = c.get("userId");
     return run(c, async (tx) => {
@@ -399,7 +414,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
       const team = await openSpace(tx, userId, b.teamId, clientIp(c));
       if (typeof team === "string") return notFound();
-      await requireNotHeld(tx, team.space, userId, deps.clock());
+      await requireNotHeld(tx, team.space, c, deps.clock());
       const cur = await getItem(tx, mine.space, id);
       if (!cur) {
         // Moved away already (another device was first): a conflict, so the client syncs and sees it in `moved`.
@@ -436,6 +451,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         .where(and(eq(items.id, id), itemsOf(mine.space)))
         .returning();
       await tx.insert(spaceMoves).values({ itemId: id, userId, revision: mine.rev, createdAt: now });
+      await trimMoves(tx, userId);
       return new Reply(200, itemDto(row!));
     });
   });
@@ -483,11 +499,12 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.delete("/folders/:id", async (c) => {
     const id = idParam(c);
     const { teamId } = await optionalBody(c, S.DeleteFolderRequest);
-    return write(c, teamId, async (tx, rev, space, now) => {
+    return write(c, teamId, async (tx, rev, space, now, charge) => {
       const cur = await getFolder(tx, space, id);
       if (!cur) return notFound();
       if (cur.deletedAt) return new Reply(200, folderDto(cur), false);
       // Nothing is lost with the folder: its direct children move up to its parent (or the root).
+      charge(await itemBytes(tx, and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt))));
       await tx
         .update(items)
         .set({ folderId: cur.parentId, revision: rev, updatedAt: now })

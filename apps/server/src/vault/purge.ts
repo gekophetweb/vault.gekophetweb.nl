@@ -1,10 +1,16 @@
-import { and, count, eq, inArray, isNotNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
 import { nextRevision, type Tx } from "./revision.js";
 
 export const TRASH_DAYS = 30;
 const DAY_MS = 86_400_000;
+/**
+ * Moves to teams kept for each account (`space_moves`), and for TRASH_DAYS at most: a device that last synced before the ones
+ * that went fetches everything again. They were kept until something was purged, and every delta sync could ask for all of
+ * them (security review 2026-12-26, tenth round).
+ */
+export const MAX_MOVES = 10_000;
 
 type Owner = { col: "userId" | "teamId"; id: string };
 /** Which trashed rows go. */
@@ -15,8 +21,8 @@ type Expired = (t: typeof items | typeof folders) => SQL | undefined;
  * personal vault and each team). Per space, under the same row lock the write path takes (so a
  * restore can't race the purge, and lock order is the same), it records the highest revision it
  * removed in that space's `purged_revision`; a client synced before that point can no longer learn
- * about the deletion from a delta and must reset. Then it drops the `space_moves` rows a delta can
- * no longer ask for (at or below their user's `purged_revision`). Returns the number of items and
+ * about the deletion from a delta and must reset. The moves to teams from before then go the same way. Then it
+ * drops the `space_moves` rows a delta can no longer ask for (at or below their user's `purged_revision`). Returns the number of items and
  * folders removed.
  */
 export async function purgeDeleted(db: Db, now: Date): Promise<number> {
@@ -42,12 +48,41 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
       failed ??= e;
     }
   }
+  const movers = await db.orm.selectDistinct({ id: spaceMoves.userId }).from(spaceMoves).where(lt(spaceMoves.createdAt, cutoff));
+  for (const { id } of movers) {
+    try {
+      await db.orm.transaction((tx) => dropMoves(tx, id, lt(spaceMoves.createdAt, cutoff)));
+    } catch (e) {
+      failed ??= e;
+    }
+  }
   // A delta from below purged_revision resets anyway, so these moves can never be asked for again.
   await db.orm
     .delete(spaceMoves)
     .where(sql`${spaceMoves.revision} <= (select ${users.purgedRevision} from ${users} where ${users.id} = ${spaceMoves.userId})`);
   if (failed !== undefined) throw failed;
   return total;
+}
+
+/** Drops the moves of `userId` that `which` names; a delta from before one of them is a full sync from now on. */
+async function dropMoves(tx: Tx, userId: string, which: SQL): Promise<void> {
+  await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for("update");
+  const gone = await tx.delete(spaceMoves).where(and(eq(spaceMoves.userId, userId), which)).returning({ revision: spaceMoves.revision });
+  if (gone.length === 0) return;
+  const max = gone.reduce((m, r) => Math.max(m, r.revision), 0);
+  await tx.update(users).set({ purgedRevision: sql`greatest(${users.purgedRevision}, ${max})` }).where(eq(users.id, userId));
+}
+
+/** Keeps the newest MAX_MOVES moves of `userId`. The caller holds the user's row lock. */
+export async function trimMoves(tx: Tx, userId: string): Promise<void> {
+  const [last] = await tx
+    .select({ revision: spaceMoves.revision })
+    .from(spaceMoves)
+    .where(eq(spaceMoves.userId, userId))
+    .orderBy(desc(spaceMoves.revision))
+    .offset(MAX_MOVES)
+    .limit(1);
+  if (last) await dropMoves(tx, userId, lte(spaceMoves.revision, last.revision));
 }
 
 /**

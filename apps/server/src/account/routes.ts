@@ -1,8 +1,9 @@
-import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
 import { endOtherAccess } from "../auth/sessions.js";
 import * as S from "@vault/api-client";
-import { KdfParamsError, assertKdfParams } from "@vault/core";
+import { KdfParamsError, assertKdfParams, canSealTo, fromB64url } from "@vault/core";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq, clientIp } from "../audit.js";
 import { SignedOut, requireAuth, signedInTx, type AuthEnv } from "../auth/middleware.js";
@@ -39,7 +40,7 @@ const onError = (err: unknown, c: Context) => {
 };
 
 /** The new password material must meet the configured KDF minimum and carry a real salt. Returns an error message or null. */
-export function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: string }): string | null {
+export function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: string; publicKey?: string | undefined; keys?: { publicKey: string } | undefined }): string | null {
   try {
     assertKdfParams(b.kdf, deps.config.kdfMin);
   } catch (e) {
@@ -47,7 +48,17 @@ export function checkNewMaterial(deps: AppDeps, b: { kdf: S.KdfParamsDto; salt: 
     throw e;
   }
   if (!/^[A-Za-z0-9_-]+$/.test(b.salt) || Buffer.from(b.salt, "base64url").length < 16) return "Invalid request: salt";
-  return null;
+  const publicKey = b.publicKey ?? b.keys?.publicKey;
+  return publicKey === undefined || usablePublicKey(publicKey) ? null : "Invalid request: publicKey";
+}
+
+/** False for a key nobody could seal a team key to: the teams of such a member could never change theirs (security review 2026-12-26, tenth round). */
+function usablePublicKey(b64: string): boolean {
+  try {
+    return canSealTo(fromB64url(b64));
+  } catch {
+    return false;
+  }
 }
 
 /** Sets new password material; the recovery wrap and recovery hash stay (the account key is unchanged). */
@@ -257,6 +268,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   /** One-time upload for accounts created before keypairs existed; keys are never replaced. */
   app.put("/keys", auth, async (c) => {
     const b = await parseBody(c, S.PutUserKeysRequest);
+    if (!usablePublicKey(b.publicKey)) return fail(c, 400, "validation", "Invalid request: publicKey");
     const rows = await ownWrite(c, (tx) =>
       tx
         .insert(userKeys)
@@ -404,29 +416,49 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
     }
   });
 
+  /**
+   * The signed-in devices, a page at a time, counted like a sync: every sign-in adds one, and nothing else limits how many
+   * there are (security review 2026-12-26, tenth round).
+   */
   app.get("/sessions", auth, async (c) => {
-    const now = deps.clock();
-    const rows = await db.orm
-      .select()
-      .from(sessions)
-      .where(
-        and(
-          eq(sessions.userId, c.get("userId")),
-          isNull(sessions.revokedAt),
-          gt(sessions.createdAt, new Date(now.getTime() - SESSION_TTL_MS)),
-        ),
-      )
-      .orderBy(desc(sessions.createdAt));
-    return c.json({
-      sessions: rows.map((r) => ({
+    const userId = c.get("userId");
+    const own = c.get("sessionId");
+    const before = c.req.query("before");
+    if (before !== undefined && !UUID.test(before)) return fail(c, 400, "validation", "Invalid request: before");
+    const done = await deps.syncGate!.enter(userId);
+    if (!done) return syncBusy(c);
+    try {
+      const live = and(eq(sessions.userId, userId), isNull(sessions.revokedAt), gt(sessions.createdAt, new Date(deps.clock().getTime() - SESSION_TTL_MS)));
+      const first = before === undefined ? await db.orm.select().from(sessions).where(and(live, eq(sessions.id, own))) : [];
+      const room = S.SESSIONS_PER_PAGE - first.length;
+      const place = alias(sessions, "place");
+      const after =
+        before === undefined
+          ? undefined
+          : sql`(${sessions.createdAt}, ${sessions.id}) < (${db.orm
+              .select({ at: place.createdAt, id: place.id })
+              .from(place)
+              .where(and(eq(place.id, before), eq(place.userId, userId)))})`;
+      const rest = await db.orm
+        .select()
+        .from(sessions)
+        .where(and(live, ne(sessions.id, own), after))
+        .orderBy(desc(sessions.createdAt), desc(sessions.id))
+        .limit(room + 1);
+      const list = [...first, ...rest.slice(0, room)].map((r) => ({
         id: r.id,
         deviceName: r.deviceName,
         deviceType: r.deviceType,
         createdAt: r.createdAt.toISOString(),
         lastSeenAt: r.lastSeenAt.toISOString(),
-        current: r.id === c.get("sessionId"),
-      })),
-    });
+        current: r.id === own,
+      }));
+      const out = { sessions: list, more: rest.length > room };
+      if (!deps.syncGate!.spend(userId, own, "sessions", JSON.stringify(out).length)) return syncBusy(c);
+      return c.json(out);
+    } finally {
+      done();
+    }
   });
 
   /** Ends session `id` from session `by`; false when it was over already. The next sign-in from its network is mailed again. */

@@ -434,8 +434,11 @@ export const TwoFactorDisableResponse = Empty;
 export const DeleteAccountRequest = z.object({ authKey: AuthKey, totpCode: z.string().max(16).optional() });
 export const DeleteAccountResponse = Empty;
 
+/** Signed-in devices in one answer. */
+export const SESSIONS_PER_PAGE = 100;
 export const ListSessionsRequest = Empty;
-export const ListSessionsResponse = z.object({ sessions: z.array(SessionDto) });
+/** This device first, then the newest sign-ins; `more`: there are older ones, from `?before=<id of the last one>`. */
+export const ListSessionsResponse = z.object({ sessions: z.array(SessionDto), more: z.boolean().optional() });
 
 export const RevokeSessionRequest = Empty;
 export const RevokeSessionResponse = Empty;
@@ -722,7 +725,7 @@ export const RotateTeamResponse = TeamDto;
 
 /**
  * Header with the account's signature over a request that changes a team (core's signTeamChange): rotate, confirm,
- * reconfirm, role change, rename, notes, IP allowlist and hold-writes. Once an account has sent one, the server
+ * reconfirm, role change, rename, notes, IP allowlist, hold-writes and an item's move out of My vault. Once an account has sent one, the server
  * refuses these from it without (`426 upgrade_required`).
  */
 export const TEAM_SIGNATURE_HEADER = "X-Team-Signature";

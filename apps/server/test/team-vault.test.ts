@@ -397,6 +397,8 @@ describe("team purge", () => {
     await A.move(id, { teamId: team.id, keyVersion: 1, folderId: null, ...e, baseRevision: v1.revision });
     const [m] = await db.sql`select revision from space_moves where item_id = ${id}`;
     const now = new Date("2026-06-01T00:00:00Z");
+    // A recent one: after thirty days it goes by itself.
+    await db.sql`update space_moves set created_at = ${now.toISOString()}`;
     await db.sql`update users set purged_revision = ${Number(m!.revision) - 1} where id = ${admin.userId}`;
     await purgeDeleted(db, now);
     expect(await db.sql`select 1 from space_moves`).toHaveLength(1);

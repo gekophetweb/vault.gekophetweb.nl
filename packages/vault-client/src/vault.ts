@@ -11,6 +11,7 @@ import {
 } from "@vault/api-client";
 import { VaultError, countOf, forkedFolderName, forkedSave, jumpedCount, laterCount, latestCount, newItemPayload, nextCount, olderFolderName, olderSave, withPasswordChange, type ItemPayload } from "@vault/core";
 import { v5 as uuidv5, v7 as uuidv7, validate as isUuid } from "uuid";
+import { namesTwice } from "./repeated.js";
 import type { SpaceCrypto } from "./space.js";
 import {
   PERSONAL_SPACE,
@@ -73,8 +74,15 @@ export type SaveOptions<T> = { builtOn?: T };
 
 /** Ciphertext changes on every encryption, so it identifies a version without revealing content. */
 const itemVersion = (dto: ItemDto) => dto.payloadEnc;
+/**
+ * The ciphertext a decrypted item is of (PlainItem.enc): its item key as well. Without it, a server that served the held
+ * content with a broken key had this device take what it had decrypted for that row's (security review 2026-12-26, tenth round).
+ */
+const itemEnc = (r: { wrappedItemKey: string; payloadEnc: string }) => `${r.wrappedItemKey}~${r.payloadEnc}`;
 const folderVersion = (dto: FolderDto) => `${dto.parentId ?? ""}~${dto.nameEnc}`;
 
+/** VaultError code of a sync answer that names a row twice (namesTwice). */
+const REPEATED_ID = "repeated_id";
 /** The notice for a team row served in a form this device can't open while it holds one it can (see `judge`). */
 const UNREADABLE_COPY = "unreadable_copy";
 /** The notice for a row whose save count went up by more than apps ever add (jumpedCount). */
@@ -409,6 +417,13 @@ export class Vault {
    * count, a server could serve the discarded one as the current one later. Nothing is told about these.
    */
   private readonly discarded = new Map<string, DroppedRow>();
+  /**
+   * Personal vault: rows of `srvItems` the server says moved into a team while no team of this user has them. This device
+   * may hold the only copy (whoever has a session can move an item, with junk in its place), so a full sync doesn't drop
+   * them, they count as not sent, and the next pull that still finds no team with them saves them under a new id
+   * (security review 2026-12-26, tenth round). Saved with the cache.
+   */
+  private readonly strays = new Set<string>();
   private saving: Promise<void> = Promise.resolve();
 
   private lastSyncAt: string | null = null;
@@ -450,6 +465,7 @@ export class Vault {
     this.rejectedEntries = cache.rejected ?? [];
     for (const [k, d] of cache.dropped ?? []) this.dropped.set(k, d);
     for (const [k, d] of cache.discarded ?? []) this.discarded.set(k, d);
+    for (const id of cache.strays ?? []) this.strays.add(id);
     this.rebuildView();
   }
 
@@ -480,7 +496,7 @@ export class Vault {
   ): Promise<{ pending: number; rejected: number }> {
     const c = await storage.load(userId, spaceId);
     if (!c || c.userId !== userId || spaceOf(c) !== spaceId) return { pending: 0, rejected: 0 };
-    return { pending: c.pending.length, rejected: (c.rejected ?? []).length };
+    return { pending: c.pending.length + (c.strays?.length ?? 0), rejected: (c.rejected ?? []).length };
   }
 
   // ---- accessors ----
@@ -493,7 +509,7 @@ export class Vault {
       const out: DecryptedItem[] = [];
       for (const dto of this.viewItems.values()) {
         const p = this.plainItems.get(dto.id);
-        if (!p || p.enc !== dto.payloadEnc || !("payload" in p)) continue;
+        if (!p || p.enc !== itemEnc(dto) || !("payload" in p)) continue;
         // Written by whoever saved the item, so a teammate can put anything there: only an item id counts, as apps make a
         // link of it (security review 2026-12-24, sixth round).
         const marked = p.payload.fields.find((f) => f.name === CONFLICT_FIELD)?.value;
@@ -554,7 +570,7 @@ export class Vault {
       const out: UnsupportedItem[] = [];
       for (const dto of this.viewItems.values()) {
         const p = this.plainItems.get(dto.id);
-        if (p && p.enc === dto.payloadEnc && "error" in p) out.push({ id: dto.id, reason: p.error });
+        if (p && p.enc === itemEnc(dto) && "error" in p) out.push({ id: dto.id, reason: p.error });
       }
       this.snapUnsupported = Object.freeze(out);
     }
@@ -574,7 +590,7 @@ export class Vault {
         return !waiting.has(id) && p?.enc === enc(id) && p.error === "decrypt";
       });
     return {
-      itemIds: closed(this.srvItems, this.plainItems, (id) => this.srvItems.get(id)!.payloadEnc),
+      itemIds: closed(this.srvItems, this.plainItems, (id) => itemEnc(this.srvItems.get(id)!)),
       folderIds: closed(this.srvFolders, this.plainFolders, (id) => this.srvFolders.get(id)!.nameEnc),
     };
   }
@@ -619,7 +635,7 @@ export class Vault {
     // All of them, in one: the apps show one line per vault.
     const warning = found[0] ? { ...found[0], message: found.map((n) => n.message).join(" ") } : null;
     return {
-      pending: this.pending.length,
+      pending: this.pending.length + this.strays.size,
       rejected: this.rejectedEntries.length,
       syncing: this.running !== null,
       lastSyncAt: this.lastSyncAt,
@@ -885,7 +901,7 @@ export class Vault {
     if (tooLarge(enc)) throw new VaultError(ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE);
     // A crypto swapped by unlock() is not a lock: the body is brought to the new key before its push.
     const locked = this.lockGen !== gen || !this.key;
-    if (!locked) this.plainItems.set(itemId, { enc: enc.payloadEnc, payload: deepFreeze(next) });
+    if (!locked) this.plainItems.set(itemId, { enc: itemEnc(enc), payload: deepFreeze(next) });
     const srv = this.srvItems.get(itemId);
     const baseRevision = this.builtOnBase(itemId, seen, srv && itemVersion(srv) === seenVersion ? srv : undefined);
     if (builtOnOld && !locked && baseRevision === builtOnOld.revision && !this.staleBases.has(itemId)) {
@@ -1476,7 +1492,7 @@ export class Vault {
     // Inside a batch enqueue only applies the new write: the original must show the server's copy now.
     this.rebuildView();
     const folderId = body.folderId !== null && this.liveFolder(body.folderId) ? body.folderId : null;
-    this.plainItems.set(newId, { enc: enc.payloadEnc, payload: deepFreeze(payload) });
+    this.plainItems.set(newId, { enc: itemEnc(enc), payload: deepFreeze(payload) });
     await this.enqueue({
       op: "putItem",
       id: newId,
@@ -1602,7 +1618,7 @@ export class Vault {
     if (!local) return this.reject(w, "The item no longer exists on the server");
     if (!this.key) throw new VaultLockedError(); // must check it isn't an unsupported payload
     const plain = this.plainItems.get(w.id);
-    if (plain && plain.enc === local.payloadEnc && "error" in plain) {
+    if (plain && plain.enc === itemEnc(local) && "error" in plain) {
       return this.reject(w, "The item no longer exists on the server");
     }
     const folderId = local.folderId !== null && this.liveFolder(local.folderId) ? local.folderId : null;
@@ -1676,6 +1692,7 @@ export class Vault {
     const under = this.keyVersion;
     const full = this.forceFull;
     const res = await this.api.sync(full ? 0 : this.revision, this.epoch);
+    if (namesTwice(res)) throw new VaultError(REPEATED_ID, "The server sent an item or folder twice in one answer, so nothing of it was taken");
     // A newer revision with an older save inside (editSeq): the server rolled the item back. This device's copy is
     // sent again, built on the served revision, so the newer content wins back on the server too. Checked before
     // anything here changes, and only for rows both held and served live under the same key.
@@ -1720,8 +1737,11 @@ export class Vault {
     // A reset for a purge drops what it no longer serves; live rows among them are told (deleted elsewhere, or not), but
     // not junk an admin had removed (undecryptable): this device never had it as an item.
     const closed = new Set(res.reset && this.key ? this.undecryptable().itemIds : []);
+    // One the server has in this vault again is no stray any more.
+    for (const i of res.items) this.strays.delete(i.id);
+    const strayRows = [...this.strays].flatMap((id) => this.srvItems.get(id) ?? []);
     const droppedLive =
-      res.reset && servedIds ? [...this.srvItems.values()].filter((i) => i.deletedAt === null && !servedIds.has(i.id) && !closed.has(i.id)).length : 0;
+      res.reset && servedIds ? [...this.srvItems.values()].filter((i) => i.deletedAt === null && !servedIds.has(i.id) && !closed.has(i.id) && !this.strays.has(i.id)).length : 0;
     if (res.reset) {
       // Also a trashed row, and one dropped without a word: an older save of it may be served next.
       // And a row served at a lower revision with other content: what is held goes for it without having been compared
@@ -1731,8 +1751,9 @@ export class Vault {
       const goes = (held: { revision: number }, served: { revision: number } | undefined, same: boolean) =>
         !served || (served.revision < held.revision && !same);
       for (const i of this.srvItems.values()) {
+        if (this.strays.has(i.id)) continue;
         const s = items.get(i.id);
-        if (goes(i, s, s?.payloadEnc === i.payloadEnc)) this.noteDropped("i:" + i.id, i);
+        if (goes(i, s, s?.payloadEnc === i.payloadEnc && s.wrappedItemKey === i.wrappedItemKey)) this.noteDropped("i:" + i.id, i);
       }
       for (const f of this.srvFolders.values()) {
         const s = folders.get(f.id);
@@ -1740,6 +1761,7 @@ export class Vault {
       }
       this.srvItems.clear();
       this.srvFolders.clear();
+      for (const i of strayRows) this.srvItems.set(i.id, i);
     }
     for (const f of res.folders) {
       const cur = this.srvFolders.get(f.id);
@@ -1776,7 +1798,7 @@ export class Vault {
     if (before) {
       // Same-epoch reset: only rows it still serves, at an older revision.
       const keep = <T extends { id: string }>(xs: T[]) => (servedIds ? xs.filter((x) => servedIds.has(x.id)) : xs);
-      this.requeueAfterRollback(keep(before.items), keep(before.folders), rowsUnder);
+      this.requeueAfterRollback(keep(before.items).filter((i) => !this.strays.has(i.id)), keep(before.folders), rowsUnder);
     }
     if (olderServed.length > 0 && under === this.keyVersion) {
       this.keepNewer(olderServed);
@@ -1834,7 +1856,9 @@ export class Vault {
         at: this.clock().toISOString(),
       };
     }
-    const listed = this.spaceId === PERSONAL_SPACE ? (res.moved ?? []) : [];
+    // The ones it named before are asked for again: their team may have been out of reach then. An id not held here says nothing.
+    const named = this.spaceId === PERSONAL_SPACE ? new Set([...(res.moved ?? []), ...this.strays]) : new Set<string>();
+    const listed = [...named].filter((id) => this.srvItems.has(id));
     // The server copies this device held, as they are without any local edit. One that can't be read stays.
     const copies = await this.usingKey(() => Promise.all(
       listed.map(async (id) => {
@@ -1842,7 +1866,7 @@ export class Vault {
         if (!srv) return { id, unread: false };
         const p = this.plainItems.get(id);
         const payload =
-          p && "payload" in p && p.enc === itemVersion(srv)
+          p && "payload" in p && p.enc === itemEnc(srv)
             ? p.payload
             : await this.key?.decryptItem(id, srv.wrappedItemKey, srv.payloadEnc).catch(() => undefined);
         return payload ? { id, payload, unread: false } : { id, unread: true };
@@ -1863,14 +1887,57 @@ export class Vault {
         `The server said ${which} moved to a team, but what the team has is different: your own copy was kept. If you moved it yourself, you can delete that copy`,
       );
     } else if (moved.length < listed.length) {
-      this.note("moved_unconfirmed", "The server said some items moved to a team, but no team of yours has them: they were kept here");
+      this.note("moved_unconfirmed", "The server said some items moved to a team, but no team of yours has them: they were kept in My vault");
     }
     if (moved.length > 0) await this.dropMoved(moved);
+    await this.keepStrays(copies.filter((c) => !moved.includes(c.id)));
     this.rebuildView();
     this.lastSyncAt = this.clock().toISOString();
     this.pulls++;
     this.changed();
     await this.persist();
+  }
+
+  /**
+   * Personal pull: `copies` of items the server calls moved, but no team has as they are (see `strays`). New ones wait for
+   * the next pull; the others are saved under a new id, in place of the old one. Not while locked, nor one that is being
+   * deleted here. A copy the key can't open can't be saved again: it stays as it is, and isn't counted.
+   */
+  private async keepStrays(copies: readonly { id: string; payload?: ItemPayload }[]): Promise<void> {
+    for (const id of [...this.strays]) if (!this.srvItems.has(id)) this.strays.delete(id);
+    for (const { id, payload } of copies) {
+      const held = this.srvItems.get(id);
+      if (!held || !this.key) {
+        if (held) this.strays.add(id);
+        continue;
+      }
+      if (!payload || this.pending.some((w) => w.op === "deleteItem" && w.id === id)) {
+        this.strays.delete(id);
+        continue;
+      }
+      if (!this.strays.has(id)) {
+        this.strays.add(id);
+        continue;
+      }
+      // The same id on every device that held this save: whoever gets there second finds its own copy (see forkCopies).
+      const newId = uuidv5(`moved:${this.spaceId}:${held.payloadEnc}`, id);
+      if (!this.srvItems.has(newId) && !this.pending.some((w) => w.id === newId)) {
+        const write = await this.usingKey(async (): Promise<PutItemWrite | null> => {
+          const key = this.key;
+          if (!key) return null;
+          const enc = await key.encryptItem(newId, payload);
+          if (this.key !== key) return null;
+          this.plainItems.set(newId, { enc: itemEnc(enc), payload: deepFreeze(payload) });
+          const folderId = held.folderId !== null && this.srvFolders.get(held.folderId)?.deletedAt === null ? held.folderId : null;
+          const body = { folderId, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc, ...keyVersionOf(key) };
+          return { op: "putItem", id: newId, body, baseRevision: null, queuedAt: this.clock().toISOString() };
+        });
+        if (!write) continue; // locked meanwhile: the next pull with the key does it
+        this.pending.push(write);
+      }
+      this.strays.delete(id);
+      await this.dropMoved([id]);
+    }
   }
 
   /**
@@ -1913,7 +1980,7 @@ export class Vault {
   private countHeld(k: string, row: ItemDto | FolderDto): { count: number | undefined } | null {
     if ("payloadEnc" in row) {
       const p = this.plainItems.get(k.slice(2));
-      return p && "payload" in p && p.enc === row.payloadEnc ? { count: countOf(p.payload.editSeq) } : null;
+      return p && "payload" in p && p.enc === itemEnc(row) ? { count: countOf(p.payload.editSeq) } : null;
     }
     const p = this.plainFolders.get(k.slice(2));
     return p && "name" in p && p.enc === row.nameEnc ? { count: countOf(p.seq) } : null;
@@ -2069,7 +2136,7 @@ export class Vault {
     // The save count of the copy held, when the plaintext held is of this very ciphertext.
     const itemCount = (r: ItemDto) => {
       const p = this.plainItems.get(r.id);
-      return p && "payload" in p && p.enc === itemVersion(r) ? p.payload.editSeq : undefined;
+      return p && "payload" in p && p.enc === itemEnc(r) ? p.payload.editSeq : undefined;
     };
     const folderCount = (r: FolderDto) => {
       const p = this.plainFolders.get(r.id);
@@ -2599,7 +2666,7 @@ export class Vault {
   /** The decrypted payload of a cached item; throws for items this client can't edit. */
   private async plainPayload(key: SpaceCrypto, dto: ItemDto): Promise<ItemPayload> {
     const p = this.plainItems.get(dto.id);
-    if (p && p.enc === dto.payloadEnc) {
+    if (p && p.enc === itemEnc(dto)) {
       if ("payload" in p) return p.payload;
       throw new VaultError(p.error, "This item can't be edited by this version of the app");
     }
@@ -2647,11 +2714,11 @@ export class Vault {
       return this.openWithKept(key, run, () => this.openedByKept.add(tag));
     };
     for (const dto of [...this.viewItems.values()]) {
-      if (this.plainItems.get(dto.id)?.enc === dto.payloadEnc) continue;
+      if (this.plainItems.get(dto.id)?.enc === itemEnc(dto)) continue;
       let entry: PlainItem;
       try {
         entry = {
-          enc: dto.payloadEnc,
+          enc: itemEnc(dto),
           payload: deepFreeze(
             await open(this.srvItems.get(dto.id)?.payloadEnc === dto.payloadEnc, `i:${dto.id}`, (c) =>
               c.decryptItem(dto.id, dto.wrappedItemKey, dto.payloadEnc),
@@ -2659,10 +2726,11 @@ export class Vault {
           ),
         };
       } catch (e) {
-        entry = { enc: dto.payloadEnc, error: e instanceof VaultError ? e.code : "decrypt" };
+        entry = { enc: itemEnc(dto), error: e instanceof VaultError ? e.code : "decrypt" };
       }
       if (this.key !== key) return;
-      if (this.viewItems.get(dto.id)?.payloadEnc !== dto.payloadEnc) continue;
+      const shown = this.viewItems.get(dto.id);
+      if (!shown || itemEnc(shown) !== itemEnc(dto)) continue;
       this.plainItems.set(dto.id, entry);
       changed = true;
     }
@@ -2716,6 +2784,7 @@ export class Vault {
       rejected: this.rejectedEntries.map((r) => ({ ...r })),
       ...(this.dropped.size > 0 ? { dropped: [...this.dropped] } : {}),
       ...(this.discarded.size > 0 ? { discarded: [...this.discarded] } : {}),
+      ...(this.strays.size > 0 ? { strays: [...this.strays] } : {}),
     };
     const run = this.saving.then(async () => {
       try {

@@ -210,6 +210,13 @@ describe("handle", () => {
     expect(st.teamsToConfirm).toEqual([{ id: "t9", name: null }]);
   });
 
+  it("warns while the account's signing key isn't the user's", async () => {
+    const s = await signedIn(await fakeServer());
+    expect((await ask<PopupState>(s, { type: "state" })).status.warnings).toEqual([]);
+    vi.spyOn(s.account()!, "signKeyNotOurs").mockReturnValue(true);
+    expect((await ask<PopupState>(s, { type: "state" })).status.warnings).toEqual([expect.stringMatching(/signing key on your account isn't yours.*don't save anything in a team/i)]);
+  });
+
   it("says when this browser waits to be confirmed, hides its closed teams from the check list, and vouches only then", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

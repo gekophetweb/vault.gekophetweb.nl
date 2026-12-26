@@ -617,13 +617,17 @@ export function DevicesSection() {
   const session = useSession();
   const navigate = useNavigate();
   const [list, setList] = useState<SessionDto[] | null>(null);
+  /** There are older ones than the list shows. */
+  const [more, setMore] = useState(false);
   /** The device that takes the master password to sign out: it signed in after this one. */
   const [asking, setAsking] = useState<string | null>(null);
-  const { error, setError, run } = useAction();
+  const { busy, error, setError, run } = useAction();
 
   const load = useCallback(async () => {
     try {
-      setList((await session.api.listSessions()).sessions);
+      const page = await session.api.listSessions();
+      setList(page.sessions);
+      setMore(page.more ?? false);
     } catch (e) {
       setError(describeError(e));
     }
@@ -631,6 +635,13 @@ export function DevicesSection() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const showMore = () =>
+    run(async () => {
+      const page = await session.api.listSessions(list?.at(-1)?.id);
+      setList((l) => [...(l ?? []), ...page.sessions.filter((s) => !l?.some((x) => x.id === s.id))]);
+      setMore(page.more ?? false);
+    });
 
   const revoke = async (s: SessionDto) => {
     // Of every vault: signing out here deletes them all.
@@ -697,6 +708,11 @@ export function DevicesSection() {
           ))}
         </ul>
       )}
+      {list && more && (
+        <button type="button" className="btn btn-small" disabled={busy} onClick={() => void showMore()}>
+          Show more devices
+        </button>
+      )}
     </Block>
   );
 }
@@ -713,8 +729,8 @@ function ForeignSignKey() {
   return (
     <>
       <p className="form-error" role="alert">
-        The signing key on your account isn&apos;t yours. Someone may have had access to one of your devices. Your items
-        are safe, but you can&apos;t change teams until you replace it.
+        The signing key on your account isn&apos;t yours. Someone may have had access to one of your devices.
+        Don&apos;t save anything in a team, and replace the key: until then you can&apos;t change teams either.
       </p>
       <ReauthForm
         label="Replace signing key"

@@ -177,6 +177,7 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
     purgedRevision: 0,
     /** Account state for the settings screens. */
     twoFactorEnabled: !!opts.totp,
+    sessionsPerPage: 100,
     sessions: [
       { id: "0190a000-0000-7000-8000-0000000000a1", deviceName: "This browser", deviceType: "web", createdAt: "2026-11-01T10:00:00.000Z", lastSeenAt: "2026-11-26T10:00:00.000Z", current: true },
       { id: "0190a000-0000-7000-8000-0000000000a2", deviceName: "Old phone", deviceType: "android", createdAt: "2026-10-01T10:00:00.000Z", lastSeenAt: "2026-10-05T10:00:00.000Z", current: false },
@@ -331,8 +332,11 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         if (body.code !== state.setupCode) return json(401, { code: "totp_invalid", message: "bad code" });
         state.twoFactorEnabled = false;
         return json(204, null);
-      case "/api/account/sessions":
-        return json(200, { sessions: state.sessions });
+      case "/api/account/sessions": {
+        const from = state.sessions.findIndex((x) => x.id === url.searchParams.get("before")) + 1;
+        const to = from + state.sessionsPerPage;
+        return json(200, { sessions: state.sessions.slice(from, to), more: state.sessions.length > to });
+      }
       case "/api/account/empty-trash": {
         if (body.authKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
         if (state.twoFactorEnabled && body.totpCode === undefined) return json(401, { code: "totp_required", message: "code" });

@@ -316,8 +316,9 @@ export function createApiClient(opts: ApiClientOptions) {
     /** Tells the server this account signs its team changes from now on. */
     signsTeamChanges: (sign: TeamChangeSigner): Promise<Out<typeof S.SignsTeamChangesResponse>> =>
       call("POST", "/api/account/signs-team-changes", {}, S.SignsTeamChangesResponse, true, sign),
-    listSessions: ():Promise<Out<typeof S.ListSessionsResponse>> =>
-      call("GET", "/api/account/sessions", undefined, S.ListSessionsResponse, true),
+    /** A page of the signed-in devices; the next one starts after session `before`. */
+    listSessions: (before?: string): Promise<Out<typeof S.ListSessionsResponse>> =>
+      call("GET", `/api/account/sessions${before === undefined ? "" : `?before=${enc(before)}`}`, undefined, S.ListSessionsResponse, true),
     revokeSession: (id: string): Promise<Out<typeof S.RevokeSessionResponse>> =>
       call("DELETE", `/api/account/sessions/${enc(id)}`, undefined, S.RevokeSessionResponse, true),
     /** Ends a session that started after this one, which `revokeSession` refuses with `password_required`. */
@@ -356,8 +357,8 @@ export function createApiClient(opts: ApiClientOptions) {
     restoreItem: (id: string, b: In<typeof S.RestoreItemRequest> = {}): Promise<Out<typeof S.RestoreItemResponse>> =>
       call("POST", `/api/items/${enc(id)}/restore`, b, S.RestoreItemResponse, true),
     /** 409 with the personal `current` on a stale baseRevision; 409 without it on a stale keyVersion or an item already moved. */
-    moveItemToTeam: (id: string, b: In<typeof S.MoveItemToTeamRequest>): Promise<Out<typeof S.MoveItemToTeamResponse>> =>
-      call("POST", `/api/items/${enc(id)}/move-to-team`, b, S.MoveItemToTeamResponse, true),
+    moveItemToTeam: (id: string, b: In<typeof S.MoveItemToTeamRequest>, sign?: TeamChangeSigner): Promise<Out<typeof S.MoveItemToTeamResponse>> =>
+      call("POST", `/api/items/${enc(id)}/move-to-team`, b, S.MoveItemToTeamResponse, true, sign),
 
     createTeam: (b: In<typeof S.CreateTeamRequest>): Promise<Out<typeof S.CreateTeamResponse>> =>
       call("POST", "/api/teams", b, S.CreateTeamResponse, true),

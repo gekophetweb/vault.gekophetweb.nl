@@ -62,6 +62,7 @@ import { withTeamSignatures } from "./team-signature.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
 import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
+import { assertSealable } from "./sealable.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
 import {
   ADMIN_CANT_CHECK,
@@ -175,6 +176,9 @@ export type AccountOptions = {
 export const USER_KEYS_CHANGED = "user_keys_changed";
 /** `VaultError` code: the signing key the server holds is not this account's (or doesn't vouch for this device's key). */
 export const SIGN_KEY_MISMATCH = "sign_key_mismatch";
+/** What the extension and the phone say while `signKeyNotOurs()`: the key can only be replaced in the web app. */
+export const SIGN_KEY_NOT_OURS_WARNING =
+  "The signing key on your account isn't yours. Someone may have had access to one of your devices. Don't save anything in a team until you replace it in the web app, under Settings > Security.";
 /** `VaultError` code: `signKeys()` while the signing key couldn't be uploaded at unlock (offline); the next unlock retries. */
 export const SIGN_KEYS_UNAVAILABLE = "sign_keys_unavailable";
 
@@ -205,6 +209,22 @@ export class HandoverRefusedError extends VaultError {
 export function assertSignKeyKept(previous: UserKeysDto | null | undefined, fresh: UserKeysDto | null | undefined): void {
   if (previous?.signPublicKey && fresh && !fresh.signPublicKey) {
     throw new VaultError(SIGN_KEY_MISMATCH, "The server's answer left out your signing key. Don't trust this account's team lists.");
+  }
+}
+/**
+ * Throws SIGN_KEY_MISMATCH when `fresh` holds another signing key than `previous` did and `accountKey` doesn't open it: only
+ * an account without one takes a key by session alone, so the server swapped it. A device that never had one, or knows
+ * this one already, opens the vault without trusting it (`signKeyNotOurs`). A sign-in only refused a missing key (security
+ * review 2026-12-26, tenth round).
+ */
+export async function assertSignKeyOurs(accountKey: Uint8Array, previous: UserKeysDto | null | undefined, fresh: UserKeysDto | null | undefined): Promise<void> {
+  if (!previous?.signPublicKey || !fresh?.signPublicKey || previous.signPublicKey === fresh.signPublicKey) return;
+  try {
+    if (!fresh.signPrivateKeyEnc) throw new Error("no private key");
+    const { privateKey } = await openSignKeys(accountKey, { signPublicKey: fresh.signPublicKey, signPrivateKeyEnc: fresh.signPrivateKeyEnc });
+    privateKey.fill(0);
+  } catch {
+    throw new VaultError(SIGN_KEY_MISMATCH, "The server sent a signing key for your account that isn't yours. Don't trust this account's team lists.");
   }
 }
 /** `VaultError` code: the team was added without an invite accepted on this device (see TeamView.unverified). */
@@ -348,8 +368,8 @@ const MAX_LIST_ATTEMPTS = 3;
  *
  * So does a stored key this account's key doesn't open (`notOurs`), unless this device had one of its own before (`had`):
  * someone with a stolen session can store theirs while the account has none, and refusing the whole vault for it locked
- * the owner out for good (security review 2026-12-25, ninth round). Nothing is trusted because of it: a server gets the
- * same state by failing the upload, and the account signs nothing until `replaceSignKey`.
+ * the owner out for good (security review 2026-12-25, ninth round). Nothing may be trusted because of it: the account signs
+ * nothing until `replaceSignKey`, and the stored key never counts as its own (`ownSignPublicKey`).
  */
 async function ensureSignKeys(
   api: AccountApi,
@@ -1239,7 +1259,7 @@ export class VaultAccount {
       ...(this.signedRosters
         ? {
             signed: {
-              me: { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: this.keysDto.signPublicKey ?? "" },
+              me: { userId: this.userId, publicKey: this.keysDto.publicKey, signPublicKey: this.ownSignPublicKey() },
               rosters: async (id: string, since: number) => (await this.api.teamRosters(id, since)).rosters,
               trust: (id: string) => this.teamTrust(id),
               listFloor: (id: string) => this.lists.teamListFloor(id),
@@ -1636,6 +1656,7 @@ export class VaultAccount {
     if (!theirs || !keySig || !verifyEncryptionKey(theirs, userId, pub, keySig)) {
       throw new VaultError(MEMBER_KEY_UNSIGNED, "This member's keys aren't signed yet. Ask them to update their app and unlock it.");
     }
+    assertSealable(pub, "this member");
     const gen = this.lockGen;
     let passed = false;
     const check = await startCheck(
@@ -2173,6 +2194,7 @@ export class VaultAccount {
     if (!theirs || !pub || !view?.keySig || !verifyEncryptionKey(theirs, listed.userId, pub, view.keySig)) {
       throw new VaultError(MEMBER_KEY_UNSIGNED, "This member's new keys aren't signed. Ask them to update their app and unlock it.");
     }
+    assertSealable(pub, view.email);
     // The snapshot: the check runs on it, and the list carries it, whatever the server serves later.
     const snapshot = { signPublicKey: toB64url(theirs), publicKey: toB64url(pub), keySig: view.keySig };
     if (snapshot.signPublicKey === canonicalKey(listed.signPublicKey)) {
@@ -3591,6 +3613,14 @@ export class VaultAccount {
   /** True while the account's stored signing key is someone else's: it can't change teams until `replaceSignKey`. */
   signKeyNotOurs(): boolean {
     return this.foreignSignKey;
+  }
+
+  /**
+   * The account's own signing key, "" while the stored one is someone else's: a member list signed with that one would root
+   * a team without a check with an admin (security review 2026-12-26, tenth round).
+   */
+  private ownSignPublicKey(): string {
+    return this.foreignSignKey ? "" : (this.keysDto.signPublicKey ?? "");
   }
 
   /**

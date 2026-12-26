@@ -1819,7 +1819,8 @@ describe("VaultAccount", () => {
           const enc = await encryptTeamItem(await serverKey(w, teamId, B, 1), { teamId, keyVersion: 1 }, id, payload);
           w.server.team(teamId).space.seedItem({ id, folderId: null, deletedAt: null, wrappedItemKey: enc.wrappedItemKey, payloadEnc: enc.payloadEnc });
         };
-        const mine = () => a.personal.items().find((i) => i.id === id)?.payload.password;
+        // Under its own id, or under a new one once it was sent again (security review 2026-12-26, tenth round).
+        const mine = () => a.personal.items().map((i) => i.payload.password).join();
         return { w, a, b, teamId, id, take, plant, mine };
       }
 

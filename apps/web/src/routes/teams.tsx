@@ -281,7 +281,8 @@ export function TeamsPage() {
       <h1>Teams</h1>
       {account?.signKeyNotOurs() && (
         <p className="form-error" role="alert">
-          The signing key on your account isn&apos;t yours, so you can&apos;t change teams. Replace it under{" "}
+          The signing key on your account isn&apos;t yours, so you can&apos;t change teams. Don&apos;t save anything in
+          one before you replace the key under{" "}
           <Link to="/vault/settings">Settings</Link>, in the Security block.
         </p>
       )}

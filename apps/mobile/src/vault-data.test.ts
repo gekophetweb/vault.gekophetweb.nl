@@ -46,6 +46,8 @@ class FakeAccount implements AccountLike {
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
   signedRosters = false;
+  foreignSignKey = false;
+  signKeyNotOurs = () => this.foreignSignKey;
   teamsAwaitingCheck: AccountLike["teamsAwaitingCheck"] = () => [];
   teamsAwaitingReconfirm: AccountLike["teamsAwaitingReconfirm"] = () => [];
   reconfirmAdmins: AccountLike["reconfirmAdmins"] = async () => [];
@@ -328,6 +330,14 @@ describe("VaultData", () => {
     const t = new FakeVault([], [], { pending: 1, rejected: 0, syncing: false, lastError: { message: "Can't reach the server" } });
     const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
     expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1, warnings: [], syncing: false, offline: false });
+  });
+
+  it("syncStatus warns while the account's signing key isn't the user's", () => {
+    const acc = new FakeAccount(new FakeVault([], []));
+    const d = setup(acc);
+    expect(d.syncStatus().warnings).toEqual([]);
+    acc.foreignSignKey = true;
+    expect(d.syncStatus().warnings).toEqual([expect.stringMatching(/signing key on your account isn't yours.*don't save anything in a team/i)]);
   });
 
   it("syncStatus lists what every vault warns about, next to another vault's sync error", () => {

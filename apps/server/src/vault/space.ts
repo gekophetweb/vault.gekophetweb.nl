@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, eq, gt, isNull, sql, type SQL } from "drizzle-orm";
 import { folders, items, spaceMoves } from "../db/schema.js";
 import { teamAccess } from "../teams/access.js";
 import { nextPersonal, nextTeamRevision, type Tx } from "./revision.js";
@@ -85,20 +85,33 @@ export function syncBase(head: SyncHead, since: number | undefined, epoch: strin
   return since !== undefined && sameEpoch && since >= head.purged && since <= head.revision ? since : null;
 }
 
+/** About what the items `where` carry, in bytes: their ciphertext and some room for each row. */
+export async function itemBytes(tx: Tx, where: SQL | undefined): Promise<number> {
+  const [i] = await tx
+    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey}) + 256), 0)` })
+    .from(items)
+    .where(where);
+  return Number(i?.n ?? 0);
+}
+
 /**
  * About what a sync from `base` carries, in bytes (the rows' ciphertext and some room for each row), read without
  * building it: charged before the answer is built (SYNC_BYTES_PER_HOUR, ninth review).
  */
 export async function syncCost(tx: Tx, s: Space, base: number | null): Promise<number> {
-  const [i] = await tx
-    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey}) + 256), 0)` })
-    .from(items)
-    .where(base !== null ? and(itemsOf(s), gt(items.revision, base)) : itemsOf(s));
+  const i = await itemBytes(tx, base !== null ? and(itemsOf(s), gt(items.revision, base)) : itemsOf(s));
   const [f] = await tx
     .select({ n: sql<string>`coalesce(sum(coalesce(octet_length(${folders.nameEnc}), 0) + 256), 0)` })
     .from(folders)
     .where(base !== null ? and(foldersOf(s), gt(folders.revision, base)) : foldersOf(s));
-  return Number(i?.n ?? 0) + Number(f?.n ?? 0);
+  return i + Number(f?.n ?? 0) + (s.kind === "personal" && base !== null ? await movedCost(tx, s.userId, base) : 0);
+}
+
+/** An id in `moved`, in bytes. */
+const MOVED_BYTES = 40;
+async function movedCost(tx: Tx, userId: string, base: number): Promise<number> {
+  const [m] = await tx.select({ n: count() }).from(spaceMoves).where(and(eq(spaceMoves.userId, userId), gt(spaceMoves.revision, base)));
+  return (m?.n ?? 0) * MOVED_BYTES;
 }
 
 export async function syncSpace(tx: Tx, s: Space, head: SyncHead, since: number | undefined, epoch: string | undefined) {

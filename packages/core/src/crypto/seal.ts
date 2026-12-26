@@ -68,6 +68,19 @@ export async function sealWithEphemeral(
   return `s1.${toB64url(ephPub)}.${toB64url(iv)}.${ct}` as SealedString;
 }
 
+/**
+ * False for a public key nothing can be sealed to (a low-order point, or no key at all). Its owner can sign such a key like any
+ * other, and then every key change of their team failed on it (security review 2026-12-26, tenth round).
+ */
+export function canSealTo(publicKey: Uint8Array): boolean {
+  try {
+    // The multiplication clears the low-order part, whatever the private key: which one doesn't matter.
+    return !isZero(x25519.getSharedSecret(new Uint8Array(KEY_BYTES).fill(1), publicKey));
+  } catch {
+    return false;
+  }
+}
+
 export function seal(recipientPub: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Promise<SealedString> {
   return sealWithEphemeral(x25519.utils.randomSecretKey(), randomBytes(IV_BYTES), recipientPub, plaintext, aad);
 }
