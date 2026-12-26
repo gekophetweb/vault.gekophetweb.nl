@@ -1,9 +1,9 @@
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, inArray, sql } from "drizzle-orm";
 import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { QUOTA_CHARS } from "../vault/routes.js";
+import { QUOTA_CHARS, TEAM_QUOTA_PER_USER, teamBytesBy } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
 import { endHold } from "./hold.js";
@@ -39,9 +39,10 @@ export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<numbe
 }
 
 /**
- * How much bigger an item may come back from a key change (ninth review). A key change re-encrypts the very bytes
- * (rekeyTeamItem), so an item keeps its length; a little room for the encoding. Growing them would store more than
- * any limit on saves allows (TEAM_QUOTA_PER_USER).
+ * How much bigger an item may come back from a key change for nothing (ninth review). A key change re-encrypts the very
+ * bytes (rekeyTeamItem), so an item keeps its length; a little room for the encoding. One that grows more is charged to the
+ * admin like a save (TEAM_QUOTA_PER_USER): their device put back its good copy of an item someone saved short junk over.
+ * Refusing that kept the key from ever changing, and so a member from being removed (security review 2026-12-26, eleventh round).
  */
 export const ROTATE_ITEM_SLACK = 64;
 
@@ -92,7 +93,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   // Someone an admin is removing never gets the new key: the rotation that comes next takes them out.
   if (members.some((m) => m.suspendedAt !== null)) return "conflict";
   const itemIds = await tx
-    .select({ id: items.id, size: sql<string>`octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})` })
+    .select({ id: items.id, createdBy: items.createdBy, size: sql<string>`octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})` })
     .from(items)
     .where(eq(items.teamId, teamId));
   const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
@@ -105,10 +106,18 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   if (!covers) return "conflict";
   const used = b.items.reduce((n, i) => n + i.payloadEnc.length + i.wrappedItemKey.length, 0);
   if (used > QUOTA_CHARS) return "quota";
-  const held = new Map(itemIds.map((r) => [r.id, Number(r.size)]));
-  if (b.items.some((i) => i.payloadEnc.length + i.wrappedItemKey.length > (held.get(i.id.toLowerCase()) ?? 0) + ROTATE_ITEM_SLACK)) {
-    return "quota";
+  const held = new Map(itemIds.map((r) => [r.id, { size: Number(r.size), mine: r.createdBy === userId }]));
+  const taken: string[] = [];
+  let adds = 0;
+  for (const i of b.items) {
+    const id = i.id.toLowerCase();
+    const was = held.get(id)!; // `covers`
+    const size = i.payloadEnc.length + i.wrappedItemKey.length;
+    if (size <= was.size + ROTATE_ITEM_SLACK) continue;
+    adds += was.mine ? size - was.size : size;
+    if (!was.mine) taken.push(id);
   }
+  if (adds > 0 && (await teamBytesBy(tx, userId)) + adds > TEAM_QUOTA_PER_USER) return "quota";
 
   const rev = await nextTeamRevision(tx, teamId);
   if (rev === null) return "not_found";
@@ -128,6 +137,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
       update ${items} set wrapped_item_key = v.k, payload_enc = v.p, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
       from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, k text, p text)
       where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
+    if (taken.length > 0) await tx.update(items).set({ createdBy: userId }).where(and(eq(items.teamId, teamId), inArray(items.id, taken)));
   }
   if (b.folders.length > 0) {
     const rows = JSON.stringify(b.folders.map((f) => ({ id: f.id, n: f.nameEnc })));

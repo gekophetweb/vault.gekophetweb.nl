@@ -101,8 +101,8 @@ export const FORKED_SAVE = "forked_save";
 export const DISCARDED_PREFIX = "discarded:";
 
 type Verdict = "take" | "jump" | "fork" | "older" | "unreadable" | "unknown";
-/** The held rows, by what to do with the served copy of each. */
-type Judged<T> = { older: T[]; forked: T[]; jumped: T[]; unknown: T[]; unreadable: number };
+/** The held rows, by what to do with the served copy of each. `replaced`: every one whose served copy goes in (`take`). */
+type Judged<T> = { older: T[]; forked: T[]; jumped: T[]; unknown: T[]; unreadable: number; replaced: T[] };
 
 export type SyncError = { code: string; message: string; at: string };
 
@@ -208,6 +208,13 @@ export const NO_TEAM_ACCESS_MESSAGE = "you can't save to this team any more: you
 /** A row the server lost after a team key change: only sent again when the user says so (see requeueAfterRollback). */
 export const OLDER_KEY_RESTORE_MESSAGE =
   "the server lost this, and it was from before the team's key changed: check it before you send it again (someone who was removed may have made it)";
+
+/**
+ * The server only has a row for this that its key doesn't open, and the copy held here is from before a key change: only
+ * sent again when the user says so, as above (see recoverFormer).
+ */
+export const OLDER_KEY_COPY_MESSAGE =
+  "the server's copy of this is damaged, and this one is from before the key changed: check it, then save it again to put it back";
 
 /** The storage adapter failed to save the cache. */
 export class VaultStorageError extends VaultError {
@@ -424,6 +431,8 @@ export class Vault {
    * (security review 2026-12-26, tenth round). Saved with the cache.
    */
   private readonly strays = new Set<string>();
+  /** Items held before the account key changed, by id, until the next pull has the server's (CachedVault.former). */
+  private readonly former = new Map<string, ItemDto>();
   private saving: Promise<void> = Promise.resolve();
 
   private lastSyncAt: string | null = null;
@@ -466,6 +475,7 @@ export class Vault {
     for (const [k, d] of cache.dropped ?? []) this.dropped.set(k, d);
     for (const [k, d] of cache.discarded ?? []) this.discarded.set(k, d);
     for (const id of cache.strays ?? []) this.strays.add(id);
+    for (const i of cache.former ?? []) this.former.set(i.id, i);
     this.rebuildView();
   }
 
@@ -1304,8 +1314,8 @@ export class Vault {
   private noteRollback(count: number): void {
     const message =
       count === 1
-        ? "The server sent an older copy of an item; this device's newer copy was sent again"
-        : `The server sent older copies of ${count} items; this device's newer copies were sent again`;
+        ? "The server sent an older or damaged copy of an item; this device's own copy was sent again"
+        : `The server sent older or damaged copies of ${count} items; this device's own copies were sent again`;
     this.note("rolled_back", message);
   }
 
@@ -1696,8 +1706,10 @@ export class Vault {
     // A newer revision with an older save inside (editSeq): the server rolled the item back. This device's copy is
     // sent again, built on the served revision, so the newer content wins back on the server too. Checked before
     // anything here changes, and only for rows both held and served live under the same key.
-    const { older: olderServed, forked: forkedItems, jumped: jumpedItems, unknown: unknownItems, unreadable: brokenItems } = await this.judgeItems(res.items);
-    const { older: olderFolders, forked: forkedFolders, jumped: jumpedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders);
+    // Rows under the very key this device holds (a team's sync says so, My vault has only one): one it can't open is junk.
+    const sameKey = under === null || res.keyVersion === under;
+    const { older: olderServed, forked: forkedItems, jumped: jumpedItems, unknown: unknownItems, unreadable: brokenItems, replaced } = await this.judgeItems(res.items, sameKey);
+    const { older: olderFolders, forked: forkedFolders, jumped: jumpedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders, sameKey);
     // Another save with the same count goes in, and this device's stays as a conflict copy: sending it again instead
     // would have two devices replace each other's for good. Made now: once the vault locks, it couldn't be any more.
     const forks = await this.forkCopies(forkedItems);
@@ -1805,6 +1817,7 @@ export class Vault {
       this.sendAgain(olderServed, under);
     }
     if (olderFolders.length > 0 && under === this.keyVersion) this.sendFoldersAgain(olderFolders, under);
+    if (sameKey) await this.recoverFormer(replaced);
     let forkedNow = false;
     for (const [id, copy] of forks) {
       const s = this.srvItems.get(id);
@@ -1896,6 +1909,52 @@ export class Vault {
     this.pulls++;
     this.changed();
     await this.persist();
+  }
+
+  /**
+   * After a pull whose rows are under the current key: `replaced` (items as held here until now) and `former` (from before the
+   * account key changed) that only an older key opened, where the server now has something this key doesn't open. Someone
+   * saved junk over them, and the device that changed the key had no good copy: this may be the last one. Whoever had the
+   * older key could have made it as well, so it isn't sent for everyone on its own: the user decides (a refused write). An
+   * edit of the user's own that still waits says enough. Not while locked: `former` then waits for the next pull.
+   */
+  private async recoverFormer(replaced: readonly ItemDto[]): Promise<void> {
+    await this.usingKey(async () => {
+      const key = this.key;
+      if (!key || (this.former.size === 0 && this.previous.length === 0)) return;
+      const opens = (c: SpaceCrypto, r: ItemDto) =>
+        c.decryptItem(r.id, r.wrappedItemKey, r.payloadEnc).then(
+          () => true,
+          (e: unknown) => !(e instanceof VaultError && e.code === "decrypt"),
+        );
+      const at = this.clock().toISOString();
+      const waiting = () => new Set([...this.pending, ...this.rejectedEntries].map((w) => w.id));
+      const before = waiting();
+      const kept: PutItemWrite[] = [];
+      for (const held of [...replaced, ...this.former.values()]) {
+        const srv = this.srvItems.get(held.id);
+        if (srv && !before.has(held.id) && !(await opens(key, srv))) {
+          // One of `former` is sealed under the current key already.
+          let version: { keyVersion?: number } | null = this.former.has(held.id) ? keyVersionOf(key) : null;
+          for (const c of version ? [] : [...this.previous]) if (!version && (await opens(c, held))) version = keyVersionOf(c);
+          if (this.key !== key) return;
+          if (version) {
+            const body = { folderId: held.folderId, wrappedItemKey: held.wrappedItemKey, payloadEnc: held.payloadEnc, ...version };
+            kept.push({ op: "putItem", id: held.id, body, baseRevision: srv.revision, queuedAt: held.updatedAt });
+          }
+        }
+        if (this.key !== key) return;
+      }
+      // An edit the user made while this ran says enough, too.
+      const since = waiting();
+      for (const write of kept) {
+        if (since.has(write.id)) continue;
+        this.rejectedEntries.push({ id: write.id, op: write.op, message: OLDER_KEY_COPY_MESSAGE, at, write });
+        this.lastError = { code: "validation", message: OLDER_KEY_COPY_MESSAGE, at };
+        this.rejectedThisRun++;
+      }
+      this.former.clear();
+    });
   }
 
   /**
@@ -2177,17 +2236,17 @@ export class Vault {
    */
   /**
    * What to do with a served copy that replaces `held` with other content:
-   * - "older": it is an older save, or (personal vault) nothing opens it while the held one opens: there is one key
-   *   there, so the server broke it. Taken, there would be nothing left to compare the next copy with (security
-   *   review 2026-12-22). This device's copy is sent again.
-   * - "unreadable": the same in a team, where it can also be under a new team key this device doesn't have yet. The
-   *   held copy stays, and is judged again under that key.
+   * - "older": it is an older save, or it is under the held one's key (`sameKey`) and nothing opens it: the server broke it,
+   *   or someone with only a session saved junk there. Taken, there would be nothing left to compare the next copy with
+   *   (security review 2026-12-22). This device's copy is sent again.
+   * - "unreadable": the same in a team when it can also be under a new team key this device doesn't have yet, or the two
+   *   can't be compared. The held copy stays, and is judged again under that key.
    * - "unknown": this vault is locked, or was during the check. As above.
    * - "fork": another save, and the counts don't say which is later (see `forkedSave`).
    * - "jump": it is taken, but its count went up as no app does (see `jumpedCount`): the user is told.
    * - "take": anything else, also when the held copy doesn't open itself, or the served one needs a newer app.
    */
-  private async judge<T>(open: (key: SpaceCrypto, which: "held" | "served") => Promise<T>, older: (held: T, served: T) => boolean, forked: (held: T, served: T) => boolean, count: (row: T) => number | undefined): Promise<Verdict> {
+  private async judge<T>(open: (key: SpaceCrypto, which: "held" | "served") => Promise<T>, older: (held: T, served: T) => boolean, forked: (held: T, served: T) => boolean, count: (row: T) => number | undefined, sameKey = this.keyVersion === null): Promise<Verdict> {
     const key = this.key;
     const gen = this.lockGen;
     if (!key) return "unknown";
@@ -2199,7 +2258,6 @@ export class Vault {
     const [held, served] = await Promise.all([read("held"), read("served")]);
     if (this.lockGen !== gen || this.key !== key) return "unknown";
     if (!("plain" in held)) return "take";
-    const unreadable = this.keyVersion === null ? "older" : "unreadable";
     if ("plain" in served) {
       try {
         if (older(held.plain, served.plain)) return "older";
@@ -2207,15 +2265,15 @@ export class Vault {
         return jumpedCount(count(held.plain), count(served.plain)) ? "jump" : "take";
       } catch {
         // One row that can't be compared must not stop the pull of all others (security review 2026-12-25, seventh round).
-        return unreadable;
+        return this.keyVersion === null ? "older" : "unreadable";
       }
     }
-    return served.code === "unsupported_payload" ? "take" : unreadable;
+    return served.code === "unsupported_payload" ? "take" : sameKey ? "older" : "unreadable";
   }
 
-  private judgeItem(held: ItemDto, served: ItemDto): Promise<Verdict> {
+  private judgeItem(held: ItemDto, served: ItemDto, sameKey?: boolean): Promise<Verdict> {
     const row = { held, served };
-    return this.judge((key, which) => key.decryptItem(row[which].id, row[which].wrappedItemKey, row[which].payloadEnc), olderSave, forkedSave, (p) => p.editSeq);
+    return this.judge((key, which) => key.decryptItem(row[which].id, row[which].wrappedItemKey, row[which].payloadEnc), olderSave, forkedSave, (p) => p.editSeq, sameKey);
   }
 
   /**
@@ -2223,24 +2281,24 @@ export class Vault {
    * revision or a later one, trashed or not (trashing and restoring keep the content: a trashed copy with older content
    * is a rollback). `unreadable`: how many of the `unknown` ones this device's key doesn't open.
    */
-  private judgeItems(items: readonly ItemDto[]): Promise<Judged<ItemDto>> {
+  private judgeItems(items: readonly ItemDto[], sameKey: boolean): Promise<Judged<ItemDto>> {
     return this.judgeAll(
       items,
       this.srvItems,
       (held, served) => held.payloadEnc !== served.payloadEnc || held.wrappedItemKey !== served.wrappedItemKey,
-      (held, served) => this.judgeItem(held, served),
+      (held, served) => this.judgeItem(held, served, sameKey),
     );
   }
 
   /** `judgeItems` for folder names. */
-  private judgeFolders(folders: readonly FolderDto[]): Promise<Judged<FolderDto>> {
+  private judgeFolders(folders: readonly FolderDto[], sameKey?: boolean): Promise<Judged<FolderDto>> {
     return this.judgeAll(
       folders,
       this.srvFolders,
       (held, served) => held.nameEnc !== served.nameEnc,
       (held, served) => {
         const row = { held, served };
-        return this.judge((key, which) => key.decryptFolderName(row[which].id, row[which].nameEnc), olderFolderName, forkedFolderName, (n) => n.seq);
+        return this.judge((key, which) => key.decryptFolderName(row[which].id, row[which].nameEnc), olderFolderName, forkedFolderName, (n) => n.seq, sameKey);
       },
     );
   }
@@ -2258,7 +2316,7 @@ export class Vault {
     return this.usingKey(async () => {
       const verdicts = await Promise.all(pairs.map(([h, s]) => judge(h, s)));
       const having = (...v: Verdict[]) => pairs.flatMap(([h], n) => (v.includes(verdicts[n]!) ? [h] : []));
-      return { older: having("older"), forked: having("fork"), jumped: having("jump"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length };
+      return { older: having("older"), forked: having("fork"), jumped: having("jump"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length, replaced: having("take") };
     });
   }
 
@@ -2315,21 +2373,29 @@ export class Vault {
 
   /**
    * Re-queues `items` as they were held here, each built on the revision the server serves now; an edit already
-   * queued for one is rebuilt on that revision instead. A trashed one is sent when it is restored (its restore
-   * answer brings the older copy back, which the next pull finds).
+   * queued for one is rebuilt on that revision instead. The server takes no save of a trashed one, so that is restored,
+   * saved and trashed again: left there, only this device had the good copy, while nothing said so (security review
+   * 2026-12-26, eleventh round). A trash or restore the user queued says where it ends up.
    */
   private sendAgain(items: ItemDto[], under: number | null): void {
     const at = this.clock().toISOString();
+    const waiting = new Set(this.pending.map((p) => p.id));
     for (const i of items) {
       const base = this.srvItems.get(i.id)?.revision ?? null;
-      const queued = this.pending.filter((p): p is PutItemWrite => p.op === "putItem" && p.id === i.id);
+      const mine = waiting.has(i.id) ? this.pending.filter((p) => p.id === i.id) : [];
+      const queued = mine.filter((p): p is PutItemWrite => p.op === "putItem");
       if (queued.length > 0) {
         for (const p of queued) p.baseRevision = base;
         continue;
       }
-      if (this.srvItems.get(i.id)?.deletedAt !== null) continue;
+      const trashed = this.srvItems.get(i.id)?.deletedAt !== null;
+      const asked = mine.at(-1)?.op;
+      if (mine.length > 0) this.pending = this.pending.filter((p) => p.id !== i.id);
+      const row = { id: i.id, baseRevision: base, queuedAt: at };
       const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc, ...(under === null ? {} : { keyVersion: under }) };
-      this.pending.push({ op: "putItem", id: i.id, body, baseRevision: base, queuedAt: at });
+      if (trashed) this.pending.push({ op: "restoreItem", ...row });
+      this.pending.push({ op: "putItem", body, ...row });
+      if (asked === undefined ? trashed : asked === "deleteItem") this.pending.push({ op: "deleteItem", ...row });
     }
   }
 
@@ -2785,6 +2851,7 @@ export class Vault {
       ...(this.dropped.size > 0 ? { dropped: [...this.dropped] } : {}),
       ...(this.discarded.size > 0 ? { discarded: [...this.discarded] } : {}),
       ...(this.strays.size > 0 ? { strays: [...this.strays] } : {}),
+      ...(this.former.size > 0 ? { former: [...this.former.values()] } : {}),
     };
     const run = this.saving.then(async () => {
       try {

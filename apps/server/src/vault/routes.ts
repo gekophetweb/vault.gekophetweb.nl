@@ -29,6 +29,7 @@ import {
   syncBase,
   syncCost,
   syncQuery,
+  folderBytes,
   itemBytes,
   syncSpace,
   wouldCycle,
@@ -95,7 +96,7 @@ const requireAccountKey = (space: Space, version: number | undefined): void => {
 export const TEAM_QUOTA_PER_USER = 256 * 1024 * 1024;
 
 /** Bytes of the team items `userId` created, in every team. */
-async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
+export async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
   const [used] = await tx
     .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
     .from(items)
@@ -504,7 +505,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!cur) return notFound();
       if (cur.deletedAt) return new Reply(200, folderDto(cur), false);
       // Nothing is lost with the folder: its direct children move up to its parent (or the root).
-      charge(await itemBytes(tx, and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt))));
+      // Counted first, its subfolders too: refused after the work, every try wrote them all once more (security review
+      // 2026-12-26, eleventh round).
+      const inside = await itemBytes(tx, and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt)));
+      charge(inside + (await folderBytes(tx, and(foldersOf(space), eq(folders.parentId, id), isNull(folders.deletedAt)))));
       await tx
         .update(items)
         .set({ folderId: cur.parentId, revision: rev, updatedAt: now })

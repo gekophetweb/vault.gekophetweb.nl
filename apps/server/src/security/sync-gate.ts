@@ -57,6 +57,12 @@ export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
  * own vault has the same share ("personal"): there it is the disk that would fill up (security review 2026-12-26, tenth round).
  */
 export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
+/**
+ * The same over all vaults and teams together, which share the same tables: with a share for each of its 21 vaults, one
+ * account could write about 16 GB an hour, more than the database cleans up (security review 2026-12-26, eleventh round).
+ * Twice the share of one vault, so one that is full leaves room for the others.
+ */
+export const WRITTEN_BYTES_PER_HOUR = 2 * RESENT_BYTES_PER_HOUR;
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
@@ -85,7 +91,8 @@ export type SyncGate = {
   spend(userId: string, sessionId: string, spaceId: string | null, bytes: number): boolean;
   /**
    * Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch, to them and their session; false over
-   * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account.
+   * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account, and over
+   * WRITTEN_BYTES_PER_HOUR likewise for all its vaults and teams together. Nothing is charged then.
    */
   spendWrite(userId: string, sessionId: string, teamId: string, bytes: number): boolean;
   /**
@@ -129,15 +136,27 @@ function hourly(now: () => Date, perHour: number): Hourly {
   return { take, giveBack };
 }
 
+type HourlyPerSession = {
+  take(account: string, session: string, bytes: number): boolean;
+  /** Takes back what `take` just charged. */
+  giveBack(account: string, session: string, bytes: number): void;
+};
+
 /** `perHour` bytes for each session, and ACCOUNT_LIMIT_FACTOR times that for its account; what one refuses, neither is charged. */
-function hourlyPerSession(now: () => Date, perHour: number): (account: string, session: string, bytes: number) => boolean {
+function hourlyPerSession(now: () => Date, perHour: number): HourlyPerSession {
   const sessions = hourly(now, perHour);
   const accounts = hourly(now, perHour * ACCOUNT_LIMIT_FACTOR);
-  return (account, session, bytes) => {
-    if (!sessions.take(session, bytes)) return false;
-    if (accounts.take(account, bytes)) return true;
-    sessions.giveBack(session, bytes);
-    return false;
+  return {
+    take(account, session, bytes) {
+      if (!sessions.take(session, bytes)) return false;
+      if (accounts.take(account, bytes)) return true;
+      sessions.giveBack(session, bytes);
+      return false;
+    },
+    giveBack(account, session, bytes) {
+      sessions.giveBack(session, bytes);
+      accounts.giveBack(account, bytes);
+    },
   };
 }
 
@@ -179,6 +198,7 @@ export function syncGate(now: () => Date): SyncGate {
   const syncs = hourlyPerSession(now, SYNC_BYTES_PER_HOUR);
   const reserve = hourlyPerSession(now, SYNC_RESERVE_PER_HOUR);
   const writes = hourlyPerSession(now, RESENT_BYTES_PER_HOUR);
+  const written = hourlyPerSession(now, WRITTEN_BYTES_PER_HOUR);
   const refused = new Map<string, number>();
 
   return {
@@ -189,11 +209,15 @@ export function syncGate(now: () => Date): SyncGate {
     spend(userId, sessionId, spaceId, bytes) {
       const account = `${userId}\n${spaceId ?? "-"}`;
       const session = `${sessionId}\n${spaceId ?? "-"}`;
-      return syncs(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(account, session, bytes));
+      return syncs.take(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve.take(account, session, bytes));
     },
     spendWrite(userId, sessionId, teamId, bytes) {
       const key = `${sessionId}\n${teamId}`;
-      if (writes(`${userId}\n${teamId}`, key, bytes)) return true;
+      const account = `${userId}\n${teamId}`;
+      if (writes.take(account, key, bytes)) {
+        if (written.take(userId, sessionId, bytes)) return true;
+        writes.giveBack(account, key, bytes);
+      }
       refused.delete(key);
       while (refused.size >= MAX_SPACES) refused.delete(refused.keys().next().value as string);
       refused.set(key, now().getTime());

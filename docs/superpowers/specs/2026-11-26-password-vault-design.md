@@ -1138,3 +1138,21 @@ Extension:
 - **A page a site isolates with a sandbox header isn't filled:** its address is the site's, but its own origin is `null`.
 
 Accepted limit: the server keeps no earlier version of an item, so junk saved over one is only repaired by a device that still has it.
+
+## Security review changes, 2026-12-26, eleventh round: Vault and Teams
+
+Report: `docs/audits/2026-12-26-security-audit-11.md`. No migration. Findings 4 to 10 of it are open.
+
+- **Junk saved over an item is repaired in teams and extra vaults too.** `GET /teams/:id/sync` names the `keyVersion` its rows are under, read together with
+  them. A row under the key a device holds, which that key doesn't open, is junk: the held copy is sent again (`judge`, `sameKey`). Under another version, or
+  when an older server names none, the held copy only stays (`unreadable_copy`), as it may be a newer row under a key still to come.
+- **A trashed item is repaired as well** (changes the note at `sendAgain`): restored, saved and trashed again, as the server takes no save of a trashed one. A trash or restore
+  the user queued decides where it ends up.
+- **Good copies survive a key change made elsewhere.** The items a device held before an account-key change go along, sealed under the new key, until its next sync
+  (`CachedVault.former`); in a team, those its older team keys open. Where the server then has a row the current key doesn't open, the held copy becomes a refused write
+  (`recoverFormer`, `OLDER_KEY_COPY_MESSAGE`). It is never sent without the user: whoever had the older key could have made it.
+- **An item may come back bigger from a team's key change** (changes the ninth round's rule). More than `ROTATE_ITEM_SLACK` is charged to the admin like a save
+  (`TEAM_QUOTA_PER_USER`), and the item becomes theirs to count. Refusing it let a member with short junk keep the key from changing.
+- **Deleting a folder counts its subfolders before the work,** and all vaults and teams of an account share `WRITTEN_BYTES_PER_HOUR` on top of the limit for each.
+
+Accepted limit, as before: the server keeps no earlier version of an item, so junk is only repaired by a device that still has the item.

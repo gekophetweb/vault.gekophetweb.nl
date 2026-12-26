@@ -74,6 +74,11 @@ export type CachedVault = {
   discarded?: [string, DroppedRow][];
   /** Ids of `items` the server says are in a team, while no team has them (see Vault.strays). */
   strays?: string[];
+  /**
+   * My vault, from a change of the account key until the next sync: the items this device held before it, sealed under the
+   * new key. Any of which the server then only has junk goes to `rejected` (see Vault.recoverFormer).
+   */
+  former?: ItemDto[];
 };
 
 /**

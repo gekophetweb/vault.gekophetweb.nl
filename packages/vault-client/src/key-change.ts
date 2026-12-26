@@ -34,7 +34,9 @@ export function withAccountKeyVersion(api: AccountApi, version: number, onKeyCha
  * ones) are sealed again under it; what neither key opens is dropped and counted. The cached server rows are under
  * the old key, so they go and the next sync fetches them all; their save counts stay (`CachedVault.dropped`), so an older
  * save among what the server then serves is told: the device that changed the key may have been kept on one (security
- * review 2026-12-23). `unchecked`: there were rows here no key at hand opens, so their counts are gone. Team caches
+ * review 2026-12-23). The items go along sealed under the new key too (`CachedVault.former`), for that sync only: where the
+ * server has nothing but junk for one, this device may hold the last good copy (security review 2026-12-26, eleventh
+ * round). `unchecked`: there were rows here no key at hand opens, so their counts are gone. Team caches
  * don't depend on the account key and stay.
  * `oldKey` null: it can't be opened any more. Running it again changes nothing, so a crash halfway is harmless.
  * No vault may have the cache open meanwhile. `onLost` runs before anything is saved when something would be dropped:
@@ -65,7 +67,8 @@ export async function moveCacheToNewKey(
   if (lost > 0) onLost?.(lost);
   const { dropped, unread } = await countsHeld(cache, oldKey, newKey);
   const discarded = (await countsHeld({ ...cache, items: [], folders: [], dropped: cache.discarded ?? [] }, oldKey, newKey)).dropped;
-  const { dropped: _, discarded: __, ...rest } = cache;
+  const former = await formerItems(cache, oldKey, newKey);
+  const { dropped: _, discarded: __, former: ___, ...rest } = cache;
   await storage.save(userId, PERSONAL_SPACE, {
     ...rest,
     revision: 0,
@@ -75,8 +78,23 @@ export async function moveCacheToNewKey(
     rejected,
     ...(dropped.length > 0 ? { dropped } : {}),
     ...(discarded.length > 0 ? { discarded } : {}),
+    ...(former.length > 0 ? { former } : {}),
   });
   return { lost, ...(unread && !oldKey ? { unchecked: true as const } : {}) };
+}
+
+/** The items of `cache` (and those of a key change before this one) that either key opens, sealed under `newKey`. */
+async function formerItems(cache: CachedVault, oldKey: Uint8Array | null, newKey: Uint8Array): Promise<ItemDto[]> {
+  const out: ItemDto[] = [];
+  for (const i of new Map([...(cache.former ?? []), ...cache.items].map((r) => [r.id, r])).values()) {
+    for (const key of [oldKey, newKey]) {
+      const enc = key && (await rekeyItem(key, newKey, i.id, i.wrappedItemKey, i.payloadEnc).catch(() => null));
+      if (!enc) continue;
+      out.push(key === newKey ? i : { ...i, ...enc });
+      break;
+    }
+  }
+  return out;
 }
 
 /** The save counts of every server row in `cache`, and of those it dropped before; `unread`: some row opened under neither key. */

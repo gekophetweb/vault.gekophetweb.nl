@@ -525,7 +525,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
           // Charged to this team's budget for this member, before the answer is built (ninth review).
           if (!deps.syncGate!.spend(userId, c.get("sessionId"), teamId, await syncCost(tx, space, syncBase(t, q.since, q.epoch)))) return "busy" as const;
           const d = await syncSpace(tx, space, t, q.since, q.epoch);
-          return { revision: t.revision, epoch: t.epoch, reset: d.reset, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
+          return { revision: t.revision, epoch: t.epoch, reset: d.reset, keyVersion: access.keyVersion, folders: d.folders.map(folderDto), items: d.items.map(itemDto) };
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },
       );
