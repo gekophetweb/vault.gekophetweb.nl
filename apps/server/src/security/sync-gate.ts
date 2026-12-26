@@ -53,7 +53,8 @@ export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
  * 2026-12-25, seventh round). A small request can
  * resend a lot (deleting a folder gives every item in it a new revision, trashing or restoring an item sends it again), so
  * repeating it would use up every other member's SYNC_BYTES_PER_HOUR for that team (security review 2026-12-23). It
- * fits a whole team (QUOTA_CHARS) several times, and what one account gets stays below what a member may fetch.
+ * fits a whole team (QUOTA_CHARS) several times, and what one account gets stays below what a member may fetch. The account's
+ * own vault has the same share ("personal"): there it is the disk that would fill up (security review 2026-12-26, tenth round).
  */
 export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */

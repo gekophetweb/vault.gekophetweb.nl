@@ -1,5 +1,5 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { isTeamWarning, unfinishedRemoval } from "@vault/vault-client";
+import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -81,6 +81,7 @@ const CHECK_WARNINGS = {
 } as const;
 export type AccountLike = {
   personal: VaultLike;
+  signKeyNotOurs(): boolean;
   spaceListError?(): { code: string; message: string } | null;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
@@ -410,6 +411,7 @@ export class VaultData {
     let syncing = false;
     let offline = false;
     const warnings: string[] = [];
+    if (this.account()?.signKeyNotOurs()) warnings.push(SIGN_KEY_NOT_OURS_WARNING);
     for (const s of this.spaces().values()) {
       const st = s.vault.status();
       pending += st.pending;

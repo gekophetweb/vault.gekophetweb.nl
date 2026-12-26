@@ -1100,3 +1100,41 @@ Teams and items:
 - **A team closed at a replaced list stays closed** when the server leaves it out of a list and brings it back (`droppedForks`).
 - **A vault taken back by hand gets a new key at once** (`acceptOwnVault` sets `vault-rekey:`).
 - **A percent-encoded host hides its host** (`hidesHost`): it never matches a site and gets no link.
+
+## Security review changes, 2026-12-26, tenth round: Vault and Teams
+
+Report: `docs/audits/2026-12-26-security-audit-10.md`. Migration `0031`.
+
+Trust in keys:
+
+- **A signing key that isn't the user's is nobody's here** (changes the ninth round's `signKeyNotOurs`). Only a key this device opened with the
+  account key counts as its own when it checks a member list; until then it has none. A device that had one compares it at sign-in as
+  well as at unlock (`assertSignKeyOurs`). All three apps say not to save anything in a team before the key is replaced.
+- **A key nothing can be sealed to is refused** (`canSealTo`): by the server at sign-up, at `PUT /account/keys` and at an account-key change, by the
+  apps when a member is confirmed or re-confirmed. A key change that still meets one names the member (`member_key_unusable`).
+- **A key change names only members the server can remove** (`sentRemovals`). The next signed list leaves out the others as well, so made-up entries
+  go. A list with such entries isn't refused: that would close the team for everybody else.
+
+My vault:
+
+- **Moving an item to a team is signed** like the other team changes.
+- **Items the server calls moved, while no team of the user has them, wait to be sent again** (`strays`). They count as unsent, survive a full
+  sync, and are saved under a new id at the pull after the one that said so.
+- **An answer that names an id twice is refused** (`repeated_id`), also before an account-key change. What a device decrypted belongs to the item key and
+  the payload together.
+- **My vault has a team's hourly limit on what writes make the server store again** (`RESENT_BYTES_PER_HOUR`).
+- **Moves are kept for 30 days, and 10,000 for each account at most.** A device that last synced before the ones that went does a full sync. They count
+  towards the sync limit.
+
+Server:
+
+- **A hold on a team's writes belongs to one session** (`teams.writes_held_session`). Another session of the same admin waits too, but may land a key change, which
+  is signed. Joining and leaving wait as well.
+- **Reporting an export and opening a member's key check take the turn for writes.** Indexes on `items.folder_id` and `folders.parent_id` keep emptying the trash short.
+- **`GET /account/sessions` answers 100 devices at a time,** this one first (`?before=<id>`, `more`), and counts like a sync.
+
+Extension:
+
+- **A page a site isolates with a sandbox header isn't filled:** its address is the site's, but its own origin is `null`.
+
+Accepted limit: the server keeps no earlier version of an item, so junk saved over one is only repaired by a device that still has it.

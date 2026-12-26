@@ -1,4 +1,4 @@
-import { ApiError, type TeamDto } from "@vault/api-client";
+import { ApiError, MAX_TEAM_MEMBERS, type TeamDto } from "@vault/api-client";
 import {
   DecryptError,
   VaultError,
@@ -22,6 +22,7 @@ import {
 } from "@vault/core";
 import type { AccountApi } from "./account.js";
 import { listedEntry, nextRoster } from "./roster-trust.js";
+import { assertSealable } from "./sealable.js";
 import type { Vault } from "./vault.js";
 
 export type RotateOutcome = "done" | "conflict";
@@ -231,6 +232,19 @@ export function addRemovals(
   return { removals: removals.reverse() };
 }
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/**
+ * The members of `removing` that go in the request: the ones the server lists first, then those who left, then the rest, as
+ * far as the request can name them. The next list leaves out all of them either way. An admin with a changed app could put
+ * entries in the list the server refuses to remove (an id that is no UUID, or more than it takes at once), and the team's
+ * key could then never change again (security review 2026-12-26, tenth round).
+ */
+function sentRemovals(removing: ReadonlySet<string>, known: Awaited<ReturnType<AccountApi["listMembers"]>>): string[] {
+  const listed = [...known.members, ...(known.pendingRemovals ?? [])].flatMap((m) => (m.userId ? [m.userId.toLowerCase()] : []));
+  return [...new Set([...listed.filter((id) => removing.has(id)), ...removing])].filter((id) => UUID.test(id)).slice(0, MAX_TEAM_MEMBERS);
+}
+
 async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const { api, teamId, vault, dto } = i;
   await vault.sync();
@@ -319,10 +333,12 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       // admin's own entry is checked against this device's keys (SELF_NOT_IN_ROTATION, below).
       const own = entry.userId.toLowerCase() === i.userId.toLowerCase();
       if (!own && !(await i.signed!.signKeyChecked?.(entry))) throw new MemberCheckNeededError(entry.userId, m.email);
+      assertSealable(fromB64url(m.publicKey), m.email);
       changedKeys.set(entry.userId.toLowerCase(), { publicKey: m.publicKey, keySig: m.keySig });
       recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
       continue;
     }
+    assertSealable(fromB64url(confirmedKey), m.email);
     recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
   }
   // Someone this request removes that the server doesn't list (it hides them, or they left) is still listed for the
@@ -424,7 +440,7 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
         throw new VaultError(MEMBER_KEY_MISMATCH, "The new member list doesn't match who gets the new key — rotation stopped");
       }
       body.rosterEnc = await encryptSignedRoster(teamKey, newRef, list);
-      signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: [...i.signed.removeUserIds] } : {}), ...(i.signed.replaceOwn ? { replaceOwnRosters: true } : {}) };
+      signedFields = { rosterSeq: list.body.seq, ...(removing.size > 0 ? { removeUserIds: sentRemovals(removing, members) } : {}), ...(i.signed.replaceOwn ? { replaceOwnRosters: true } : {}) };
     } catch (e) {
       teamKey.fill(0);
       throw e;

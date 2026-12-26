@@ -294,6 +294,7 @@ describe("ExtensionSession", () => {
     const first = s.account()!;
     await s.lock();
     other = true;
+    server.state.keys = { publicKey: server.state.keys!.publicKey, privateKeyEnc: server.state.keys!.privateKeyEnc }; // the signing key vouches for the first user id
     // The same email and key under another user id is what a server that made the id up would send: asked first.
     await expect(s.signIn(EMAIL, server.password)).rejects.toMatchObject({ code: KEY_WENT_BACK });
     await s.signIn(EMAIL, server.password, { olderKey: true });
