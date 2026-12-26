@@ -23,7 +23,7 @@ import { users } from "../db/schema.js";
 import { BadBody, fail, parseBody } from "../http.js";
 import { guardedByEmail, SIGNED_IN, type GuardOutcome } from "../security/guard.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "./account-key.js";
-import { accountTotpGate, notifyTwoFactor } from "./routes.js";
+import { accountTotpGate, notifyTwoFactor, passwordWithoutCode } from "./routes.js";
 import { accountRateLimit } from "../security/rate-limit.js";
 import { inChangeTurn } from "../security/sync-gate.js";
 
@@ -131,6 +131,8 @@ export function twoFactorRoutes(deps: AppDeps): Hono<AuthEnv> {
         return { res: fail(c, 401, "invalid_credentials", "Invalid password"), failed: true };
       }
       if (u.totpLoginSecretEnc) {
+        // No app asks this with 2FA on, and the answer says the password is right.
+        await passwordWithoutCode(deps, c, u);
         return { res: fail(c, 409, "conflict", "Two-factor authentication is already enabled"), failed: false };
       }
       const secret = base32Encode(randomBytes(SECRET_BYTES));

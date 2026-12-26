@@ -10,7 +10,9 @@ import { SessionProvider } from "../src/ui/session-context";
 const mockPush = jest.fn();
 const mockBack = jest.fn();
 let mockParams: { team?: string; reconfirm?: string } = { team: "t1" };
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock("expo-router", () => ({
+  useNavigation: () => ({ isFocused: () => true }),
   useRouter: () => ({ push: mockPush, back: mockBack }),
   useLocalSearchParams: () => mockParams,
 }));

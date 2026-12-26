@@ -505,7 +505,8 @@ are built knowing spaces exist. It gets its own plan in `docs/superpowers/plans/
 
 - **Key change uploads: per account first, then a byte budget.** The seventh round read each body before the
   per-account limits, so one account could hold all four big-team slots with slow uploads, or send hundreds of small
-  ones at once. Now each account has one key change upload at a time and is charged for it (60 an hour) before
+  ones at once. Now each account has one key change upload at a time *(ninth round of 2026-12-25: each session one, an
+  account three)* and is charged for it (60 an hour) before
   anything is looked up or read; every upload then reserves its team's body limit out of 256 MiB for the whole server
   (busy: 429), and one that isn't in after 60 s is cut off (the connection goes) with its reservation held until the
   read stops. Node's own limit for a request to arrive is 2 minutes.

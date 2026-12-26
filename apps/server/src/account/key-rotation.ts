@@ -12,6 +12,8 @@ import { fromB64url, verifyEncryptionKey } from "@vault/core";
 import { folders, items, keyRotationRows, keyRotations, sessions, spaceListHistory, teamMembers, teams, userKeys, users } from "../db/schema.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, teamAccess } from "../teams/access.js";
+import { requireNotHeld } from "../teams/hold.js";
+import { Stop } from "../teams/members.js";
 import { appendRoster } from "../teams/rosters.js";
 import { guardedByEmail, SIGNED_IN } from "../security/guard.js";
 import { nextRevision, nextTeamRevision, type Tx } from "../vault/revision.js";
@@ -242,7 +244,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
             }
             // The member's own copy of each team key is resealed from any network: only the user's own row changes, and
             // a leaked account key must be replaceable from wherever they are. The hand-over lists are team changes.
-            const owing = await swapTeamKeys(tx, userId, teamKeys);
+            const owing = await swapTeamKeys(tx, userId, teamKeys, deps.clock());
             await appendHandovers(tx, userId, clientIp(c), handovers);
             // Other admins see why the team owes a key change, and who added lists to its chain.
             for (const teamId of owing) await auditIn(tx, userId, "team_member_keys_changed", req, teamId);
@@ -281,7 +283,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
               totpLoginPendingEnc: null,
               ...recovery,
               ...(b.spaceList
-                ? { spaceListEnc: b.spaceList.enc, spaceListRevision: sql`${users.spaceListRevision} + 1` }
+                ? { spaceListEnc: b.spaceList.enc, spaceListBy: c.get("sessionId"), spaceListRevision: sql`${users.spaceListRevision} + 1` }
                 : {}),
             })
             .where(eq(users.id, userId));
@@ -306,6 +308,7 @@ export function keyRotationRoutes(deps: AppDeps): Hono<AuthEnv> {
           return { res: fail(c, 409, "conflict", "The vault changed meanwhile; start again"), failed: false };
         }
         if (e instanceof BadKeys) return { res: fail(c, 400, "validation", "Invalid request: keySig"), failed: false };
+        if (e instanceof Stop) return { res: e.res, failed: false };
         if (e instanceof IpRestricted) return { res: ipRestrictedResponse(c), failed: false };
         throw e;
       }
@@ -334,7 +337,7 @@ class BadKeys extends Error {}
  * review 2026-12-25, seventh round). No key change that keeps them can go in unseen and clear the mark: rotateTeamIn takes
  * none while anyone is suspended, and giving access back raises the revision.
  */
-async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>): Promise<string[]> {
+async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, { teamId: string; keyVersion: number; wrappedTeamKey: string }>, now: Date): Promise<string[]> {
   const memberships = () =>
     tx
       .select({ teamId: teamMembers.teamId, keyVersion: teams.keyVersion })
@@ -356,6 +359,8 @@ async function swapTeamKeys(tx: Tx, userId: string, given: ReadonlyMap<string, {
   for (const teamId of [...before.map((r) => r.teamId), ...suspended].sort()) {
     if (suspended.includes(teamId)) await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId)).for("update");
     else if ((await nextTeamRevision(tx, teamId)) === null) throw new Stale();
+    // An admin is changing that team's key: this would make them start over (security review 2026-12-25, ninth round).
+    else await requireNotHeld(tx, teamId, userId, now);
   }
   // Again under the locks: a removal, suspension or key change may have landed in between.
   const held = await memberships();

@@ -13,7 +13,7 @@ import { LOGIN_ATTEMPT_TTL_MS, LOGIN_EXPIRED, LOGIN_EXPIRED_MESSAGE, assertLogin
 import type { Secrets } from "./platform/secrets";
 import { AutoLock } from "./auto-lock";
 import { BiometricUnlock, type BiometricStatus } from "./biometric-unlock";
-import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AutoLockChoice, type GeneratorSettings, type Settings, type VaultChoice } from "./platform/settings";
+import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AppearanceChoice, type AutoLockChoice, type GeneratorSettings, type Settings, type VaultChoice } from "./platform/settings";
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
@@ -39,6 +39,8 @@ export type SessionState = {
   offerBiometrics: boolean;
   /** The vault the list shows: "all", "personal" or a team id. Survives lock and restart. */
   vaultChoice: VaultChoice;
+  /** Light, dark or as the phone: the phone's setting, kept through a lock, a sign-out and a restart. */
+  appearance: AppearanceChoice;
 };
 
 export type SessionDeps = {
@@ -135,6 +137,7 @@ export class MobileSession {
     biometric: "off",
     offerBiometrics: false,
     vaultChoice: DEFAULT_SETTINGS.vaultChoice,
+    appearance: DEFAULT_SETTINGS.appearance,
   };
   private api!: ApiClient;
   private epoch = 0;
@@ -143,6 +146,8 @@ export class MobileSession {
   private acctUser: string | null = null;
   /** The last account being closed: its saves must land before its cache is touched. */
   private closing: Promise<unknown> = Promise.resolve();
+  /** The accounts `close` still waits for: a sign-out closes them at once. */
+  private readonly retiring = new Set<VaultAccount>();
   private accessToken: string | null = null;
   /** The user whose login is being finished (phase still "anon"): token writes are allowed for it. */
   private signingIn: string | null = null;
@@ -514,7 +519,20 @@ export class MobileSession {
   /** Closes an account in the background (its saves land first). */
   private close(account: VaultAccount): void {
     const prev = this.closing;
-    this.closing = Promise.all([prev, closeAccount(account).catch(() => undefined)]);
+    this.retiring.add(account);
+    const run = closeAccount(account).then(
+      () => void this.retiring.delete(account),
+      () => void this.retiring.delete(account),
+    );
+    this.closing = Promise.all([prev, run]);
+  }
+
+  /** Closes `account` and what `close` still waits for, without letting their saves land: for a sign-out, which wipes it all. */
+  private async closeNow(account: VaultAccount | null): Promise<void> {
+    const all = [...new Set([...this.retiring, ...(account ? [account] : [])])];
+    for (const a of all) a.close();
+    this.closing = Promise.resolve();
+    await Promise.all(all.map((a) => a.written()));
   }
 
   /** The user read the notice shown over the open vault. */
@@ -713,7 +731,9 @@ export class MobileSession {
         // Best effort: every step is tried.
       }
     };
-    if (account) await attempt(() => closeAccount(account));
+    // Without waiting for the server: one that didn't answer a sync kept all of it on the device (security review
+    // 2026-12-25, ninth round).
+    await attempt(() => this.closeNow(account));
     await attempt(() => this.forgetUsers(userId));
     if (userId) await attempt(() => this.deps.storage.wipeUser(userId));
   }
@@ -993,6 +1013,11 @@ export class MobileSession {
     return this.autoLock.hold();
   }
 
+  async setAppearance(choice: AppearanceChoice): Promise<void> {
+    await this.deps.settings.update({ appearance: choice });
+    this.set({ ...this.st, appearance: choice });
+  }
+
   async setAutoLock(choice: AutoLockChoice): Promise<void> {
     await this.deps.settings.update({ autoLock: choice });
     this.autoLock.setChoice(choice);
@@ -1040,7 +1065,7 @@ export class MobileSession {
     this.newApi(settings.server);
     this.autoLock.setChoice(settings.autoLock);
     this.bio.load(settings.biometric);
-    this.st = { ...this.st, server: settings.server, vaultChoice: settings.vaultChoice };
+    this.st = { ...this.st, server: settings.server, vaultChoice: settings.vaultChoice, appearance: settings.appearance };
     const userId = settings.userId;
     const refresh = userId ? await this.getRefresh(userId) : null;
     if (!userId || !refresh) {

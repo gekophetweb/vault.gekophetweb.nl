@@ -70,9 +70,9 @@ TOTP) on Hermes with the real native modules. Open it with the deep link
 
 ## Vaults and teams
 
-The vault switcher has **New vault** and **New team**. A vault is an extra personal space just for you (a team with
+Tap the title of the vault list to choose a vault. The list that opens has **New vault** and **New team**. A vault is an extra personal space just for you (a team with
 one member, marked personal in your encrypted, synced space list); a team is shared with others you invite from the
-web app. Pick a vault in the switcher and choose **Vault settings** to rename it or delete it. Deleting asks for your
+web app. The settings button next to a vault in that list renames it or deletes it. Deleting asks for your
 master password, which is checked on the phone, and, when two-factor sign-in is on, the code from your authenticator
 app. It cannot be undone.
 

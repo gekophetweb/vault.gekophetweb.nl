@@ -587,7 +587,7 @@ export class FakeServer {
   /** Checks a team change the way the server does. */
   private async signed(userId: string, method: string, path: string, body: unknown, sign: TeamChangeSigner | undefined, always = false): Promise<boolean> {
     if (!this.teamSignatures) return false;
-    const r = { method, path, accessToken: `token-${userId}`, body: JSON.stringify(body) };
+    const r = { method, path, accessToken: `token-${userId}`, body: body === undefined ? "" : JSON.stringify(body) };
     const signature = await sign?.(r);
     if (!signature) {
       if (always || this.signers.has(userId)) throw this.verdict("upgrade_required", "Update the app to change this team", 426);
@@ -1145,14 +1145,16 @@ export class FakeServer {
         m.role = b.role;
         return {};
       },
-      suspendMember: async (teamId, target) => {
+      suspendMember: async (teamId, target, sign) => {
         log("suspendMember " + teamId);
         if (this.noSuspend) this.notFound();
+        await this.signed(userId, "POST", `/api/teams/${teamId}/members/${target}/suspend`, {}, sign);
         this.suspend(userId, teamId, target, true);
         return {};
       },
-      unsuspendMember: async (teamId, target) => {
+      unsuspendMember: async (teamId, target, sign) => {
         log("unsuspendMember " + teamId);
+        await this.signed(userId, "DELETE", `/api/teams/${teamId}/members/${target}/suspend`, undefined, sign);
         this.suspend(userId, teamId, target, false);
         return {};
       },
@@ -1188,8 +1190,9 @@ export class FakeServer {
         if (removed > 0) space.purgedRevision = ++space.revision;
         return { removed };
       },
-      removeMember: async (teamId, target) => {
+      removeMember: async (teamId, target, sign) => {
         log("removeMember " + teamId);
+        await this.signed(userId, "DELETE", `/api/teams/${teamId}/members/${target}`, undefined, sign);
         const t = this.teams.get(teamId);
         if (!t?.members.has(userId)) this.notFound();
         if (target !== userId) this.access(userId, teamId, true);

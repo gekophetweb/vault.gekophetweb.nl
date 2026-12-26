@@ -34,6 +34,12 @@ export const WRITES_WAITING = 64;
  */
 export const CHANGES_AT_ONCE = 1;
 export const CHANGES_WAITING = 64;
+/**
+ * Sign-ups of one address: they follow each other on a database lock anyway, and each waited for it with a connection of
+ * its own (security review 2026-12-25, ninth round).
+ */
+export const SIGNUPS_AT_ONCE = 1;
+export const SIGNUPS_WAITING = 16;
 export const SYNC_BYTES_PER_HOUR = 1024 * 1024 * 1024;
 /**
  * An answer of at most SMALL_SYNC_BYTES still goes when those bytes are used up, from a reserve of its own: whatever used
@@ -67,6 +73,8 @@ export type SyncGate = {
   enterWrite(userId: string): Promise<(() => void) | null>;
   /** The same for one change of the account: CHANGES_AT_ONCE, and CHANGES_WAITING. Routes use `inChangeTurn`; never inside a turn for writes, or the other way around. */
   enterChange(userId: string): Promise<(() => void) | null>;
+  /** The same for one sign-up of an address (its hash, not an account): SIGNUPS_AT_ONCE, and SIGNUPS_WAITING. Routes use `inSignupTurn`. */
+  enterSignup(recipient: string): Promise<(() => void) | null>;
   /**
    * Charges `bytes` of an answer of space `spaceId` (a team id, null for the personal vault, "teams" for the team list, or
    * "<team id>:rosters" for its member lists, "<team id>:links" for its key links) to `userId` and their session; false
@@ -176,6 +184,7 @@ export function syncGate(now: () => Date): SyncGate {
     enter: turns(SYNCS_AT_ONCE, SYNCS_WAITING),
     enterWrite: turns(WRITES_AT_ONCE, WRITES_WAITING),
     enterChange: turns(CHANGES_AT_ONCE, CHANGES_WAITING),
+    enterSignup: turns(SIGNUPS_AT_ONCE, SIGNUPS_WAITING),
     spend(userId, sessionId, spaceId, bytes) {
       const account = `${userId}\n${spaceId ?? "-"}`;
       const session = `${sessionId}\n${spaceId ?? "-"}`;
@@ -207,6 +216,10 @@ export const inWriteTurn = <T>(gate: SyncGate, c: Context<AuthEnv>, fn: () => Pr
 /** Runs `fn` in the turn for changes of account `userId` (SyncGate.enterChange), or answers 429 when too many already wait for one. */
 export const inChangeTurn = <T>(gate: SyncGate, c: Context, userId: string, fn: () => Promise<T>): Promise<T | Response> =>
   inTurn(gate.enterChange(userId), c, fn);
+
+/** Runs `fn` in the turn for sign-ups of one address (SyncGate.enterSignup), or answers 429 when too many already wait for one. */
+export const inSignupTurn = <T>(gate: SyncGate, c: Context, recipient: string, fn: () => Promise<T>): Promise<T | Response> =>
+  inTurn(gate.enterSignup(recipient), c, fn);
 
 async function inTurn<T>(turn: Promise<(() => void) | null>, c: Context, fn: () => Promise<T>): Promise<T | Response> {
   const done = await turn;

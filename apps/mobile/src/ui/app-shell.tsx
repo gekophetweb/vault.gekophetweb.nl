@@ -6,7 +6,7 @@ import { ClipboardProvider } from "./clipboard-context";
 import { Button, ErrorText } from "./components";
 import { describeError } from "./errors";
 import { SessionProvider, useSession } from "./session-context";
-import { SIZES, useTheme } from "./theme";
+import { SIZES, useAppearance, useTheme } from "./theme";
 
 /**
  * Everything around the screens: the session for them, the app's lifecycle and touches for the
@@ -41,6 +41,7 @@ export function AppShell({ session, guard, children }: { session: MobileSession;
   return (
     <SessionProvider session={session}>
       <ClipboardProvider guard={guard}>
+        <ChosenAppearance />
         <View style={styles.root} onTouchStart={() => session.touch()}>
           {children}
           <BiometricOffer />
@@ -48,6 +49,11 @@ export function AppShell({ session, guard, children }: { session: MobileSession;
       </ClipboardProvider>
     </SessionProvider>
   );
+}
+
+function ChosenAppearance() {
+  useAppearance(useSession().state.appearance);
+  return null;
 }
 
 function BiometricOffer() {

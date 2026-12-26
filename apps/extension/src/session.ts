@@ -114,6 +114,8 @@ export class ExtensionSession {
   private acctUser: string | null = null;
   /** The last account being closed: its saves must land before its cache is touched. */
   private closing: Promise<unknown> = Promise.resolve();
+  /** The accounts `close` still waits for: a sign-out closes them at once. */
+  private readonly retiring = new Set<VaultAccount>();
   private accessToken: string | null = null;
   /** The user whose login is being finished (phase still "anon"): token writes are allowed for it. */
   private signingIn: string | null = null;
@@ -410,7 +412,20 @@ export class ExtensionSession {
   /** Closes an account in the background (its saves land first). */
   private close(account: VaultAccount): void {
     const prev = this.closing;
-    this.closing = Promise.all([prev, closeAccount(account).catch(() => undefined)]);
+    this.retiring.add(account);
+    const run = closeAccount(account).then(
+      () => void this.retiring.delete(account),
+      () => void this.retiring.delete(account),
+    );
+    this.closing = Promise.all([prev, run]);
+  }
+
+  /** Closes `account` and what `close` still waits for, without letting their saves land: for a sign-out, which wipes it all. */
+  private async closeNow(account: VaultAccount | null): Promise<void> {
+    const all = [...new Set([...this.retiring, ...(account ? [account] : [])])];
+    for (const a of all) a.close();
+    this.closing = Promise.resolve();
+    await Promise.all(all.map((a) => a.written()));
   }
 
   /** The user read the notice shown over the open vault. */
@@ -685,7 +700,9 @@ export class ExtensionSession {
     this.acct = null;
     this.accessToken = null;
     this.set({ ...this.st, phase: "anon", userId: null, email: null, totpRequired: false, notice: ended ? null : SIGN_OUT_UNSURE_NOTICE });
-    if (account) await attempt(() => closeAccount(account));
+    // Without waiting for the server: one that didn't answer a sync kept all of it on the device (security review
+    // 2026-12-25, ninth round).
+    await attempt(() => this.closeNow(account));
     // Again: a token stored meanwhile (by the logout request's own refresh) goes too.
     await attempt(() => session.clearUnlocked());
     await attempt(() => this.tokenWrite(() => local.clearRefreshTokens()));

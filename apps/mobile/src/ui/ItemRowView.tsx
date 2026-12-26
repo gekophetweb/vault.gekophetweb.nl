@@ -8,7 +8,7 @@ import { SIZES, useTheme } from "./theme";
 type Action = { label: string; run: () => void };
 
 /**
- * One list entry: name (opens the details), username, the vault's name when the list spans vaults, and a "⋯"
+ * One list entry: name (opens the details), username and, when the list spans vaults, the vault's name on one line, and a "⋯"
  * button for a menu that says exactly what each copy copies.
  */
 export function ItemRowView({ row, showVault, onOpen }: { row: ItemRow; showVault: boolean; onOpen: () => void }) {
@@ -44,15 +44,25 @@ export function ItemRowView({ row, showVault, onOpen }: { row: ItemRow; showVaul
         <Text testID="item-name" numberOfLines={1} style={{ color: t.ink, fontSize: SIZES.text, fontWeight: "600" }}>
           {name}
         </Text>
-        {username ? (
-          <Text numberOfLines={1} style={{ color: t.ink2, fontSize: SIZES.small }}>
-            {username}
-          </Text>
-        ) : null}
-        {showVault ? (
-          <Text testID="item-vault" numberOfLines={1} style={{ color: t.ink2, fontSize: SIZES.small }}>
-            {row.vaultName}
-          </Text>
+        {username || showVault ? (
+          <View style={{ flexDirection: "row", gap: 4 }}>
+            {username ? (
+              <Text numberOfLines={1} style={{ flexShrink: 1, color: t.ink2, fontSize: SIZES.small }}>
+                {username}
+              </Text>
+            ) : null}
+            {username && showVault ? (
+              <Text aria-hidden style={{ color: t.ink2, fontSize: SIZES.small }}>
+                ·
+              </Text>
+            ) : null}
+            {/* A long username gives way, not the vault: that says whose item it is. */}
+            {showVault ? (
+              <Text testID="item-vault" numberOfLines={1} style={{ flexShrink: 0, maxWidth: username ? "60%" : "100%", color: t.ink2, fontSize: SIZES.small }}>
+                {row.vaultName}
+              </Text>
+            ) : null}
+          </View>
         ) : null}
         {note && (
           <Text accessibilityRole="alert" style={{ color: t.accent, fontSize: SIZES.small, fontWeight: "600" }}>

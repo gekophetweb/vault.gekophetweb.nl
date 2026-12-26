@@ -59,6 +59,26 @@ describe("team changes are signed", () => {
     expect(w.server.team(w.teamId).members.has(B)).toBe(false);
   });
 
+  it("so are stopping someone's access, giving it back, removing someone who waits, and leaving (ninth round)", async () => {
+    const w = await world();
+    const plain = w.server.client(A);
+    expect(await outcome(plain.suspendMember(w.teamId, B))).toBe("upgrade_required");
+    expect(await outcome(plain.unsuspendMember(w.teamId, B))).toBe("upgrade_required");
+    expect(await outcome(plain.removeMember(w.teamId, B))).toBe("upgrade_required");
+    expect(await outcome(plain.removeMember(w.teamId, A))).toBe("upgrade_required");
+    w.server.team(w.teamId).members.get(B)!.suspended = true;
+    await w.a.giveAccessBack(w.teamId, B);
+    expect(w.server.team(w.teamId).members.get(B)!.suspended).toBe(false);
+    await w.a.remove(w.teamId, B);
+    await w.a.invite(w.teamId, EMAIL[B]!);
+    await w.b.acceptInvite((await w.b.invites())[0]!.id);
+    await w.a.remove(w.teamId, B);
+    expect(w.server.team(w.teamId).members.has(B)).toBe(false);
+    await w.a.setRole(w.teamId, M, "admin");
+    await w.a.leave(w.teamId);
+    expect(w.server.team(w.teamId).members.has(A)).toBe(false);
+  });
+
   it("an older server is asked nothing", async () => {
     const w = await world(false);
     await w.a.remove(w.teamId, B);

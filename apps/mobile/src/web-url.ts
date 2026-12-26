@@ -18,7 +18,7 @@ export function hidesHost(url: string): boolean {
   const scheme = /^https?:(?!\d+(?:[/?#]|$))/i.exec(s)?.[0] ?? "";
   if (scheme && !s.startsWith("//", scheme.length)) return true;
   const host = s.slice(scheme ? scheme.length + 2 : 0).split(/[/?#]/)[0]!;
-  return host === "" || host.includes("@") || UNCLEAR_IN_HOST.test(host);
+  return host === "" || /[@%]/.test(host) || UNCLEAR_IN_HOST.test(host);
 }
 
 /** One label of a host as punycode (RFC 3492). */

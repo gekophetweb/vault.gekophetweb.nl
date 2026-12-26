@@ -272,6 +272,12 @@ export async function fakeServer(opts: { password?: string; totp?: string; kdf?:
         state.keys = { publicKey: body.publicKey, privateKeyEnc: body.privateKeyEnc };
         return json(200, {});
       case "/api/account/sign-key":
+        if (init?.method === "POST") {
+          if (body.currentAuthKey !== r.authKey) return json(401, { code: "invalid_credentials", message: "bad" });
+          if (body.replaces !== state.keys?.signPublicKey) return json(409, { code: "conflict", message: "Changed" });
+          state.keys = { ...state.keys!, signPublicKey: body.signPublicKey, signPrivateKeyEnc: body.signPrivateKeyEnc, keySig: body.keySig };
+          return json(204, null);
+        }
         if (state.keys?.signPublicKey) return json(409, { code: "conflict", message: "Signing key exists" });
         state.keys = { ...state.keys!, signPublicKey: body.signPublicKey, signPrivateKeyEnc: body.signPrivateKeyEnc, keySig: body.keySig };
         return json(204, null);

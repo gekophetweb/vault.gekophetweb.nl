@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { DecryptedItem, UnsupportedItem } from "@vault/vault-client";
-import { urlHost } from "@vault/vault-client";
+import { hidesHost, urlHost } from "@vault/vault-client";
 import { copyWithAutoClear } from "../clipboard";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { endDrag, startDrag } from "./dnd";
@@ -76,8 +76,8 @@ function subtitle(i: DecryptedItem): string {
 /** A stored URL as a link to open, or null when it isn't a web address (no javascript: and the like). */
 export function webHref(url: string): string | null {
   // A backslash or a user name makes the URL read like another site than the one it opens (security review
-  // 2026-12-21, finding 5): "https://evil.example\@bank.example" opens evil.example.
-  if (url.includes("\\")) return null;
+  // 2026-12-21, finding 5): "https://evil.example\@bank.example" opens evil.example. So does a percent-encoded host.
+  if (hidesHost(url)) return null;
   // "host:8080" is a host and port, not a scheme.
   const withScheme = /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(url) ? url : `https://${url}`;
   try {

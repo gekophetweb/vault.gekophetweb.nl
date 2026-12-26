@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Context } from "hono";
 import * as S from "@vault/api-client";
 import { verifyTeamChange } from "@vault/core";
@@ -6,6 +6,7 @@ import type { AppDeps } from "../app.js";
 import type { AuthEnv } from "../auth/middleware.js";
 import { userKeys, users } from "../db/schema.js";
 import { fail } from "../http.js";
+import { inWriteTurn } from "../security/sync-gate.js";
 
 /**
  * Checks the signature on a request that changes a team for everybody, before anything is written. The server can't tell
@@ -15,6 +16,7 @@ import { fail } from "../http.js";
  *
  * The first valid signature marks the account; from then on a request without one is refused. Before that it is taken as
  * it always was, for the apps from before this. `always`: an unsigned one is never taken. Answers whether it was signed.
+ * Not for inside a turn for writes: marking the account takes one, as it waits for the user's row (ninth round).
  */
 export async function teamSignature(deps: AppDeps, c: Context<AuthEnv>, always = false): Promise<boolean | Response> {
   const userId = c.get("userId");
@@ -39,6 +41,9 @@ export async function teamSignature(deps: AppDeps, c: Context<AuthEnv>, always =
   if (!me?.key || !(await verifyTeamChange(me.key, change, signature))) {
     return fail(c, 403, "signature_invalid", "This change isn't signed with your account's key. Lock and unlock the app, and try again.");
   }
-  if (!me.signs) await deps.db.orm.update(users).set({ signsTeamChanges: true }).where(eq(users.id, userId));
-  return true;
+  if (me.signs) return true;
+  const marked = await inWriteTurn(deps.syncGate!, c, () =>
+    deps.db.orm.update(users).set({ signsTeamChanges: true }).where(and(eq(users.id, userId), eq(users.signsTeamChanges, false))),
+  );
+  return marked instanceof Response ? marked : true;
 }

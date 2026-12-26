@@ -22,7 +22,7 @@ import { removedMail } from "../mail/team-mails.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { hostLookup, ipAllowed, ipCheck, MAX_COMMENT, MAX_HOST_ENTRIES, parseEntry, type Entry } from "./ip-allowlist.js";
 import { hangUp, keepBody, paced, readEnded } from "../security/uploads.js";
-import { DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } from "../security/rate-limit.js";
+import { ACCOUNT_LIMIT_FACTOR, DEFAULT_RATE_LIMITS, accountRateLimit, ipNetwork, sessionRateLimit } from "../security/rate-limit.js";
 import { clientIp } from "../audit.js";
 import { purgeTeamTrash } from "../vault/purge.js";
 import { Stop, UUID, activeMemberships, hasOtherAdmin, inTx as inTeamTx, mountMemberRoutes, sendMail } from "./members.js";
@@ -302,25 +302,30 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   // A rotation is up to a whole team in memory, and each signed one adds a member list that is kept: limited per
-  // session and account, and one body at a time per account, both before anything is read or looked up (eighth review).
+  // session and account, and one body at a time per session, both before anything is read or looked up (eighth review).
+  // ACCOUNT_LIMIT_FACTOR at a time for the account: with one, a stolen session that sent its own slowly kept the owner from
+  // changing any team's key, also the change that removes someone (security review 2026-12-25, ninth round).
   const rotations = sessionRateLimit("team-rotate", {
     ...DEFAULT_RATE_LIMITS.rotate,
     ...deps.rateLimits?.rotate,
     now: deps.clock,
     refund: (c) => busy.has(c) || blockedByIp(c),
   });
-  const rotatingNow = new Set<string>();
+  const rotatingNow = new Map<string, Set<string>>();
   const oneAtATime: MiddlewareHandler<AuthEnv> = async (c, next) => {
     const userId = c.get("userId");
-    if (rotatingNow.has(userId)) {
+    const sessionId = c.get("sessionId");
+    const running = rotatingNow.get(userId) ?? new Set<string>();
+    if (running.has(sessionId) || running.size >= ACCOUNT_LIMIT_FACTOR) {
       c.header("Retry-After", "5");
       return c.json({ code: "rate_limited", message: "Another key change is still running", retryAfter: 5 }, 429);
     }
-    rotatingNow.add(userId);
+    rotatingNow.set(userId, running.add(sessionId));
     try {
       await next();
     } finally {
-      rotatingNow.delete(userId);
+      running.delete(sessionId);
+      if (running.size === 0) rotatingNow.delete(userId);
     }
   };
 

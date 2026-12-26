@@ -1,6 +1,6 @@
 import type { RegionsInfo } from "@vault/api-client";
 import type { FeedbackInput, MobileSession, SessionState } from "../session";
-import type { AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
+import type { AppearanceChoice, AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
 import type { SyncStatus, TeamCheck, VaultOption } from "../vault-data";
 import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "../views";
@@ -15,6 +15,7 @@ export const BASE_STATE: SessionState = {
   biometric: "off",
   offerBiometrics: false,
   vaultChoice: "all",
+  appearance: "system",
 };
 
 /** A MobileSession stand-in for screen tests (Jest): every method a screen calls is a jest.fn. */
@@ -67,6 +68,9 @@ export class FakeSession {
   readonly autoLockChoice = jest.fn(async () => this.autoLock);
   readonly setAutoLock = jest.fn<Promise<void>, [choice: AutoLockChoice]>(async (choice) => {
     this.autoLock = choice;
+  });
+  readonly setAppearance = jest.fn<Promise<void>, [choice: AppearanceChoice]>(async (choice) => {
+    this.set({ appearance: choice });
   });
   readonly generatorSettings = jest.fn(async () => this.generator);
   readonly saveGeneratorSettings = jest.fn<Promise<void>, [settings: GeneratorSettings]>(async (settings) => {

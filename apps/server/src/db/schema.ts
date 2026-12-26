@@ -55,6 +55,8 @@ export const users = pgTable(
     /** The user's encrypted space list (opaque to the server) and its optimistic-concurrency revision. */
     spaceListEnc: text("space_list_enc"),
     spaceListRevision: bigint("space_list_revision", { mode: "number" }).notNull().default(0),
+    /** The session that wrote it (its id, also after that is gone); null from before this was kept. */
+    spaceListBy: uuid("space_list_by"),
     /** Which account key everything personal is under: one more for each re-encryption (account/key-rotation.ts). */
     accountKeyVersion: integer("account_key_version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
@@ -97,6 +99,8 @@ export const spaceListHistory = pgTable(
     revision: bigint("revision", { mode: "number" }).notNull(),
     enc: text("enc").notNull(),
     accountKeyVersion: integer("account_key_version").notNull(),
+    /** The session that wrote it, as in `users.space_list_by`. */
+    writtenBy: uuid("written_by"),
     /** When a newer list took its place. */
     replacedAt: ts("replaced_at").notNull(),
   },
@@ -411,9 +415,11 @@ export const loginAttempts = pgTable("login_attempts", {
 export const loginKnownNetworks = pgTable("login_known_networks", {
   pairHash: text("pair_hash").primaryKey(),
   lastOkAt: ts("last_ok_at").notNull(),
+  /** Whose it is: with the account's sessions gone this still tells which networks were theirs. Null: from before this was kept. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
   /** The owner ended a session from here, or changed the password since: the next sign-in is mailed again. */
   mailAgain: boolean("mail_again").notNull().default(false),
-});
+}, (t) => [index("login_known_networks_user_idx").on(t.userId)]);
 
 /**
  * What a network (the HMAC of email + network) already added to the email-wide lockout counter in the week it counts for

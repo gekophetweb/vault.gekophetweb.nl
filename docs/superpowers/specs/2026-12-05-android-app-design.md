@@ -229,6 +229,8 @@ packages/core, vault-client, api-client   used as they are
   the common case)*.
 
 ### 8.2 Vault switcher and teams
+*(Changed 2026-12-26: the switcher is the list's title and opens a sheet, and search is one row that makes room for its
+results. See `2026-12-26-mobile-compact-list-design.md`.)*
 - At the top of the list: "All vaults" (default), "My vault", each team. List, search and folders follow the
   choice; in "All vaults" each row shows its vault. Remembered on the phone.
 - **Teams on a new device:** as in the extension (§8.2 there): unverified teams show under "Teams to confirm"
@@ -310,6 +312,8 @@ packages/core, vault-client, api-client   used as they are
 ### 8.11 Settings
 - Auto-lock, biometric unlock on/off, the signed-in email and server, lock, sign out, the web app links from
   §8.1, app version, and the user's own team fingerprint (read-only, as in the web app's settings).
+- **Appearance** *(added 2026-12-26)*: same as phone (default), light or dark. Kept on this phone, through a lock and a
+  sign-out; it applies to every screen, the unlock and sign-in screens too.
 
 ## 9. Permissions (step 1)
 

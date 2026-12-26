@@ -658,6 +658,12 @@ export class SpaceListSync {
     this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], seq, this.now()));
   }
 
+  /** Records that the keys of the personal vault `id` up to version `v` may be known to someone else. */
+  addVaultRekey(id: string, v: number): void {
+    const mark = VAULT_REKEY_PREFIX + id;
+    this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], v, this.now()));
+  }
+
   /** Records the key (`h`, its teamKeyAnchor) that is about to replace version `v - 1` of the personal vault `id`. */
   addVaultKey(id: string, v: number, h: string): void {
     const mark = VAULT_REKEY_PREFIX + id;

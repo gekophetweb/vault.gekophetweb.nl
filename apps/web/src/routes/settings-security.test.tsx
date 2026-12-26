@@ -84,3 +84,38 @@ describe("settings: re-encrypt vault with rotateSignKey", () => {
     w.session.dispose();
   });
 });
+
+describe("settings: a signing key that isn't the user's", () => {
+  it("says so on Security and Teams, and is replaced with the master password", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    let foreign = true;
+    vi.spyOn(account, "signKeyNotOurs").mockImplementation(() => foreign);
+    const replace = vi.spyOn(w.session, "replaceSignKey").mockImplementation(async (_auth, accountKey) => {
+      expect(accountKey.some((b) => b !== 0)).toBe(true); // not wiped before it is used
+      foreign = false;
+    });
+    const user = userEvent.setup();
+    const teams = renderAt(w.session, "/teams");
+    const warning = await screen.findByText(/signing key on your account isn't yours/);
+    expect(within(warning).getByRole("link", { name: "Settings" }).getAttribute("href")).toBe("/vault/settings");
+    teams.unmount();
+    renderAt(w.session, "/vault/settings");
+    const r = within(await screen.findByRole("region", { name: "Security" }));
+    expect(r.getByRole("alert").textContent).toContain("isn't yours");
+    await user.type(r.getByLabelText("Master password"), w.server.password);
+    await user.click(r.getByRole("button", { name: "Replace signing key" }));
+    expect((await r.findByRole("status")).textContent).toContain("was replaced");
+    expect(replace).toHaveBeenCalledOnce();
+    expect(replace.mock.calls[0]![1].every((b) => b === 0)).toBe(true);
+    w.session.dispose();
+  });
+
+  it("shows nothing of it otherwise", async () => {
+    const w = await teamWorld();
+    renderAt(w.session, "/vault/settings");
+    const r = within(await screen.findByRole("region", { name: "Security" }));
+    expect(r.queryByRole("button", { name: "Replace signing key" })).toBeNull();
+    w.session.dispose();
+  });
+});
