@@ -1159,7 +1159,8 @@ Accepted limit, as before: the server keeps no earlier version of an item, so ju
 
 ## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
 
-Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7, 9 and 12 to 20 of it are open.
+Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 12 to 14 and 16 to 20 of it are open. Findings 5, 6 and 7 of the eleventh round
+(`docs/audits/2026-12-26-security-audit-11.md`) were fixed with it.
 
 - **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
 - **After a key change a held copy that isn't older than the server's isn't dropped** (`recoverFormer`): a later save, another one with the same count, or one whose
@@ -1175,4 +1176,11 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7,
   (was 512), an account three times that.
 - **Refused changes are listed in every app** (`Vault.refused`, `saveRefused`): by name, the trash too, at most 20 at once in the popup and on the phone. Saving one that is in the
   trash restores, saves and trashes it. Discarding asks first: it may be the last good copy.
+- **My vault, after a key change: a live item held here that the server no longer has is a refused write** (`GONE_COPY_MESSAGE`), unless a team has it now. The user may have
+  deleted it with what couldn't be opened. Changes the eleventh round's rule. Without a key change it is dropped and told, as before: nothing tells it from an ordinary delete.
+- **What a team's pull replaces while the vault locks is kept** in `CachedVault.former` too, until `recoverFormer` could check it.
+- **An item the server calls moved is put back only after every team was asked** (`heldInTeams` says null otherwise). A team the user never took part in doesn't count: a stolen
+  session can make one. Its new id can be worked out by whoever moved it, so what is there is compared, and another id is taken when it is junk (`strayId`).
+- **A user without a signing key of their own** (hidden or swapped by the server) is compared with the team's list by encryption key (`whoseEntry`).
+- **Warnings next to errors:** `teamWarnings` has a team's key warning and "someone you removed is a member now", whatever else it reports. The web app's status counts all vaults.
 - **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).

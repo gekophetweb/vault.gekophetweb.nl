@@ -1,5 +1,5 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
+import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -52,6 +52,8 @@ type SpaceView = {
   vault: VaultLike;
   /** The team's own error (TeamView.lastError): a key refused, a key that couldn't be checked, a warning. */
   lastError?: { code: string; message: string } | null;
+  /** People removed here who are members again (TeamView.removedBack). */
+  removedBack?: readonly string[];
   /** How this phone trusts the team's member list (signed lists on). */
   trustState?: string;
   /** The admin to check with, by email, when the account knows it (R38). */
@@ -449,7 +451,7 @@ export class VaultData {
     // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
     // another of the user's devices trusting a different key).
     for (const t of this.account()?.teams() ?? []) {
-      if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${t.lastError.message}`);
+      if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${w}`);
     }
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) error ??= t.lastError.message;

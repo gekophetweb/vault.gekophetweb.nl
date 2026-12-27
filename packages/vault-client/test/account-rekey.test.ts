@@ -836,6 +836,46 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       b.close();
     });
 
+    it.each(["hides", "swaps"] as const)("swapped by an admin, on a new device, while the server %s the user's signing key: still told (security review 2026-12-26, finding 6)", async (how) => {
+      const { w, a, b, theirs } = await teams();
+      const key = await keyOf(w, theirs, A, 1);
+      const evil = generateKeyPair();
+      const evilSign = (await createSignKeys(generateKey())).keys;
+      const swap = { publicKey: toB64url(evil.publicKey), signPublicKey: toB64url(evilSign.publicKey), keySig: signEncryptionKey(evilSign, A, evil.publicKey) };
+      const cur = await newest(w, theirs, key);
+      const listed = async (members: SignedRoster["body"]["members"]) => {
+        const next = await nextRoster(cur, members, { userId: B, keys: b.signKeys() }, key, { teamId: theirs, keyVersion: 1 });
+        const rosterEnc = await encryptSignedRoster(key, { teamId: theirs, keyVersion: 1 }, next);
+        const t = w.server.team(theirs);
+        t.rosters.push({ seq: next.body.seq, keyVersion: 1, rosterEnc, by: B });
+        t.rosterSeq = next.body.seq;
+        t.rosterEnc = rosterEnc;
+      };
+      const user = w.server.user(A);
+      const keys = user.keys!;
+      const hide = () => {
+        const { signPublicKey: _, signPrivateKeyEnc: __, keySig: ___, ...bare } = keys as unknown as Record<string, unknown>;
+        const foreign = { signPublicKey: swap.signPublicKey, keySig: swap.keySig };
+        user.keys = (how === "hides" ? bare : { ...keys, ...foreign }) as unknown as typeof keys;
+      };
+      a.close();
+      // With the user's own keys in the list nothing is said about them. (Hidden, the app makes a new signing key, which the
+      // list doesn't have: that was told already.)
+      hide();
+      const control = await openR(w, A);
+      await control.sync();
+      const ownError = (v: VaultAccount) => (v as unknown as { spaces: Map<string, TeamSpace> }).spaces.get(theirs)!.ownEntryError;
+      if (how === "swaps") expect(ownError(control)).toBeNull();
+      control.close();
+      await listed(cur.body.members.map((m) => (m.userId === A ? { ...m, ...swap } : m)));
+      const fresh = await openR(w, A);
+      await fresh.sync();
+      await fresh.sync();
+      expect(ownError(fresh)).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: LISTED_WITH_OTHER_KEYS });
+      fresh.close();
+      b.close();
+    });
+
     it("still on the replaced account key when the team key changes: every device of the user says so", async () => {
       const { w, a, b, theirs } = await teams();
       const old = await openUserKeys(w.keys[A]!, w.server.user(A).keys!);

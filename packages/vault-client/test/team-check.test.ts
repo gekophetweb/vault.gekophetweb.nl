@@ -28,6 +28,7 @@ import {
 import {
   CHECK_OVERTAKEN,
   ADMIN_CANT_CHECK,
+  teamWarnings,
   CHECK_REQUIRED,
   MEMBER_KEY_UNSIGNED,
   MemoryStorage,
@@ -348,6 +349,8 @@ describe("removing someone only invited (seventh review)", () => {
     // B is gone on the server with a recorded departure: the key change waits for the admin (who removed them here).
     expect(a.team(teamId)!.lastError?.code).toBe(DEPARTURE_UNCONFIRMED);
     expect(a.team(teamId)!.removedBack).toEqual([B]);
+    // Said next to the other error, not hidden behind it (security audit 2026-12-27, finding 15).
+    expect(teamWarnings(a.team(teamId)!)).toEqual([expect.stringMatching(/is a member now/)]);
     // Kept on the device (eighth review): a lock and a new unlock still show it.
     const again = await open(w, A, storageA, true, apiA);
     await again.sync();

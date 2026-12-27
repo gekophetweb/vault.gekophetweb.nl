@@ -55,7 +55,9 @@ function ownFormerKey(entry: { publicKey: string; signPublicKey: string; keySig:
 
 /**
  * Whose keys a member-list entry for this user holds: their current ones; ones they replaced (an encryption key vouched
- * for by their signing key, or by one in `former`: account-key new keypair design §3.3); or someone else's.
+ * for by their signing key, or by one in `former`: account-key new keypair design §3.3); or someone else's. Without a
+ * signing key of their own to compare with (the server hides it, or has another one), the encryption key decides: such a
+ * server could turn the warning off that way (security review 2026-12-26, eleventh round).
  */
 function whoseEntry(
   entry: { publicKey: string; signPublicKey: string; keySig: string; userId: string },
@@ -65,6 +67,7 @@ function whoseEntry(
   const sign = canonicalKey(entry.signPublicKey);
   const same = sign !== null && sign === canonicalKey(me.signPublicKey);
   if (same && canonicalKey(entry.publicKey) === canonicalKey(me.publicKey)) return "current";
+  if (me.signPublicKey === "" && canonicalKey(entry.publicKey) === canonicalKey(me.publicKey)) return "current";
   const own = same || [...former].some((k) => sign !== null && canonicalKey(k) === sign);
   return own && ownFormerKey(entry, entry.userId) ? "replaced" : "other";
 }
@@ -902,7 +905,7 @@ export class TeamSpace {
     const mine = listedEntry(list, sc.me.userId);
     const before = sc.versionAtKeyChange?.(this.id) ?? 0;
     const version = list.body.keyVersion;
-    if (!mine || !sc.me.signPublicKey || before === 0 || version <= before) return false;
+    if (!mine || before === 0 || version <= before) return false;
     if (whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) !== "replaced") return false;
     sc.noteKeyKnown?.(this.id, version);
     return true;
@@ -920,7 +923,7 @@ export class TeamSpace {
    */
   private checkOwnEntry(sc: SignedContext, now: SignedRoster, at: string): boolean {
     const mine = listedEntry(now, sc.me.userId);
-    const whose = mine && sc.me.signPublicKey ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
+    const whose = mine ? whoseEntry(mine, sc.me, sc.replacedSignKeys?.() ?? new Set()) : "current";
     const version = now.body.keyVersion;
     const sentToOld = this.sentToOldKey(sc, now);
     const stillKnown = whose === "current" && mine?.role === "member" && version <= (sc.keyKnown?.(this.id) ?? 0);

@@ -703,7 +703,8 @@ function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }
           </label>
           <p className="hint">
             The team&apos;s key doesn&apos;t open {those.startsWith("1 ") && !those.includes(" and ") ? "it" : "them"}: damaged, or put there by someone who had a member&apos;s session but not the key. They count towards the team&apos;s
-            limits. This can&apos;t be undone.
+            limits. They can also be the team&apos;s own items that were overwritten, and a member&apos;s device may still have the good copies: let everyone
+            open the team and sync first. This can&apos;t be undone.
           </p>
         </div>
       )}

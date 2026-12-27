@@ -45,7 +45,7 @@ class FakeAccount implements AccountLike {
   listeners = new Set<() => void>();
   constructor(
     public personal: FakeVault,
-    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null }[] = [],
+    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null; removedBack?: string[] }[] = [],
     public rejoined: string[] = [],
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
@@ -356,6 +356,12 @@ describe("VaultData", () => {
     expect(d.syncStatus().warnings).toEqual([]);
     acc.foreignSignKey = true;
     expect(d.syncStatus().warnings).toEqual([expect.stringMatching(/signing key on your account isn't yours.*don't save anything in a team/i)]);
+  });
+
+  it("syncStatus says that someone who was removed is back, whatever else the team reports (security audit 2026-12-27, finding 15)", () => {
+    const team = { id: "t", name: "T", unverified: false, vault: new FakeVault([], []), lastError: { code: "conflict", message: "Something else" }, removedBack: ["b"] };
+    const d = setup(new FakeAccount(new FakeVault([], []), [team]));
+    expect(d.syncStatus()).toMatchObject({ error: "Something else", warnings: [expect.stringMatching(/^Team: T: Someone you removed from this team is a member now/)] });
   });
 
   it("syncStatus lists what every vault warns about, next to another vault's sync error", () => {

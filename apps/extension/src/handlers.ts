@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
+import { REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -120,7 +120,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     }
     // What a team says about the key this browser holds for it (refused, not checked yet, or another
     // of the user's devices trusting a different key).
-    for (const t of account.teams()) if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${label(t.id)}: ${t.lastError.message}`);
+    for (const t of account.teams()) if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${label(t.id)}: ${w}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of account.teams()) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) lastError ??= t.lastError.message;
     for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);

@@ -3,7 +3,7 @@
 - **Date:** 2026-12-27 (twelfth round)
 - **Code:** `feature/security-round-eleven` at `ec9fc9a`, compared with `main` at `06ec34e`
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** findings 1 to 6, 8, 10 and 11 are fixed on `feature/security-round-eleven`, not released yet. Findings 7, 9 and 12 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
+- **Status:** findings 1 to 11 and 15 are fixed on `feature/security-round-eleven`, not released yet. Findings 12 to 14 and 16 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
 
 ## Summary
 
@@ -119,9 +119,9 @@ blocked for 9 to 17 ms instead of about 5 seconds.
 
 | # | Problem | In `main` | Suggested fix |
 |---|---|---|---|
-| 7 | The trash page offers to delete items that can't be opened as "damaged, or put there by someone who had one of your sessions". It doesn't say that another device may still have the good copies. If the user deletes them first, that device drops its copies at its next sync, after a key change without any message (`trash.tsx`, `recoverFormer`). | yes | Say that they may be your own items, and to sync your other devices first. Keep the copy when the server's row is gone. |
+| 7 | The trash page offers to delete items that can't be opened as "damaged, or put there by someone who had one of your sessions". It doesn't say that another device may still have the good copies. If the user deletes them first, that device drops its copies at its next sync, after a key change without any message (`trash.tsx`, `recoverFormer`). | yes | **Fixed:** the trash page and the team's settings say that they may be your own items, and to sync the other devices first. In My vault, after a key change, a live item that the server no longer has is kept as a refused change, unless a team has it now. Without a key change the device still drops its copies and says so: it can't tell them from items the user deleted elsewhere. |
 | 8 | The copies that round eleven keeps after a key change can't be found outside the web app. Android and the extension name no item, and show only a count after the second sync. Items that are also in the trash aren't shown at all. On the web, "Discard" drops such a copy without asking (`handlers.ts`, `vault-data.ts`, `vault.tsx`). | no, new | **Fixed:** all three apps list them by name, with the reason and whether the item is in the trash; the extension and Android for all vaults at once, the web app for the open one. "Save again" puts one back, in the trash too. "Discard" asks first. |
-| 9 | Locking the vault during the first sync after a team's key change drops the kept copies without a word. An attacker can't time this (`recoverFormer`). | worse: always lost | Keep them until the check has run. |
+| 9 | Locking the vault during the first sync after a team's key change drops the kept copies without a word. An attacker can't time this (`recoverFormer`). | worse: always lost | **Fixed:** what such a sync replaced is kept with the cache until the check has run, also through a restart. |
 | 10 | Junk that is also in the trash of a full vault makes devices repair it for ever. For 3 items the list of refused saves grew from 6 to 33 in four rounds, with 36 writes to the server each round. It stops when there is room (`sendAgain`). | no, new | **Fixed:** a copy the server refused isn't sent again. It waits for the user, who can save it again once there is room. In the same test the list stays as long as it was after the first sync, without further writes. |
 | 11 | A team member can use the repair to use up a colleague's hourly write limit: after 69 junk saves My vault couldn't save for about an hour, and the removal of that member had to wait too. Tested at 1/256 of the real size (`sendAgain`, `sync-gate.ts`). | no, new | **Fixed:** My vault has its own share of the hourly limit. A device puts junk right three times an hour for each item (twice in the trash), and an older save ten times; then its copy waits for the user. In the same test My vault keeps saving and the member is removed at once. What is left: the teams and extra vaults still share one limit, so junk in several large teams can hold up the others for an hour. |
 | 12 | Repaired items count towards the storage of whoever repairs them, also after leaving the team. The owner of four full teams can use up someone's 256 MiB for good. New items in other teams and extra vaults are then refused, and key changes can be too (`vault/routes.ts`, `rotate.ts`). | partly | Charge nobody for a repair. Only count teams the user is still in. |
@@ -132,7 +132,7 @@ blocked for 9 to 17 ms instead of about 5 seconds.
 | # | Problem | In `main` | Suggested fix |
 |---|---|---|---|
 | 14 | An admin with a changed app, together with a hostile server, can put their own keys under another admin's name. After being removed they still read new items, and can take another admin out of the list. Only the admin whose name was used gets a warning, and the server can hold that back. With an honest server the removal stops and asks for a new check (`signed-roster.ts`, `rotation.ts`). | yes | When removing an admin, name the members whose keys they changed, and ask for a new check. |
-| 15 | "Someone you removed from this team is a member now" is hidden by any sync error in the extension, and by the code on Android too. The design says no app does that (`team-warning.ts`). Tested with a stand-in for the team. | yes | Show it with the other warnings, with the team's name. |
+| 15 | "Someone you removed from this team is a member now" is hidden by any sync error in the extension, and by the code on Android too. The design says no app does that (`team-warning.ts`). Tested with a stand-in for the team. | yes | **Fixed:** all three apps show it with the other warnings, with the team's name, next to whatever else the team reports. |
 
 ## Low: server and sign-in
 
@@ -168,11 +168,10 @@ Finding 17 is what is left of round eleven's finding 3, which was Medium. It is 
 
 ## Suggested order
 
-Findings 1 to 6, 8, 10 and 11 are done. Of the rest:
+Findings 1 to 11 and 15 are done. Of the rest:
 
-1. **Findings 7 and 9:** in the same code as 8 and 10.
-2. **Findings 12 and 13:** on the server, mostly.
-3. **The others.**
+1. **Findings 12 and 13:** on the server, mostly.
+2. **The others.**
 
 ## Held up
 

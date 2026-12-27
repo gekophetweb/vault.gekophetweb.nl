@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { discardQuestion, filterItems, isTeamWarning, type DecryptedItem, type RefusedChange, type Vault } from "@vault/vault-client";
+import { discardQuestion, filterItems, teamWarnings, type DecryptedItem, type RefusedChange, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
@@ -10,9 +10,9 @@ import { currentDrag, endDrag } from "../components/dnd";
 import { ItemList, type ItemActions } from "../components/ItemList";
 import { SidebarResizer, useSidebarWidth } from "../components/SidebarResizer";
 import { SpaceSwitcher } from "../components/SpaceSwitcher";
-import { StatusPill } from "../components/StatusPill";
+import { StatusPill, overallStatus } from "../components/StatusPill";
 import { describeError, describeSpaceError } from "../errors";
-import { ALL_SPACES, ITEM_SPACE, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces } from "../session-context";
+import { ALL_SPACES, ITEM_SPACE, PERSONAL, spaceSearch, useAccount, useSession, useSpaceParam, useSpaces, type SpaceView } from "../session-context";
 import { confirmLogout } from "./shared";
 import { APP_VERSION } from "../version";
 
@@ -54,12 +54,13 @@ function useKeepLinksInTab(): void {
   }, []);
 }
 
-function RejectedPanel({ vault, onClose }: { vault: Vault; onClose: () => void }) {
+/** What the server refused, of every vault and team: the pill that opens it counts them all. */
+function RejectedPanel({ spaces, onClose }: { spaces: readonly SpaceView[]; onClose: () => void }) {
   const session = useSession();
   const [error, setError] = useState<string | null>(null);
-  const rejected = vault.refused();
+  const rejected = spaces.flatMap((s) => (s.status.rejected > 0 ? s.vault.refused().map((r) => ({ ...r, space: s })) : []));
   const nameOf = (r: RefusedChange) => (r.name === null ? `${r.kind === "folder" ? "A folder" : "An item"} that can't be opened` : r.name || "Untitled");
-  const saveAgain = async (id: string) => {
+  const saveAgain = async (vault: Vault, id: string) => {
     try {
       await vault.saveRefused(id);
       session.noteWrite();
@@ -67,7 +68,7 @@ function RejectedPanel({ vault, onClose }: { vault: Vault; onClose: () => void }
       setError(describeError(e));
     }
   };
-  const discard = (r: RefusedChange) => {
+  const discard = (vault: Vault, r: RefusedChange) => {
     if (!window.confirm(discardQuestion(r))) return;
     vault.discardRejected(r.id).catch((e: unknown) => setError(describeError(e)));
   };
@@ -85,24 +86,25 @@ function RejectedPanel({ vault, onClose }: { vault: Vault; onClose: () => void }
       <p className="hint">These are kept on this device only. Save them again after fixing the problem, or discard them.</p>
       <ul className="rejected-list">
         {rejected.map((r) => (
-          <li key={r.id}>
+          <li key={`${r.space.id}:${r.id}`}>
             <div>
               <strong>{nameOf(r)}</strong>
               <span className="hint">
+                {r.space.team && `${r.space.label}. `}
                 {r.trashed && "In the trash. "}
                 {r.message}
               </span>
             </div>
             <div className="actions actions-tight">
               {r.canSave && (
-                <button type="button" className="btn btn-small" onClick={() => void saveAgain(r.id)}>
+                <button type="button" className="btn btn-small" onClick={() => void saveAgain(r.space.vault, r.id)}>
                   Save again
                 </button>
               )}
               <button
                 type="button"
                 className="btn btn-small btn-quiet danger"
-                onClick={() => discard(r)}
+                onClick={() => discard(r.space.vault, r)}
               >
                 Discard
               </button>
@@ -345,7 +347,7 @@ export function VaultLayout() {
    * What the spaces shown say about the key this device holds for them (someone else may read what is saved there):
    * said here, where items are read and saved, not only on the Teams page (security review 2026-12-22, fourth round).
    */
-  const keyWarnings = shown.flatMap((s) => (s.team?.lastError && isTeamWarning(s.team.lastError) ? [{ id: s.id, name: s.label, error: s.team.lastError }] : []));
+  const keyWarnings = shown.flatMap((s) => (s.team ? teamWarnings(s.team).map((message, n) => ({ id: `${s.id}:${n}`, name: s.label, error: { code: "team", message, at: "" } })) : []));
   /**
    * What any vault says about the copies the server sent (an older one came back): for all of them, whatever is shown,
    * and apart from sync errors, which a server could cause to hide it (security review 2026-12-23).
@@ -364,6 +366,15 @@ export function VaultLayout() {
       <strong>{x.name}:</strong> {x.error.message}
     </p>
   ));
+  // Those two pages say it themselves.
+  if (account?.signKeyNotOurs() && !settingsMatch && !teamsMatch) {
+    warnings.unshift(
+      <p key="sign-key" className="notice notice-warn" role="alert">
+        The signing key on your account isn&apos;t yours. Someone may have had access to one of your devices. Don&apos;t save
+        anything in a team before you replace the key under <Link to="/vault/settings">Settings</Link>, in the Security block.
+      </p>,
+    );
+  }
   const notices = goneNotice ? [goneNotice, ...warnings] : warnings;
 
   const createVault = async (name: string) => {
@@ -418,7 +429,7 @@ export function VaultLayout() {
             }}
           />
         </div>
-        <StatusPill status={space.status} listError={listError ?? keyWarnings[0]?.error ?? null} warning={copyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
+        <StatusPill status={overallStatus(spaces, space.id)} listError={listError ?? keyWarnings[0]?.error ?? null} warning={copyWarnings[0]?.error ?? null} online={online} onOpenRejected={() => setShowRejected(true)} />
         <button type="button" className="btn btn-quiet" onClick={() => session.lock()}>
           Lock
         </button>
@@ -587,7 +598,7 @@ export function VaultLayout() {
         </>
       )}
 
-      {showRejected && <RejectedPanel vault={vault} onClose={() => setShowRejected(false)} />}
+      {showRejected && <RejectedPanel spaces={spaces} onClose={() => setShowRejected(false)} />}
       {toast && (
         <div className="toast" role="alert">
           {toast}

@@ -149,9 +149,10 @@ export type VaultOptions = {
    * Personal vault: of the ids the server says moved into a team, the ones a team of this user really holds now.
    * Only those personal copies go; the rest stay (a server can't make items vanish by calling them moved).
    * Without it, none go. `payload`: the copy this device holds. True: a team holds that same content; false: only an
-   * item with this id and other content, which any member could have written.
+   * item with this id and other content, which any member could have written; null: no team that could be asked has it, but
+   * not every team could be.
    */
-  movedTo?: (items: readonly { id: string; payload?: ItemPayload }[]) => Promise<ReadonlyMap<string, boolean>>;
+  movedTo?: (items: readonly { id: string; payload?: ItemPayload }[]) => Promise<ReadonlyMap<string, boolean | null>>;
   /**
    * Whether writes under key version `v` must wait here (VAULT_KEY_CHANGE_NEEDED): someone else may know that key, so
    * nothing new goes to the server under it. They stay queued, and go out once the vault has its next key.
@@ -209,6 +210,9 @@ export const STALE_KEY_MESSAGE = "this edit was encrypted with a team key that h
 export const unfinishedRemoval = (team: string): string =>
   `Removing someone from ${team} isn't finished: they can't open it any more, but the team's key hasn't changed yet. It is tried again at the next sync; if this stays, finish it in the web app's team settings.`;
 
+/** Ids tried for an item that is put back in My vault before a random one is taken (see strayId). */
+const STRAY_IDS = 5;
+
 /** Saves one push may make again under a new id (a move, a conflict copy) before the rest wait, refused. */
 export const MAX_MOVES_PER_RUN = 20;
 export const KEPT_MOVING_MESSAGE = "the server kept refusing this item, so it wasn't sent again: check it before you send it";
@@ -228,6 +232,10 @@ export const OLDER_KEY_COPY_MESSAGE =
 /** As above, where the server's copy opens, but is an older save than this one, or another one made next to it. */
 export const NEWER_KEY_COPY_MESSAGE =
   "the server has an older or different version of this, and this one is from before the key changed: check it, then save it again to put it back";
+
+/** As above, where the server doesn't have the item at all any more. */
+export const GONE_COPY_MESSAGE =
+  "the server doesn't have this any more: you may have deleted it on another device, or together with items that couldn't be opened. Save it again to put it back, or discard it if you did mean to delete it";
 
 /** A repair that keeps being undone (see sendAgain) waits for the user. */
 export const REPAIRED_OFTEN_MESSAGE =
@@ -394,7 +402,7 @@ export class Vault {
   private readonly userId: string;
   private readonly spaceId: string;
   private readonly clock: () => Date;
-  private readonly movedTo: ((items: readonly { id: string; payload?: ItemPayload }[]) => Promise<ReadonlyMap<string, boolean>>) | undefined;
+  private readonly movedTo: VaultOptions["movedTo"];
   private readonly holdWrites: ((v: number) => boolean) | undefined;
   /** Pulls that completed (pullsDone): a caller can tell whether its sync really reached the server. */
   private pulls = 0;
@@ -485,10 +493,14 @@ export class Vault {
    * Personal vault: rows of `srvItems` the server says moved into a team while no team of this user has them. This device
    * may hold the only copy (whoever has a session can move an item, with junk in its place), so a full sync doesn't drop
    * them, they count as not sent, and the next pull that still finds no team with them saves them under a new id
-   * (security review 2026-12-26, tenth round). Saved with the cache.
+   * (security review 2026-12-26, tenth round). Not before every team was asked: the user may have moved them. Saved with
+   * the cache.
    */
   private readonly strays = new Set<string>();
-  /** Items held before the account key changed, by id, until the next pull has the server's (CachedVault.former). */
+  /**
+   * Items held before the account key changed, by id, until the next pull has the server's (CachedVault.former). In a team:
+   * those a pull replaced after a key change while the vault locked, until they could be checked (recoverFormer).
+   */
   private readonly former = new Map<string, ItemDto>();
   private saving: Promise<void> = Promise.resolve();
 
@@ -1988,7 +2000,7 @@ export class Vault {
         return payload ? { id, payload, unread: false } : { id, unread: true };
       }),
     ));
-    const none = new Map<string, boolean>();
+    const none = new Map(listed.map((id) => [id, null]));
     const found = listed.length > 0 && this.movedTo ? await this.movedTo(copies.map(({ unread: _, ...c }) => c)).catch(() => none) : none;
     const moved = copies.filter((c) => found.get(c.id) === true && !c.unread).map((c) => c.id);
     const changed = copies.filter((c) => found.get(c.id) === false);
@@ -2003,10 +2015,16 @@ export class Vault {
         `The server said ${which} moved to a team, but what the team has is different: your own copy was kept. If you moved it yourself, you can delete that copy`,
       );
     } else if (moved.length < listed.length) {
-      this.note("moved_unconfirmed", "The server said some items moved to a team, but no team of yours has them: they were kept in My vault");
+      const unasked = listed.some((id) => found.get(id) === null);
+      this.note(
+        "moved_unconfirmed",
+        unasked
+          ? "The server said some items moved to a team, but not all your teams could be checked: they were kept in My vault"
+          : "The server said some items moved to a team, but no team of yours has them: they were kept in My vault",
+      );
     }
     if (moved.length > 0) await this.dropMoved(moved);
-    await this.keepStrays(copies.filter((c) => !moved.includes(c.id)));
+    await this.keepStrays(copies.filter((c) => !moved.includes(c.id)), new Set(listed.filter((id) => found.get(id) === null)));
     this.rebuildView();
     this.lastSyncAt = this.clock().toISOString();
     this.pulls++;
@@ -2020,12 +2038,23 @@ export class Vault {
    * that isn't later. Someone saved junk over them, and the device that changed the key had no good copy, or only an older
    * one (security audit 2026-12-27, twelfth round): this may be the last one. Whoever had the
    * older key could have made it as well, so it isn't sent for everyone on its own: the user decides (a refused write). An
-   * edit of the user's own that still waits says enough. Not while locked: `former` then waits for the next pull.
+   * edit of the user's own that still waits says enough. Not while locked: `former` then waits for the next pull, and
+   * `replaced` with it.
+   *
+   * My vault: likewise for one that is gone from the server and wasn't in the trash here. The user may have deleted it with
+   * what couldn't be opened, not knowing that this device had the good copy. Not when a team has it now.
    */
   private async recoverFormer(replaced: readonly ItemDto[]): Promise<void> {
+    const personal = this.keyVersion === null;
+    const gone = this.key && personal ? [...this.former.values()].filter((i) => i.deletedAt === null && !this.srvItems.has(i.id)) : [];
+    const inTeams = gone.length > 0 ? await this.inTeams(gone) : new Set<string>();
+    const wait = () => {
+      if (!personal) for (const i of replaced) if (!this.former.has(i.id)) this.former.set(i.id, i);
+    };
     await this.usingKey(async () => {
       const key = this.key;
-      if (!key || (this.former.size === 0 && this.previous.length === 0)) return;
+      if (!key) return wait();
+      if (this.former.size === 0 && this.previous.length === 0) return;
       const read = (c: SpaceCrypto, r: ItemDto): Promise<{ opens: boolean; plain?: ItemPayload }> =>
         c.decryptItem(r.id, r.wrappedItemKey, r.payloadEnc).then(
           (plain) => ({ opens: true, plain }),
@@ -2037,24 +2066,28 @@ export class Vault {
       const kept: { write: PutItemWrite; message: string }[] = [];
       for (const held of [...replaced, ...this.former.values()]) {
         const srv = this.srvItems.get(held.id);
+        if (!srv && !before.has(held.id) && gone.includes(held) && !inTeams.has(held.id)) {
+          const body = { folderId: held.folderId, wrappedItemKey: held.wrappedItemKey, payloadEnc: held.payloadEnc, ...keyVersionOf(key) };
+          if ((await read(key, held)).plain) kept.push({ write: { op: "putItem", id: held.id, body, baseRevision: null, queuedAt: held.updatedAt }, message: GONE_COPY_MESSAGE });
+        }
         if (srv && !before.has(held.id)) {
           const now = await read(key, srv);
-          // One of `former` is sealed under the current key already.
+          // One of My vault's `former` is sealed under the current key already.
           let version: { keyVersion?: number } | null = null;
           let mine: ItemPayload | undefined;
-          for (const c of this.former.has(held.id) ? [key] : [...this.previous]) {
+          for (const c of personal && this.former.has(held.id) ? [key] : [...this.previous]) {
             if (version) break;
             const its = await read(c, held);
             if (its.opens) [version, mine] = [keyVersionOf(c), its.plain];
           }
-          if (this.key !== key) return;
+          if (this.key !== key) return wait();
           if (version && (!now.opens || (mine && now.plain && losesSave(mine, now.plain)))) {
             const body = { folderId: held.folderId, wrappedItemKey: held.wrappedItemKey, payloadEnc: held.payloadEnc, ...version };
             const write: PutItemWrite = { op: "putItem", id: held.id, body, baseRevision: srv.revision, queuedAt: held.updatedAt };
             kept.push({ write, message: now.opens ? NEWER_KEY_COPY_MESSAGE : OLDER_KEY_COPY_MESSAGE });
           }
         }
-        if (this.key !== key) return;
+        if (this.key !== key) return wait();
       }
       // An edit the user made while this ran says enough, too.
       const since = waiting();
@@ -2068,12 +2101,41 @@ export class Vault {
     });
   }
 
+  /** Which of `items` (gone from My vault) a team of this user has with the same content: moved there on another device. */
+  private async inTeams(items: readonly ItemDto[]): Promise<Set<string>> {
+    const copies = await this.usingKey(() =>
+      Promise.all(items.map(async (i) => ({ id: i.id, payload: await this.key?.decryptItem(i.id, i.wrappedItemKey, i.payloadEnc).catch(() => undefined) }))),
+    );
+    const found = await this.movedTo?.(copies.flatMap(({ id, payload }) => (payload ? [{ id, payload }] : []))).catch(() => undefined);
+    return new Set([...(found ?? [])].flatMap(([id, same]) => (same ? [id] : [])));
+  }
+
+  /**
+   * The id a stray is saved under: the same one on every device that held this save, so whoever gets there second finds its
+   * own copy (see forkCopies). `taken`: the server has that save there, or a later one. Whoever moved the item away can work
+   * the id out too and put junk there first, so another one is tried then, and after a few one nobody can guess (security
+   * review 2026-12-26, eleventh round). Null when the vault locked.
+   */
+  private async strayId(held: ItemDto, payload: ItemPayload): Promise<{ id: string; taken: boolean } | null> {
+    for (let n = 0; n < STRAY_IDS; n++) {
+      const id = uuidv5(`moved:${n === 0 ? "" : `${n}:`}${this.spaceId}:${held.payloadEnc}`, held.id);
+      if (this.pending.some((w) => w.id === id)) return { id, taken: true };
+      const there = this.srvItems.get(id);
+      if (!there) return { id, taken: false };
+      const its = await this.usingKey(async () => this.key?.decryptItem(id, there.wrappedItemKey, there.payloadEnc).catch(() => null));
+      if (its === undefined || !this.key) return null;
+      if (its && !losesSave(payload, its)) return { id, taken: true };
+    }
+    return { id: uuidv7(), taken: false };
+  }
+
   /**
    * Personal pull: `copies` of items the server calls moved, but no team has as they are (see `strays`). New ones wait for
-   * the next pull; the others are saved under a new id, in place of the old one. Not while locked, nor one that is being
-   * deleted here. A copy the key can't open can't be saved again: it stays as it is, and isn't counted.
+   * the next pull, and those in `unasked` until every team was asked; the others are saved under a new id, in place of the
+   * old one. Not while locked, nor one that is being deleted here. A copy the key can't open can't be saved again: it stays
+   * as it is, and isn't counted.
    */
-  private async keepStrays(copies: readonly { id: string; payload?: ItemPayload }[]): Promise<void> {
+  private async keepStrays(copies: readonly { id: string; payload?: ItemPayload }[], unasked: ReadonlySet<string>): Promise<void> {
     for (const id of [...this.strays]) if (!this.srvItems.has(id)) this.strays.delete(id);
     for (const { id, payload } of copies) {
       const held = this.srvItems.get(id);
@@ -2085,13 +2147,14 @@ export class Vault {
         this.strays.delete(id);
         continue;
       }
-      if (!this.strays.has(id)) {
+      if (!this.strays.has(id) || unasked.has(id)) {
         this.strays.add(id);
         continue;
       }
-      // The same id on every device that held this save: whoever gets there second finds its own copy (see forkCopies).
-      const newId = uuidv5(`moved:${this.spaceId}:${held.payloadEnc}`, id);
-      if (!this.srvItems.has(newId) && !this.pending.some((w) => w.id === newId)) {
+      const to = await this.strayId(held, payload);
+      if (!to) continue; // locked meanwhile, as below
+      const newId = to.id;
+      if (!to.taken) {
         const write = await this.usingKey(async (): Promise<PutItemWrite | null> => {
           const key = this.key;
           if (!key) return null;

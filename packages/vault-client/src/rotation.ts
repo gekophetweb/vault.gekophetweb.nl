@@ -50,6 +50,7 @@ export const DEPARTURE_UNCONFIRMED = "departure_unconfirmed";
 export const REMOVAL_UNFINISHED = "removal_unfinished";
 /** Team lastError code: someone removed here while only invited is in a list this device trusts now. */
 export const REMOVED_MEMBER_BACK = "removed_member_back";
+export const REMOVED_BACK_MESSAGE = "Someone you removed from this team is a member now. If no admin invited them again, remove them.";
 /** VaultError code: the team has no roster (made before rosters existed), so nobody's key is verified. */
 export const ROSTER_MISSING = "roster_missing";
 /**

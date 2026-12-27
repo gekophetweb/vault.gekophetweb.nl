@@ -60,7 +60,7 @@ import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js
 import { withAccountKeyVersion } from "./key-change.js";
 import { withTeamSignatures } from "./team-signature.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { assertSealable } from "./sealable.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
@@ -662,7 +662,7 @@ export class VaultAccount {
       crypto: personalCrypto(o.accountKey),
       spaceId: PERSONAL_SPACE,
       userId: o.userId,
-      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map<string, boolean>())),
+      movedTo: (ids) => (self.account ? self.account.heldInTeams(ids) : Promise.resolve(new Map(ids.map((i) => [i.id, null])))),
       ...(o.now ? { now: o.now } : {}),
     });
     const account = new VaultAccount(o, dto, keys, sign, notOurs === true, personal);
@@ -1467,9 +1467,7 @@ export class VaultAccount {
   /** The warning a team with `removedBack` shows when nothing else is wrong. */
   private backError(teamId: string): SyncError | null {
     if (!this.removedBack.get(teamId)?.size) return null;
-    const message =
-      "Someone you removed from this team is a member now. If no admin invited them again, remove them.";
-    return { code: REMOVED_MEMBER_BACK, message, at: this.clock().toISOString() };
+    return { code: REMOVED_MEMBER_BACK, message: REMOVED_BACK_MESSAGE, at: this.clock().toISOString() };
   }
 
   /** Forgets the `removedBack` warning of a team (the admin checked that someone invited them again). */
@@ -3508,21 +3506,33 @@ export class VaultAccount {
    * account holds after syncing it: true with the same content (only those personal copies go, Vault movedTo), false
    * with other content. A member picks the id and the save count of what they write, so neither proves a move
    * (security review 2026-12-23). A team whose sync didn't reach the server confirms nothing, nor a team copy that is
-   * an older save than the personal one (eighth review).
+   * an older save than the personal one (eighth review). Then the others are null: the user may have moved them there
+   * (security review 2026-12-26, eleventh round). Also for a team that isn't open here, but not for one the user never took
+   * part in: whoever has a session can make one, and could keep it from answering.
    */
-  async heldInTeams(items: readonly { id: string; payload?: ItemPayload }[]): Promise<ReadonlyMap<string, boolean>> {
+  async heldInTeams(items: readonly { id: string; payload?: ItemPayload }[]): Promise<ReadonlyMap<string, boolean | null>> {
     // A move to a team leaves the password history behind.
     const content = ({ passwordHistory: _, editSeq: __, ...rest }: ItemPayload) => JSON.stringify(rest);
     const want = new Map(items.map((i) => [i.id, i.payload]));
     const held = new Map<string, boolean>();
+    let allAsked = true;
     for (const s of [...this.spaces.values()]) {
+      const notAsked = () => {
+        if (this.known.has(s.id)) allAsked = false;
+      };
       const vault = s.vault;
-      if (!vault) continue;
+      if (!vault) {
+        notAsked();
+        continue;
+      }
       try {
         const before = vault.pullsDone();
         await vault.sync();
         // A stale cache confirms nothing: only a pull that completed just now counts.
-        if (vault.pullsDone() === before) continue;
+        if (vault.pullsDone() === before) {
+          notAsked();
+          continue;
+        }
         for (const i of vault.items()) {
           if (!want.has(i.id) || held.get(i.id)) continue;
           const mine = want.get(i.id);
@@ -3530,9 +3540,10 @@ export class VaultAccount {
         }
       } catch {
         // Locked, closed or offline: nothing confirmed by this team.
+        notAsked();
       }
     }
-    return held;
+    return allAsked ? held : new Map(items.map((i) => [i.id, held.get(i.id) ?? null]));
   }
 
   /**

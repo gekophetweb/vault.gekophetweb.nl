@@ -276,6 +276,11 @@ describe("handle", () => {
     // Not reaching the server is no warning.
     list.mockReturnValue({ code: "network", message: "Network error", at });
     expect((await ask1()).warnings).toHaveLength(2);
+    // Someone who was removed is back: also when the team reports something else (security audit 2026-12-27, finding 15).
+    const back = [{ ...team("Ops", "roster_untrusted"), removedBack: ["b"] }, { ...team("Web", "conflict"), removedBack: ["b"] }];
+    vi.spyOn(a, "teams").mockReturnValue(back as never);
+    const said = expect.stringMatching(/^Team: (Ops|Web): Someone you removed from this team is a member now/) as string;
+    expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Team: Ops: about roster_untrusted", said, said] });
   });
 
   it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {
