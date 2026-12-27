@@ -30,6 +30,10 @@ class FakeVault implements VaultLike {
     this.emit();
   });
   saveItem = vi.fn<VaultLike["saveItem"]>(async (id) => id ?? "new-id");
+  refusedList: ReturnType<VaultLike["refused"]> = [];
+  refused = () => this.refusedList;
+  saveRefused = vi.fn(async () => {});
+  discardRejected = vi.fn(async () => {});
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
     return () => void this.listeners.delete(fn);
@@ -330,6 +334,20 @@ describe("VaultData", () => {
     const t = new FakeVault([], [], { pending: 1, rejected: 0, syncing: false, lastError: { message: "Can't reach the server" } });
     const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
     expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1, warnings: [], syncing: false, offline: false });
+  });
+
+  it("refusedChanges names what the server refused in every usable vault, and saving or discarding goes to that vault", async () => {
+    const p = new FakeVault([]);
+    const t = new FakeVault([]);
+    const row = { id: "a", kind: "item" as const, name: "Bank", trashed: true, canSave: true, message: "Storage is full", at: "2026-12-27T10:00:00.000Z" };
+    t.refusedList = [row];
+    const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
+    expect(d.refusedChanges()).toEqual([{ ...row, vault: "t", vaultName: "Team: T" }]);
+    await d.saveRefused("t", "a");
+    await d.discardRefused("t", "a");
+    expect(t.saveRefused).toHaveBeenCalledWith("a");
+    expect(t.discardRejected).toHaveBeenCalledWith("a");
+    await expect(d.saveRefused("nope", "a")).rejects.toMatchObject({ code: "unknown_vault" });
   });
 
   it("syncStatus warns while the account's signing key isn't the user's", () => {

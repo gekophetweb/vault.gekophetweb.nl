@@ -19,7 +19,9 @@ export {
   urlHost,
   type DecryptedFolder,
   type DecryptedItem,
+  type RefusedChange,
   type RejectedWrite,
+  REPAIRED_OFTEN_MESSAGE,
   type SaveOptions,
   type SyncError,
   type UnsupportedItem,
@@ -107,3 +109,4 @@ export {
   type RotatedAccount,
 } from "./account-rekey.js";
 export { nothingHeld, unsyncedCount, vaultLabel, type OpenVaults } from "./unsynced.js";
+export { REFUSED_SHOWN, discardQuestion, type RefusedRow } from "./refused.js";

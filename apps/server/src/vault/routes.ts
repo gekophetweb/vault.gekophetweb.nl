@@ -1,4 +1,4 @@
-import { WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { MY_VAULT, WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
 import { trimMoves } from "./purge.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -187,7 +187,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     teamId: string | undefined,
     fn: (tx: Tx, rev: number, space: Space, now: Date, charge: (bytes: number) => void) => Promise<Reply>,
   ): Promise<Response> => {
-    const key = teamId?.toLowerCase() ?? "personal";
+    const key = teamId?.toLowerCase() ?? MY_VAULT;
     const tooMuch = `Too many large changes to ${teamId === undefined ? "your vault" : "this team"} in the last hour`;
     if (deps.syncGate!.writePaused(c.get("sessionId"), key)) {
       c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));

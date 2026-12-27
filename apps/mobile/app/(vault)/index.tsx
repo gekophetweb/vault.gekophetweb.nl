@@ -13,6 +13,7 @@ import { SIZES, useTheme } from "../../src/ui/theme";
 import { useVaultData } from "../../src/ui/use-vault-data";
 import { ConfirmTeamsBanner } from "../../src/ui/ConfirmTeamsBanner";
 import { DeviceVouchBanner } from "../../src/ui/DeviceVouchBanner";
+import { RefusedChanges } from "../../src/ui/RefusedChanges";
 import { TeamsToCheck } from "../../src/ui/TeamsToCheck";
 import { chosenVault, VaultPicker } from "../../src/ui/VaultPicker";
 
@@ -138,6 +139,7 @@ export default function VaultScreen() {
             <Hint>{syncLine}</Hint>
           </View>
         )}
+        <RefusedChanges />
       </View>
     );
   const vault = chosenVault(session.vaultOptions(), choice);

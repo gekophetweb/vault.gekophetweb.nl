@@ -58,11 +58,15 @@ export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
  */
 export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
 /**
- * The same over all vaults and teams together, which share the same tables: with a share for each of its 21 vaults, one
+ * The same over all teams and extra vaults together, which share the same tables: with a share for each of its 21 vaults, one
  * account could write about 16 GB an hour, more than the database cleans up (security review 2026-12-26, eleventh round).
- * Twice the share of one vault, so one that is full leaves room for the others.
+ * Twice the share of one vault, so one that is full leaves room for the others. My vault only has its own share: apps put
+ * junk of a team member right by themselves, and that used up what the user needed for their own passwords (security audit
+ * 2026-12-27, twelfth round).
  */
 export const WRITTEN_BYTES_PER_HOUR = 2 * RESENT_BYTES_PER_HOUR;
+/** My vault, as the routes name it to `spendWrite` (a team goes by its id). */
+export const MY_VAULT = "personal";
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
@@ -92,7 +96,7 @@ export type SyncGate = {
   /**
    * Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch, to them and their session; false over
    * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account, and over
-   * WRITTEN_BYTES_PER_HOUR likewise for all its vaults and teams together. Nothing is charged then.
+   * WRITTEN_BYTES_PER_HOUR likewise for all its teams and extra vaults together (not MY_VAULT). Nothing is charged then.
    */
   spendWrite(userId: string, sessionId: string, teamId: string, bytes: number): boolean;
   /**
@@ -215,7 +219,7 @@ export function syncGate(now: () => Date): SyncGate {
       const key = `${sessionId}\n${teamId}`;
       const account = `${userId}\n${teamId}`;
       if (writes.take(account, key, bytes)) {
-        if (written.take(userId, sessionId, bytes)) return true;
+        if (teamId === MY_VAULT || written.take(userId, sessionId, bytes)) return true;
         writes.giveBack(account, key, bytes);
       }
       refused.delete(key);

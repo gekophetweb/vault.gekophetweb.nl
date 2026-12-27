@@ -1,10 +1,11 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval } from "@vault/vault-client";
+import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
 
 export { PERSONAL };
+export type { RefusedRow };
 
 export const PERSONAL_NAME = "My vault";
 export const REJOINED_TEAM_NAME = "A team you were in before";
@@ -29,6 +30,9 @@ export type VaultLike = {
     lastError: { code?: string; message: string } | null;
     warning?: { code: string; message: string } | null;
   };
+  refused(): RefusedChange[];
+  saveRefused(id: string): Promise<void>;
+  discardRejected(id: string): Promise<void>;
   deleteItem(id: string): Promise<void>;
   saveItem(
     id: string | null,
@@ -398,10 +402,30 @@ export class VaultData {
 
   /** Moves the item to the trash. The caller syncs soon afterwards. */
   async deleteItem(vault: string, id: string): Promise<void> {
+    await this.usable(vault).deleteItem(id);
+  }
+
+  /** The items and folders the server refused a change of, in every vault. */
+  refusedChanges(): RefusedRow[] {
+    if (!this.account()) return [];
+    return [...this.spaces()].flatMap(([vault, s]) => s.vault.refused().map((r) => ({ ...r, vault, vaultName: vaultLabel(s.name, s.kind === "team") })));
+  }
+
+  /** Saves one of them again, as it is shown. The caller syncs soon afterwards. */
+  async saveRefused(vault: string, id: string): Promise<void> {
+    await this.usable(vault).saveRefused(id);
+  }
+
+  /** Drops one of them: the item is as the server has it again. */
+  async discardRefused(vault: string, id: string): Promise<void> {
+    await this.usable(vault).discardRejected(id);
+  }
+
+  private usable(vault: string): VaultLike {
     if (!this.account()) throw new VaultError("locked", "The vault is locked");
     const s = this.spaces().get(vault);
     if (!s) throw new VaultError("unknown_vault", "That vault is not available");
-    await s.vault.deleteItem(id);
+    return s.vault;
   }
 
   syncStatus(): SyncStatus {

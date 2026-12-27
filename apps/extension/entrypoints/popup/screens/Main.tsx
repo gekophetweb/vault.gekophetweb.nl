@@ -4,6 +4,7 @@ import { siteOrigin } from "@vault/core";
 import { send, type FolderRow, type ItemRow as FullRow, type ItemsView, type ListRow as Row, type PopupState } from "../../../src/messages";
 import { FolderTree } from "../components/FolderTree";
 import { ItemRow } from "../components/ItemRow";
+import { Refused } from "../components/Refused";
 import { describeError } from "../errors";
 import { VaultSwitcher } from "../components/VaultSwitcher";
 import { ItemDetail } from "./ItemDetail";
@@ -306,6 +307,7 @@ export function Main({
           {state.status.lastError}
         </p>
       )}
+      <Refused {...state.refused} />
       {error && (
         <p className="form-error" role="alert">
           {error}

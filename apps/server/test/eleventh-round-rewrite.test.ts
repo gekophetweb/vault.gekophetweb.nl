@@ -100,3 +100,24 @@ describe("the limit over all vaults of an account together", () => {
     expect(g.spendWrite("a", "other", "y", RESENT_BYTES_PER_HOUR)).toBe(true);
   });
 });
+
+// Security audit 2026-12-27, twelfth round, finding 11: a team member's junk, which the other members' devices put right by
+// themselves, used up the share of all vaults together, and with it that of My vault.
+describe("My vault has a share of its own", () => {
+  const all = WRITTEN_BYTES_PER_HOUR / RESENT_BYTES_PER_HOUR;
+
+  it("whatever was written to teams, from one session or from all", () => {
+    const g = syncGate(() => new Date(0));
+    for (const x of ["s", "s2", "s3"]) for (let v = 0; v < all; v++) expect(g.spendWrite("a", x, "team-" + v, RESENT_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spendWrite("a", "s", "team-x", 1)).toBe(false);
+    expect(g.spendWrite("a", "s", "personal", RESENT_BYTES_PER_HOUR)).toBe(true);
+  });
+
+  it("which is still limited, and leaves the teams theirs", () => {
+    const g = syncGate(() => new Date(0));
+    expect(g.spendWrite("a", "s", "personal", RESENT_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spendWrite("a", "s", "personal", 1)).toBe(false);
+    for (let v = 0; v < all; v++) expect(g.spendWrite("a", "s", "team-" + v, RESENT_BYTES_PER_HOUR)).toBe(true);
+    expect(g.spendWrite("a", "s", "team-x", 1)).toBe(false);
+  });
+});

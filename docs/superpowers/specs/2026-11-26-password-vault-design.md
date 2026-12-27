@@ -1153,13 +1153,13 @@ Report: `docs/audits/2026-12-26-security-audit-11.md`. No migration. Findings 4 
   (`recoverFormer`, `OLDER_KEY_COPY_MESSAGE`). It is never sent without the user: whoever had the older key could have made it.
 - **An item may come back bigger from a team's key change** (changes the ninth round's rule). More than `ROTATE_ITEM_SLACK` is charged to the admin like a save
   (`TEAM_QUOTA_PER_USER`), and the item becomes theirs to count. Refusing it let a member with short junk keep the key from changing.
-- **Deleting a folder counts its subfolders before the work,** and all vaults and teams of an account share `WRITTEN_BYTES_PER_HOUR` on top of the limit for each.
+- **Deleting a folder counts its subfolders before the work,** and all teams and extra vaults of an account (since the twelfth round not My vault) share `WRITTEN_BYTES_PER_HOUR` on top of the limit for each.
 
 Accepted limit, as before: the server keeps no earlier version of an item, so junk is only repaired by a device that still has the item.
 
 ## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
 
-Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7 to 20 of it are open.
+Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7, 9 and 12 to 20 of it are open.
 
 - **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
 - **After a key change a held copy that isn't older than the server's isn't dropped** (`recoverFormer`): a later save, another one with the same count, or one whose
@@ -1168,4 +1168,11 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7 
   one of the two was made on an older copy that was put over junk. Its id follows from the row, so every device makes the same one. For a held one only while the
   other's history isn't full (`missesHeld`): a device that was off for more than ten changes would make a copy each time.
 - **`OLD_PASSWORD_NEEDED` also for items held here** that the new password can't open, not only for unsent changes.
+- **The repair of junk stops** (`sendAgain`). A copy the server refused isn't sent again by itself. In an hour one item is put right three times over junk (twice in the
+  trash, where it takes three writes) and ten times over an older save that opens: another device may have put its older copy over the junk, and the newest must
+  win from that. After that the copy is a refused write (`REPAIRED_OFTEN_MESSAGE`), until the user saves it or the server has a readable, older save. Counted in memory.
+- **My vault has its own hourly share of writes** (`MY_VAULT`); `WRITTEN_BYTES_PER_HOUR` is for teams and extra vaults together. One session can write 768 MiB an hour at most
+  (was 512), an account three times that.
+- **Refused changes are listed in every app** (`Vault.refused`, `saveRefused`): by name, the trash too, at most 20 at once in the popup and on the phone. Saving one that is in the
+  trash restores, saves and trashes it. Discarding asks first: it may be the last good copy.
 - **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).

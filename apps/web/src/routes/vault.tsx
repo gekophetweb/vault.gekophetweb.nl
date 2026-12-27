@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { filterItems, isTeamWarning, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { discardQuestion, filterItems, isTeamWarning, type DecryptedItem, type RefusedChange, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
@@ -54,25 +54,22 @@ function useKeepLinksInTab(): void {
   }, []);
 }
 
-function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonly DecryptedItem[]; onClose: () => void }) {
+function RejectedPanel({ vault, onClose }: { vault: Vault; onClose: () => void }) {
   const session = useSession();
   const [error, setError] = useState<string | null>(null);
-  const rejected = vault.rejected();
-  const nameOf = (id: string) =>
-    items.find((i) => i.id === id)?.payload.name ?? vault.folders().find((f) => f.id === id)?.name ?? "An item";
-  const resave = async (id: string, op: string) => {
+  const rejected = vault.refused();
+  const nameOf = (r: RefusedChange) => (r.name === null ? `${r.kind === "folder" ? "A folder" : "An item"} that can't be opened` : r.name || "Untitled");
+  const saveAgain = async (id: string) => {
     try {
-      if (op === "putItem") {
-        const it = items.find((i) => i.id === id);
-        if (it) await vault.saveItem(id, it.payload, it.folderId);
-      } else if (op === "putFolder") {
-        const f = vault.folders().find((x) => x.id === id);
-        if (f) await vault.saveFolder(id, f.name, f.parentId);
-      }
+      await vault.saveRefused(id);
       session.noteWrite();
     } catch (e) {
       setError(describeError(e));
     }
+  };
+  const discard = (r: RefusedChange) => {
+    if (!window.confirm(discardQuestion(r))) return;
+    vault.discardRejected(r.id).catch((e: unknown) => setError(describeError(e)));
   };
   useEffect(() => {
     if (rejected.length === 0) onClose();
@@ -88,21 +85,24 @@ function RejectedPanel({ vault, items, onClose }: { vault: Vault; items: readonl
       <p className="hint">These are kept on this device only. Save them again after fixing the problem, or discard them.</p>
       <ul className="rejected-list">
         {rejected.map((r) => (
-          <li key={`${r.id}-${r.at}`}>
+          <li key={r.id}>
             <div>
-              <strong>{nameOf(r.id)}</strong>
-              <span className="hint">{r.message}</span>
+              <strong>{nameOf(r)}</strong>
+              <span className="hint">
+                {r.trashed && "In the trash. "}
+                {r.message}
+              </span>
             </div>
             <div className="actions actions-tight">
-              {(r.op === "putItem" || r.op === "putFolder") && (
-                <button type="button" className="btn btn-small" onClick={() => resave(r.id, r.op)}>
-                  Re-save
+              {r.canSave && (
+                <button type="button" className="btn btn-small" onClick={() => void saveAgain(r.id)}>
+                  Save again
                 </button>
               )}
               <button
                 type="button"
                 className="btn btn-small btn-quiet danger"
-                onClick={() => vault.discardRejected(r.id).catch((e: unknown) => setError(describeError(e)))}
+                onClick={() => discard(r)}
               >
                 Discard
               </button>
@@ -587,7 +587,7 @@ export function VaultLayout() {
         </>
       )}
 
-      {showRejected && <RejectedPanel vault={vault} items={space.items} onClose={() => setShowRejected(false)} />}
+      {showRejected && <RejectedPanel vault={vault} onClose={() => setShowRejected(false)} />}
       {toast && (
         <div className="toast" role="alert">
           {toast}

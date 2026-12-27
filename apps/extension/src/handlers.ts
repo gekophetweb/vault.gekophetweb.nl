@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -98,6 +98,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   let pending = 0;
   let rejected = 0;
   let lastError: string | null = null;
+  const refused: RefusedRow[] = [];
   const warnings: string[] = [];
   /** Teams say they are one here too: a warning about a team named "My vault" isn't about the user's own. */
   const label = (id: string): string => {
@@ -112,6 +113,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
       const st = v.status();
       pending += st.pending;
       rejected += st.rejected;
+      if (st.rejected > 0) for (const r of v.refused()) refused.push({ ...r, vault: id, vaultName: label(id) });
       if (st.warning) warnings.push(`${label(id)}: ${st.warning.message}`);
       // The warning is in `lastError` too while nothing else is.
       if (!st.warning || st.lastError?.code !== st.warning.code) lastError ??= st.lastError?.message ?? null;
@@ -161,6 +163,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     teamsAwaitingCheck,
     teamsAwaitingReconfirm,
     deviceUnvouched,
+    refused: { changes: refused.slice(0, REFUSED_SHOWN), more: Math.max(0, refused.length - REFUSED_SHOWN) },
     status: { pending, rejected, lastError, warnings },
   };
 }
@@ -288,6 +291,12 @@ async function run(session: ExtensionSession, req: Request): Promise<unknown> {
       await vaultOf(session, req.vault).deleteItem(req.id);
       session.syncSoon();
       return;
+    case "saveRefused":
+      await vaultOf(session, req.vault).saveRefused(req.id);
+      session.syncSoon();
+      return;
+    case "discardRefused":
+      return vaultOf(session, req.vault).discardRejected(req.id);
     case "fill": {
       const item = vaultOf(session, req.vault).items().find((i) => i.id === req.id && i.deletedAt === null);
       if (!item) throw new VaultError("unknown_item", "That item no longer exists");

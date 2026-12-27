@@ -3,7 +3,7 @@
 - **Date:** 2026-12-27 (twelfth round)
 - **Code:** `feature/security-round-eleven` at `ec9fc9a`, compared with `main` at `06ec34e`
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** findings 1 to 6 are fixed on `feature/security-round-eleven`, not released yet. Findings 7 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
+- **Status:** findings 1 to 6, 8, 10 and 11 are fixed on `feature/security-round-eleven`, not released yet. Findings 7, 9 and 12 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
 
 ## Summary
 
@@ -120,10 +120,10 @@ blocked for 9 to 17 ms instead of about 5 seconds.
 | # | Problem | In `main` | Suggested fix |
 |---|---|---|---|
 | 7 | The trash page offers to delete items that can't be opened as "damaged, or put there by someone who had one of your sessions". It doesn't say that another device may still have the good copies. If the user deletes them first, that device drops its copies at its next sync, after a key change without any message (`trash.tsx`, `recoverFormer`). | yes | Say that they may be your own items, and to sync your other devices first. Keep the copy when the server's row is gone. |
-| 8 | The copies that round eleven keeps after a key change can't be found outside the web app. Android and the extension name no item, and show only a count after the second sync. Items that are also in the trash aren't shown at all. On the web, "Discard" drops such a copy without asking (`handlers.ts`, `vault-data.ts`, `vault.tsx`). | no, new | List them in both apps, with "Save again". Ask before "Discard". |
+| 8 | The copies that round eleven keeps after a key change can't be found outside the web app. Android and the extension name no item, and show only a count after the second sync. Items that are also in the trash aren't shown at all. On the web, "Discard" drops such a copy without asking (`handlers.ts`, `vault-data.ts`, `vault.tsx`). | no, new | **Fixed:** all three apps list them by name, with the reason and whether the item is in the trash; the extension and Android for all vaults at once, the web app for the open one. "Save again" puts one back, in the trash too. "Discard" asks first. |
 | 9 | Locking the vault during the first sync after a team's key change drops the kept copies without a word. An attacker can't time this (`recoverFormer`). | worse: always lost | Keep them until the check has run. |
-| 10 | Junk that is also in the trash of a full vault makes devices repair it for ever. For 3 items the list of refused saves grew from 6 to 33 in four rounds, with 36 writes to the server each round. It stops when there is room (`sendAgain`). | no, new | Don't try again while a repair of that item was refused. |
-| 11 | A team member can use the repair to use up a colleague's hourly write limit: after 69 junk saves My vault couldn't save for about an hour, and the removal of that member had to wait too. Tested at 1/256 of the real size (`sendAgain`, `sync-gate.ts`). | no, new | Give My vault its own share. Limit repairs for each item. |
+| 10 | Junk that is also in the trash of a full vault makes devices repair it for ever. For 3 items the list of refused saves grew from 6 to 33 in four rounds, with 36 writes to the server each round. It stops when there is room (`sendAgain`). | no, new | **Fixed:** a copy the server refused isn't sent again. It waits for the user, who can save it again once there is room. In the same test the list stays as long as it was after the first sync, without further writes. |
+| 11 | A team member can use the repair to use up a colleague's hourly write limit: after 69 junk saves My vault couldn't save for about an hour, and the removal of that member had to wait too. Tested at 1/256 of the real size (`sendAgain`, `sync-gate.ts`). | no, new | **Fixed:** My vault has its own share of the hourly limit. A device puts junk right three times an hour for each item (twice in the trash), and an older save ten times; then its copy waits for the user. In the same test My vault keeps saving and the member is removed at once. What is left: the teams and extra vaults still share one limit, so junk in several large teams can hold up the others for an hour. |
 | 12 | Repaired items count towards the storage of whoever repairs them, also after leaving the team. The owner of four full teams can use up someone's 256 MiB for good. New items in other teams and extra vaults are then refused, and key changes can be too (`vault/routes.ts`, `rotate.ts`). | partly | Charge nobody for a repair. Only count teams the user is still in. |
 | 13 | Junk over other people's items, and then filling the room that frees up, still blocks the key change that removes a member: 3 of 3 tries. They do lose access at once. Round eleven's fix 1 doesn't cover this (`rotate.ts`). | yes | Let a removal go over the limit by what is put back. |
 
@@ -168,12 +168,11 @@ Finding 17 is what is left of round eleven's finding 3, which was Medium. It is 
 
 ## Suggested order
 
-Findings 1 to 6 are done. Of the rest:
+Findings 1 to 6, 8, 10 and 11 are done. Of the rest:
 
-1. **Findings 8, 10 and 11:** new with the fixes of round eleven, so before those are released.
-2. **Findings 7 and 9:** in the same code as 8 and 10.
-3. **Findings 12 and 13:** on the server, mostly.
-4. **The others.**
+1. **Findings 7 and 9:** in the same code as 8 and 10.
+2. **Findings 12 and 13:** on the server, mostly.
+3. **The others.**
 
 ## Held up
 

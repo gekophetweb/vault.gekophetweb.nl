@@ -163,6 +163,7 @@ export function Select<T extends string | null>({
 
 export function Button({
   title,
+  label,
   onPress,
   primary,
   busy,
@@ -170,6 +171,8 @@ export function Button({
   style,
 }: {
   title: string;
+  /** What a screen reader says, when the title alone doesn't tell which one it is. */
+  label?: string;
   onPress: () => void;
   primary?: boolean;
   busy?: boolean;
@@ -182,7 +185,7 @@ export function Button({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={title}
+      accessibilityLabel={label ?? title}
       accessibilityState={{ disabled: !!off, busy: !!busy }}
       disabled={off}
       onPress={onPress}

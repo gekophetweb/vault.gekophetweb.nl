@@ -2,7 +2,7 @@ import type { RegionsInfo } from "@vault/api-client";
 import type { FeedbackInput, MobileSession, SessionState } from "../session";
 import type { AppearanceChoice, AutoLockChoice, GeneratorSettings, VaultChoice } from "../platform/settings";
 import type { ItemFormValues } from "../item-form";
-import type { SyncStatus, TeamCheck, VaultOption } from "../vault-data";
+import type { RefusedRow, SyncStatus, TeamCheck, VaultOption } from "../vault-data";
 import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "../views";
 
 export const BASE_STATE: SessionState = {
@@ -114,6 +114,10 @@ export class FakeSession {
   readonly holdForSystemUi = jest.fn(() => this.release);
   readonly deleteItem = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
   readonly syncStatus = jest.fn(() => this.status);
+  refused: RefusedRow[] = [];
+  readonly refusedChanges = jest.fn(() => this.refused);
+  readonly saveRefused = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
+  readonly discardRefused = jest.fn<Promise<void>, [vault: string, id: string]>(async () => {});
   readonly sendFeedback = jest.fn<Promise<string>, [input: FeedbackInput]>(async () => "fb-1");
   readonly setVaultChoice = jest.fn<Promise<void>, [choice: VaultChoice]>(async (choice) => {
     this.set({ vaultChoice: choice });

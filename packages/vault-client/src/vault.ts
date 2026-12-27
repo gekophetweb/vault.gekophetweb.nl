@@ -100,9 +100,9 @@ export const FORKED_SAVE = "forked_save";
 /** Marks the counts of discarded saves (Vault.discarded) among those kept of a space dropped here (`heldCounts`). */
 export const DISCARDED_PREFIX = "discarded:";
 
-type Verdict = "take" | "jump" | "fork" | "older" | "unreadable" | "unknown";
+type Verdict = "take" | "jump" | "fork" | "older" | "junk" | "unreadable" | "unknown";
 /** The held rows, by what to do with the served copy of each. `replaced`: every one whose served copy goes in (`take`). */
-type Judged<T> = { older: T[]; forked: T[]; jumped: T[]; unknown: T[]; unreadable: number; replaced: T[] };
+type Judged<T> = { older: T[]; junk: ReadonlySet<string>; forked: T[]; jumped: T[]; unknown: T[]; unreadable: number; replaced: T[] };
 
 /** A conflict copy ready to be queued: of `held`, called `name`. By the id of the item it copies. */
 type ForkCopy = { held: ItemDto; name: string; write: PutItemWrite };
@@ -127,6 +127,11 @@ export type VaultStatus = {
   consecutiveFailures: number;
 };
 export type RejectedWrite = { id: string; op: PendingOp; message: string; at: string };
+/**
+ * An item or folder with refused writes, as the apps list them. `name`: null when it can't be told. `trashed`: the
+ * list of items doesn't show it. `canSave`: `saveRefused` can send it again.
+ */
+export type RefusedChange = { id: string; kind: "item" | "folder"; name: string | null; trashed: boolean; canSave: boolean; message: string; at: string };
 export type UnsupportedItem = { id: string; reason: string };
 
 export type VaultOptions = {
@@ -223,6 +228,24 @@ export const OLDER_KEY_COPY_MESSAGE =
 /** As above, where the server's copy opens, but is an older save than this one, or another one made next to it. */
 export const NEWER_KEY_COPY_MESSAGE =
   "the server has an older or different version of this, and this one is from before the key changed: check it, then save it again to put it back";
+
+/** A repair that keeps being undone (see sendAgain) waits for the user. */
+export const REPAIRED_OFTEN_MESSAGE =
+  "someone keeps replacing this by something that is older or can't be opened, so this device stopped putting it back by itself: save it again to put it back";
+
+/**
+ * How often a device puts one item right by itself in an hour: junk is short and what goes over it isn't, so a team
+ * member could use up a colleague's hourly write limit (security audit 2026-12-27, twelfth round). With this, all items of
+ * a full team fit in that limit. Fewer in the trash: there the item goes to everyone three times (restored, saved,
+ * trashed), so of a team that is more than half full, not every item fits.
+ *
+ * Over an older save that opens it may be done more often: that is mostly another device putting its own, older copy over
+ * the junk, and then everyone would keep seeing that one. Only someone with the key can make a short one.
+ */
+const REPAIRS_PER_HOUR = 3;
+const TRASH_REPAIRS_PER_HOUR = 2;
+const OLDER_REPAIRS_PER_HOUR = 10;
+const HOUR_MS = 3_600_000;
 
 /** The storage adapter failed to save the cache. */
 export class VaultStorageError extends VaultError {
@@ -420,6 +443,8 @@ export class Vault {
   private readonly srvFolders = new Map<string, FolderDto>();
   private pending: PendingWrite[];
   private rejectedEntries: RejectedEntry[];
+  /** When this device put an item right by itself in the last hour (REPAIRS_PER_HOUR); junk and older saves apart. */
+  private readonly repairs = new Map<string, number[]>();
   /** Server rows with the overlay applied. */
   private viewItems = new Map<string, ItemDto>();
   private viewFolders = new Map<string, FolderDto>();
@@ -691,6 +716,45 @@ export class Vault {
   /** Writes the server refused (quota, limits ...). Their rows show `localOnly`. Works while locked. */
   rejected(): RejectedWrite[] {
     return this.rejectedEntries.map(({ id, op, message, at }) => ({ id, op, message, at }));
+  }
+
+  /** The items and folders among `rejected()`, each once, the newest first. Those in the trash too. Needs the key. */
+  refused(): RefusedChange[] {
+    const items = new Map(this.items().map((i) => [i.id, i]));
+    const folders = new Map(this.folders().map((f) => [f.id, f]));
+    const out = new Map<string, RefusedChange>();
+    for (const { id, op, message, at } of [...this.rejectedEntries].reverse()) {
+      const seen = out.get(id);
+      const kind = op.endsWith("Folder") ? "folder" : "item";
+      const row = kind === "folder" ? folders.get(id) : items.get(id);
+      const canSave = !!row && (op === "putItem" || op === "putFolder");
+      if (seen) seen.canSave ||= canSave;
+      else out.set(id, { id, kind, name: row ? ("name" in row ? row.name : row.payload.name) : null, trashed: !!row?.deletedAt, canSave, message, at });
+    }
+    return [...out.values()];
+  }
+
+  /**
+   * Saves an item or folder of `refused()` again, as it is shown. The server takes no save of an item in the trash: that
+   * one is restored, saved and trashed again.
+   */
+  async saveRefused(id: string): Promise<void> {
+    const change = this.refused().find((r) => r.id === id);
+    if (!change?.canSave) throw new VaultError("not_found", "No such change");
+    if (change.kind === "folder") {
+      const f = this.folders().find((x) => x.id === id)!;
+      await this.saveFolder(id, f.name, f.parentId);
+      return;
+    }
+    const item = this.items().find((i) => i.id === id)!;
+    const srv = this.srvItems.get(id);
+    // A repair: what is held here for the server's row is this very copy, so there is nothing newer it would go over.
+    for (const { write } of this.rejectedEntries) if (srv && write.id === id && write.op === "putItem" && write.body.payloadEnc === srv.payloadEnc) write.baseRevision = srv.revision;
+    await this.batch(async () => {
+      if (item.deletedAt !== null) await this.restoreItem(id);
+      await this.saveItem(id, item.payload, item.folderId);
+      if (item.deletedAt !== null) await this.deleteItem(id);
+    });
   }
 
   /** The queue of writes not yet confirmed by the server, oldest first (ciphertext only). Works while locked. */
@@ -1741,7 +1805,7 @@ export class Vault {
     // anything here changes, and only for rows both held and served live under the same key.
     // Rows under the very key this device holds (a team's sync says so, My vault has only one): one it can't open is junk.
     const sameKey = under === null || res.keyVersion === under;
-    const { older: olderServed, forked: forkedItems, jumped: jumpedItems, unknown: unknownItems, unreadable: brokenItems, replaced } = await this.judgeItems(res.items, sameKey);
+    const { older: olderServed, junk: junkServed, forked: forkedItems, jumped: jumpedItems, unknown: unknownItems, unreadable: brokenItems, replaced } = await this.judgeItems(res.items, sameKey);
     const { older: olderFolders, forked: forkedFolders, jumped: jumpedFolders, unknown: unknownFolders, unreadable: brokenFolders } = await this.judgeFolders(res.folders, sameKey);
     // Another save with the same count goes in, and this device's stays as a conflict copy: sending it again instead
     // would have two devices replace each other's for good. Made now: once the vault locks, it couldn't be any more.
@@ -1853,7 +1917,7 @@ export class Vault {
     }
     if (olderServed.length > 0 && under === this.keyVersion) {
       this.keepNewer(olderServed);
-      this.sendAgain(olderServed, under);
+      this.sendAgain(olderServed, under, junkServed);
     }
     if (olderFolders.length > 0 && under === this.keyVersion) this.sendFoldersAgain(olderFolders, under);
     if (sameKey) await this.recoverFormer(replaced);
@@ -2286,6 +2350,7 @@ export class Vault {
    * - "older": it is an older save, or it is under the held one's key (`sameKey`) and nothing opens it: the server broke it,
    *   or someone with only a session saved junk there. Taken, there would be nothing left to compare the next copy with
    *   (security review 2026-12-22). This device's copy is sent again.
+   * - "junk": the last of those, where nothing opens it (`judgeItem` calls it "older" too).
    * - "unreadable": the same in a team when it can also be under a new team key this device doesn't have yet, or the two
    *   can't be compared. The held copy stays, and is judged again under that key.
    * - "unknown": this vault is locked, or was during the check. As above.
@@ -2315,10 +2380,15 @@ export class Vault {
         return this.keyVersion === null ? "older" : "unreadable";
       }
     }
-    return served.code === "unsupported_payload" ? "take" : sameKey ? "older" : "unreadable";
+    return served.code === "unsupported_payload" ? "take" : sameKey ? "junk" : "unreadable";
   }
 
-  private judgeItem(held: ItemDto, served: ItemDto, sameKey?: boolean): Promise<Verdict> {
+  private async judgeItem(held: ItemDto, served: ItemDto): Promise<Exclude<Verdict, "junk">> {
+    const verdict = await this.judgeServed(held, served);
+    return verdict === "junk" ? "older" : verdict;
+  }
+
+  private judgeServed(held: ItemDto, served: ItemDto, sameKey?: boolean): Promise<Verdict> {
     const row = { held, served };
     return this.judge((key, which) => key.decryptItem(row[which].id, row[which].wrappedItemKey, row[which].payloadEnc), olderSave, forkedSave, (p) => p.editSeq, sameKey);
   }
@@ -2333,7 +2403,7 @@ export class Vault {
       items,
       this.srvItems,
       (held, served) => held.payloadEnc !== served.payloadEnc || held.wrappedItemKey !== served.wrappedItemKey,
-      (held, served) => this.judgeItem(held, served, sameKey),
+      (held, served) => this.judgeServed(held, served, sameKey),
     );
   }
 
@@ -2363,7 +2433,7 @@ export class Vault {
     return this.usingKey(async () => {
       const verdicts = await Promise.all(pairs.map(([h, s]) => judge(h, s)));
       const having = (...v: Verdict[]) => pairs.flatMap(([h], n) => (v.includes(verdicts[n]!) ? [h] : []));
-      return { older: having("older"), forked: having("fork"), jumped: having("jump"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length, replaced: having("take") };
+      return { older: having("older", "junk"), junk: new Set(having("junk").map((h) => h.id)), forked: having("fork"), jumped: having("jump"), unknown: having("unknown", "unreadable"), unreadable: having("unreadable").length, replaced: having("take") };
     });
   }
 
@@ -2466,10 +2536,18 @@ export class Vault {
    * queued for one is rebuilt on that revision instead. The server takes no save of a trashed one, so that is restored,
    * saved and trashed again: left there, only this device had the good copy, while nothing said so (security review
    * 2026-12-26, eleventh round). A trash or restore the user queued says where it ends up.
+   *
+   * Not one whose very copy the server refused already: in a full vault, restoring and trashing it again gave it a new
+   * revision each time, so it never stopped. Nor more often than REPAIRS_PER_HOUR allows, counted apart for those the
+   * server has `junk` for and an older save. Both wait for the user, as refused writes; the second kind only until the
+   * server has a readable, older save again (security audit 2026-12-27, twelfth round).
    */
-  private sendAgain(items: ItemDto[], under: number | null): void {
+  private sendAgain(items: ItemDto[], under: number | null, junk: ReadonlySet<string>): void {
     const at = this.clock().toISOString();
     const waiting = new Set(this.pending.map((p) => p.id));
+    const refusal = (i: ItemDto) => this.rejectedEntries.filter(({ write: w }) => w.op === "putItem" && w.id === i.id && w.body.payloadEnc === i.payloadEnc);
+    const since = this.clock().getTime() - HOUR_MS;
+    for (const [id, times] of this.repairs) if (times.every((t) => t <= since)) this.repairs.delete(id);
     for (const i of items) {
       const base = this.srvItems.get(i.id)?.revision ?? null;
       const mine = waiting.has(i.id) ? this.pending.filter((p) => p.id === i.id) : [];
@@ -2478,11 +2556,24 @@ export class Vault {
         for (const p of queued) p.baseRevision = base;
         continue;
       }
+      const refused = refusal(i);
+      if (refused.some((r) => junk.has(i.id) || r.message !== REPAIRED_OFTEN_MESSAGE)) continue;
       const trashed = this.srvItems.get(i.id)?.deletedAt !== null;
       const asked = mine.at(-1)?.op;
-      if (mine.length > 0) this.pending = this.pending.filter((p) => p.id !== i.id);
       const row = { id: i.id, baseRevision: base, queuedAt: at };
       const body = { folderId: i.folderId, wrappedItemKey: i.wrappedItemKey, payloadEnc: i.payloadEnc, ...(under === null ? {} : { keyVersion: under }) };
+      const which = (junk.has(i.id) ? "junk:" : "older:") + i.id;
+      const lately = (this.repairs.get(which) ?? []).filter((t) => t > since);
+      if (lately.length >= (!junk.has(i.id) ? OLDER_REPAIRS_PER_HOUR : trashed ? TRASH_REPAIRS_PER_HOUR : REPAIRS_PER_HOUR)) {
+        if (refused.length > 0) continue;
+        this.rejectedEntries.push({ id: i.id, op: "putItem", message: REPAIRED_OFTEN_MESSAGE, at, write: { op: "putItem", body, ...row } });
+        this.lastError = { code: "validation", message: REPAIRED_OFTEN_MESSAGE, at };
+        this.rejectedThisRun++;
+        continue;
+      }
+      this.repairs.set(which, [...lately, this.clock().getTime()]);
+      this.rejectedEntries = this.rejectedEntries.filter((r) => !refused.includes(r));
+      if (mine.length > 0) this.pending = this.pending.filter((p) => p.id !== i.id);
       if (trashed) this.pending.push({ op: "restoreItem", ...row });
       this.pending.push({ op: "putItem", body, ...row });
       if (asked === undefined ? trashed : asked === "deleteItem") this.pending.push({ op: "deleteItem", ...row });

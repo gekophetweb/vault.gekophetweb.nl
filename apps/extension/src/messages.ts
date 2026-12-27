@@ -1,9 +1,11 @@
 import { browser } from "wxt/browser";
 import type { ItemPayload, UrlMatch } from "@vault/core";
-import type { KeyChangeAnswer } from "@vault/vault-client";
+import type { KeyChangeAnswer, RefusedRow } from "@vault/vault-client";
 import type { SessionState } from "./session";
 import type { VaultChoice } from "./storage/stores";
 import type { AwaitingCheckRow } from "./views";
+
+export type { RefusedRow };
 
 /** Popup -> background requests (spec §6). */
 export type Request =
@@ -30,6 +32,8 @@ export type Request =
   | { type: "folders"; vault: string }
   | { type: "saveItem"; id: string | null; vault: string; folderId: string | null; payload: ItemPayload; builtOn?: BuiltOn }
   | { type: "deleteItem"; id: string; vault: string }
+  | { type: "saveRefused"; id: string; vault: string }
+  | { type: "discardRefused"; id: string; vault: string }
   | { type: "fill"; id: string; vault: string; tabId: number; confirmed: boolean; site?: string }
   | { type: "copied" }
   | { type: "activity" };
@@ -43,7 +47,7 @@ export const PASSIVE_REQUESTS: ReadonlySet<Request["type"]> = new Set(["state", 
 
 export const REQUEST_TYPES: ReadonlySet<string> = new Set<Request["type"]>([
   "state", "signIn", "submitTotp", "cancelSignIn", "dismissNotice", "unlock", "lock", "signOut", "pendingCount", "setServer", "regions", "setAutoLock",
-  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "item", "folders", "saveItem", "deleteItem", "fill", "copied", "activity",
+  "setVaultChoice", "acknowledgeTeam", "checkTeamAgain", "vouchDevice", "renameVault", "deleteVault", "items", "item", "folders", "saveItem", "deleteItem", "saveRefused", "discardRefused", "fill", "copied", "activity",
 ]);
 
 export function isRequest(m: unknown): m is Request {
@@ -89,6 +93,8 @@ export type PopupState = SessionState & {
    * design): its teams stay closed until then, or until the user says they have no other device (`vouchDevice`).
    */
   deviceUnvouched: boolean;
+  /** The items and folders the server refused a change of, the first REFUSED_SHOWN of them; `more`: how many are left out. */
+  refused: { changes: RefusedRow[]; more: number };
   /** `warnings`: what each vault says about the copies or the key the server sent, by vault name; never hidden by `lastError`. `rejected`: changes the server refused. */
   status: { pending: number; rejected: number; lastError: string | null; warnings: string[] };
 };
