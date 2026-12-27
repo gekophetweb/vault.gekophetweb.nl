@@ -1,4 +1,4 @@
-import { MY_VAULT, WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { MY_VAULT, inWriteTurn, pausedWrites, syncBusy, tooManyWrites } from "../security/sync-gate.js";
 import { trimMoves } from "./purge.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -189,11 +189,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     fn: (tx: Tx, rev: number, space: Space, now: Date, charge: (bytes: number) => void) => Promise<Reply>,
   ): Promise<Response> => {
     const key = teamId?.toLowerCase() ?? MY_VAULT;
-    const tooMuch = `Too many large changes to ${teamId === undefined ? "your vault" : "this team"} in the last hour`;
-    if (deps.syncGate!.writePaused(c.get("sessionId"), key)) {
-      c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
-      return fail(c, 429, "rate_limited", tooMuch);
-    }
+    const tooMuch = tooManyWrites(key);
+    const paused = pausedWrites(deps.syncGate!, c, key);
+    if (paused) return paused;
     const res = await run(c, async (tx) => {
       const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
@@ -273,7 +271,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
           const notesOut = await spendTeamList(tx, deps.syncGate!, userId, c.get("sessionId"));
           if (!notesOut) return "busy" as const;
-          if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
+          // With the vault list, which goes along each time (security audit 2026-12-27, twelfth round).
+          const cost = (await syncCost(tx, space, syncBase(u, q.since, q.epoch))) + (u.spaceListEnc?.length ?? 0);
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, cost)) return "busy" as const;
           const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,
@@ -413,7 +413,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (signed instanceof Response) return signed;
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
     const userId = c.get("userId");
-    return run(c, async (tx) => {
+    const key = b.teamId.toLowerCase();
+    const paused = pausedWrites(deps.syncGate!, c, key);
+    if (paused) return paused;
+    const res = await run(c, async (tx) => {
       const mine = await openSpace(tx, userId, undefined, clientIp(c));
       if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
       const team = await openSpace(tx, userId, b.teamId, clientIp(c));
@@ -456,8 +459,14 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning();
       await tx.insert(spaceMoves).values({ itemId: id, userId, revision: mine.rev, createdAt: now });
       await trimMoves(tx, userId);
+      // Like a save in that team (`write`).
+      if (!deps.syncGate!.spendWrite(userId, c.get("sessionId"), key, await syncCost(tx, team.space, team.rev - 1))) {
+        return err(429, "rate_limited", tooManyWrites(key));
+      }
       return new Reply(200, itemDto(row!));
     });
+    if (res.status === 429 && !res.headers.has("Retry-After")) res.headers.set("Retry-After", "600");
+    return res;
   });
 
   // ---- folders ----

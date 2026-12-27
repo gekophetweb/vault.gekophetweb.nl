@@ -12,7 +12,7 @@ import { removeMemberIn } from "./members.js";
 import { appendRoster, needsUpgrade } from "./rosters.js";
 
 export type RotateBody = z.infer<typeof S.RotateTeamRequest>;
-export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota" | "last_admin" | "upgrade_required";
+export type RotateOutcome = "ok" | "not_found" | "conflict" | "quota" | "last_admin" | "upgrade_required" | "busy";
 
 /**
  * The rotate body limit: a team filled to every one of its limits must still fit, or its key could never be changed
@@ -62,9 +62,10 @@ function sameSet(got: readonly string[], want: readonly string[]): boolean {
  * confirmed members and every item and folder of the team (trash included); then it writes every
  * row at one new team revision. Members still `accepted` hold no key and are left alone. The new
  * roster and the key link (old key wrapping the new one) are stored as sent: the server can check
- * neither, they are ciphertext under team keys.
+ * neither, they are ciphertext under team keys. `spend` counts what it is about to write; when that is refused only a change
+ * that removes someone goes on, any other is "busy".
  */
-export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: AuditReq, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = []): Promise<RotateOutcome> {
+export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: AuditReq, b: RotateBody, now: Date, requireSigned = false, removed: { email: string; userId: string }[] = [], spend: (bytes: number) => boolean = () => true): Promise<RotateOutcome> {
   // The cheap unlocked check first, so outsiders cannot contend for the team's lock.
   if ((await teamAccess(tx, userId, teamId, req.ip))?.role !== "admin") return "not_found";
   const [team] = await tx
@@ -79,12 +80,14 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
 
   // A signed removal: these memberships go in this transaction, recorded as pending removals
   // exactly as DELETE does (the rotation below clears them); then `members` must equal who remains.
+  let removes = false;
   for (const id of new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()))) {
     const [u] = await tx.select({ email: users.email }).from(users).where(eq(users.id, id));
     const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now, { userId, req });
     if (r.outcome === "last_admin") return "last_admin";
     // Gone already (left, or deleted their account): nothing to remove, but a list they appended may be replaced.
     if (r.outcome === "gone") continue;
+    removes = true;
     if (u?.email) removed.push({ email: u.email, userId: id });
   }
 
@@ -130,6 +133,9 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     if (b.replaceOwnRosters) removing.add(userId);
     await appendRoster(tx, teamId, b.rosterSeq, b.keyVersion, b.rosterEnc, userId, removing);
   }
+  // Last of the checks, so one that is refused for another reason costs nothing; before the rows are written.
+  const bytes = used + b.folders.reduce((n, f) => n + f.nameEnc.length, 0) + (b.notesEnc?.length ?? 0) + b.rosterEnc.length;
+  if (!spend(bytes) && !removes) return "busy";
   const kv = b.keyVersion;
   const at = now.toISOString();
   // One statement per table, the rows passed as a single JSON parameter. An item keeps its room when it isn't back at that size.

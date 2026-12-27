@@ -1,4 +1,4 @@
-import { inWriteTurn, syncBusy, type SyncGate } from "../security/sync-gate.js";
+import { inWriteTurn, pausedWrites, syncBusy, tooManyWrites, type SyncGate } from "../security/sync-gate.js";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { and, asc, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -285,6 +285,8 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const signed = await teamSignature(deps, c);
     if (signed instanceof Response) return signed;
     const userId = c.get("userId");
+    const paused = pausedWrites(deps.syncGate!, c, teamId);
+    if (paused) return paused;
     const out = await inTx(c, async (t) => {
       if ((await teamAccess(t, userId, teamId, clientIp(c)))?.role !== "admin") throw new Stop(notFound(c));
       // The bump serializes with a rotation, which carries the notes too: one of the two gets a 409.
@@ -293,6 +295,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (access?.role !== "admin") throw new Stop(notFound(c));
       await requireNotHeld(t, teamId, holder(c), deps.clock());
       if (b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
+      if (!deps.syncGate!.spendWrite(userId, c.get("sessionId"), teamId, b.notesEnc?.length ?? 0)) {
+        c.header("Retry-After", "600");
+        throw new Stop(fail(c, 429, "rate_limited", tooManyWrites(teamId)));
+      }
       await t.update(teams).set({ notesEnc: b.notesEnc }).where(eq(teams.id, teamId));
       await auditIn(t, userId, "team_notes_changed", auditReq(c, deps.config.preloginSecret), teamId);
       return true;
@@ -345,7 +351,12 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
     const removed: { email: string; userId: string }[] = [];
     const out = await inTx(c, async (t) => {
       removed.length = 0;
-      const r = await rotateTeamIn(t, userId, teamId, auditReq(c, deps.config.preloginSecret), b, deps.clock(), deps.config.requireSignedRosters, removed);
+      const r = await rotateTeamIn(t, userId, teamId, auditReq(c, deps.config.preloginSecret), b, deps.clock(), deps.config.requireSignedRosters, removed, (bytes) =>
+        deps.syncGate!.spendKeyChange(userId, c.get("sessionId"), bytes));
+      if (r === "busy") {
+        c.header("Retry-After", "600");
+        throw new Stop(fail(c, 429, "rate_limited", "Too many large key changes in the last hour"));
+      }
       if (r === "not_found") throw new Stop(notFound(c));
       if (r === "conflict") throw new Stop(fail(c, 409, "conflict", "The team changed; sync and rotate again"));
       if (r === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));

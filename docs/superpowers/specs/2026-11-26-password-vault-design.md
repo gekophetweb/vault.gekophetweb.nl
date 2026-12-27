@@ -1159,7 +1159,7 @@ Accepted limit, as before: the server keeps no earlier version of an item, so ju
 
 ## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
 
-Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 14 and 16 to 20 of it are open. Findings 4 to 8 of the eleventh round
+Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 14, 19 and 20 of it are open. Findings 4 to 8 of the eleventh round
 (`docs/audits/2026-12-26-security-audit-11.md`) were fixed with it.
 
 - **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
@@ -1173,7 +1173,12 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nul
   trash, where it takes three writes) and ten times over an older save that opens: another device may have put its older copy over the junk, and the newest must
   win from that. After that the copy is a refused write (`REPAIRED_OFTEN_MESSAGE`), until the user saves it or the server has a readable, older save. Counted in memory.
 - **My vault has its own hourly share of writes** (`MY_VAULT`); `WRITTEN_BYTES_PER_HOUR` is for teams and extra vaults together. One session can write 768 MiB an hour at most
-  (was 512), an account three times that.
+  (was 512), an account three times that, and what the next point adds.
+- **Every large write has an hourly limit.** Moves to a team and team notes count like a save there. Two have a share of their own, which nothing else uses up: vault lists
+  (`LIST_BYTES_PER_HOUR`) and key changes of teams (`KEY_CHANGE_BYTES_PER_HOUR`). A key change that removes a member goes over its limit: members can make a team owe key changes, and
+  would keep themselves in with it. *Residual:* an admin with other accounts to add and remove can write 60 whole teams an hour a session (`rotate`).
+- **The vault list counts in a sync** (`SYNC_BYTES_PER_HOUR`), and in the `409` of a refused save.
+- **The history of vault lists also keeps each session's last one of the day:** a junk write seconds after it pushed it out on a busy day.
 - **Refused changes are listed in every app** (`Vault.refused`, `saveRefused`): by name, the trash too, at most 20 at once in the popup and on the phone. Saving one that is in the
   trash restores, saves and trashes it. Discarding asks first: it may be the last good copy.
 - **My vault, after a key change: a live item held here that the server no longer has is a refused write** (`GONE_COPY_MESSAGE`), unless a team has it now. The user may have

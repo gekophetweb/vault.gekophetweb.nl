@@ -3,7 +3,7 @@
 - **Date:** 2026-12-27 (twelfth round)
 - **Code:** `feature/security-round-eleven` at `ec9fc9a`, compared with `main` at `06ec34e`
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** findings 1 to 13 and 15 are fixed on `feature/security-round-eleven`, not released yet. Findings 14 and 16 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
+- **Status:** findings 1 to 13 and 15 to 18 are fixed on `feature/security-round-eleven`, not released yet. Findings 14, 19 and 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
 
 ## Summary
 
@@ -138,9 +138,9 @@ blocked for 9 to 17 ms instead of about 5 seconds.
 
 | # | Problem | In `main` | Suggested fix |
 |---|---|---|---|
-| 16 | One write with a stolen session can push the newest vault list out of the history, on a day with 3 or 5 other changes. A vault made that day then stays closed on a new device, until it is accepted by hand in the web app. No item is lost (`space-lists.ts`). | yes | Always keep each session's last list of the day. |
-| 17 | The hourly write limit misses the vault list, moves to a team, team notes and key changes. With the limit used up, 300 of 300 vault lists were still taken. The attacker has to send at least half of what is written, and no full disk was shown (`account/routes.ts`, `vault/routes.ts`, `teams/routes.ts`). | yes | Count them. Give key changes their own limit, so it never blocks a removal. |
-| 18 | Each sync carries the vault list without counting it: 400 syncs sent 105 MB with the limit used up (`vault/routes.ts`). | yes | Count it, or only send it when it changed. |
+| 16 | One write with a stolen session can push the newest vault list out of the history, on a day with 3 or 5 other changes. A vault made that day then stays closed on a new device, until it is accepted by hand in the web app. No item is lost (`space-lists.ts`). | yes | **Fixed:** the last list each session wrote on a day is always kept, however short it stood. |
+| 17 | The hourly write limit misses the vault list, moves to a team, team notes and key changes. With the limit used up, 300 of 300 vault lists were still taken. The attacker has to send at least half of what is written, and no full disk was shown (`account/routes.ts`, `vault/routes.ts`, `teams/routes.ts`). | yes | **Fixed:** vault lists have an hourly limit of their own (64 MiB a session, each counted twice), so junk in a team never keeps a list from being saved. Moves and team notes count like a save in that team. Key changes of teams have their own limit (1 GiB a session). One that removes a member goes over it: 60 key changes an hour stay the limit there. An account's own key change already had an upload limit. |
+| 18 | Each sync carries the vault list without counting it: 400 syncs sent 105 MB with the limit used up (`vault/routes.ts`). | yes | **Fixed:** the vault list counts towards what a session may fetch, in a sync and in the answer to a refused save. |
 | 19 | Someone with the same address and master password on two servers can lose the account on one of them to the other, if that one is hostile. It passes on the honest server's sign-in settings and gets a login key that works there. In the test it replaced the password and the recovery key, so the owner was locked out. It can't open the vault without guessing the password (`core/src/account.ts`). | yes | Say in the apps that each server needs its own master password. Later: tie the key to the server. |
 | 20 | One long error message from a hostile server freezes the app: 20,000 characters took 3.3 seconds, against 0.02 for ordinary text, and twice the length takes four times as long. Measured in Node (`server-message.ts`). | yes | Cut the message before cleaning it. |
 
@@ -168,7 +168,7 @@ Finding 17 is what is left of round eleven's finding 3, which was Medium. It is 
 
 ## Suggested order
 
-Findings 1 to 13 and 15 are done. Of the rest, 16 to 18 are about limits on the server, and 14, 19 and 20 need a hostile server or a changed app.
+Findings 1 to 13 and 15 to 18 are done. The rest, 14, 19 and 20, need a hostile server or a changed app.
 
 ## Held up
 
