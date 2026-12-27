@@ -146,7 +146,7 @@ export function SignIn({ state }: { state: PopupState }) {
                     checked={answer.discardChanges === true}
                     onChange={(e) => setAnswer({ ...answer, discardChanges: e.target.checked })}
                   />
-                  I don't have it. Delete those changes.
+                  I don't have it. Delete what this device kept from before.
                 </label>
               </>
             )}

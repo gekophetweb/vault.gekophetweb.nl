@@ -409,7 +409,7 @@ check is on the peer address.
 
 A team's allowed networks may hold host names. The app container looks them up itself (A and AAAA records, straight from
 DNS, so names in a hosts file don't count), at most once a minute per name. A name without an answer lets nobody in; during a DNS outage its last
-addresses stay good for up to an hour. Only the exact addresses count: a name behind a proxy such as Cloudflare points to
+addresses stay good for up to an hour. A name with more than 64 addresses lets nobody in. Only the exact addresses count: a name behind a proxy such as Cloudflare points to
 the proxy, and a visitor's own IPv6 address usually differs from the one in DNS (add the IPv6 range as well).
 
 Left empty (an empty `TRUSTED_PROXIES=` in `.env`), nobody's header is believed in production, and no visitor's

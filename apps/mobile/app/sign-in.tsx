@@ -114,7 +114,7 @@ export default function SignInScreen() {
                 onChangeText={(previousPassword) => setAnswer({ ...answer, previousPassword })}
               />
               <Check
-                label="I don't have it. Delete those changes."
+                label="I don't have it. Delete what this device kept from before."
                 checked={answer.discardChanges === true}
                 onChange={(discardChanges) => setAnswer({ ...answer, discardChanges })}
               />

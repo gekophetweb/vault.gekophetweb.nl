@@ -192,6 +192,11 @@ export type CachedTeams = {
    * took a space list then counts as vouched).
    */
   spaceListVouch?: "unvouched" | "vouched" | "unknown";
+  /**
+   * When this device took itself for the account's first one (ISO), as the server had no list and showed no team it didn't
+   * know. Absent when another device or the user vouched for it.
+   */
+  spaceListSelfVouchedAt?: string;
   /** The nonce this unvouched device asked the account's other devices to answer. */
   spaceListChallenge?: string;
   /**

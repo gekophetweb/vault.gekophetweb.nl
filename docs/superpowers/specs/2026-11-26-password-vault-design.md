@@ -1156,3 +1156,16 @@ Report: `docs/audits/2026-12-26-security-audit-11.md`. No migration. Findings 4 
 - **Deleting a folder counts its subfolders before the work,** and all vaults and teams of an account share `WRITTEN_BYTES_PER_HOUR` on top of the limit for each.
 
 Accepted limit, as before: the server keeps no earlier version of an item, so junk is only repaired by a device that still has the item.
+
+## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
+
+Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 7 to 20 of it are open.
+
+- **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
+- **After a key change a held copy that isn't older than the server's isn't dropped** (`recoverFormer`): a later save, another one with the same count, or one whose
+  password the server's never had, becomes a refused write (`NEWER_KEY_COPY_MESSAGE`). The device that changed the key may have put an older copy over junk.
+- **A save that goes for a later one which never had its password stays as a conflict copy** (`missesPassword`, `overruledCopies`), whether it is the one served or the one held:
+  one of the two was made on an older copy that was put over junk. Its id follows from the row, so every device makes the same one. For a held one only while the
+  other's history isn't full (`missesHeld`): a device that was off for more than ten changes would make a copy each time.
+- **`OLD_PASSWORD_NEEDED` also for items held here** that the new password can't open, not only for unsent changes.
+- **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).

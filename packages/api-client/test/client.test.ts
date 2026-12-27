@@ -21,6 +21,7 @@ import {
   CreateTeamRequest,
   ConfirmMemberRequest,
   SetMemberRoleRequest,
+  TEAM_SIGNATURE_HEADER,
   RotateTeamRequest,
   MAX_PAYLOAD_CHARS,
   MAX_NAME_CHARS,
@@ -621,6 +622,17 @@ describe("signed team rosters", () => {
     expect(PutSignKeyRequest.safeParse({ ...ok, keySig: "+".repeat(86) }).success).toBe(false);
     expect(PutSignKeyRequest.safeParse({ ...ok, signPrivateKeyEnc: "x" }).success).toBe(false);
     expect(PutSignKeyRequest.safeParse({ signPublicKey: PUB, signPrivateKeyEnc: ENC }).success).toBe(false);
+  });
+
+  // Security audit 2026-12-27, twelfth round, finding 1.
+  it.each(["removeMember", "unsuspendMember"] as const)("%s, which has no body, is signed over an empty text", async (call) => {
+    const { client, fetchMock } = setup(() => new Response(null, { status: 204 }));
+    const sign = vi.fn(async () => SIG);
+    await client[call](TEAM, USER, sign);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(sign).toHaveBeenCalledWith(expect.objectContaining({ method: "DELETE", path: new URL(String(url)).pathname, body: "" }));
+    expect((init?.headers as Record<string, string>)[TEAM_SIGNATURE_HEADER]).toBe(SIG);
+    expect(init?.body).toBeUndefined();
   });
 
   it("putSignKey sends PUT /api/account/sign-key", async () => {

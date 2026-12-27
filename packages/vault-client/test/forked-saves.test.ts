@@ -231,7 +231,9 @@ it("a discarded save still can't come back after the vault was hidden for a whil
   await back.sync();
   api.itemRows.set(id, { ...api.itemRows.get(id)!, wrappedItemKey: refused!.wrappedItemKey, payloadEnc: refused!.payloadEnc, revision: ++api.revision });
   await back.sync();
-  expect(back.items().map((i) => i.payload.password)).toEqual(["FINAL"]);
+  // The item keeps the final one. The other is told apart from an edit made on an older copy by nothing: it shows as a copy.
+  expect(back.items().find((i) => i.id === id)!.payload.password).toBe("FINAL");
+  expect(back.items().filter((i) => i.id !== id).map((i) => [i.conflictOf, i.payload.password])).toEqual([[id, "DISCARDED"]]);
   expect(back.status().warning?.code).toBe("rolled_back");
 });
 

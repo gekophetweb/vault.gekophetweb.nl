@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { call, teamWorld, type U } from "./helpers/team.js";
-import { HostLookup, hostLookup, ipAllowed, parseEntry } from "../src/teams/ip-allowlist.js";
+import { HostLookup, MAX_HOST_ADDRESSES, hostLookup, ipAllowed, parseEntry } from "../src/teams/ip-allowlist.js";
 
 const HOST = "remote.example.com";
 const temporary = () => Object.assign(new Error("queryA ESERVFAIL"), { code: "ESERVFAIL" });
@@ -84,6 +84,31 @@ describe("HostLookup", () => {
     const next = await Promise.race([l.all([HOST], 4).then((a) => a[0]!.has("203.0.113.10/32")), new Promise((r) => setTimeout(r, 20, "waited"))]);
     expect(next).toBe(true);
     await Promise.all(waits);
+  });
+
+  // Security audit 2026-12-27, twelfth round, finding 6.
+  it("a name with more addresses than a network has lets nobody in, and none of them is read", async () => {
+    let read = 0;
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `10.0.${i >> 8}.${i & 255}`);
+    const { l } = make(async (h) => {
+      const list = many(h.startsWith("many") ? 4_000 : MAX_HOST_ADDRESSES);
+      return new Proxy(list, { get: (t, k, r) => (typeof k === "string" && /^\d+$/.test(k) && read++, Reflect.get(t, k, r)) });
+    });
+    expect((await l.addresses("many.example.com", 4)).size).toBe(0);
+    expect(read).toBe(0);
+    expect((await l.addresses(HOST, 4)).size).toBe(MAX_HOST_ADDRESSES);
+  });
+
+  it("forgets names nobody asked for in an hour, and keeps the ones in use", async () => {
+    const { l, t } = make(async () => ["203.0.113.10"]);
+    const { known } = l as unknown as { known: Map<string, unknown> };
+    for (let i = 0; i < 200; i++) await l.addresses(`old${i}.example.com`, 4);
+    expect(known.size).toBe(200);
+    for (let m = 0; m <= 60; m++) {
+      t.now += 61_000;
+      await l.addresses(HOST, 4);
+    }
+    expect([...known.keys()]).toEqual([`4 ${HOST}`]);
   });
 
   it("names without an answer make room before ones that have one", async () => {

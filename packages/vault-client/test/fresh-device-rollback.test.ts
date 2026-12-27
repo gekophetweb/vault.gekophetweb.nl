@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decryptSpaceList, generateKey, generateKeyPair, newItemPayload, openSignKeys, signEncryptionKey, toB64url, type ItemPayload, type SpaceList } from "@vault/core";
-import type { SpaceListDto } from "@vault/api-client";
+import { ApiError, type SpaceListDto } from "@vault/api-client";
 import { DEVICE_UNVOUCHED, MEMBER_REKEY_NEEDED, MemoryStorage, ROSTER_INVALID, SPACE_LIST_MISSING, VaultAccount, rotateAccountKey } from "../src/index.js";
 import { SpaceListSync, spaceListCrypto } from "../src/space-list-sync.js";
 import type { TeamSpace } from "../src/team-space.js";
@@ -204,6 +204,66 @@ describe("hostile server: a brand-new device is rolled back to before a removal"
   });
 });
 
+// Security audit 2026-12-27, twelfth round, finding 5.
+describe("hostile server: a new device is first told that the account has nothing", () => {
+  it.each([["a member", C, false], ["an admin", A, false], ["a member, after a restart", C, true]] as const)(
+    "%s: an older list that follows ends its trust in itself, and nothing goes out under the old key",
+    async (_, user, restart) => {
+      const { w, a, c, teamId } = await team3();
+      const own = user === A ? a : c;
+      const before = snapshot(w, teamId, user);
+      await a.remove(teamId, B);
+      await c.sync();
+      await a.sync();
+
+      // No list, no teams: it takes itself for the account's first device.
+      const storage = new MemoryStorage();
+      let fresh = await openSigned(w, user, storage);
+      w.server.user(user).spaceList = null;
+      const membership = w.server.team(teamId).members.get(user)!;
+      membership.suspended = true;
+      await fresh.sync();
+      expect(internals(fresh).lists.vouchState()).toBe("vouched");
+      membership.suspended = false;
+      if (restart) {
+        fresh.close();
+        fresh = await openSigned(w, user, storage);
+      }
+
+      replay(w, teamId, user, before);
+      const writes = w.server.team(teamId).space.writeSpaces.length;
+      for (let n = 0; n < 2; n++) await fresh.sync();
+      expect(fresh.deviceUnvouched()).toBe(true);
+      expect(fresh.team(teamId)).toBeUndefined();
+      await tryWrite(fresh, teamId);
+      expect(writesUnder(w, teamId, writes, 1)).toEqual([]);
+
+      // Another device of the account answers, as for any new device.
+      await own.sync();
+      await fresh.sync();
+      expect(fresh.deviceUnvouched()).toBe(false);
+    },
+  );
+
+  it("control: the account's real first device keeps its trust when a second one joins a team later", async () => {
+    const w = world();
+    const a = await openSigned(w, A);
+    const first = await openSigned(w, C);
+    await a.sync();
+    await first.sync();
+    const second = await openSigned(w, C);
+    await second.sync();
+    await first.sync();
+    await second.sync();
+    await new Promise((r) => setTimeout(r, 5));
+    const teamId = await a.createTeam("Ops");
+    await joinSigned(a, second, C, teamId);
+    for (let n = 0; n < 2; n++) for (const x of [second, first]) await x.sync();
+    expect([first.deviceUnvouched(), second.deviceUnvouched()]).toEqual([false, false]);
+    expect(first.team(teamId)!.trustState).toBe("trusted");
+  });
+});
+
 describe("device vouching (no attack)", () => {
   it("the account's first device vouches for itself; a new device opens its teams once another device answered", async () => {
     const { w, a, c, teamId } = await team3();
@@ -366,6 +426,23 @@ describe("SpaceListSync vouching", () => {
     const withheld = new SpaceListSync(crypto(), async () => {}, at);
     await withheld.receive(null, local, { witnessedAll: false });
     expect(withheld.vouchState()).toBe("unvouched");
+  });
+
+  it("an older list in the answer to a refused upload ends that trust too; one with only later or own entries doesn't", async () => {
+    const day = (d: number) => `2026-12-${d}T00:00:00.000Z`;
+    const uploads = async (entries: SpaceList["entries"]) => {
+      const s = new SpaceListSync(crypto(), async () => {}, at);
+      await s.receive(null, local, { witnessedAll: true });
+      s.set("mine", { state: "known", kind: "team" });
+      const current = await dto({ version: 9, entries }, 4);
+      const refuse = async () => {
+        throw new ApiError("conflict", "x", 409, { code: "conflict", message: "x", current }, true);
+      };
+      expect(await s.uploadOnce(refuse)).toBe("retry");
+      return s.vouchState();
+    };
+    expect(await uploads({ t1: { state: "known", kind: "team", at: day(10) } })).toBe("unvouched");
+    expect(await uploads({ t1: { state: "known", kind: "team", at: day(21) }, mine: { state: "known", kind: "team", at: day(10) } })).toBe("vouched");
   });
 });
 

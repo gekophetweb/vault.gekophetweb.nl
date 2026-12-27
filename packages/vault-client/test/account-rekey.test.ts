@@ -47,6 +47,7 @@ import {
   SPACE_LIST_MISSING,
   VaultAccount,
   KEY_WENT_BACK,
+  NEWER_KEY_COPY_MESSAGE,
   OLD_PASSWORD_NEEDED,
   accountKeyId,
   compareAccountKey,
@@ -349,9 +350,10 @@ describe("a device that was offline during the rotation", () => {
 
   /**
    * Security review 2026-12-23: the server kept the device that changed the key on an older save. This device held the
-   * newer one, and is told: moving its cache to the new key must not forget which save it held.
+   * newer one, and keeps it for the user to check (security audit 2026-12-27, twelfth round, finding 2): moving its cache to
+   * the new key must not forget which save it held.
    */
-  it("is warned when the key change was made with an older save than it holds", async () => {
+  it("keeps its newer save when the key change was made with an older one", async () => {
     const s = await seeded();
     const storage = new MemoryStorage();
     const d = await open(s.server, s.oldKey, storage);
@@ -370,8 +372,9 @@ describe("a device that was offline during the rotation", () => {
     expect(await moveCacheToNewKey(storage, A, s.oldKey, r.accountKey)).toEqual({ lost: 0 });
     const e = await open(s.server, r.accountKey, storage);
     await e.sync();
-    expect(e.personal.items().find((i) => i.id === bank.id)?.payload.password).toBe("p1");
-    expect(e.personal.status().lastError?.code).toBe("older_copy_returned");
+    expect(e.personal.items().find((i) => i.id === bank.id)?.payload.password).toBe("p2");
+    expect(e.personal.rejected()).toMatchObject([{ id: bank.id, message: NEWER_KEY_COPY_MESSAGE }]);
+    expect(e.personal.status().lastError?.message).toBe(NEWER_KEY_COPY_MESSAGE);
     // Only counts were kept, no ciphertext of the old key; the rows that came back as they were are settled.
     expect(storage.snapshot(A)!.dropped).toEqual([[`i:${bank.id}`, { count: 2 }]]);
     e.close();

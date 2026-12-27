@@ -246,7 +246,7 @@ describe("the vault was re-encrypted on another device, which only had junk for 
   it("an item the server has a good copy of, or none at all, isn't asked about", async () => {
     const { w, r, key, storage, open } = await rekeyed(false);
     const [first, second] = [...w.space.itemRows.values()];
-    w.space.itemRows.set(first!.id, { ...first!, ...(await personalCrypto(r.accountKey).encryptItem(first!.id, newItemPayload({ name: "Newer", editSeq: 9 }))), revision: ++w.space.revision });
+    w.space.itemRows.set(first!.id, { ...first!, ...(await personalCrypto(r.accountKey).encryptItem(first!.id, newItemPayload({ name: "Newer", editSeq: 9, passwordHistory: ["Bank", "Mail"].map((n) => ({ password: "pw-" + n, changedAt: "2026-12-26T00:00:00.000Z" })) }))), revision: ++w.space.revision });
     w.space.purge(second!.id);
     await moveCacheToNewKey(storage, A, key, r.accountKey);
     const v = await open();

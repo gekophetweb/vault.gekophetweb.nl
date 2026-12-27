@@ -39,15 +39,15 @@ export function withAccountKeyVersion(api: AccountApi, version: number, onKeyCha
  * round). `unchecked`: there were rows here no key at hand opens, so their counts are gone. Team caches
  * don't depend on the account key and stay.
  * `oldKey` null: it can't be opened any more. Running it again changes nothing, so a crash halfway is harmless.
- * No vault may have the cache open meanwhile. `onLost` runs before anything is saved when something would be dropped:
- * throw from it to leave the cache as it is.
+ * No vault may have the cache open meanwhile. `onLost` runs before anything is saved when something would be dropped,
+ * with the number of writes, and of items held here that neither key opens: throw from it to leave the cache as it is.
  */
 export async function moveCacheToNewKey(
   storage: VaultStorage,
   userId: string,
   oldKey: Uint8Array | null,
   newKey: Uint8Array,
-  onLost?: (lost: number) => void,
+  onLost?: (lost: number, items: number) => void,
 ): Promise<{ lost: number; unchecked?: true }> {
   const cache = await storage.load(userId, PERSONAL_SPACE);
   if (!cache) return { lost: 0 };
@@ -64,10 +64,10 @@ export async function moveCacheToNewKey(
   for (const w of cache.pending) pending.push(...(await move(w, w)));
   const rejected: CachedVault["rejected"] = [];
   for (const r of cache.rejected) rejected.push(...(await move(r, r.write)));
-  if (lost > 0) onLost?.(lost);
+  const { former, closed } = await formerItems(cache, oldKey, newKey);
+  if (lost > 0 || closed > 0) onLost?.(lost, closed);
   const { dropped, unread } = await countsHeld(cache, oldKey, newKey);
   const discarded = (await countsHeld({ ...cache, items: [], folders: [], dropped: cache.discarded ?? [] }, oldKey, newKey)).dropped;
-  const former = await formerItems(cache, oldKey, newKey);
   const { dropped: _, discarded: __, former: ___, ...rest } = cache;
   await storage.save(userId, PERSONAL_SPACE, {
     ...rest,
@@ -83,10 +83,14 @@ export async function moveCacheToNewKey(
   return { lost, ...(unread && !oldKey ? { unchecked: true as const } : {}) };
 }
 
-/** The items of `cache` (and those of a key change before this one) that either key opens, sealed under `newKey`. */
-async function formerItems(cache: CachedVault, oldKey: Uint8Array | null, newKey: Uint8Array): Promise<ItemDto[]> {
+/**
+ * The items of `cache` (and those of a key change before this one) that either key opens, sealed under `newKey`; `closed`:
+ * how many neither does.
+ */
+async function formerItems(cache: CachedVault, oldKey: Uint8Array | null, newKey: Uint8Array): Promise<{ former: ItemDto[]; closed: number }> {
   const out: ItemDto[] = [];
-  for (const i of new Map([...(cache.former ?? []), ...cache.items].map((r) => [r.id, r])).values()) {
+  const held = new Map([...(cache.former ?? []), ...cache.items].map((r) => [r.id, r]));
+  for (const i of held.values()) {
     for (const key of [oldKey, newKey]) {
       const enc = key && (await rekeyItem(key, newKey, i.id, i.wrappedItemKey, i.payloadEnc).catch(() => null));
       if (!enc) continue;
@@ -94,7 +98,7 @@ async function formerItems(cache: CachedVault, oldKey: Uint8Array | null, newKey
       break;
     }
   }
-  return out;
+  return { former: out, closed: held.size - out.length };
 }
 
 /** The save counts of every server row in `cache`, and of those it dropped before; `unread`: some row opened under neither key. */
@@ -192,9 +196,10 @@ export async function withKeyId(ids: readonly string[] | undefined, accountKey: 
  */
 export const KEY_WENT_BACK = "account_key_went_back";
 /**
- * `VaultError` code: changes made on this device wait under an account key that the password just typed doesn't open
- * (the password and the key were both changed elsewhere). Nothing was changed: sign in again with the previous
- * password, or with `discardChanges`.
+ * `VaultError` code: changes made on this device, or items it holds, are under an account key that the password just typed
+ * doesn't open (the password and the key were both changed elsewhere). Nothing was changed: sign in again with the
+ * previous password, or with `discardChanges`. The items count too: after a theft the server may have nothing but junk for
+ * them, and people then change both (security audit 2026-12-27, twelfth round).
  */
 export const OLD_PASSWORD_NEEDED = "old_password_needed";
 
@@ -322,7 +327,7 @@ export async function wrapKeysForRecords(
  * `moveCacheToNewKey`). Call it before the record is replaced. `wrapKeys` are the keys derived from the password just
  * typed: under the new salt, and under the record's salt when that differs. `change` is what `compareAccountKey` said.
  * Returns null when nothing changed, else also `keyIds` for the new record: `compareAccountKey`'s, with the old key's
- * fingerprint when the record had none yet. When none of `wrapKeys` opens the old key while changes wait under it, it
+ * fingerprint when the record had none yet. When none of `wrapKeys` opens the old key while changes or items are under it, it
  * throws OLD_PASSWORD_NEEDED with nothing changed, unless `answer.discardChanges`.
  */
 export async function followKeyChange(i: {
@@ -341,14 +346,17 @@ export async function followKeyChange(i: {
     if (wrapKey && !oldKey) oldKey = await openAccountKey(wrapKey, i.cached.wrappedAccountKey).catch(() => null);
   }
   try {
-    const { lost, unchecked } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey, (n) => {
+    const { lost, unchecked } = await moveCacheToNewKey(i.storage, i.userId, oldKey, i.accountKey, (n, items) => {
       if (oldKey || i.answer?.discardChanges) return;
       const what = n === 1 ? "1 change made on this device hasn't" : `${n} changes made on this device haven't`;
+      const held = items === 1 ? "1 item" : `${items} items`;
       throw new VaultError(
         OLD_PASSWORD_NEEDED,
-        !i.answer?.previousPassword
-          ? `${what} been synced yet, from before your password and encryption key were changed. Enter the master password you used here before to keep ${n === 1 ? "it" : "them"}.`
-          : "That isn't the master password you used here before.",
+        i.answer?.previousPassword
+          ? "That isn't the master password you used here before."
+          : n > 0
+            ? `${what} been synced yet, from before your password and encryption key were changed. Enter the master password you used here before to keep ${n === 1 ? "it" : "them"}.`
+            : `This device has ${held} from before your password and encryption key were changed. Enter the master password you used here before, so the app can check that the server still has the right versions.`,
       );
     });
     let keyIds = i.keyIds;
