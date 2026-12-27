@@ -3,7 +3,7 @@
 - **Date:** 2026-12-27 (twelfth round)
 - **Code:** `feature/security-round-eleven` at `ec9fc9a`, compared with `main` at `06ec34e`
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** findings 1 to 11 and 15 are fixed on `feature/security-round-eleven`, not released yet. Findings 12 to 14 and 16 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
+- **Status:** findings 1 to 13 and 15 are fixed on `feature/security-round-eleven`, not released yet. Findings 14 and 16 to 20 are open. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
 
 ## Summary
 
@@ -124,8 +124,8 @@ blocked for 9 to 17 ms instead of about 5 seconds.
 | 9 | Locking the vault during the first sync after a team's key change drops the kept copies without a word. An attacker can't time this (`recoverFormer`). | worse: always lost | **Fixed:** what such a sync replaced is kept with the cache until the check has run, also through a restart. |
 | 10 | Junk that is also in the trash of a full vault makes devices repair it for ever. For 3 items the list of refused saves grew from 6 to 33 in four rounds, with 36 writes to the server each round. It stops when there is room (`sendAgain`). | no, new | **Fixed:** a copy the server refused isn't sent again. It waits for the user, who can save it again once there is room. In the same test the list stays as long as it was after the first sync, without further writes. |
 | 11 | A team member can use the repair to use up a colleague's hourly write limit: after 69 junk saves My vault couldn't save for about an hour, and the removal of that member had to wait too. Tested at 1/256 of the real size (`sendAgain`, `sync-gate.ts`). | no, new | **Fixed:** My vault has its own share of the hourly limit. A device puts junk right three times an hour for each item (twice in the trash), and an older save ten times; then its copy waits for the user. In the same test My vault keeps saving and the member is removed at once. What is left: the teams and extra vaults still share one limit, so junk in several large teams can hold up the others for an hour. |
-| 12 | Repaired items count towards the storage of whoever repairs them, also after leaving the team. The owner of four full teams can use up someone's 256 MiB for good. New items in other teams and extra vaults are then refused, and key changes can be too (`vault/routes.ts`, `rotate.ts`). | partly | Charge nobody for a repair. Only count teams the user is still in. |
-| 13 | Junk over other people's items, and then filling the room that frees up, still blocks the key change that removes a member: 3 of 3 tries. They do lose access at once. Round eleven's fix 1 doesn't cover this (`rotate.ts`). | yes | Let a removal go over the limit by what is put back. |
+| 12 | Repaired items count towards the storage of whoever repairs them, also after leaving the team. The owner of four full teams can use up someone's 256 MiB for good. New items in other teams and extra vaults are then refused, and key changes can be too (`vault/routes.ts`, `rotate.ts`). | partly | **Fixed:** a team item that gets smaller keeps the room it had for 30 days, for whoever it is charged to. A good copy put back within that room costs nobody anything. What someone really added still counts after they leave: otherwise leaving would be a way round the limit. |
+| 13 | Junk over other people's items, and then filling the room that frees up, still blocks the key change that removes a member: 3 of 3 tries. They do lose access at once. Round eleven's fix 1 doesn't cover this (`rotate.ts`). | yes | **Fixed:** the room of an item with junk over it can't be taken by others, so the good copy still fits, also in the key change that removes the member. That goes for junk saved after the update. |
 
 ## Low: teams
 
@@ -168,10 +168,7 @@ Finding 17 is what is left of round eleven's finding 3, which was Medium. It is 
 
 ## Suggested order
 
-Findings 1 to 11 and 15 are done. Of the rest:
-
-1. **Findings 12 and 13:** on the server, mostly.
-2. **The others.**
+Findings 1 to 13 and 15 are done. Of the rest, 16 to 18 are about limits on the server, and 14, 19 and 20 need a hostile server or a changed app.
 
 ## Held up
 

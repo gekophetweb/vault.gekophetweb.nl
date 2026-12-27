@@ -3,6 +3,7 @@ import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { countedSize } from "../vault/size.js";
 import { QUOTA_CHARS, TEAM_QUOTA_PER_USER, teamBytesBy } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
@@ -29,8 +30,8 @@ export const rotateBodyLimit = (): number =>
  */
 export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<number> {
   const [i] = await tx
-    // octet_length reads the stored size without unpacking each value (the columns are ASCII: the same number).
-    .select({ chars: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)`, n: count() })
+    // With the room kept for good copies that may come back in it.
+    .select({ chars: sql<string>`coalesce(sum(${countedSize}), 0)`, n: count() })
     .from(items)
     .where(eq(items.teamId, teamId));
   const [f] = await tx.select({ n: count() }).from(folders).where(eq(folders.teamId, teamId));
@@ -40,9 +41,10 @@ export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<numbe
 
 /**
  * How much bigger an item may come back from a key change for nothing (ninth review). A key change re-encrypts the very
- * bytes (rekeyTeamItem), so an item keeps its length; a little room for the encoding. One that grows more is charged to the
- * admin like a save (TEAM_QUOTA_PER_USER): their device put back its good copy of an item someone saved short junk over.
- * Refusing that kept the key from ever changing, and so a member from being removed (security review 2026-12-26, eleventh round).
+ * bytes (rekeyTeamItem), so an item keeps its length; a little room for the encoding. The admin's device may also put back its
+ * good copy of an item someone saved short junk over: refusing that kept the key from ever changing, and so a member from being
+ * removed (security review 2026-12-26, eleventh round). That is within the room the item kept (countedSize) and costs nobody
+ * anything. One that grows beyond it is charged to the admin like a save (TEAM_QUOTA_PER_USER).
  */
 export const ROTATE_ITEM_SLACK = 64;
 
@@ -93,7 +95,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   // Someone an admin is removing never gets the new key: the rotation that comes next takes them out.
   if (members.some((m) => m.suspendedAt !== null)) return "conflict";
   const itemIds = await tx
-    .select({ id: items.id, createdBy: items.createdBy, size: sql<string>`octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})` })
+    .select({ id: items.id, createdBy: items.createdBy, size: countedSize })
     .from(items)
     .where(eq(items.teamId, teamId));
   const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
@@ -130,11 +132,12 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   }
   const kv = b.keyVersion;
   const at = now.toISOString();
-  // One statement per table, the rows passed as a single JSON parameter.
+  // One statement per table, the rows passed as a single JSON parameter. An item keeps its room when it isn't back at that size.
   if (b.items.length > 0) {
     const rows = JSON.stringify(b.items.map((i) => ({ id: i.id, k: i.wrappedItemKey, p: i.payloadEnc })));
     await tx.execute(sql`
-      update ${items} set wrapped_item_key = v.k, payload_enc = v.p, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
+      update ${items} set wrapped_item_key = v.k, payload_enc = v.p,
+        reserved_size = case when reserved_size > octet_length(v.p) + octet_length(v.k) then reserved_size end, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
       from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, k text, p text)
       where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
     if (taken.length > 0) await tx.update(items).set({ createdBy: userId }).where(and(eq(items.teamId, teamId), inArray(items.id, taken)));
@@ -155,7 +158,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     .update(teams)
     .set({ keyVersion: kv, nameEnc: b.nameEnc, notesEnc: b.notesEnc, rosterEnc: b.rosterEnc, rotationPending: false, pendingRemovals: [] })
     .where(eq(teams.id, teamId));
-  await endHold(tx, teamId, userId);
+  await endHold(tx, teamId, userId, now);
   // A link for this version can only be left over if versions were reused; the PK refuses that.
   await tx.insert(teamKeyLinks).values({ teamId, keyVersion: kv, linkEnc: b.keyLink });
   return "ok";

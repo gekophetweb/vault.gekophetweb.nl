@@ -1159,7 +1159,7 @@ Accepted limit, as before: the server keeps no earlier version of an item, so ju
 
 ## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
 
-Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 12 to 14 and 16 to 20 of it are open. Findings 5, 6 and 7 of the eleventh round
+Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 14 and 16 to 20 of it are open. Findings 4 to 8 of the eleventh round
 (`docs/audits/2026-12-26-security-audit-11.md`) were fixed with it.
 
 - **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
@@ -1182,5 +1182,10 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. No migration. Findings 12
 - **An item the server calls moved is put back only after every team was asked** (`heldInTeams` says null otherwise). A team the user never took part in doesn't count: a stolen
   session can make one. Its new id can be worked out by whoever moved it, so what is there is compared, and another id is taken when it is junk (`strayId`).
 - **A user without a signing key of their own** (hidden or swapped by the server) is compared with the team's list by encryption key (`whoseEntry`).
+- **A team item that gets smaller keeps the room it had** (`items.reserved_size`, `countedSize`), in the team's limit and in that of the account it is charged to, until nobody saved it for
+  `TRASH_DAYS`. So junk makes no room that others can fill, and a good copy put back is charged to nobody (changes the ninth and eleventh round's rule). My vault has no such rule.
+- **The free minute follows every hold** (`endHold` keeps when it ended), and an account that held one team can't hold another before it is over: re-encrypting a vault needs all teams of
+  a member free at once. An honest admin may have to wait a minute between two key changes that saves got in the way of.
+- **Addresses and folders others made can't freeze an app:** `matchItem` compares at most 500 addresses of an item, and `ResultBuilder.folder` looks folders up by parent.
 - **Warnings next to errors:** `teamWarnings` has a team's key warning and "someone you removed is a member now", whatever else it reports. The web app's status counts all vaults.
 - **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).

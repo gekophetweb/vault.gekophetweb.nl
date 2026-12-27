@@ -3,7 +3,7 @@
 - **Date:** 2026-12-26 (eleventh round)
 - **Code:** `develop` at `6a1bbc3` (0.1.45)
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of the findings again and read the code behind them
-- **Status:** findings 1, 2, 3, 5, 6 and 7 are fixed on `feature/security-round-eleven`. Findings 4, 8, 9 and 10 are open. **The live server and the released apps still have all of
+- **Status:** findings 1 to 8 are fixed on `feature/security-round-eleven`. Findings 9 and 10 are open. **The live server and the released apps still have all of
   these problems until the fixes are deployed and new versions are built, and this repository is public.**
 
 ## Summary
@@ -74,11 +74,11 @@ disk was actually filled.
 
 | # | Problem | Suggested fix |
 |---|---|---|
-| 4 | A team admin can keep a member from leaving, and from re-encrypting their vault. The free minute after a hold is skipped when the hold is ended early, by a key change or by suspending the holder. One account kept it up for 20 minutes, two for 90. Leaving is only affected since round ten (`hold.ts`, `endHold`). | Let the free minute follow every hold. |
+| 4 | A team admin can keep a member from leaving, and from re-encrypting their vault. The free minute after a hold is skipped when the hold is ended early, by a key change or by suspending the holder. One account kept it up for 20 minutes, two for 90. Leaving is only affected since round ten (`hold.ts`, `endHold`). | **Fixed:** the free minute follows every hold, also one that ended early. One account can't hold its teams in turns either. Three admins working together, each in another team of the same member, could still keep that member from re-encrypting; not from leaving. |
 | 5 | Round ten's rescue of items wrongly called moved can be defeated: its new id can be worked out, and junk put there first makes the device drop its copy. That needs an account that hasn't signed a team change yet. The rescue also misfires without an attacker: a device that can't reach the team puts an item the user moved back in My vault, on every device (`vault.ts`, `keepStrays`). | **Fixed:** the item under the new id is compared; with junk there, the device takes another id. An item is only put back once every team the user takes part in could be asked. Until then it stays on the device and counts as not sent. |
 | 6 | Warnings that don't show. On a new device, a server that hides or swaps the user's signing key turns off "someone may be reading this team in your place" (`team-space.ts`, `checkOwnEntry`). The web app's vault page doesn't say that the signing key isn't the user's; Teams and Settings do (`vault.tsx`). | **Fixed:** without a signing key of the user's own, the encryption keys are compared. The vault page has the warning. |
 | 7 | The web app says "Synced" under My vault and All items while a team's change was refused or can't be sent. The extension and Android add all vaults up (`vault.tsx`, `StatusPill`). | **Fixed:** the status at the top is about all vaults and teams, and its list of refused changes too, with the vault's name. |
-| 8 | Slow on purpose. A team member can save 1,000 items with 3,480 addresses each, and the extension's list then takes 27 seconds to open (`url-match.ts`). A 1 MB import file with deeply nested folders freezes the web app for 24 seconds with 500 entries (`import/util.ts`). | Work out the tab's address once and cap the addresses. Use the parent as the folder's key. |
+| 8 | Slow on purpose. A team member can save 1,000 items with 3,480 addresses each, and the extension's list then takes 27 seconds to open (`url-match.ts`). A 1 MB import file with deeply nested folders freezes the web app for 24 seconds with 500 entries (`import/util.ts`). | **Fixed:** the tab's address is taken apart once, most other addresses are ruled out at a glance, and only the first 500 of an item are compared. A folder is looked up by its parent. Both now take under a second. |
 | 9 | A hostile server can bring an old password back without a warning, by making the device save the item under a new id first and later showing the old one again (`vault.ts`, `moveItemNow`). | Keep a save count for the old id. |
 | 10 | When an admin with a changed app replaces a member's keys in the list, that member's new devices don't show the team at all, and don't say why (`account.ts`, `teams`). Devices that already had the team do warn. | List such a team with the message. |
 

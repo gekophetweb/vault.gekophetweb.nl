@@ -225,6 +225,13 @@
       "when": 1798274085205,
       "tag": "0031_security_round_ten",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798410163898,
+      "tag": "0032_security_round_twelve",
+      "breakpoints": true
     }
   ]
 }
