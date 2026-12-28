@@ -175,7 +175,7 @@ export function mergeDropped(a: DroppedRow | undefined, b: DroppedRow): DroppedR
   const enc = (x: ItemDto | FolderDto) => ("payloadEnc" in x ? x.payloadEnc : x.nameEnc);
   const count = latestCount(a?.count, b.count);
   const [row, ...more] = [...new Map([...rowsOfDropped(a), ...rowsOfDropped(b)].map((x) => [enc(x), x])).values()];
-  return { ...(count === undefined ? {} : { count }), ...(row ? { row } : {}), ...(more.length > 0 ? { more } : {}) };
+  return { ...(count === undefined ? {} : { count }), ...(row ? { row } : {}), ...(more.length > 0 ? { more } : {}), ...(a?.denied || b.denied ? { denied: true as const } : {}) };
 }
 
 /** Sets `k` to `d`, or removes it when that says nothing. */
@@ -1603,6 +1603,13 @@ export class Vault {
     if (lostTo !== null && lostTo !== "moved" && lost !== undefined) {
       keepDropped(this.discarded, "i:" + w.id, mergeDropped(this.discarded.get("i:" + w.id), { count: lost }));
     }
+    // The server says it has no such item here, so nothing is served under this id any more: this save included, which it may
+    // have kept. From here the user goes on with the new id, so whatever comes back here is older (eleventh round).
+    // While the server's copy is still held here it is compared with that one, as always; the count is told once it goes.
+    if (lostTo === null || lostTo === "moved") {
+      const into = this.srvItems.has(w.id) ? this.discarded : this.dropped;
+      keepDropped(into, "i:" + w.id, mergeDropped(into.get("i:" + w.id), { count: nextCount(lost), denied: true }));
+    }
     // Without a server copy in the reply, ours stays until the pull: forgotten, there would be nothing left to compare
     // the next copy with, and an older one would pass unseen (security review 2026-12-22, third round). The pull
     // replaces it, or drops it when it was purged (everything is fetched) or moved to a team (listed in `moved`).
@@ -2225,6 +2232,9 @@ export class Vault {
     const held = this.countHeld(k, row);
     // One dropped earlier and not read yet stays as well: it may be the newer of the two.
     keepDropped(into, k, mergeDropped(into.get(k), held ? { ...(held.count === undefined ? {} : { count: held.count }) } : { row }));
+    // With the row gone, the save the server denied counts too for what may come back (moveItemNow).
+    const lost = into === this.dropped ? this.discarded.get(k) : undefined;
+    if (lost?.denied) keepDropped(into, k, mergeDropped(into.get(k), lost));
   }
 
   /**
@@ -2247,7 +2257,7 @@ export class Vault {
   /** `d` with the counts of its rows read. One no kept key opens says nothing about a count. */
   private async readDropped(key: SpaceCrypto, k: string, d: DroppedRow): Promise<DroppedRow> {
     const id = k.slice(2);
-    let out: DroppedRow = d.count === undefined ? {} : { count: d.count };
+    let out: DroppedRow = { ...(d.count === undefined ? {} : { count: d.count }), ...(d.denied ? { denied: true as const } : {}) };
     for (const row of rowsOfDropped(d)) {
       const read = (c: SpaceCrypto): Promise<number | undefined> =>
         "payloadEnc" in row

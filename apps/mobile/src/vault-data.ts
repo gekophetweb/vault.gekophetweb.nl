@@ -1,5 +1,5 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -88,6 +88,7 @@ const CHECK_WARNINGS = {
 export type AccountLike = {
   personal: VaultLike;
   signKeyNotOurs(): boolean;
+  closedWarnings(): readonly { id: string; message: string }[];
   spaceListError?(): { code: string; message: string } | null;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
@@ -453,6 +454,7 @@ export class VaultData {
     for (const t of this.account()?.teams() ?? []) {
       if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${w}`);
     }
+    for (const t of this.account()?.closedWarnings() ?? []) warnings.push(`${CLOSED_TEAM_NAME}: ${t.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) error ??= t.lastError.message;
     for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);

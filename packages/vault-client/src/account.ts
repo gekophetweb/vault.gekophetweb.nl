@@ -55,12 +55,12 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
-import { RosterTrust, listedEntry, nextRoster, type RosterListDto } from "./roster-trust.js";
+import { RosterTrust, listedEntry, nextRoster, noteKeys, type KeyNotes, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
 import { withTeamSignatures } from "./team-signature.js";
 import { signKeyFromConfirm } from "./key-change-trust.js";
-import { DEPARTURE_UNCONFIRMED, MemberCheckNeededError, REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
+import { DEPARTURE_UNCONFIRMED, KeysInDoubtError, MemberCheckNeededError, REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK, ReconfirmNeededError, TRUSTED_MEMBER_MISSING, notesUnavailable, rotateOnce, type RotateOutcome } from "./rotation.js";
 import { personalCrypto, spaceApi } from "./space.js";
 import { assertSealable } from "./sealable.js";
 import { SpaceListSync, spaceListCrypto } from "./space-list-sync.js";
@@ -578,6 +578,10 @@ export class VaultAccount {
    * (`membersAwaitingMyCheck`) with signing-key rotation off; with it on they wait for `reconfirm` (`membersToReconfirm`).
    */
   private readonly keyCheckNeeded = new Map<string, Set<string>>();
+  /** Those of keyCheckNeeded whose listed keys someone being removed put there (KeysInDoubtError): checked with `reconfirm`. */
+  private readonly keysInDoubt = new Map<string, Set<string>>();
+  /** See CachedTeams.keyNotes. */
+  private readonly keyNotes = new Map<string, KeyNotes>();
   /** Emails of teams' admins (`GET …/admins`), per team: user id -> email. Memory only, shown only (R38). */
   private readonly adminEmails = new Map<string, ReadonlyMap<string, string>>();
 
@@ -805,6 +809,23 @@ export class VaultAccount {
       }
     }
     return out;
+  }
+
+  /**
+   * Teams of this user that are closed on this device (so not in `teams()`) while their list says something wrong about
+   * the user's own keys: a new device takes no key then, and showed nothing of the team at all (security review
+   * 2026-12-26, eleventh round). Their names aren't known here.
+   */
+  closedWarnings(): { id: string; message: string }[] {
+    return [...this.spaces.values()].flatMap((s) => (s.confirmed && !s.vault && s.ownEntryError ? [{ id: s.id, message: s.ownEntryError.message }] : []));
+  }
+
+  /**
+   * Members whose listed keys someone being removed put there, which stopped the removal here (KeysInDoubtError): among
+   * `membersToReconfirm`. The member shows their code with `showCodeForReconfirm`, though nothing waits on their side.
+   */
+  membersInDoubt(teamId: string): string[] {
+    return [...(this.keysInDoubt.get(teamId) ?? [])].sort();
   }
 
   /** Whether this user is an admin in the list trusted here, for a team closed at an admin's hand-over after it. */
@@ -1291,11 +1312,46 @@ export class VaultAccount {
     return e?.kind === "team" ? e.trust : undefined;
   }
 
+  private keyNotesOf(teamId: string): KeyNotes {
+    const notes = this.keyNotes.get(teamId) ?? { seq: 0, members: new Map() };
+    this.keyNotes.set(teamId, notes);
+    return notes;
+  }
+
+  /**
+   * Members of the team's trusted `list` whose signing key there was put in the place of another one by someone of
+   * `removed` (themselves, or under a name whose keys they had put there), and which this admin didn't check since. From what
+   * this device saw happen, else from the lists before this one as the server still has them. A server that leaves those out
+   * to a device that wasn't there can keep it hidden.
+   */
+  private async keysPutBy(s: TeamSpace, list: SignedRoster, removed: ReadonlySet<string>): Promise<ReadonlySet<string>> {
+    const seen = this.keyNotesOf(s.id);
+    const members = list.body.members
+      .map((m) => ({ id: m.userId.toLowerCase(), userId: m.userId, sign: canonicalKey(m.signPublicKey) }))
+      .filter((m) => m.id !== this.userId.toLowerCase() && !removed.has(m.id) && this.checkedMembers.get(`${s.id}\n${m.userId}`) !== m.sign);
+    const before: KeyNotes = { seq: 0, members: new Map() };
+    const ctx = this.activateContext();
+    if (ctx && members.some((m) => seen.members.get(m.id)?.sign !== m.sign)) {
+      const lists = await this.api.teamRosters(s.id, 0).then(
+        (r) => r.rosters,
+        (e: unknown) => {
+          if (e instanceof ApiError && e.code === "unauthorized") throw e;
+          return [];
+        },
+      );
+      noteKeys(before, await s.listsBefore(ctx, lists));
+    }
+    const noteOf = (m: { id: string; sign: string | null }) => [seen, before].map((n) => n.members.get(m.id)).find((n) => n?.sign === m.sign);
+    return new Set(members.filter((m) => noteOf(m)?.by.some((u) => removed.has(u))).map((m) => m.id));
+  }
+
   /**
    * A list this device now trusts for the team, recorded in the space list as `trust.s`/`h` (design §5.5),
    * when it is newer than the one recorded and rests on the same check (its `at` stays: the check's time).
    */
   private async recordVerified(id: string, roster: SignedRoster): Promise<void> {
+    const steps = this.spaces.get(id)?.roster?.takeSteps() ?? [];
+    if (noteKeys(this.keyNotesOf(id), steps)) await this.saveCache();
     await this.removalsDone(id, roster);
     await this.owedIfListed(id, roster);
     const t = this.teamTrust(id);
@@ -1359,6 +1415,7 @@ export class VaultAccount {
         // A signed removal this device started and no key change finished yet: removed with this one, whatever the
         // server says is pending (it could have given them access back quietly).
         const signedRemoving = removing || (list && removed.size > 0) ? removed : undefined;
+        const inDoubt = list && signedRemoving ? await this.keysPutBy(s, list, signedRemoving) : undefined;
         outcome = await rotateOnce({
           api: this.api,
           userId: this.userId,
@@ -1379,6 +1436,7 @@ export class VaultAccount {
                   ...(labels ? { labels } : {}),
                   signKeyChecked: (entry: RosterMember) => this.signKeyChecked(teamId, list, teamKey!.key, entry),
                   rotateSignKey: this.rotateSignKey,
+                  ...(inDoubt ? { inDoubt } : {}),
                 },
               }
             : {}),
@@ -1388,9 +1446,11 @@ export class VaultAccount {
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "unauthorized") throw err;
-        if (err instanceof MemberCheckNeededError || err instanceof ReconfirmNeededError) {
+        if (err instanceof KeysInDoubtError) this.keysInDoubt.set(teamId, new Set(err.userIds));
+        else this.keysInDoubt.delete(teamId);
+        if (err instanceof MemberCheckNeededError || err instanceof ReconfirmNeededError || err instanceof KeysInDoubtError) {
           const set = this.keyCheckNeeded.get(teamId) ?? new Set<string>();
-          set.add(err.userId);
+          for (const u of err instanceof KeysInDoubtError ? err.userIds : [err.userId]) set.add(u);
           this.keyCheckNeeded.set(teamId, set);
         }
         const e = this.errorOf(err);
@@ -1398,6 +1458,7 @@ export class VaultAccount {
         return e;
       }
       if (outcome === "done") {
+        this.keysInDoubt.delete(teamId);
         this.setError(s, null);
         await s.vault.sync();
         return null;
@@ -2148,7 +2209,8 @@ export class VaultAccount {
    * Members of a signed team's trusted list (not this user) whose account keys changed (signing-key rotation design
    * §4.3): the admin members view serves another signing key for them than the list holds, and that key's `keySig`
    * verifies the encryption key it serves. The admin's device re-confirms them (`reconfirm`). Only shown: the server
-   * could serve a key of its own, which the check in `reconfirm` refuses. Empty unless this user is an admin in the
+   * could serve a key of its own, which the check in `reconfirm` refuses. Also those whose listed keys someone being removed
+   * put there, once that stopped the removal (KeysInDoubtError). Empty unless this user is an admin in the
    * list, and while signing-key rotation is off. Sorted by user id.
    */
   async membersToReconfirm(teamId: string, view?: MembersList): Promise<string[]> {
@@ -2158,7 +2220,7 @@ export class VaultAccount {
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
     const { members } = view ?? (await this.api.listMembers(teamId));
     return list.body.members
-      .filter((entry) => entry.userId !== this.userId && servesNewKeys(members, entry))
+      .filter((entry) => entry.userId !== this.userId && (servesNewKeys(members, entry) || !!this.keysInDoubt.get(teamId)?.has(entry.userId)))
       .map((entry) => entry.userId)
       .sort();
   }
@@ -2195,7 +2257,9 @@ export class VaultAccount {
     assertSealable(pub, view.email);
     // The snapshot: the check runs on it, and the list carries it, whatever the server serves later.
     const snapshot = { signPublicKey: toB64url(theirs), publicKey: toB64url(pub), keySig: view.keySig };
-    if (snapshot.signPublicKey === canonicalKey(listed.signPublicKey)) {
+    // The very keys the list holds, put there by someone being removed: nothing to sign then, only to check.
+    const same = snapshot.signPublicKey === canonicalKey(listed.signPublicKey);
+    if (same && !(this.keysInDoubt.get(teamId)?.has(listed.userId) && snapshot.publicKey === canonicalKey(listed.publicKey))) {
       throw new VaultError(ROSTER_INVALID, "This member's signing key hasn't changed: there is nothing to re-confirm");
     }
     const gen = this.lockGen;
@@ -2214,7 +2278,11 @@ export class VaultAccount {
       commit: async () => {
         if (this.lockGen !== gen) throw new VaultLockedError();
         if (!passed) throw new VaultError(CHECK_REQUIRED, "Check the safety number with them before you re-confirm them.");
-        await this.sendReconfirm(teamId, listed.userId, snapshot);
+        if (same) {
+          this.keyNotesOf(teamId).members.set(id, { sign: snapshot.signPublicKey, by: [] });
+          await this.saveCache();
+        } else await this.sendReconfirm(teamId, listed.userId, snapshot);
+        this.keysInDoubt.get(teamId)?.delete(listed.userId);
         this.keyCheckDone(teamId, listed.userId);
       },
     });
@@ -2813,6 +2881,7 @@ export class VaultAccount {
     await this.api.unsuspendMember(teamId, userId);
     await this.exclusive(async () => {
       const set = this.removedMembers.get(teamId);
+      this.keysInDoubt.delete(teamId);
       if (!set?.delete(userId.toLowerCase())) return;
       if (set.size === 0) this.removedMembers.delete(teamId);
       this.view = null;
@@ -3804,6 +3873,7 @@ export class VaultAccount {
       }
       for (const r of cached.removedUnlisted ?? []) this.removedUnlisted.set(r.teamId, new Set(r.userIds));
       for (const r of cached.removedBack ?? []) this.removedBack.set(r.teamId, new Set(r.userIds));
+      for (const n of cached.keyNotes ?? []) this.keyNotes.set(n.teamId, { seq: n.seq, members: new Map(n.members) });
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
@@ -3899,6 +3969,7 @@ export class VaultAccount {
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids.keys()], marks: [...ids.values()] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedBack: [...this.removedBack].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
+      keyNotes: [...this.keyNotes].flatMap(([teamId, n]) => (n.members.size > 0 ? [{ teamId, seq: n.seq, members: [...n.members] }] : [])),
       versionFloors: [...this.floors].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),

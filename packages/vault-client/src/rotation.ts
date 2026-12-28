@@ -97,6 +97,22 @@ export class ReconfirmNeededError extends VaultError {
   }
 }
 
+/**
+ * RECONFIRM_NEEDED for members whose keys in the list were put there by someone this key change removes: with a changed app
+ * those could be keys of their own, and the new team key would go to them (security audit 2026-12-27, twelfth round).
+ */
+export class KeysInDoubtError extends VaultError {
+  constructor(
+    readonly userIds: readonly string[],
+    emails: readonly string[],
+  ) {
+    super(
+      RECONFIRM_NEEDED,
+      `The key of ${emails.join(" and ")} in this team's member list was changed by someone you are removing. Check the safety number with them again under Members, or remove them too if it doesn't match; the team key is changed after that.`,
+    );
+  }
+}
+
 /** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
 const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {
   try {
@@ -155,6 +171,8 @@ export type RotateInput = {
      * encryption key changed. Absent: nobody's, so no key change is taken.
      */
     signKeyChecked?: (entry: RosterMember) => Promise<boolean>;
+    /** Members (lower-case ids) whose listed keys someone being removed put there, and nobody checked since. */
+    inDoubt?: ReadonlySet<string>;
     /**
      * AccountOptions.rotateSignKey: a member's changed encryption key is never taken from the members view. It comes
      * only through a re-confirm (a new signing key) or after the member re-encrypts (the same one).
@@ -283,6 +301,7 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
   const removingEmails: string[] = [];
   /** Members whose new encryption key their own signing key vouches for: the next list carries it. */
   const changedKeys = new Map<string, { publicKey: string; keySig: string }>();
+  const inDoubt: { userId: string; email: string }[] = [];
   for (const m of members.members) {
     if (m.status !== "confirmed") continue;
     if (i.personal && m.userId?.toLowerCase() !== i.userId.toLowerCase()) {
@@ -339,9 +358,11 @@ async function rotateWith(i: RotateInput): Promise<RotateOutcome> {
       recipients.push({ userId: m.userId, publicKey: fromB64url(m.publicKey) });
       continue;
     }
+    if (i.signed?.inDoubt?.has(m.userId.toLowerCase())) inDoubt.push({ userId: m.userId, email: m.email });
     assertSealable(fromB64url(confirmedKey), m.email);
     recipients.push({ userId: m.userId, publicKey: fromB64url(confirmedKey) });
   }
+  if (inDoubt.length > 0) throw new KeysInDoubtError(inDoubt.map((m) => m.userId), inDoubt.map((m) => m.email));
   // Someone this request removes that the server doesn't list (it hides them, or they left) is still listed for the
   // passwords to change: they held the key. Their address isn't known here, so a label stands in for it.
   const seen = new Set(members.members.flatMap((m) => (m.userId && m.status === "confirmed" ? [m.userId.toLowerCase()] : [])));

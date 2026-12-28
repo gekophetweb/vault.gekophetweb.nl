@@ -3,7 +3,7 @@
 - **Date:** 2026-12-26 (eleventh round)
 - **Code:** `develop` at `6a1bbc3` (0.1.45)
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of the findings again and read the code behind them
-- **Status:** findings 1 to 8 are fixed on `feature/security-round-eleven`. Findings 9 and 10 are open. **The live server and the released apps still have all of
+- **Status:** all findings are fixed on `feature/security-round-eleven`. **The live server and the released apps still have all of
   these problems until the fixes are deployed and new versions are built, and this repository is public.**
 
 ## Summary
@@ -79,8 +79,8 @@ disk was actually filled.
 | 6 | Warnings that don't show. On a new device, a server that hides or swaps the user's signing key turns off "someone may be reading this team in your place" (`team-space.ts`, `checkOwnEntry`). The web app's vault page doesn't say that the signing key isn't the user's; Teams and Settings do (`vault.tsx`). | **Fixed:** without a signing key of the user's own, the encryption keys are compared. The vault page has the warning. |
 | 7 | The web app says "Synced" under My vault and All items while a team's change was refused or can't be sent. The extension and Android add all vaults up (`vault.tsx`, `StatusPill`). | **Fixed:** the status at the top is about all vaults and teams, and its list of refused changes too, with the vault's name. |
 | 8 | Slow on purpose. A team member can save 1,000 items with 3,480 addresses each, and the extension's list then takes 27 seconds to open (`url-match.ts`). A 1 MB import file with deeply nested folders freezes the web app for 24 seconds with 500 entries (`import/util.ts`). | **Fixed:** the tab's address is taken apart once, most other addresses are ruled out at a glance, and only the first 500 of an item are compared. A folder is looked up by its parent. Both now take under a second. |
-| 9 | A hostile server can bring an old password back without a warning, by making the device save the item under a new id first and later showing the old one again (`vault.ts`, `moveItemNow`). | Keep a save count for the old id. |
-| 10 | When an admin with a changed app replaces a member's keys in the list, that member's new devices don't show the team at all, and don't say why (`account.ts`, `teams`). Devices that already had the team do warn. | List such a team with the message. |
+| 9 | A hostile server can bring an old password back without a warning, by making the device save the item under a new id first and later showing the old one again (`vault.ts`, `moveItemNow`). | **Fixed:** the save count of the old id is kept, also when the server says it doesn't have the item. Whatever comes back under it is said to be an older version. |
+| 10 | When an admin with a changed app replaces a member's keys in the list, that member's new devices don't show the team at all, and don't say why (`account.ts`, `teams`). Devices that already had the team do warn. | **Fixed:** the vault page, the extension and Android show the message for such a team, without its name, which that device can't read. The team stays closed there. |
 
 Finding 3 could also be called Low, as no full disk was shown. It keeps the rating it had in round ten, because the speed and the consequence are the same.
 

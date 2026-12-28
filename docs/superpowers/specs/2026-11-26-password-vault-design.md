@@ -1159,7 +1159,7 @@ Accepted limit, as before: the server keeps no earlier version of an item, so ju
 
 ## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
 
-Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 14, 19 and 20 of it are open. Findings 4 to 8 of the eleventh round
+Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 4 to 10 of the eleventh round
 (`docs/audits/2026-12-26-security-audit-11.md`) were fixed with it.
 
 - **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
@@ -1194,3 +1194,13 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nul
 - **Addresses and folders others made can't freeze an app:** `matchItem` compares at most 500 addresses of an item, and `ResultBuilder.folder` looks folders up by parent.
 - **Warnings next to errors:** `teamWarnings` has a team's key warning and "someone you removed is a member now", whatever else it reports. The web app's status counts all vaults.
 - **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).
+- **Removing an admin asks for a new check of the keys they changed** (`noteKeys`, `keysPutBy`, `KeysInDoubtError`, code `reconfirm_needed`). Each device notes who put another
+  signing key in whose entry (`CachedTeams.keyNotes`), also through someone whose own key they had changed, or by taking a member out and adding them again. The key change
+  waits until `reconfirm` passed for each of them, which signs nothing when the key stays the same, or until they are removed too. The member's side is "Show your safety
+  number" on the team's page in the web app. Limits: a device that didn't see the change depends on the older lists the server gives it, and people the admin added are not named.
+- **An id the server denied counts as gone** (`DroppedRow.denied`): when a save is answered with "no such item" and goes on under a new id, whatever comes back under the old
+  id is told as older.
+- **A closed team whose list has another key for the user is told** (`VaultAccount.closedWarnings`), also on a device that never opened it.
+- **Server messages are cut to 800 characters before they are cleaned** (`plainServerMessage`).
+- **Each server needs its own master password.** The apps say so (`PASSWORD_PER_SERVER`). Accepted for now: the login key isn't tied to the server, so with the same address and
+  password on two servers, a hostile one of the two can get into the account on the other, though not into the vault.

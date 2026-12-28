@@ -71,8 +71,8 @@ export { SPACE_LIST_MISSING, SPACE_LIST_RESTORED, SPACE_LIST_ROLLBACK, type Vouc
 export { FIRST_LIST_BLOCKED, type BlockedMember, type FirstListDraft, type FirstListEntry } from "./first-list.js";
 export { MEMBER_KEY_UNUSABLE } from "./sealable.js";
 export { MEMBER_CHECK_NEEDED, MEMBER_KEY_MISMATCH, MEMBER_REKEY_NEEDED, MemberCheckNeededError, PERSONAL_VAULT_SHARED, RECONFIRM_NEEDED, ReconfirmNeededError, REMOVAL_UNFINISHED, REMOVED_MEMBER_BACK, REMOVED_MEMBER_LISTED, ROSTER_MISSING, SELF_NOT_IN_ROTATION, TRUSTED_MEMBER_MISSING, DEPARTURE_UNCONFIRMED } from "./rotation.js";
-export { isTeamWarning, teamWarnings } from "./team-warning.js";
-export { DEVICE_UNVOUCHED, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, type TrustState } from "./team-space.js";
+export { CLOSED_TEAM_NAME, PASSWORD_PER_SERVER, isTeamWarning, teamWarnings } from "./team-warning.js";
+export { DEVICE_UNVOUCHED, LISTED_WITH_OTHER_KEYS, TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, type TrustState } from "./team-space.js";
 export { ROSTER_UNTRUSTED, RosterTrust, type RosterListDto, type RosterTrustResult } from "./roster-trust.js";
 export { ADMIN_CANT_CHECK, ASK_SIZES, CHECK_OVERTAKEN, CHECK_REQUIRED, CONFIRM_NOT_STARTED, MEMBER_KEY_UNSIGNED, ROSTER_INVALID, SERVER_OUTDATED, SIGNED_ROSTERS_OFF, TEAM_NOT_SIGNED, type CheckSession } from "./team-check.js";
 export { PASSWORD_CHANGED_ELSEWHERE, PASSWORD_CHANGED_MESSAGE, STALE_CHECK_MS, cacheIsStale } from "./stale-cache.js";

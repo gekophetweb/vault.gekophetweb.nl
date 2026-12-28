@@ -4,7 +4,7 @@ import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
 import { CHECK_REQUIRED, DEPARTURE_UNCONFIRMED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
-import { AdminMemberCheck, AdminReconfirmCheck } from "../components/TeamCheck";
+import { AdminMemberCheck, AdminReconfirmCheck, ShowMyCode } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { ReauthForm } from "../components/ReauthForm";
@@ -150,6 +150,8 @@ function TeamSettings({ team }: { team: TeamView }) {
   // Signed lists on: the confirmed members of a signed team whose check is with this admin (the one who signed the
   // first list holding them, as their own device works it out) are offered it (R38).
   const canCheck = admin && account.signedRosters && team.trustState === "trusted";
+  /** Those of `toReconfirm` whose listed key someone being removed put there. */
+  const inDoubt = account.membersInDoubt(team.id);
   const isMe = (m: Members["members"][number]) => (m.userId ? m.userId === userId : m.email === myEmail);
   // A signed team's roles are the ones in the list this device trusts (the server's may differ, design §5.6.2).
   const listed = account.listedRoles(team.id);
@@ -265,7 +267,13 @@ function TeamSettings({ team }: { team: TeamView }) {
                   {admin && !isMe(m) && m.status === "confirmed" ? null : <span className="hint">{roleLabel(roleOf(m))}</span>}
                   {m.suspended && <span className="hint">Can't open this team any more, but isn't fully removed yet.</span>}
                   {m.status === "accepted" && <span className="hint">Accepted the invite. Waiting to be confirmed.</span>}
-                  {m.userId && toReconfirm.includes(m.userId) && <span className="hint">New account key — check the safety number again</span>}
+                  {m.userId && toReconfirm.includes(m.userId) && (
+                    <span className="hint">
+                      {inDoubt.includes(m.userId)
+                        ? "Someone you are removing changed their key in the member list — check the safety number again. To show their code, they open this team's page in the web app. If it doesn't match, remove them too."
+                        : "New account key — check the safety number again"}
+                    </span>
+                  )}
                   {canCheck && m.userId && toRecheck.includes(m.userId) && <span className="hint">Needs to check with you again</span>}
                 </div>
                 {admin && !isMe(m) && m.userId && (
@@ -400,6 +408,12 @@ function TeamSettings({ team }: { team: TeamView }) {
               void load();
             }}
           />
+        </Block>
+      )}
+
+      {account.signedRosters && account.rotateSignKey && team.trustState === "trusted" && (
+        <Block title="Show your safety number">
+          <ShowMyCode account={account} teamId={team.id} />
         </Block>
       )}
 

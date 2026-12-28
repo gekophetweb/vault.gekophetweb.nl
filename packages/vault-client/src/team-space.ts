@@ -1332,6 +1332,22 @@ export class TeamSpace {
   }
 
   /**
+   * The list trusted here and those it came from, oldest first, as far back as `lists` has them and they open: every step
+   * checked, so nobody but the admins of the time can have made them.
+   */
+  async listsBefore(ctx: ActivateContext, lists: readonly RosterListDto[]): Promise<SignedRoster[]> {
+    const derived = new Map<number, Uint8Array>();
+    const d = this.pending?.wrappedTeamKey ? this.pending : null;
+    const out: SignedRoster[] = [];
+    try {
+      for (let cur = this.roster?.current() ?? null; cur; cur = await this.stepBefore(cur, lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null))) out.unshift(cur);
+      return out;
+    } finally {
+      for (const k of derived.values()) k.fill(0);
+    }
+  }
+
+  /**
    * Who signed the first of `lists` holding each member (user id -> signer), opened with the keys held here (older
    * versions through the key links from the current one). Nothing is verified: it is shown only (R38).
    */

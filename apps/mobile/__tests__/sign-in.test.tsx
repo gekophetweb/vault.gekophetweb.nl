@@ -31,6 +31,11 @@ describe("sign-in", () => {
     expect(screen.getByText("Version 1.2.3")).toBeTruthy();
   });
 
+  it("says that each server needs a master password of its own", async () => {
+    await setup();
+    expect(screen.getByText(/don't use for another Vault server or region/)).toBeTruthy();
+  });
+
   it("signs in with the trimmed email and the password", async () => {
     const { fake } = await setup();
     await fillAndSubmit("  a@b.nl ", "pw");

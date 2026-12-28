@@ -283,6 +283,13 @@ describe("handle", () => {
     expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Team: Ops: about roster_untrusted", said, said] });
   });
 
+  it("says that a team is closed here because its list has another key for the user (security review 2026-12-26, finding 10)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    vi.spyOn(s.account()!, "closedWarnings").mockReturnValue([{ id: "t9", message: "About your key." }]);
+    expect((await ask<PopupState>(s, { type: "state" })).status.warnings).toEqual(["A team that isn't shown here: About your key."]);
+  });
+
   it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

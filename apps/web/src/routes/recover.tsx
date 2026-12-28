@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
+import { PASSWORD_PER_SERVER } from "@vault/vault-client";
 import { AuthShell, FormError } from "../components/AuthShell";
 import { RegionPicker } from "../components/RegionPicker";
 import { SecretInput } from "../components/SecretInput";
@@ -135,6 +136,7 @@ export function RecoverPage() {
                 <label htmlFor="rec-pw">New master password</label>
                 <SecretInput id="rec-pw" value={pw} onChange={setPw} autoComplete="new-password" />
                 <StrengthMeter password={pw} />
+                <p className="hint">{PASSWORD_PER_SERVER}</p>
               </div>
               <div className="field">
                 <label htmlFor="rec-pw2">Repeat new master password</label>

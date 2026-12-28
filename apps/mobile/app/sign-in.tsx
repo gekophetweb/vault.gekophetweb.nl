@@ -8,7 +8,7 @@ import { SIZES, useTheme } from "../src/ui/theme";
 import { currentRegion, useRegions } from "../src/ui/use-regions";
 import { webAppUrl } from "../src/ui/web-links";
 import type { KeyChangeAnswer } from "@vault/vault-client";
-import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED } from "../src/key-question";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_PER_SERVER } from "../src/key-question";
 
 export default function SignInScreen() {
   const { state, session } = useSession();
@@ -97,6 +97,7 @@ export default function SignInScreen() {
             onChangeText={setPw}
             onSubmitEditing={() => void submit()}
           />
+          <Hint>{PASSWORD_PER_SERVER}</Hint>
           {question === KEY_WENT_BACK && (
             <Check
               label="I restored the server from a backup. Use that key."

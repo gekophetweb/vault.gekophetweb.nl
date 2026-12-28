@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useOperator } from "../account";
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { discardQuestion, filterItems, teamWarnings, type DecryptedItem, type RefusedChange, type Vault } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, discardQuestion, filterItems, teamWarnings, type DecryptedItem, type RefusedChange, type Vault } from "@vault/vault-client";
 import { Brand } from "../components/AuthShell";
 import { useDeviceUnvouched } from "../components/DeviceVouch";
 import { FolderTree, buildTree, findFolder, folderOptions, subtreeIds } from "../components/FolderTree";
@@ -356,12 +356,13 @@ export function VaultLayout() {
   /** What is wrong with the list of the user's teams, said whatever the sync pill shows. */
   const listError = account?.spaceListError() ?? null;
   const listWarnings = listError && listError.code !== "network" ? [{ id: "list", name: "Your teams", error: listError }] : [];
+  const closedWarnings = (account?.closedWarnings() ?? []).map((t) => ({ id: `closed:${t.id}`, name: CLOSED_TEAM_NAME, error: { code: "team", message: t.message, at: "" } }));
   const goneNotice = named === undefined && (
     <p key="gone" className="notice notice-warn" role="status">
       The team or vault in this link isn&apos;t available on this device. You&apos;re looking at My vault.
     </p>
   );
-  const warnings = [...listWarnings, ...keyWarnings, ...copyWarnings].map((x) => (
+  const warnings = [...listWarnings, ...closedWarnings, ...keyWarnings, ...copyWarnings].map((x) => (
     <p key={x.id} className="notice notice-warn" role="alert">
       <strong>{x.name}:</strong> {x.error.message}
     </p>

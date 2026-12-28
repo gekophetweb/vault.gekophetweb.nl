@@ -80,6 +80,30 @@ describe("warnings on the vault page", () => {
   });
 });
 
+describe("a team that is closed here because of the user's own keys (11th round, finding 10)", () => {
+  it("is said on the vault page and on the Teams page", async () => {
+    const w = await teamWorld();
+    vi.spyOn(w.session.account!, "closedWarnings").mockReturnValue([{ id: "t9", message: "This team's member list has a key for you that isn't yours." }]);
+    for (const at of ["/vault", "/teams"]) {
+      const { unmount } = renderAt(w.session, at);
+      const said = (await screen.findAllByText(/has a key for you that isn't yours/))[0]!;
+      expect(said.textContent).toMatch(/^A team that isn't shown here:/);
+      unmount();
+    }
+    w.session.dispose();
+  });
+});
+
+describe("a master password for each server (12th round, finding 19)", () => {
+  it("is asked for where a new one is chosen", async () => {
+    const w = await teamWorld();
+    const { unmount } = renderAt(w.session, "/vault/settings");
+    expect(within(await screen.findByRole("region", { name: "Master password" })).getByText(/don't use for another Vault server or region/)).toBeTruthy();
+    unmount();
+    w.session.dispose();
+  });
+});
+
 describe("deleting what can't be opened (12th round, finding 7)", () => {
   it("the trash page says another device may have the good copies, and to sync it first", async () => {
     const w = await teamWorld();

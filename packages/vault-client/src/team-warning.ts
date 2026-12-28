@@ -2,6 +2,16 @@ import { REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK } from "./rotation.js";
 import { ROSTER_UNTRUSTED } from "./roster-trust.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT } from "./team-space.js";
 
+/** What the apps call a team of `VaultAccount.closedWarnings`: its name isn't known here. */
+export const CLOSED_TEAM_NAME = "A team that isn't shown here";
+
+/**
+ * Said where a master password is chosen or typed for a server: with the same address and password on two servers, whoever
+ * runs one of them gets a login that works on the other (security audit 2026-12-27, twelfth round).
+ */
+export const PASSWORD_PER_SERVER =
+  "Use a master password you don't use for another Vault server or region: whoever runs that one could sign in to this account with it.";
+
 const WARNINGS: ReadonlySet<string> = new Set([TEAM_KEY_UNTRUSTED, ROSTER_UNTRUSTED, TEAM_KEY_ANCHOR_MISMATCH, TEAM_TRUST_CONFLICT, REMOVED_MEMBER_BACK]);
 
 /**

@@ -538,6 +538,46 @@ describe("Members (admin) with rotateSignKey: a member's new account key", () =>
   });
 });
 
+describe("keys someone being removed put in the list (12th round, finding 14)", () => {
+  const view = (teamId: string) => ({ teamId, members: [{ userId: B_ID, email: B_EMAIL, role: "member", status: "confirmed" }], invites: [], pendingRemovals: [] }) as never;
+
+  it("the admin is told to check again, and where the member finds their code", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    signed(account);
+    const teamId = await account.createTeam("Ops");
+    trustAs(account, "trusted");
+    vi.spyOn(account, "members").mockResolvedValue(view(teamId));
+    vi.spyOn(account, "membersToReconfirm").mockResolvedValue([B_ID]);
+    vi.spyOn(account, "membersInDoubt").mockReturnValue([B_ID]);
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    expect(await screen.findByText(/Someone you are removing changed their key.*open this team's page in the web app/)).toBeTruthy();
+    expect(screen.queryByText("New account key — check the safety number again")).toBeNull();
+    expect(screen.getByRole("button", { name: `Check again with ${B_EMAIL}` })).toBeTruthy();
+    w.session.dispose();
+  });
+
+  it("a member can show their code to an admin who asks for it", async () => {
+    const w = await teamWorld();
+    const account = w.session.account!;
+    const teamId = await sharedTeam(w, "Ops");
+    signed(account);
+    Object.defineProperty(account, "rotateSignKey", { value: true });
+    trustAs(account, "trusted");
+    vi.spyOn(account, "reconfirmAdmins").mockResolvedValue([{ userId: B_ID, email: B_EMAIL }]);
+    const show = vi.spyOn(account, "showCodeForReconfirm").mockResolvedValue(Object.assign(check(), { admin: { userId: B_ID, email: B_EMAIL } }));
+    const user = userEvent.setup();
+    renderAt(w.session, `/teams/${teamId}/settings`);
+    await user.click(await screen.findByRole("button", { name: "An admin asked me to check" }));
+    await user.click(await screen.findByRole("button", { name: `Show my code to ${B_EMAIL}` }));
+    expect(show).toHaveBeenCalledWith(teamId, B_ID);
+    await typeRight(user);
+    await user.click(await screen.findByRole("button", { name: "Done" }));
+    expect(screen.getByRole("button", { name: "An admin asked me to check" })).toBeTruthy();
+    w.session.dispose();
+  });
+});
+
 describe("Members (admin): someone in the signed list the server doesn't show", () => {
   it("warns, and removes them with a key change only when the admin says so", async () => {
     const w = await teamWorld();

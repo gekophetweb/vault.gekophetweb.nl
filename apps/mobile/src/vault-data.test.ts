@@ -52,6 +52,8 @@ class FakeAccount implements AccountLike {
   signedRosters = false;
   foreignSignKey = false;
   signKeyNotOurs = () => this.foreignSignKey;
+  closed: { id: string; message: string }[] = [];
+  closedWarnings = () => this.closed;
   teamsAwaitingCheck: AccountLike["teamsAwaitingCheck"] = () => [];
   teamsAwaitingReconfirm: AccountLike["teamsAwaitingReconfirm"] = () => [];
   reconfirmAdmins: AccountLike["reconfirmAdmins"] = async () => [];
@@ -362,6 +364,12 @@ describe("VaultData", () => {
     const team = { id: "t", name: "T", unverified: false, vault: new FakeVault([], []), lastError: { code: "conflict", message: "Something else" }, removedBack: ["b"] };
     const d = setup(new FakeAccount(new FakeVault([], []), [team]));
     expect(d.syncStatus()).toMatchObject({ error: "Something else", warnings: [expect.stringMatching(/^Team: T: Someone you removed from this team is a member now/)] });
+  });
+
+  it("syncStatus says that a team is closed here because its list has another key for the user (security review 2026-12-26, finding 10)", () => {
+    const acc = new FakeAccount(new FakeVault([], []));
+    acc.closed = [{ id: "t9", message: "About your key." }];
+    expect(setup(acc).syncStatus().warnings).toEqual(["A team that isn't shown here: About your key."]);
   });
 
   it("syncStatus lists what every vault warns about, next to another vault's sync error", () => {
