@@ -3,7 +3,7 @@
 - **Date:** 2026-12-26 (tenth round)
 - **Code:** `main` at `a78e3e3` (0.1.44), the release that is live
 - **Method:** seven agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** all 12 findings are fixed on `feature/security-round-ten`, with one part of finding 2 left open (see "What was fixed"). **The live server and the released apps (0.1.44) still have these problems until the fixes are deployed and new versions are built, and this repository is public.**
+- **Status:** all 12 findings are fixed on `feature/security-round-ten`, with one part of finding 2 left open (see "What was fixed"). The fixes are in release 0.1.45; the apps up to 0.1.44 still have these problems.
 
 ## Summary
 

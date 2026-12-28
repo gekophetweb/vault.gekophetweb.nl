@@ -3,8 +3,8 @@
 - **Date:** 2026-12-26 (eleventh round)
 - **Code:** `develop` at `6a1bbc3` (0.1.45)
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of the findings again and read the code behind them
-- **Status:** all findings are fixed on `feature/security-round-eleven`. **The live server and the released apps still have all of
-  these problems until the fixes are deployed and new versions are built, and this repository is public.**
+- **Status:** all findings are fixed in release 0.1.46, which the live server runs since 2026-12-28. Apps up to 0.1.45 still have
+  these problems until they are updated.
 
 ## Summary
 

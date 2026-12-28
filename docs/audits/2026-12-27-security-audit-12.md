@@ -3,7 +3,7 @@
 - **Date:** 2026-12-27 (twelfth round)
 - **Code:** `feature/security-round-eleven` at `ec9fc9a`, compared with `main` at `06ec34e`
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again and read the code behind it
-- **Status:** all findings are fixed on `feature/security-round-eleven`, not released yet. For finding 19 that is only a text in the apps. **Most of these problems are also in `main`, and this repository is public.** The column "In `main`" says which.
+- **Status:** all findings are fixed in release 0.1.46, which the live server runs since 2026-12-28. For finding 19 that is only a text in the apps. Apps up to 0.1.45 still have most of these problems until they are updated: the column "In `main`" says which were in `main` at the time of the audit.
 
 ## Summary
 
