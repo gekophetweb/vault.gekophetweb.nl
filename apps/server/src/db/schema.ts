@@ -323,6 +323,11 @@ export const items = pgTable(
     id: uuid("id").primaryKey(),
     ...spaceCols(),
     folderId: uuid("folder_id"),
+    /**
+     * Team items: the size this item had before a smaller save, whose room it keeps for TRASH_DAYS (vault/size.ts); null
+     * when it was never bigger than it is.
+     */
+    reservedSize: integer("reserved_size"),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),

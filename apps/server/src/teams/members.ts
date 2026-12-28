@@ -57,8 +57,8 @@ export type Removal = { outcome: "ok"; wasConfirmed: boolean } | { outcome: "las
  * the change (the admin who demoted, removed or suspended the sender, or the sender leaving), about the sender. So does
  * their hold on the team's writes, which nobody could end otherwise.
  */
-export async function dropInvitesBy(tx: Tx, teamId: string, sender: string, actor: Actor): Promise<void> {
-  await endHold(tx, teamId, sender);
+export async function dropInvitesBy(tx: Tx, teamId: string, sender: string, now: Date, actor: Actor): Promise<void> {
+  await endHold(tx, teamId, sender, now);
   const gone = await tx
     .delete(teamInvites)
     .where(and(eq(teamInvites.teamId, teamId), eq(teamInvites.invitedBy, sender)))
@@ -94,7 +94,7 @@ export async function removeMemberIn(tx: Tx, teamId: string, userId: string, ema
   const wasConfirmed = m.status === "confirmed";
   if (m.role === "admin" && wasConfirmed && !(await hasOtherAdmin(tx, teamId, userId))) return { outcome: "last_admin" };
   await tx.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
-  await dropInvitesBy(tx, teamId, userId, actor);
+  await dropInvitesBy(tx, teamId, userId, now, actor);
   if (wasConfirmed) {
     const [t] = await tx.select({ p: teams.pendingRemovals }).from(teams).where(eq(teams.id, teamId));
     const list = Array.isArray(t?.p) ? (t.p as unknown[]) : [];
@@ -610,7 +610,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ role: b.role })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target)));
-      if (b.role === "member") await dropInvitesBy(t, teamId, target, { userId, req: auditReq(c, deps.config.preloginSecret) });
+      if (b.role === "member") await dropInvitesBy(t, teamId, target, deps.clock(), { userId, req: auditReq(c, deps.config.preloginSecret) });
       // A stale seq or key version throws and rolls the role change back with it. (An unsigned change to a
       // signed team leaves the chain alone: release-A compatibility while the flag is off.)
       if (b.rosterSeq !== undefined && b.rosterEnc !== undefined && b.keyVersion !== undefined) {
@@ -730,7 +730,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
         .update(teamMembers)
         .set({ suspendedAt: on ? deps.clock() : null })
         .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, target), on ? isNull(teamMembers.suspendedAt) : isNotNull(teamMembers.suspendedAt)));
-      if (on) await dropInvitesBy(t, teamId, target, { userId, req: auditReq(c, deps.config.preloginSecret) });
+      if (on) await dropInvitesBy(t, teamId, target, deps.clock(), { userId, req: auditReq(c, deps.config.preloginSecret) });
       await auditIn(t, userId, on ? "team_suspended" : "team_restored", auditReq(c, deps.config.preloginSecret), teamId, { targetUserId: target });
       return true;
     });

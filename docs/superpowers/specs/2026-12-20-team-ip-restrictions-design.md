@@ -58,5 +58,7 @@ Exact wording, layout of the settings block, error mapping in vault-client.
   on the list (security review 2026-12-23: single lookups were counted, so a list of five names was never fully
   checked). Saving a list waits for every new name. When memory is full, names without an answer go first. *Residual:*
   with every place taken, a name not looked up before counts as "no address" for that request.
+- A name with more than 64 addresses of one family counts as having none (`MAX_HOST_ADDRESSES`), and a name nobody asked for
+  in an hour is forgotten (security audit 2026-12-27: thousands of addresses for each of many names stalled the server).
 - A name without a dot is refused: it would find other containers on the Docker network.
 - Accepted risk: whoever controls the name's DNS decides which network gets in. They still need an account in the team.

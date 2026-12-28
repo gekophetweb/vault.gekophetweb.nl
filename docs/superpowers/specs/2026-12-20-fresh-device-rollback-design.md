@@ -99,8 +99,12 @@ signed in; otherwise open the vault there".
 - **The answering device may itself be behind.** The bound is the view of whichever vouched device answered. That is
   not necessarily the newest device: a server can route the question to a device it keeps on a stale view.
 - **The first device of an account trusts on first use.** A server that hides the list and every team from a new
-  device of an established account, until that device vouches for itself, can show old team state later. The user
-  would see an empty account, and teams appearing later show as "unverified" until acknowledged.
+  device of an established account makes it vouch for itself. *(Changed 2026-12-27, twelfth round: it could then send an
+  old list, and the team opened as trusted.)* The device keeps when it did so (`spaceListSelfVouchedAt`). A list with an
+  entry from before that moment that it doesn't have ends it (`endSelfVouch`), also one in the answer to a refused
+  upload: the device is unvouched again and asks. Without a list, teams appearing later show as "unverified" until
+  acknowledged. Items in the account are no sign, as an account without teams has no list. *Residual:* a new device whose
+  clock is behind the old list doesn't notice.
 - **Devices from before this release keep any rolled-back view they already took.**
 - **`vouchSelf` is the user's word.** It is only as good as the user's knowledge that no other device exists.
 - **Forked views of rosters across members stay as before** (signed rosters spec §8).

@@ -28,6 +28,50 @@ export type RosterTrustResult =
   /** The next list is `admin`'s hand-over (design §4.4): not taken until the user checks with them on the new key. */
   | { state: "handover"; admin: string };
 
+/**
+ * Who put the signing key `sign` in a member's entry of a team's list, when it took the place of another one: the admin who
+ * signed that list, and before them whoever had put that admin's own key there. Empty: nobody but the member.
+ */
+export type KeyNote = { sign: string; by: string[] };
+/** The KeyNotes of a team by (lower-case) user id, as of the list `seq`; members without one kept the key they came with. */
+export type KeyNotes = { seq: number; members: Map<string, KeyNote> };
+
+/**
+ * Notes who changed whose signing key in `steps`, lists that each follow from the one before. Someone taken out and put back
+ * with another key counts as changed. An encryption key alone isn't looked at: the member's own signing key vouches for it.
+ * True when a note changed.
+ */
+export function noteKeys(notes: KeyNotes, steps: readonly SignedRoster[]): boolean {
+  const id = (u: string) => u.toLowerCase();
+  let changed = false;
+  for (let i = 1; i < steps.length; i++) {
+    const before = steps[i - 1]!.body;
+    const now = steps[i]!.body;
+    if (now.seq <= notes.seq) continue;
+    const signer = id(now.signer);
+    const signerBy = notes.members.get(signer)?.by ?? [];
+    const had = new Map(before.members.map((m) => [id(m.userId), canonicalKey(m.signPublicKey) ?? ""]));
+    for (const m of now.members) {
+      const u = id(m.userId);
+      const sign = canonicalKey(m.signPublicKey) ?? "";
+      const note = notes.members.get(u);
+      const was = had.get(u) ?? note?.sign;
+      had.delete(u);
+      if (was === undefined || was === sign) continue;
+      notes.members.set(u, { sign, by: u === signer ? (note?.by ?? []) : [...new Set([signer, ...signerBy])] });
+      changed = true;
+    }
+    // Who left: their key stays known, for when they are put back.
+    for (const [u, sign] of had) {
+      if (notes.members.get(u)?.sign === sign) continue;
+      notes.members.set(u, { sign, by: [] });
+      changed = true;
+    }
+  }
+  notes.seq = Math.max(notes.seq, steps.at(-1)?.body.seq ?? 0);
+  return changed;
+}
+
 /** `VaultError` code: the team's member list can't be read or trusted here, or the next one wouldn't follow from it. */
 export const ROSTER_INVALID = "roster_invalid";
 /** `SyncError` code: a signed list was refused (it doesn't follow from the one trusted here); it was not taken. */
@@ -63,6 +107,8 @@ export class RosterTrust {
   private root: TeamTrust | null = null;
   /** `keyCommit` per key version, of every list verified since the root. */
   private readonly commits = new Map<number, string>();
+  /** The lists trusted here one after the other since `takeSteps` was last asked, the one it ended on first. */
+  private steps: SignedRoster[] = [];
   /** The lists the last `adopt` took, oldest first. */
   private taken: SignedRoster[] = [];
   /** Who a step of the last `adopt` took off the list under a new team key (lower-case ids), and the `seq` of that list. */
@@ -88,6 +134,13 @@ export class RosterTrust {
   /** The lists the last `adopt` took, oldest first: each was the team's member list for a while. */
   lastTaken(): readonly SignedRoster[] {
     return this.taken;
+  }
+
+  /** The lists trusted here since the last call, each following from the one before (the first: where that call ended). */
+  takeSteps(): readonly SignedRoster[] {
+    const steps = this.steps;
+    this.steps = steps.slice(-1);
+    return steps;
   }
 
   /**
@@ -126,6 +179,7 @@ export class RosterTrust {
   rootAt(list: SignedRoster, trust: TeamTrust): void {
     this.clear();
     this.cur = list;
+    this.steps = [list];
     this.root = trust;
     this.from = list.body.seq;
     this.commits.set(list.body.keyVersion, list.body.keyCommit);
@@ -134,6 +188,7 @@ export class RosterTrust {
   /** Forgets the trusted list (the team was dropped, or the check changed). */
   clear(): void {
     this.cur = null;
+    this.steps = [];
     this.root = null;
     this.commits.clear();
   }
@@ -209,6 +264,7 @@ export class RosterTrust {
         for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.set(m.userId.toLowerCase(), next.body.seq);
       }
       this.cur = next;
+      this.steps.push(next);
       this.taken.push(next);
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
     }

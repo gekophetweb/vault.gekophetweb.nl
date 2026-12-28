@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { newItemPayload } from "@vault/core";
+import * as shared from "@vault/vault-client";
 import { filterItems, type DecryptedItem } from "@vault/vault-client";
-import { buildList, folderOutline, type ItemRow } from "./views";
+import { REFUSED_SHOWN, buildList, discardQuestion, folderOutline, type ItemRow } from "./views";
 
 let n = 0;
 function row(over: Partial<{ name: string; favorite: boolean; username: string; urls: string[]; folderId: string | null }> = {}): ItemRow {
@@ -155,4 +156,9 @@ describe("search by URL host", () => {
     expect(names(buildList(rows, "evil.example", null, NO_FOLDERS))).toEqual(["x"]);
     expect(names(buildList(rows, "bank", null, NO_FOLDERS))).toEqual([]);
   });
+});
+
+it("the texts and limit for refused changes are those of the other apps", () => {
+  expect(REFUSED_SHOWN).toBe(shared.REFUSED_SHOWN);
+  for (const name of [null, "", "Bank"]) expect(discardQuestion({ name })).toBe(shared.discardQuestion({ name }));
 });

@@ -9,6 +9,11 @@ export const PERSONAL = "personal";
 /** A copy of `vaultLabel` of @vault/vault-client (see the note above): a team can have any name, "My vault" too. */
 export const vaultLabel = (name: string, team: boolean): string => (team ? `Team: ${name}` : name);
 
+/** Copies of `REFUSED_SHOWN` and `discardQuestion` of @vault/vault-client (see the note above). */
+export const REFUSED_SHOWN = 20;
+export const discardQuestion = (r: { name: string | null }): string =>
+  `Discard your version of ${r.name === null ? "this" : `"${r.name || "Untitled"}"`}? This device may have the only good copy of it. It can't be undone.`;
+
 /** One live item of one vault, as the screens use it. */
 export type ItemRow = {
   id: string;

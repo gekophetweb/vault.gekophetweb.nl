@@ -365,6 +365,11 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.put("/space-list", auth, async (c) => {
     const b = await parseBody(c, S.PutSpaceListRequest);
     const userId = c.get("userId");
+    // Before anything is done for it: a refused one costs the database nothing.
+    if (!deps.syncGate!.spendList(userId, c.get("sessionId"), b.enc.length)) {
+      c.header("Retry-After", "600");
+      return fail(c, 429, "rate_limited", "Too many changes to the list of vaults in the last hour");
+    }
     const put = await ownWrite(c, async (tx) => {
       const [u] = await tx.select({ version: users.accountKeyVersion }).from(users).where(eq(users.id, userId)).for("update");
       const bad = u ? accountKeyRefusal(u.version, b.accountKeyVersion) : null;
@@ -389,6 +394,8 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       .where(and(eq(users.id, userId), isNull(users.deletedAt)))
       .limit(1);
     if (!u) return fail(c, 401, "unauthorized", "Authentication required");
+    // The list goes along, so it counts like one in a sync.
+    if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, u.enc?.length ?? 0)) return syncBusy(c);
     return c.json(
       {
         code: "conflict",

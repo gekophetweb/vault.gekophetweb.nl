@@ -118,7 +118,11 @@ function EmptyTrash({ view }: { view: SpaceView }) {
             <label className="check">
               <input type="checkbox" checked={withClosed} onChange={(e) => setWithClosed(e.target.checked)} /> Also delete {those}
             </label>
-            <p className="hint">Your key doesn&apos;t open {closedCount === 1 ? "it" : "them"}: damaged, or put there by someone who had one of your sessions but not your password.</p>
+            <p className="hint">
+              Your key doesn&apos;t open {closedCount === 1 ? "it" : "them"}: damaged, or put there by someone who had one of your sessions but not your
+              password. They can also be your own items that were overwritten, and another device may still have the good copies: open Vault on your other
+              devices first, let them sync, and look here again.
+            </p>
           </div>
         )}
       </ReauthForm>

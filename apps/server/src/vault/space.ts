@@ -94,17 +94,23 @@ export async function itemBytes(tx: Tx, where: SQL | undefined): Promise<number>
   return Number(i?.n ?? 0);
 }
 
+/** The same for folders. */
+export async function folderBytes(tx: Tx, where: SQL | undefined): Promise<number> {
+  const [f] = await tx
+    .select({ n: sql<string>`coalesce(sum(coalesce(octet_length(${folders.nameEnc}), 0) + 256), 0)` })
+    .from(folders)
+    .where(where);
+  return Number(f?.n ?? 0);
+}
+
 /**
  * About what a sync from `base` carries, in bytes (the rows' ciphertext and some room for each row), read without
  * building it: charged before the answer is built (SYNC_BYTES_PER_HOUR, ninth review).
  */
 export async function syncCost(tx: Tx, s: Space, base: number | null): Promise<number> {
   const i = await itemBytes(tx, base !== null ? and(itemsOf(s), gt(items.revision, base)) : itemsOf(s));
-  const [f] = await tx
-    .select({ n: sql<string>`coalesce(sum(coalesce(octet_length(${folders.nameEnc}), 0) + 256), 0)` })
-    .from(folders)
-    .where(base !== null ? and(foldersOf(s), gt(folders.revision, base)) : foldersOf(s));
-  return i + Number(f?.n ?? 0) + (s.kind === "personal" && base !== null ? await movedCost(tx, s.userId, base) : 0);
+  const f = await folderBytes(tx, base !== null ? and(foldersOf(s), gt(folders.revision, base)) : foldersOf(s));
+  return i + f + (s.kind === "personal" && base !== null ? await movedCost(tx, s.userId, base) : 0);
 }
 
 /** An id in `moved`, in bytes. */

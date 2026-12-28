@@ -1,4 +1,4 @@
-import { WRITE_PAUSE_MS, inWriteTurn, syncBusy } from "../security/sync-gate.js";
+import { MY_VAULT, inWriteTurn, pausedWrites, syncBusy, tooManyWrites } from "../security/sync-gate.js";
 import { trimMoves } from "./purge.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -15,6 +15,7 @@ import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
 import { heldAnswer, heldFor } from "../teams/hold.js";
+import { countedSize, reserve } from "./size.js";
 import { lookUpTeams, myTeams, spendTeamList } from "../teams/routes.js";
 import { teamSignature } from "../teams/signed-change.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
@@ -29,6 +30,7 @@ import {
   syncBase,
   syncCost,
   syncQuery,
+  folderBytes,
   itemBytes,
   syncSpace,
   wouldCycle,
@@ -90,14 +92,14 @@ const requireAccountKey = (space: Space, version: number | undefined): void => {
 /**
  * What one account's team items may take on the server, all its teams together (eighth review): each team has
  * QUOTA_CHARS, and one account may create MAX_TEAMS_PER_USER teams. Counted on the account each item is charged to
- * (items.created_by: who created it, or the last to make it bigger, ninth review).
+ * (items.created_by: who created it, or the last to make it bigger than it ever was, ninth and twelfth review).
  */
 export const TEAM_QUOTA_PER_USER = 256 * 1024 * 1024;
 
 /** Bytes of the team items `userId` created, in every team. */
-async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
+export async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
   const [used] = await tx
-    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
+    .select({ n: sql<string>`coalesce(sum(${countedSize}), 0)` })
     .from(items)
     .where(and(eq(items.createdBy, userId), isNotNull(items.teamId)));
   return Number(used?.n ?? 0);
@@ -107,7 +109,7 @@ async function teamBytesBy(tx: Tx, userId: string): Promise<number> {
 async function usage(tx: Tx, space: Space): Promise<{ count: number; used: number }> {
   const [n] = await tx.select({ n: count() }).from(items).where(itemsOf(space));
   const [used] = await tx
-    .select({ n: sql<string>`coalesce(sum(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey})), 0)` })
+    .select({ n: sql<string>`coalesce(sum(${countedSize}), 0)` })
     .from(items)
     .where(itemsOf(space));
   return { count: n?.n ?? 0, used: Number(used?.n ?? 0) };
@@ -186,12 +188,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     teamId: string | undefined,
     fn: (tx: Tx, rev: number, space: Space, now: Date, charge: (bytes: number) => void) => Promise<Reply>,
   ): Promise<Response> => {
-    const key = teamId?.toLowerCase() ?? "personal";
-    const tooMuch = `Too many large changes to ${teamId === undefined ? "your vault" : "this team"} in the last hour`;
-    if (deps.syncGate!.writePaused(c.get("sessionId"), key)) {
-      c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
-      return fail(c, 429, "rate_limited", tooMuch);
-    }
+    const key = teamId?.toLowerCase() ?? MY_VAULT;
+    const tooMuch = tooManyWrites(key);
+    const paused = pausedWrites(deps.syncGate!, c, key);
+    if (paused) return paused;
     const res = await run(c, async (tx) => {
       const opened = await openSpace(tx, c.get("userId"), teamId, clientIp(c));
       if (opened === "unauthorized") throw err(401, "unauthorized", "Authentication required");
@@ -271,7 +271,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           // Charged before the answer is built (ninth review): a full one, a reset or a delta from long ago alike.
           const notesOut = await spendTeamList(tx, deps.syncGate!, userId, c.get("sessionId"));
           if (!notesOut) return "busy" as const;
-          if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, await syncCost(tx, space, syncBase(u, q.since, q.epoch)))) return "busy" as const;
+          // With the vault list, which goes along each time (security audit 2026-12-27, twelfth round).
+          const cost = (await syncCost(tx, space, syncBase(u, q.since, q.epoch))) + (u.spaceListEnc?.length ?? 0);
+          if (!deps.syncGate!.spend(userId, c.get("sessionId"), null, cost)) return "busy" as const;
           const d = await syncSpace(tx, space, u, q.since, q.epoch);
           return {
             revision: u.revision,
@@ -322,20 +324,21 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       const use = await usage(tx, space);
       if (!cur && use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
-      const after =
-        use.used - (cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0) + b.payloadEnc.length + b.wrappedItemKey.length;
-      if (after > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
-      // An item is charged to one account (items.created_by). A save that makes it bigger is charged to whoever saves
+      const size = b.payloadEnc.length + b.wrappedItemKey.length;
+      // What it counted for until now; a team item keeps that when it gets smaller (countedSize).
+      const counted = cur ? Math.max(cur.payloadEnc.length + cur.wrappedItemKey.length, cur.reservedSize ?? 0) : 0;
+      const counts = space.kind === "team" ? Math.max(counted, size) : size;
+      if (counts > counted && use.used - counted + counts > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");
+      // An item is charged to one account (items.created_by). A save that makes it bigger than it was is charged to whoever saves
       // it (ninth review), and the item becomes theirs to count: a member can't fill someone else's quota with their
-      // edits, nor be stopped by the quota of a creator who left or was deleted. Saves that don't grow it change nothing.
+      // edits, nor be stopped by the quota of a creator who left or was deleted. Saves that don't grow it change
+      // nothing, nor does one that puts a good copy back over short junk.
       let chargeTo: string | undefined;
       if (space.kind === "team") {
         const me = c.get("userId");
-        const old = cur ? cur.payloadEnc.length + cur.wrappedItemKey.length : 0;
-        const size = b.payloadEnc.length + b.wrappedItemKey.length;
-        if (!cur || size > old) {
+        if (!cur || size > counted) {
           const mine = !cur || cur.createdBy === me;
-          const adds = mine ? size - old : size;
+          const adds = mine ? size - counted : size;
           if ((await teamBytesBy(tx, me)) + adds > TEAM_QUOTA_PER_USER) return invalid("Invalid request: quota exceeded");
           if (cur && !mine) chargeTo = me;
         }
@@ -348,6 +351,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         revision: rev,
         updatedAt: now,
         ...keyColumn(space),
+        ...(space.kind === "team" ? { reservedSize: reserve(counted, size) } : {}),
         ...(chargeTo ? { createdBy: chargeTo } : {}),
       };
       if (cur) {
@@ -409,7 +413,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
     if (signed instanceof Response) return signed;
     if (b.payloadEnc.length > MAX_PAYLOAD_CHARS) throw new BadBody("Invalid request: payloadEnc");
     const userId = c.get("userId");
-    return run(c, async (tx) => {
+    const key = b.teamId.toLowerCase();
+    const paused = pausedWrites(deps.syncGate!, c, key);
+    if (paused) return paused;
+    const res = await run(c, async (tx) => {
       const mine = await openSpace(tx, userId, undefined, clientIp(c));
       if (typeof mine === "string") return err(401, "unauthorized", "Authentication required");
       const team = await openSpace(tx, userId, b.teamId, clientIp(c));
@@ -452,8 +459,14 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         .returning();
       await tx.insert(spaceMoves).values({ itemId: id, userId, revision: mine.rev, createdAt: now });
       await trimMoves(tx, userId);
+      // Like a save in that team (`write`).
+      if (!deps.syncGate!.spendWrite(userId, c.get("sessionId"), key, await syncCost(tx, team.space, team.rev - 1))) {
+        return err(429, "rate_limited", tooManyWrites(key));
+      }
       return new Reply(200, itemDto(row!));
     });
+    if (res.status === 429 && !res.headers.has("Retry-After")) res.headers.set("Retry-After", "600");
+    return res;
   });
 
   // ---- folders ----
@@ -504,7 +517,10 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (!cur) return notFound();
       if (cur.deletedAt) return new Reply(200, folderDto(cur), false);
       // Nothing is lost with the folder: its direct children move up to its parent (or the root).
-      charge(await itemBytes(tx, and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt))));
+      // Counted first, its subfolders too: refused after the work, every try wrote them all once more (security review
+      // 2026-12-26, eleventh round).
+      const inside = await itemBytes(tx, and(itemsOf(space), eq(items.folderId, id), isNull(items.deletedAt)));
+      charge(inside + (await folderBytes(tx, and(foldersOf(space), eq(folders.parentId, id), isNull(folders.deletedAt)))));
       await tx
         .update(items)
         .set({ folderId: cur.parentId, revision: rev, updatedAt: now })

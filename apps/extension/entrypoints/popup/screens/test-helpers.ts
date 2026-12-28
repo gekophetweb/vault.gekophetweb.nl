@@ -24,6 +24,7 @@ export function popupState(over: Partial<PopupState> = {}): PopupState {
     teamsAwaitingCheck: [],
     teamsAwaitingReconfirm: [],
     deviceUnvouched: false,
+    refused: { changes: [], more: 0 },
     status: { pending: 0, rejected: 0, lastError: null, warnings: [] },
     ...over,
   };

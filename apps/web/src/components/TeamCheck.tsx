@@ -142,6 +142,60 @@ export function MemberReconfirmCheck({
   );
 }
 
+/**
+ * For a member an admin asks to check the safety number again while nothing waits on the member's side: someone being removed
+ * had changed their key in the list (`VaultAccount.membersInDoubt`). Shows their code to the admin they pick.
+ */
+export function ShowMyCode({ account, teamId }: { account: VaultAccount; teamId: string }) {
+  const [admins, setAdmins] = useState<{ userId: string; email: string }[] | null>(null);
+  const [admin, setAdmin] = useState<{ userId: string; email: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (admin) {
+    return (
+      <MemberReconfirmCheck
+        account={account}
+        teamId={teamId}
+        admin={admin}
+        onClose={() => {
+          setAdmin(null);
+          setAdmins(null);
+        }}
+      />
+    );
+  }
+  return (
+    <>
+      <p className="hint">Only needed when an admin of this team asks you to check the safety number with them again.</p>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      {admins?.length === 0 && <p className="hint">This team has no other admin.</p>}
+      <div className="actions">
+        {admins && admins.length > 0 ? (
+          admins.map((a) => (
+            <button key={a.userId} type="button" className="btn" onClick={() => setAdmin(a)}>
+              Show my code to {a.email || "an admin"}
+            </button>
+          ))
+        ) : (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setError(null);
+              account.reconfirmAdmins(teamId).then(setAdmins, (e: unknown) => setError(describeError(e)));
+            }}
+          >
+            An admin asked me to check
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
 /** An admin's check with a member already confirmed (`checkMember`). */
 export function AdminMemberCheck({
   account,

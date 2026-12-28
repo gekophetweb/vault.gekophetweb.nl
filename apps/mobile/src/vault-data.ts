@@ -1,10 +1,11 @@
 import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, unfinishedRemoval } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
 
 export { PERSONAL };
+export type { RefusedRow };
 
 export const PERSONAL_NAME = "My vault";
 export const REJOINED_TEAM_NAME = "A team you were in before";
@@ -29,6 +30,9 @@ export type VaultLike = {
     lastError: { code?: string; message: string } | null;
     warning?: { code: string; message: string } | null;
   };
+  refused(): RefusedChange[];
+  saveRefused(id: string): Promise<void>;
+  discardRejected(id: string): Promise<void>;
   deleteItem(id: string): Promise<void>;
   saveItem(
     id: string | null,
@@ -48,6 +52,8 @@ type SpaceView = {
   vault: VaultLike;
   /** The team's own error (TeamView.lastError): a key refused, a key that couldn't be checked, a warning. */
   lastError?: { code: string; message: string } | null;
+  /** People removed here who are members again (TeamView.removedBack). */
+  removedBack?: readonly string[];
   /** How this phone trusts the team's member list (signed lists on). */
   trustState?: string;
   /** The admin to check with, by email, when the account knows it (R38). */
@@ -82,6 +88,7 @@ const CHECK_WARNINGS = {
 export type AccountLike = {
   personal: VaultLike;
   signKeyNotOurs(): boolean;
+  closedWarnings(): readonly { id: string; message: string }[];
   spaceListError?(): { code: string; message: string } | null;
   /** Every team space (personal vaults included); only the UI splits them by `kind`. */
   teams(): readonly SpaceView[];
@@ -398,10 +405,30 @@ export class VaultData {
 
   /** Moves the item to the trash. The caller syncs soon afterwards. */
   async deleteItem(vault: string, id: string): Promise<void> {
+    await this.usable(vault).deleteItem(id);
+  }
+
+  /** The items and folders the server refused a change of, in every vault. */
+  refusedChanges(): RefusedRow[] {
+    if (!this.account()) return [];
+    return [...this.spaces()].flatMap(([vault, s]) => s.vault.refused().map((r) => ({ ...r, vault, vaultName: vaultLabel(s.name, s.kind === "team") })));
+  }
+
+  /** Saves one of them again, as it is shown. The caller syncs soon afterwards. */
+  async saveRefused(vault: string, id: string): Promise<void> {
+    await this.usable(vault).saveRefused(id);
+  }
+
+  /** Drops one of them: the item is as the server has it again. */
+  async discardRefused(vault: string, id: string): Promise<void> {
+    await this.usable(vault).discardRejected(id);
+  }
+
+  private usable(vault: string): VaultLike {
     if (!this.account()) throw new VaultError("locked", "The vault is locked");
     const s = this.spaces().get(vault);
     if (!s) throw new VaultError("unknown_vault", "That vault is not available");
-    await s.vault.deleteItem(id);
+    return s.vault;
   }
 
   syncStatus(): SyncStatus {
@@ -425,8 +452,9 @@ export class VaultData {
     // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
     // another of the user's devices trusting a different key).
     for (const t of this.account()?.teams() ?? []) {
-      if (!t.unverified && t.lastError && isTeamWarning(t.lastError)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${t.lastError.message}`);
+      if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${w}`);
     }
+    for (const t of this.account()?.closedWarnings() ?? []) warnings.push(`${CLOSED_TEAM_NAME}: ${t.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) error ??= t.lastError.message;
     for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);

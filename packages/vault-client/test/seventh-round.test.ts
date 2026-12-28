@@ -149,7 +149,7 @@ describe("a row whose copies can't be compared", () => {
     await v.sync();
     const again = async (i: string, name: string, editSeq: number) => {
       const row = api.itemRows.get(i)!;
-      api.itemRows.set(i, { ...row, ...(await real.encryptItem(i, newItemPayload({ name, password: "2", editSeq }))), revision: ++api.revision });
+      api.itemRows.set(i, { ...row, ...(await real.encryptItem(i, newItemPayload({ name, password: "2", editSeq, passwordHistory: [{ password: "1", changedAt: "2026-12-25T00:00:00.000Z" }] }))), revision: ++api.revision });
     };
     await again(item, "Odd", 1);
     await again(fine, "Fine", 2);

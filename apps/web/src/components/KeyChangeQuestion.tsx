@@ -43,7 +43,7 @@ export function KeyChangeQuestion({
       </div>
       <label className="check">
         <input type="checkbox" checked={answer.discardChanges === true} onChange={(e) => onChange({ ...answer, discardChanges: e.target.checked })} />
-        I don't have it. Delete those changes.
+        I don't have it. Delete what this device kept from before.
       </label>
     </>
   );

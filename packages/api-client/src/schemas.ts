@@ -479,6 +479,11 @@ export const SyncResponse = z.object({
    * rollback, or a restore from a backup (the epoch the client sent is not the current one).
    */
   reset: z.boolean(),
+  /**
+   * A team's sync: the key version its rows are under, read together with them. With it a device can tell junk someone saved
+   * over an item from a row under a key it doesn't have yet. Absent for My vault, and from an older server.
+   */
+  keyVersion: z.number().int().positive().optional(),
   folders: z.array(FolderDto),
   items: z.array(ItemDto),
 });

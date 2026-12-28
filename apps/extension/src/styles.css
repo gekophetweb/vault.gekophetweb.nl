@@ -441,6 +441,11 @@ select {
   font-size: var(--step--1);
   color: var(--warn);
 }
+.refused-row {
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
 .detail-field {
   display: flex;
   flex-direction: column;
