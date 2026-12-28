@@ -45,7 +45,7 @@ class FakeAccount implements AccountLike {
   listeners = new Set<() => void>();
   constructor(
     public personal: FakeVault,
-    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null; removedBack?: string[] }[] = [],
+    public teamList: { id: string; name: string; since?: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null; removedBack?: string[] }[] = [],
     public rejoined: string[] = [],
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
@@ -128,6 +128,11 @@ describe("VaultData", () => {
       { id: "personal", name: "My vault", kind: "mine" },
       { id: "team1", name: "Crew", kind: "team" },
     ]);
+  });
+
+  it("tells two of the same name apart, and keeps the vault's own name for a rename", () => {
+    const d = setup(new FakeAccount(new FakeVault([]), [{ id: "p", name: "Hobby", since: "2026-12-12", unverified: false, kind: "personal", vault: new FakeVault([]) }]));
+    expect(d.vaultOptions()[1]).toEqual({ id: "p", name: "Hobby (since 2026-12-12)", ownName: "Hobby", kind: "vault" });
   });
 
   it("orders My vault, personal vaults by name, then teams by name", () => {

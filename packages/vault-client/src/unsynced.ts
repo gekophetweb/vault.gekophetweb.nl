@@ -30,6 +30,3 @@ export async function nothingHeld(storage: VaultStorage & { getAccount(userId: s
     return false;
   }
 }
-
-/** A space's name as every screen shows it: a team is marked as one, because its admin can name it "My vault" too. */
-export const vaultLabel = (name: string, team: boolean): string => (team ? `Team: ${name}` : name);

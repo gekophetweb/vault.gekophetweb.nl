@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
-import { isTeamWarning, vaultLabel, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { shownName, teamWarnings, vaultLabel, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { folderOptions } from "./FolderTree";
 
@@ -16,14 +16,17 @@ export function targetNoun(teams: readonly TeamView[]): string {
   return personal && team ? "vault or team" : personal ? "vault" : "team";
 }
 
-/** What a team says about its key (someone else may read what is saved there), where something is about to go into it. */
+/** A team or vault as every screen names it (`shownName`, `vaultLabel`). */
+const labelOf = (t: TeamView): string => vaultLabel(shownName(t), t.kind === "team");
+
+/** Everything a team says about who may read what is saved there (`teamWarnings`), where something is about to go into it. */
 export function TeamKeyWarning({ team }: { team: TeamView | null | undefined }) {
-  if (!team?.lastError || !isTeamWarning(team.lastError)) return null;
-  return (
-    <p className="notice notice-warn" role="alert">
-      <strong>{vaultLabel(team.name, team.kind === "team")}:</strong> {team.lastError.message}
+  if (!team) return null;
+  return teamWarnings(team).map((message) => (
+    <p key={message} className="notice notice-warn" role="alert">
+      <strong>{labelOf(team)}:</strong> {message}
     </p>
-  );
+  ));
 }
 
 /**
@@ -50,13 +53,14 @@ export function MoveToTeam({
   onCancel: () => void;
 }) {
   const id = useId();
-  const [teamId, setTeamId] = useState(teams[0]?.id ?? "");
+  // With more than one the user chooses: what is moved can't be taken back (security audit 2026-12-28, thirteenth round).
+  const [teamId, setTeamId] = useState(teams.length === 1 ? teams[0]!.id : "");
   const [folderId, setFolderId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const team = teams.find((t) => t.id === teamId);
-  const personal = team?.kind === "personal";
   const noun = targetNoun(teams);
+  const personal = team ? team.kind === "personal" : noun === "vault";
   let folders: { id: string; label: string }[];
   try {
     folders = team ? folderOptions(team.vault.folders()) : [];
@@ -94,9 +98,10 @@ export function MoveToTeam({
             setFolderId("");
           }}
         >
+          {!team && <option value="">Choose a {noun}…</option>}
           {teams.map((t) => (
             <option key={t.id} value={t.id}>
-              {vaultLabel(t.name, t.kind === "team")}
+              {labelOf(t)}
             </option>
           ))}
         </select>

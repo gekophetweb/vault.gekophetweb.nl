@@ -33,7 +33,11 @@ export type EditStart = Pick<ItemRow, "id" | "vault" | "revision" | "version" | 
 
 export type FolderRow = { id: string; name: string; parentId: string | null; vault: string };
 
-const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });
+/** A copy of `compareNames` of @vault/core (see the note above): only what a person could tell apart, or it takes too long. */
+const compared = (name: string): string => name.slice(0, 200).replace(/(\p{M}{4})\p{M}+/gu, "$1");
+export const compareNames = (a: string, b: string): number => compared(a).localeCompare(compared(b), undefined, { sensitivity: "base" });
+
+const byName = (a: ItemRow, b: ItemRow) => compareNames(a.payload.name, b.payload.name);
 const byFavouriteThenName = (a: ItemRow, b: ItemRow) => Number(b.payload.favorite) - Number(a.payload.favorite) || byName(a, b);
 
 /** The lower-cased host of a URL-ish string, parsed by hand (as @vault/vault-client's `urlHost`). */
@@ -101,7 +105,7 @@ const byFolderName = (a: { name: string }, b: { name: string }) => {
   const lastA = a.name.startsWith("~");
   const lastB = b.name.startsWith("~");
   if (lastA !== lastB) return lastA ? 1 : -1;
-  return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  return compareNames(a.name, b.name);
 };
 
 /**

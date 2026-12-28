@@ -55,5 +55,6 @@ it("a stolen session's slow, unsigned upload doesn't keep the owner from changin
   expect(r.status).toBe(200);
   expect(over).toBe(false);
   stop();
-  expect((await slow).status).toBe(400);
+  // Without a signature it goes before anything of it is read (security audit 2026-12-28, thirteenth round).
+  expect((await slow).status).toBe(426);
 }, 60_000);

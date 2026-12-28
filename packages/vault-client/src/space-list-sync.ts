@@ -41,11 +41,18 @@ const MAX_EARLIER_PAGES = 64;
  * written by a vouched device after this one asked, so it is at least as new as what that device had then.
  *
  * Both travel as opaque entries (every client keeps them as they are, none reads them as trust): the question
- * `device-check:<nonce>` = `{"c":1,"at":…}` and the answer `device-ack:<nonce>` = `{"a":1,"at":…}`. The server can't
+ * `device-check:<nonce>` = `{"c":1,"at":…}` and the answer `device-ack:<nonce>` = `{"a":1,"v":2,"at":…}`. The server can't
  * write either (the list is encrypted under the account key), nor have answered a nonce made after its replay.
  */
 const CHALLENGE_PREFIX = "device-check:";
 const ACK_PREFIX = "device-ack:";
+/**
+ * The `v` of an answer from an app that notes when it took itself for the account's first device (`selfVouchedAt`). One without
+ * it, from an app before that, says nothing: that device may have been told itself that the account has nothing (security audit
+ * 2026-12-28, thirteenth round). Apps from before it take any answer.
+ */
+const ACK_VERSION = 2;
+const isAnswer = (raw: unknown): boolean => typeof raw === "object" && raw !== null && ((raw as { v?: unknown }).v as number) >= ACK_VERSION;
 
 /**
  * A signing key this account no longer uses travels as the opaque entry `former-sign-key:<b64url public key>` =
@@ -61,7 +68,7 @@ export const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
 export type VouchState = "unknown" | "unvouched" | "vouched";
 
 /** The cache fields of device vouching, spread into CachedTeams with the space list's (see `cacheFields`). */
-export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge" | "spaceListSelfVouchedAt">;
+export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge" | "spaceListSelfVouchedAt" | "spaceListVouchNoted">;
 
 /** What `receive` is told about the first contact. */
 export type ReceiveOptions = {
@@ -218,7 +225,10 @@ export class SpaceListSync {
     // A cache from before vouching that took a list has a history of its own: it is not a fresh device.
     this.vouch = v.spaceListVouch ?? (this.got ? "vouched" : "unknown");
     this.challenge = this.vouch === "unvouched" ? (v.spaceListChallenge ?? null) : null;
-    this.selfVouchedAt = this.vouch === "vouched" ? (v.spaceListSelfVouchedAt ?? null) : null;
+    // An app from before that was noted could have taken itself for the first device without a trace. From here on it counts
+    // as if it did so now: only a list with something older that isn't known here makes it ask after all.
+    const noted = v.spaceListSelfVouchedAt ?? (v.spaceListVouchNoted ? null : this.now());
+    this.selfVouchedAt = this.vouch === "vouched" ? noted : null;
   }
 
   /** The cache fields of the list (see CachedTeams). */
@@ -240,6 +250,7 @@ export class SpaceListSync {
       ...(this.vouch !== "unknown" ? { spaceListVouch: this.vouch } : {}),
       ...(this.challenge !== null ? { spaceListChallenge: this.challenge } : {}),
       ...(this.selfVouchedAt !== null ? { spaceListSelfVouchedAt: this.selfVouchedAt } : {}),
+      ...(this.vouch === "vouched" && this.selfVouchedAt === null ? { spaceListVouchNoted: true as const } : {}),
       spaceList: this.list,
       spaceListVersion: this.accepted,
       ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
@@ -298,12 +309,19 @@ export class SpaceListSync {
   /**
    * A device that took itself for the account's first one, as the server had no list, gets a list with an entry from before
    * that moment which it doesn't have: there was a list, and the server hid it. What it sends now can be as old as it
-   * likes, so another device or the user has to vouch after all (security audit 2026-12-27, twelfth round).
+   * likes, so another device or the user has to vouch after all (security audit 2026-12-27, twelfth round). The same for a
+   * check or a team key from before that moment in an entry that has none here: an invite the server made up puts an entry of
+   * the account's own team here first (security audit 2026-12-28, thirteenth round).
    */
   private endSelfVouch(prev: SpaceList, remote: SpaceList): void {
     if (this.selfVouchedAt === null) return;
     const since = Date.parse(this.selfVouchedAt);
-    if (!Object.entries(remote.entries).some(([id, e]) => !(id in prev.entries) && Date.parse(e.at) <= since)) return;
+    const older = (at: string | undefined) => at !== undefined && Date.parse(at) <= since;
+    const unknown = ([id, e]: [string, SpaceListEntry]): boolean => {
+      const mine = prev.entries[id];
+      return (!mine && older(e.at)) || (!mine?.trust && older(e.trust?.at)) || (!mine?.anchor && older(e.anchor?.at));
+    };
+    if (!Object.entries(remote.entries).some(unknown)) return;
     this.vouch = "unvouched";
     this.selfVouchedAt = null;
   }
@@ -505,7 +523,10 @@ export class SpaceListSync {
         if (firstRun) this.list = this.withLocal(this.list, local);
         this.pending = true;
         // An older list is still the account's own: a fresh device's question in it is answered, from our newer list.
-        if (remote) this.answer(remote);
+        if (remote) {
+          this.endSelfVouch(this.list, remote);
+          this.answer(remote);
+        }
         this.vouchStep(null, opts, false);
         return;
       }
@@ -592,7 +613,7 @@ export class SpaceListSync {
       if (this.vouch === "vouched") this.selfVouchedAt = this.now();
     }
     if (this.vouch === "unvouched") {
-      if (this.challenge !== null && remote && ACK_PREFIX + this.challenge in (remote.opaque ?? {})) {
+      if (this.challenge !== null && isAnswer(remote?.opaque?.[ACK_PREFIX + this.challenge])) {
         this.vouchSelf();
       } else if (this.challenge === null || !(CHALLENGE_PREFIX + this.challenge in (this.list.opaque ?? {}))) {
         this.challenge ??= toB64url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
@@ -608,7 +629,12 @@ export class SpaceListSync {
     for (const id of Object.keys(from.opaque ?? {})) {
       if (!id.startsWith(CHALLENGE_PREFIX)) continue;
       const ack = ACK_PREFIX + id.slice(CHALLENGE_PREFIX.length);
-      if (!(ack in (this.list.opaque ?? {}))) this.addOpaque(ack, { a: 1, at: this.now() });
+      const there = this.list.opaque?.[ack];
+      if (isAnswer(there)) continue;
+      // Later than an answer that doesn't count, so that this one wins every merge.
+      const at = Date.parse(String((there as { at?: unknown } | undefined)?.at));
+      const now = this.clock().getTime();
+      this.addOpaque(ack, { a: 1, v: ACK_VERSION, at: new Date(at >= now ? at + 1 : now).toISOString() });
     }
   }
 
@@ -755,7 +781,10 @@ export class SpaceListSync {
           this.endSelfVouch(prev, remote);
           this.vouchStep(remote, {}, false);
           await this.apply(prev, this.list);
-        } else if (remote) this.answer(remote);
+        } else if (remote) {
+          this.endSelfVouch(this.list, remote);
+          this.answer(remote);
+        }
       }
       return "retry";
     }

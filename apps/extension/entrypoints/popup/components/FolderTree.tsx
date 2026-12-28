@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import type { FolderRow, ListRow as Row, VaultOption } from "../../../src/messages";
-import { compareFolderNames } from "@vault/core";
+import { compareFolderNames, compareNames } from "@vault/core";
 import { vaultLabel } from "@vault/vault-client";
 
 type Node = { key: string; name: string; children: Node[]; items: Row[]; count: number };
@@ -63,7 +63,7 @@ export function folderLabels(folders: readonly FolderRow[]): { id: string; label
     else byParent.set(parent, [f]);
   }
   const below = (parent: string | null, path: string[]) =>
-    [...(byParent.get(parent) ?? [])].sort((a, b) => b.name.localeCompare(a.name)).map((f) => ({ f, path }));
+    [...(byParent.get(parent) ?? [])].sort((a, b) => compareNames(b.name, a.name)).map((f) => ({ f, path }));
   const out: { id: string; label: string }[] = [];
   const todo = below(null, []);
   for (let next = todo.pop(); next; next = todo.pop()) {

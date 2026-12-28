@@ -44,6 +44,7 @@ export function DeviceVouchBanner({ account }: { account: VaultAccount }) {
       <p className="notice notice-warn" role="status">
         Your teams stay closed on this device until another of your devices confirms it. Open the vault on a phone,
         browser or extension where you&apos;re already signed in; this device opens your teams after its next sync.
+        The app there has to be up to date.
       </p>
       {error && (
         <p className="form-error" role="alert">

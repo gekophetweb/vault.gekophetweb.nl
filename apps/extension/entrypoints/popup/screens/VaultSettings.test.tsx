@@ -24,6 +24,15 @@ const state = () =>
   });
 
 describe("VaultSettings", () => {
+  // Security audit 2026-12-28, thirteenth round: "(since …)" tells two of the same name apart, and isn't part of the name.
+  it("the name to change is the vault's own, not the one that tells it apart", () => {
+    const st = state();
+    st.vaults[1] = { id: "p1", name: "Archive (since 2026-12-12)", ownName: "Archive", kind: "personal" };
+    render(<VaultSettings state={st} id="p1" onBack={() => {}} />);
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Archive");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save name" }).disabled).toBe(true);
+  });
+
   it("renames the vault", async () => {
     const user = userEvent.setup();
     render(<VaultSettings state={state()} id="p1" onBack={() => {}} />);

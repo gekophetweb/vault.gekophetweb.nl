@@ -15,6 +15,7 @@ import { emailHash } from "../security/lockout.js";
 import { DEFAULT_RATE_LIMITS, ipRateLimit, sessionRateLimit } from "../security/rate-limit.js";
 import { inWriteTurn, syncBusy } from "../security/sync-gate.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
+import { freeRoomOf } from "../vault/size.js";
 import { IpRestricted, activeMember, blockedByIp, teamAccess } from "./access.js";
 import { endHold, requireNotHeld } from "./hold.js";
 import { appendRoster, requireCurrentKey, requireSigned } from "./rosters.js";
@@ -146,6 +147,7 @@ export async function dropMembershipsIn(tx: Tx, userId: string, email: string, n
       .from(teamMembers)
       .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
     if ((await removeMemberIn(tx, teamId, userId, email, now, { userId, req })).outcome === "last_admin") return false;
+    await freeRoomOf(tx, teamId, userId);
     // Someone an admin was removing (suspended) doesn't get to have left instead: it stays a removal, of them.
     if (m?.suspendedAt) await auditIn(tx, userId, "team_removed", req, teamId, { targetUserId: userId, detail: "account deleted while being removed" });
     else await auditIn(tx, userId, "team_left", req, teamId);
@@ -674,6 +676,7 @@ export function mountMemberRoutes(app: Hono<AuthEnv>, deps: AppDeps): void {
       const r = await removeMemberIn(t, teamId, target, u?.email ?? "", now, { userId, req });
       if (r.outcome === "gone") throw new Stop(nf(c));
       if (r.outcome === "last_admin") throw new Stop(fail(c, 409, "last_admin", "A team needs at least one admin"));
+      await freeRoomOf(t, teamId, target);
       await auditIn(t, userId, self ? "team_left" : "team_removed", req, teamId, self ? undefined : { targetUserId: target });
       return { email: u?.email ?? null };
     });

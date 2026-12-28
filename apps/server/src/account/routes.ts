@@ -544,7 +544,7 @@ export function accountRoutes(deps: AppDeps): Hono<AuthEnv> {
       if (bad) return { res: fail(c, bad.status, bad.code, bad.message), failed: false };
       const emptied = await changeTx(deps, c, u.id, async (tx) => {
         await lockUnchanged(tx, u, c.get("sessionId"));
-        return emptyPersonalTrash(tx, u.id, { itemIds, folderIds }, revision);
+        return emptyPersonalTrash(tx, u.id, deps.clock(), { itemIds, folderIds }, revision);
       });
       if (emptied instanceof Response) return { res: emptied, failed: false };
       const { removed, kept } = emptied;

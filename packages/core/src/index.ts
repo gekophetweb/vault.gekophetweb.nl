@@ -91,6 +91,7 @@ export {
   olderFolderName,
   type FolderName,
 } from "./folder.js";
+export { compareNames } from "./name-order.js";
 export { randomInt } from "./generator/random.js";
 export {
   GeneratorOptionsError,

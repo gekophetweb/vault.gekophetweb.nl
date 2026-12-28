@@ -1,8 +1,8 @@
-import { MATCH_RANK, matchItem, siteOrigin } from "@vault/core";
+import { MATCH_RANK, compareNames, matchItem, siteOrigin } from "@vault/core";
 import { filterItems, type DecryptedItem } from "@vault/vault-client";
 import type { ItemRow, ItemsView, ListRow } from "./messages";
 
-const byName = (a: ItemRow, b: ItemRow) => a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });
+const byName = (a: ItemRow, b: ItemRow) => compareNames(a.payload.name, b.payload.name);
 const byFavouriteThenName = (a: ItemRow, b: ItemRow) =>
   Number(b.payload.favorite) - Number(a.payload.favorite) || byName(a, b);
 

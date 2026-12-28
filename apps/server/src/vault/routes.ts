@@ -1,5 +1,5 @@
 import { MY_VAULT, inWriteTurn, pausedWrites, syncBusy, tooManyWrites } from "../security/sync-gate.js";
-import { trimMoves } from "./purge.js";
+import { trimMoves, wasPurged } from "./purge.js";
 import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -321,6 +321,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       } else {
         if (b.baseRevision !== null) return notFound();
         if (staleKey(space, b.keyVersion)) return conflict(space);
+        if (await wasPurged(tx, space, id)) return conflict(space);
       }
       const use = await usage(tx, space);
       if (!cur && use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
@@ -344,6 +345,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         }
       }
       if (b.folderId !== null && !(await liveFolder(tx, space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
+      const room = space.kind === "team" ? reserve(counted, size) : null;
       const values = {
         folderId: b.folderId,
         wrappedItemKey: b.wrappedItemKey,
@@ -351,7 +353,9 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         revision: rev,
         updatedAt: now,
         ...keyColumn(space),
-        ...(space.kind === "team" ? { reservedSize: reserve(counted, size) } : {}),
+        ...(space.kind === "team" ? { reservedSize: room } : {}),
+        // The room it already kept isn't kept any longer for this save.
+        ...(room !== null && room !== cur?.reservedSize ? { reservedAt: now, reservedBy: c.get("userId") } : {}),
         ...(chargeTo ? { createdBy: chargeTo } : {}),
       };
       if (cur) {
@@ -434,6 +438,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       }
       if (cur.deletedAt || b.baseRevision !== cur.revision) return conflict(mine.space, itemDto(cur));
       if (staleKey(team.space, b.keyVersion)) return conflict(team.space);
+      if (await wasPurged(tx, team.space, id)) return invalid("This item was deleted from the team for good");
       const use = await usage(tx, team.space);
       if (use.count >= MAX_ITEMS_PER_USER) return invalid("Item limit reached");
       if (use.used + b.payloadEnc.length + b.wrappedItemKey.length > QUOTA_CHARS) return invalid("Invalid request: quota exceeded");

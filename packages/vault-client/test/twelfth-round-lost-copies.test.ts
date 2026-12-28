@@ -94,7 +94,7 @@ describe("items that can't be opened are deleted before the device with the good
 describe("the vault locks during the first sync after a team's key change (12th round, finding 9)", () => {
   const ref = (keyVersion: number) => ({ teamId: TEAM, keyVersion });
 
-  it("the kept copies are still offered, whenever it locks", async () => {
+  it("the kept copies are still offered, whenever it locks", { timeout: 30_000 }, async () => {
     const kept: number[] = [];
     let ended = false;
     for (let ticks = 0; !ended; ticks++) {

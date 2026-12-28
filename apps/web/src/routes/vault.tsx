@@ -569,7 +569,8 @@ export function VaultLayout() {
             {notices}
             <ItemList
               items={matching}
-              unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported) : []}
+              unsupported={folder === "all" && !q ? shown.flatMap((s) => s.unsupported.filter((u) => u.deletedAt === null).map((u) => ({ ...u, space: s.id }))) : []}
+              onTrashUnsupported={(u) => run(async () => shown.find((s) => s.id === u.space)?.vault.deleteItem(u.id))}
               selectedId={openKey}
               search={listSearch}
               spaceOf={all ? (i) => spaceOfItem.get(i)?.label : undefined}

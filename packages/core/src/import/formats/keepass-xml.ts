@@ -95,7 +95,8 @@ export async function parseKeepassXml(input: string | Uint8Array, opts?: ParseOp
 
   const b = new ResultBuilder(limits);
 
-  const visit = (group: Node, path: string[]): void => {
+  // By the folder's id: looking up a long path for each entry took seconds (security audit 2026-12-28, thirteenth round).
+  const visit = (group: Node, folder: string | undefined): void => {
     for (const rawEntry of asArray(group.Entry)) {
       const strings = new Map<string, { value: string; hidden: boolean }>();
       const extraUrls: string[] = [];
@@ -123,7 +124,7 @@ export async function parseKeepassXml(input: string | Uint8Array, opts?: ParseOp
           return value === "" ? [] : [{ name: key, value, hidden: isProtected(so?.Value) }];
         }),
       };
-      b.add(buildPayload(draft), b.folder(path));
+      b.add(buildPayload(draft), folder);
     }
     for (const sub of asArray(group.Group)) {
       const g = asObject(sub);
@@ -134,16 +135,14 @@ export async function parseKeepassXml(input: string | Uint8Array, opts?: ParseOp
         b.warn(`Recycle Bin skipped (${countEntries(g)} deleted item(s) not imported)`);
         continue;
       }
-      const next = [...path, gname || "Unnamed"];
-      b.folder(next);
-      visit(g, next);
+      visit(g, b.folderIn(folder, gname || "Unnamed"));
     }
   };
 
   try {
     for (const rootGroup of asArray(rootNode.Group)) {
       const g = asObject(rootGroup);
-      if (g) visit(g, []);
+      if (g) visit(g, undefined);
     }
   } catch (e) {
     if (e instanceof RangeError) throw new ImportError("The file is nested too deeply");

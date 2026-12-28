@@ -12,7 +12,10 @@ export function TrashPage() {
   const view = useCurrentSpace();
   const [error, setError] = useState<string | null>(null);
   if (!view) return null;
-  const deleted = filterItems(view.items, "", { includeDeleted: true })
+  const deleted = [
+    ...filterItems(view.items, "", { includeDeleted: true }).map((i) => ({ id: i.id, deletedAt: i.deletedAt, name: i.payload.name || "Untitled", username: i.payload.username })),
+    ...view.unsupported.map((u) => ({ id: u.id, deletedAt: u.deletedAt, name: "An item that can't be opened here", username: "" })),
+  ]
     .filter((i) => i.deletedAt !== null)
     .sort((a, b) => (b.deletedAt ?? "").localeCompare(a.deletedAt ?? ""));
 
@@ -34,9 +37,9 @@ export function TrashPage() {
             return (
               <li key={i.id}>
                 <div>
-                  <strong>{i.payload.name || "Untitled"}</strong>
+                  <strong>{i.name}</strong>
                   <span className="hint">
-                    {i.payload.username ? `${i.payload.username}. ` : ""}Deleted for good on {purge.toLocaleDateString()}
+                    {i.username ? `${i.username}. ` : ""}Deleted for good on {purge.toLocaleDateString()}
                   </span>
                 </div>
                 <button

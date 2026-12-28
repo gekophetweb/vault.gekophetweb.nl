@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { compareNames } from "@vault/core";
 import type { DecryptedItem } from "@vault/vault-client";
 import { linkableItems, rowProblems, sameService, type LinkChoice, type LinkRow } from "../totp-link";
 
@@ -31,7 +32,7 @@ export function LinkAccounts({
   onChange: (rows: LinkRow[]) => void;
 }) {
   const live = useMemo(
-    () => linkableItems(items).sort((a, b) => a.payload.name.localeCompare(b.payload.name)),
+    () => linkableItems(items).sort((a, b) => compareNames(a.payload.name, b.payload.name)),
     [items],
   );
   const byId = useMemo(() => new Map(live.map((i) => [i.id, i])), [live]);

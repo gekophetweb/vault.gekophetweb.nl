@@ -66,6 +66,44 @@ function toPayload(d: Draft, item: DecryptedItem | null): ItemPayload {
   });
 }
 
+/** What can be done with an item this app can't open: into the trash and back (security audit 2026-12-28, thirteenth round). */
+function UnopenedItem({ view, item }: { view: SpaceView; item: SpaceView["unsupported"][number] }) {
+  const session = useSession();
+  const [error, setError] = useState<string | null>(null);
+  const act = async (what: (id: string) => Promise<void>) => {
+    setError(null);
+    try {
+      await what(item.id);
+      session.noteWrite();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  };
+  return (
+    <>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      <p>
+        {item.deletedAt === null ? (
+          <button type="button" className="btn btn-quiet danger" onClick={() => void act((i) => view.vault.deleteItem(i))}>
+            Move to trash
+          </button>
+        ) : (
+          <>
+            It is in the trash.{" "}
+            <button type="button" className="btn btn-small" onClick={() => void act((i) => view.vault.restoreItem(i))}>
+              Restore
+            </button>
+          </>
+        )}
+      </p>
+    </>
+  );
+}
+
 function TotpEditor({ value, onChange }: { value: TotpConfig | undefined; onChange: (v: TotpConfig | undefined) => void }) {
   const id = useId();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -329,6 +367,7 @@ function ItemEditor({ id }: { id: string | null }) {
               ? "It could not be decrypted on this device. It stays in your vault unchanged."
               : "It may have been deleted on another device."}
         </p>
+        {view && unsupported && <UnopenedItem view={view} item={unsupported} />}
         <Link to={{ pathname: "/vault", search: location.search }}>Back to the list</Link>
       </section>
     );

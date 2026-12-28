@@ -270,7 +270,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                   {m.userId && toReconfirm.includes(m.userId) && (
                     <span className="hint">
                       {inDoubt.includes(m.userId)
-                        ? "Someone you are removing changed their key in the member list — check the safety number again. To show their code, they open this team's page in the web app. If it doesn't match, remove them too."
+                        ? "Someone you are removing, or who has left, changed their key in the member list — check the safety number again. To show their code, they open this team's page in the web app. If it doesn't match, remove them too."
                         : "New account key — check the safety number again"}
                     </span>
                   )}

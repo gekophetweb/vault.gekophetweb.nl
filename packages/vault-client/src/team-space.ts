@@ -32,7 +32,7 @@ import {
   type RosterTrustResult,
 } from "./roster-trust.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { DroppedRow, ForkMark, HandoverMark, ListLinks, VaultStorage } from "./storage.js";
+import type { CachedVault, DroppedRow, ForkMark, HandoverMark, ListLinks, RenamedMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
 
 /** How many lists back from the trusted one are remembered (TeamSpace.links): more than an admin plausibly adds in a row. */
@@ -121,6 +121,8 @@ export type ActivateContext = {
 
 /** SyncError code: no other device confirmed this device's view of the account yet; the team waits (closed). */
 export const DEVICE_UNVOUCHED = "device_unvouched";
+/** How long a team's new name is said. */
+const RENAMED_SHOWN_MS = 7 * 86_400_000;
 const DEVICE_UNVOUCHED_MESSAGE =
   "This device hasn't been confirmed by another of your devices yet. Open the vault on another device (or confirm you have none) to open this team here.";
 
@@ -264,6 +266,15 @@ export class TeamSpace {
   /** The key version the vault was last handed (null: not since it was opened or unlocked). */
   vaultVersion: number | null = null;
   name = "";
+  /** What `name` was opened from; null until it was, and after a lock. */
+  private named: { nameEnc: string; keyVersion: number } | null = null;
+  /**
+   * The name before an admin gave the team another one: said for a while (TeamView.renamedFrom), as the new one can be that of
+   * another team of the user (security audit 2026-12-28, thirteenth round). Persisted (CachedTeams.renamed), encrypted as it was.
+   */
+  renamed: RenamedMark | null = null;
+  /** The name in `renamed`; null when there is none or it can't be opened. */
+  formerName: string | null = null;
   /** Why the last key rotation, or opening or verifying the team key, failed; null after a success. */
   lastError: SyncError | null = null;
   /**
@@ -490,7 +501,7 @@ export class TeamSpace {
       if (this.anchorMismatch || this.trustState === "conflict" || this.selfConflict || this.handover !== null || this.closedForCheck()) {
         // Closed on this device: nothing is synced or written under a key the account doesn't trust.
         this.closeVault();
-        this.name = key && this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc).catch(() => "") : "";
+        await this.openName(key, version, ctx.clock()).catch(() => void (this.name = ""));
         return;
       }
       if (!key) {
@@ -526,7 +537,7 @@ export class TeamSpace {
         await this.vault.unlock(teamCrypto(key, ref), { previous: this.previousCryptos(version) });
         this.vaultVersion = version;
       }
-      this.name = this.dto.nameEnc ? await decryptTeamName(key, ref, this.dto.nameEnc) : "";
+      await this.openName(key, version, ctx.clock());
       if (this.lastError?.code === "team_key") this.lastError = null;
     } catch (err) {
       if (err instanceof VaultLockedError) return;
@@ -536,6 +547,43 @@ export class TeamSpace {
           ? { code: err.code, message: err.message, at }
           : { code: "client_error", message: err instanceof Error ? err.message : String(err), at };
     }
+  }
+
+  /** Opens the team's name, and notes what it was when it is another one than this device showed before. */
+  private async openName(key: Uint8Array | undefined, keyVersion: number, now: Date): Promise<void> {
+    const enc = this.dto.nameEnc;
+    const name = key && enc ? await decryptTeamName(key, { teamId: this.id, keyVersion }, enc) : "";
+    const before = this.named;
+    if (before && enc && this.name !== "" && name !== this.name) {
+      // The first name the user knew stays the one that is said, also after more changes.
+      if (this.renamed === null) {
+        this.renamed = { ...before, at: now.toISOString() };
+        this.formerName = this.name;
+      } else this.renamed = { ...this.renamed, at: now.toISOString() };
+    }
+    this.name = name;
+    this.named = key && enc ? { nameEnc: enc, keyVersion } : null;
+    if (this.renamed === null) return;
+    if (this.formerName === null) {
+      const old = this.keys.get(this.renamed.keyVersion);
+      const ref = { teamId: this.id, keyVersion: this.renamed.keyVersion };
+      this.formerName = old ? await decryptTeamName(old, ref, this.renamed.nameEnc).catch(() => null) : null;
+    }
+    if (this.formerName === name || !(Date.parse(this.renamed.at) > now.getTime() - RENAMED_SHOWN_MS)) this.nameKnown();
+  }
+
+  /** Nothing to say about the name (any more). */
+  nameKnown(): void {
+    this.renamed = null;
+    this.formerName = null;
+  }
+
+  /** The name this device itself gave the team. */
+  setName(name: string, nameEnc: string): void {
+    this.dto = { ...this.dto, nameEnc };
+    this.name = name;
+    this.named = { nameEnc, keyVersion: this.version };
+    this.nameKnown();
   }
 
   /**
@@ -1760,10 +1808,11 @@ export class TeamSpace {
   /**
    * Wipes this team from the device once the account has dropped it from its list: the cached space
    * first, then the vault (closed: it writes nothing more) and the keys. Storage is cleared before
-   * the vault is closed, so even the vault's own listeners only ever see it gone.
+   * the vault is closed, so even the vault's own listeners only ever see it gone. `kept`: what stays there instead.
    */
-  async wipe(storage: VaultStorage, userId: string): Promise<void> {
-    await storage.removeSpace(userId, this.id);
+  async wipe(storage: VaultStorage, userId: string, kept: CachedVault | null = null): Promise<void> {
+    const clear = () => (kept ? storage.save(userId, this.id, kept) : storage.removeSpace(userId, this.id));
+    await clear();
     const vault = this.vault;
     vault?.close();
     this.lock();
@@ -1775,6 +1824,7 @@ export class TeamSpace {
     this.handover = null;
     this.links = null;
     this.fork = null;
+    this.renamed = null;
     this.partner = null;
     this.selfConflict = false;
     this.roster = null;
@@ -1784,7 +1834,7 @@ export class TeamSpace {
     if (vault) {
       // A save already in flight may have recreated the slot.
       await vault.idle();
-      await storage.removeSpace(userId, this.id);
+      await clear();
     }
   }
 
