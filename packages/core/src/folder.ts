@@ -1,6 +1,7 @@
 import { decrypt, encrypt, type EncString } from "./crypto/aead.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
 import { countOrder } from "./item.js";
+import { compareNames } from "./name-order.js";
 
 /** Internal (vector generation only): not exported from index. Changing it locks users out. */
 export const folderAad = (folderId: string) => utf8("folder:" + folderId);
@@ -61,5 +62,5 @@ export function compareFolderNames(a: string, b: string): number {
   const lastA = a.startsWith(FOLDER_LAST_PREFIX);
   const lastB = b.startsWith(FOLDER_LAST_PREFIX);
   if (lastA !== lastB) return lastA ? 1 : -1;
-  return a.localeCompare(b, undefined, { sensitivity: "base" });
+  return compareNames(a, b);
 }

@@ -108,10 +108,14 @@ export class KeysInDoubtError extends VaultError {
   ) {
     super(
       RECONFIRM_NEEDED,
-      `The key of ${emails.join(" and ")} in this team's member list was changed by someone you are removing. Check the safety number with them again under Members, or remove them too if it doesn't match; the team key is changed after that.`,
+      `The key of ${emails.join(" and ")} in this team's member list was changed by someone you are removing, or who has left. Check the safety number with them again under Members, or remove them too if it doesn't match; the team key is changed after that.`,
     );
   }
 }
+
+/** The warning for a member whose key in the list was put there by someone who has left since (`VaultAccount.membersInDoubt`). */
+export const KEYS_LEFT_BEHIND_MESSAGE =
+  "Someone who has left this team had changed another member's key in the member list, so they may still be able to read the team. Check the safety number with that member again under Members, or remove them if it doesn't match.";
 
 /** True when `signPublicKey` (b64url) signed `publicKey` as `userId`'s encryption key (keySig). */
 const vouched = (signPublicKey: string, userId: string, publicKey: string, keySig: string): boolean => {

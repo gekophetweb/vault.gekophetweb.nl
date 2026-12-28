@@ -1,4 +1,4 @@
-import { REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK } from "./rotation.js";
+import { KEYS_LEFT_BEHIND_MESSAGE, REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK } from "./rotation.js";
 import { ROSTER_UNTRUSTED } from "./roster-trust.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT } from "./team-space.js";
 
@@ -25,7 +25,15 @@ export const isTeamWarning = (e: { code: string } | null | undefined): boolean =
  * What an app says about a team whatever else is wrong: its warning, and that someone who was removed is a member again. A
  * team shows one error at a time, so that one could be behind any other (security audit 2026-12-27, twelfth round).
  */
-export function teamWarnings(t: { lastError?: { code: string; message: string } | null; removedBack?: readonly string[] }): string[] {
-  const own = t.lastError && isTeamWarning(t.lastError) ? [t.lastError.message] : [];
-  return t.removedBack?.length && t.lastError?.code !== REMOVED_MEMBER_BACK ? [...own, REMOVED_BACK_MESSAGE] : own;
+export function teamWarnings(t: { lastError?: { code: string; message: string } | null; removedBack?: readonly string[]; renamedFrom?: string; keysLeftBehind?: boolean }): string[] {
+  return [
+    ...(t.lastError && isTeamWarning(t.lastError) ? [t.lastError.message] : []),
+    ...(t.removedBack?.length && t.lastError?.code !== REMOVED_MEMBER_BACK ? [REMOVED_BACK_MESSAGE] : []),
+    ...(t.keysLeftBehind ? [KEYS_LEFT_BEHIND_MESSAGE] : []),
+    ...(t.renamedFrom !== undefined ? [renamedMessage(t.renamedFrom)] : []),
+  ];
 }
+
+/** A team got another name: its admin can take that of another team of the user (security audit 2026-12-28, thirteenth round). */
+const renamedMessage = (from: string): string =>
+  `This team was called “${from.length > 100 ? `${from.slice(0, 100)}…` : from}” until an admin changed its name. Check that it's the team you mean before you save something in it.`;

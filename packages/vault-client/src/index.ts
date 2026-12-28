@@ -109,5 +109,6 @@ export {
   type RotateAccountKeyInput,
   type RotatedAccount,
 } from "./account-rekey.js";
-export { nothingHeld, unsyncedCount, vaultLabel, type OpenVaults } from "./unsynced.js";
+export { nothingHeld, unsyncedCount, type OpenVaults } from "./unsynced.js";
+export { shownName, vaultLabel } from "./shown-name.js";
 export { REFUSED_SHOWN, discardQuestion, type RefusedRow } from "./refused.js";

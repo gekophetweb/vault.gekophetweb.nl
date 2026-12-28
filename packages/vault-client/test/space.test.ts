@@ -237,7 +237,7 @@ describe("stale key version", () => {
     expect(a.status()).toMatchObject({ pending: 0, rejected: 1 });
     expect(a.rejected()).toEqual([{ id: y, op: "putItem", message: STALE_KEY_MESSAGE, at: expect.any(String) }]);
     // Its row stays in the cache as it was (localOnly overlay), listed as unreadable rather than hidden.
-    expect(a.unsupported()).toEqual([{ id: y, reason: "decrypt" }]);
+    expect(a.unsupported()).toEqual([{ id: y, reason: "decrypt", deletedAt: null }]);
     await a.sync();
     expect(api.itemRows.has(y)).toBe(false);
     expect(a.rejected()).toHaveLength(1);

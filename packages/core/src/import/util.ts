@@ -61,23 +61,25 @@ export class ResultBuilder {
 
   /** The tempId of the folder at `path` (nested), creating missing ancestors. An empty path gives undefined. */
   folder(path: string[]): string | undefined {
-    const parts = path.map((p) => p.trim()).filter((p) => p !== "");
-    let parent: string | undefined;
-    for (const name of parts) {
-      // By its parent, not by the whole path: that took minutes for very deep folders (security review 2026-12-26, eleventh round).
-      const key = `${parent ?? ""}\u0000${name}`;
-      let id = this.folderKeys.get(key);
-      if (id === undefined) {
-        if (this.result.folders.length >= this.limits.maxFolders) {
-          throw new ImportError(`Too many folders: an import can hold at most ${this.limits.maxFolders} folders`);
-        }
-        id = `f${this.nextFolder++}`;
-        this.folderKeys.set(key, id);
-        this.result.folders.push({ tempId: id, name, ...(parent ? { parentTempId: parent } : {}) });
+    return path.reduce<string | undefined>((parent, name) => this.folderIn(parent, name), undefined);
+  }
+
+  /** The tempId of folder `name` in the folder `parent`, created if it is new. Without a name it is `parent` itself. */
+  folderIn(parent: string | undefined, name: string): string | undefined {
+    name = name.trim();
+    if (name === "") return parent;
+    // By its parent, not by the whole path: that took minutes for very deep folders (security review 2026-12-26, eleventh round).
+    const key = `${parent ?? ""}\u0000${name}`;
+    let id = this.folderKeys.get(key);
+    if (id === undefined) {
+      if (this.result.folders.length >= this.limits.maxFolders) {
+        throw new ImportError(`Too many folders: an import can hold at most ${this.limits.maxFolders} folders`);
       }
-      parent = id;
+      id = `f${this.nextFolder++}`;
+      this.folderKeys.set(key, id);
+      this.result.folders.push({ tempId: id, name, ...(parent ? { parentTempId: parent } : {}) });
     }
-    return parent;
+    return id;
   }
 
   add(payload: ItemPayload, folderTempId?: string): void {
