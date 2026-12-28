@@ -423,16 +423,49 @@ describe("team key rotation", () => {
     expect((await first).status).toBe(200);
   });
 
-  it("a key change can't make an item bigger: it re-encrypts the same bytes (ninth review)", async () => {
+  it("an item that comes back bigger is charged like a save: to the admin, up to their quota (ninth and eleventh review)", async () => {
     const w = await world();
-    const { body } = await build(w, w.admin, w.team);
-    const items = body.items as { payloadEnc: string }[];
-    items[0]!.payloadEnc += "A".repeat(4_000);
-    const r = await w.rotate(w.admin, body);
+    const grown = async () => {
+      const { body } = await build(w, w.admin, w.team);
+      const items = body.items as { id: string; payloadEnc: string }[];
+      items[0]!.payloadEnc += "A".repeat(4_000);
+      return { body, id: items[0]!.id };
+    };
+    // The admin is at their limit through items of theirs elsewhere.
+    const others: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const other = uuid();
+      others.push(other);
+      await db.sql`insert into teams (id) values (${other})`;
+      await db.sql`insert into items (id, team_id, key_version, created_by, wrapped_item_key, payload_enc, revision)
+        values (${uuid()}, ${other}, 1, ${w.admin.userId}, 'k', repeat('x', 64 * 1024 * 1024 - 1024), 1)`;
+    }
+    const before = await db.sql`select key_version, revision from teams where id = ${w.team.id}`;
+    const r = await w.rotate(w.admin, (await grown()).body);
     expect(r.status).toBe(400);
     expect(((await r.json()) as { message: string }).message).toContain("quota");
-    // The same body without the growth goes through.
-    expect((await w.rotate(w.admin, (await build(w, w.admin, w.team)).body)).status).toBe(200);
+    expect(await db.sql`select key_version, revision from teams where id = ${w.team.id}`).toEqual(before);
+    // With room it goes through. Junk a member saved over an item is short, and the good copy a device still has isn't:
+    // refused, that member could never be removed completely.
+    await db.sql`delete from items where team_id in ${db.sql(others)}`;
+    const { body, id } = await grown();
+    await db.sql`update items set created_by = ${w.member.userId} where id = ${id}`;
+    expect((await w.rotate(w.admin, body)).status).toBe(200);
+    expect((await db.sql`select created_by from items where id = ${id}`)[0]!.created_by).toBe(w.admin.userId);
+  });
+
+  it("a key change that makes nothing bigger isn't held up by the admin's quota", async () => {
+    const w = await world();
+    const { body } = await build(w, w.admin, w.team);
+    for (let i = 0; i < 4; i++) {
+      const other = uuid();
+      await db.sql`insert into teams (id) values (${other})`;
+      await db.sql`insert into items (id, team_id, key_version, created_by, wrapped_item_key, payload_enc, revision)
+        values (${uuid()}, ${other}, 1, ${w.admin.userId}, 'k', repeat('x', 64 * 1024 * 1024), 1)`;
+    }
+    const owners = await db.sql`select id, created_by from items where team_id = ${w.team.id} order by id`;
+    expect((await w.rotate(w.admin, body)).status).toBe(200);
+    expect(await db.sql`select id, created_by from items where team_id = ${w.team.id} order by id`).toEqual(owners);
   });
 
   it("a key change upload that falls behind its pace is cut off early, and frees its place (ninth review)", async () => {

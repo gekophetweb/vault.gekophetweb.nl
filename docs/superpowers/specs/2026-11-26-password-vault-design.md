@@ -1138,3 +1138,69 @@ Extension:
 - **A page a site isolates with a sandbox header isn't filled:** its address is the site's, but its own origin is `null`.
 
 Accepted limit: the server keeps no earlier version of an item, so junk saved over one is only repaired by a device that still has it.
+
+## Security review changes, 2026-12-26, eleventh round: Vault and Teams
+
+Report: `docs/audits/2026-12-26-security-audit-11.md`. No migration. Findings 4 to 10 of it are open.
+
+- **Junk saved over an item is repaired in teams and extra vaults too.** `GET /teams/:id/sync` names the `keyVersion` its rows are under, read together with
+  them. A row under the key a device holds, which that key doesn't open, is junk: the held copy is sent again (`judge`, `sameKey`). Under another version, or
+  when an older server names none, the held copy only stays (`unreadable_copy`), as it may be a newer row under a key still to come.
+- **A trashed item is repaired as well** (changes the note at `sendAgain`): restored, saved and trashed again, as the server takes no save of a trashed one. A trash or restore
+  the user queued decides where it ends up.
+- **Good copies survive a key change made elsewhere.** The items a device held before an account-key change go along, sealed under the new key, until its next sync
+  (`CachedVault.former`); in a team, those its older team keys open. Where the server then has a row the current key doesn't open, the held copy becomes a refused write
+  (`recoverFormer`, `OLDER_KEY_COPY_MESSAGE`). It is never sent without the user: whoever had the older key could have made it.
+- **An item may come back bigger from a team's key change** (changes the ninth round's rule). More than `ROTATE_ITEM_SLACK` is charged to the admin like a save
+  (`TEAM_QUOTA_PER_USER`), and the item becomes theirs to count. Refusing it let a member with short junk keep the key from changing.
+- **Deleting a folder counts its subfolders before the work,** and all teams and extra vaults of an account (since the twelfth round not My vault) share `WRITTEN_BYTES_PER_HOUR` on top of the limit for each.
+
+Accepted limit, as before: the server keeps no earlier version of an item, so junk is only repaired by a device that still has the item.
+
+## Security audit changes, 2026-12-27, twelfth round: Vault and Teams
+
+Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nullable column, `items.reserved_size`). Findings 4 to 10 of the eleventh round
+(`docs/audits/2026-12-26-security-audit-11.md`) were fixed with it.
+
+- **Team changes without a body are signed too,** over an empty text: leaving, removing someone who isn't confirmed, and giving access back were refused.
+- **After a key change a held copy that isn't older than the server's isn't dropped** (`recoverFormer`): a later save, another one with the same count, or one whose
+  password the server's never had, becomes a refused write (`NEWER_KEY_COPY_MESSAGE`). The device that changed the key may have put an older copy over junk.
+- **A save that goes for a later one which never had its password stays as a conflict copy** (`missesPassword`, `overruledCopies`), whether it is the one served or the one held:
+  one of the two was made on an older copy that was put over junk. Its id follows from the row, so every device makes the same one. For a held one only while the
+  other's history isn't full (`missesHeld`): a device that was off for more than ten changes would make a copy each time.
+- **`OLD_PASSWORD_NEEDED` also for items held here** that the new password can't open, not only for unsent changes.
+- **The repair of junk stops** (`sendAgain`). A copy the server refused isn't sent again by itself. In an hour one item is put right three times over junk (twice in the
+  trash, where it takes three writes) and ten times over an older save that opens: another device may have put its older copy over the junk, and the newest must
+  win from that. After that the copy is a refused write (`REPAIRED_OFTEN_MESSAGE`), until the user saves it or the server has a readable, older save. Counted in memory.
+- **My vault has its own hourly share of writes** (`MY_VAULT`); `WRITTEN_BYTES_PER_HOUR` is for teams and extra vaults together. One session can write 768 MiB an hour at most
+  (was 512), an account three times that, and what the next point adds.
+- **Every large write has an hourly limit.** Moves to a team and team notes count like a save there. Two have a share of their own, which nothing else uses up: vault lists
+  (`LIST_BYTES_PER_HOUR`) and key changes of teams (`KEY_CHANGE_BYTES_PER_HOUR`). A key change that removes a member goes over its limit: members can make a team owe key changes, and
+  would keep themselves in with it. *Residual:* an admin with other accounts to add and remove can write 60 whole teams an hour a session (`rotate`).
+- **The vault list counts in a sync** (`SYNC_BYTES_PER_HOUR`), and in the `409` of a refused save.
+- **The history of vault lists also keeps each session's last one of the day:** a junk write seconds after it pushed it out on a busy day.
+- **Refused changes are listed in every app** (`Vault.refused`, `saveRefused`): by name, the trash too, at most 20 at once in the popup and on the phone. Saving one that is in the
+  trash restores, saves and trashes it. Discarding asks first: it may be the last good copy.
+- **My vault, after a key change: a live item held here that the server no longer has is a refused write** (`GONE_COPY_MESSAGE`), unless a team has it now. The user may have
+  deleted it with what couldn't be opened. Changes the eleventh round's rule. Without a key change it is dropped and told, as before: nothing tells it from an ordinary delete.
+- **What a team's pull replaces while the vault locks is kept** in `CachedVault.former` too, until `recoverFormer` could check it.
+- **An item the server calls moved is put back only after every team was asked** (`heldInTeams` says null otherwise). A team the user never took part in doesn't count: a stolen
+  session can make one. Its new id can be worked out by whoever moved it, so what is there is compared, and another id is taken when it is junk (`strayId`).
+- **A user without a signing key of their own** (hidden or swapped by the server) is compared with the team's list by encryption key (`whoseEntry`).
+- **A team item that gets smaller keeps the room it had** (`items.reserved_size`, `countedSize`), in the team's limit and in that of the account it is charged to, until nobody saved it for
+  `TRASH_DAYS`. So junk makes no room that others can fill, and a good copy put back is charged to nobody (changes the ninth and eleventh round's rule). My vault has no such rule.
+- **The free minute follows every hold** (`endHold` keeps when it ended), and an account that held one team can't hold another before it is over: re-encrypting a vault needs all teams of
+  a member free at once. An honest admin may have to wait a minute between two key changes that saves got in the way of.
+- **Addresses and folders others made can't freeze an app:** `matchItem` compares at most 500 addresses of an item, and `ResultBuilder.folder` looks folders up by parent.
+- **Warnings next to errors:** `teamWarnings` has a team's key warning and "someone you removed is a member now", whatever else it reports. The web app's status counts all vaults.
+- **A device that vouched for itself can lose that** (fresh-device design §4), and **host names have at most 64 addresses** (team IP restrictions design).
+- **Removing an admin asks for a new check of the keys they changed** (`noteKeys`, `keysPutBy`, `KeysInDoubtError`, code `reconfirm_needed`). Each device notes who put another
+  signing key in whose entry (`CachedTeams.keyNotes`), also through someone whose own key they had changed, or by taking a member out and adding them again. The key change
+  waits until `reconfirm` passed for each of them, which signs nothing when the key stays the same, or until they are removed too. The member's side is "Show your safety
+  number" on the team's page in the web app. Limits: a device that didn't see the change depends on the older lists the server gives it, and people the admin added are not named.
+- **An id the server denied counts as gone** (`DroppedRow.denied`): when a save is answered with "no such item" and goes on under a new id, whatever comes back under the old
+  id is told as older.
+- **A closed team whose list has another key for the user is told** (`VaultAccount.closedWarnings`), also on a device that never opened it.
+- **Server messages are cut to 800 characters before they are cleaned** (`plainServerMessage`).
+- **Each server needs its own master password.** The apps say so (`PASSWORD_PER_SERVER`). Accepted for now: the login key isn't tied to the server, so with the same address and
+  password on two servers, a hostile one of the two can get into the account on the other, though not into the vault.

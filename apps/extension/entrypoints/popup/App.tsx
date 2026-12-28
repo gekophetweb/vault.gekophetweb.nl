@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { send } from "../../src/messages";
+import { APP_VERSION } from "../../src/version";
 import { Restart, needsRestart } from "./components/Restart";
-import { APP_VERSION } from "./components/VersionLine";
 import { Main } from "./screens/Main";
 import { Settings } from "./screens/Settings";
 import { SignIn } from "./screens/SignIn";
@@ -13,10 +13,10 @@ import { usePopupState } from "./usePopupState";
 const ACTIVITY_EVERY_MS = 10_000;
 
 export function App({ version = APP_VERSION }: { version?: string }) {
-  return needsRestart(version) ? <Restart version={version} /> : <Screens />;
+  return needsRestart(version) ? <Restart version={version} /> : <Screens version={version} />;
 }
 
-function Screens() {
+function Screens({ version }: { version: string }) {
   const { state, failed, refresh } = usePopupState();
   const [view, setView] = useState<"main" | "settings" | { vault: string }>("main");
   const phase = state?.phase;
@@ -42,6 +42,8 @@ function Screens() {
     if (phase !== "unlocked") setView("main");
   }, [phase]);
   if (!state && failed) return <p role="alert" className="form-error">The extension did not answer. Close this popup and open it again.</p>;
+  // Before anything else of the state is read: another version's may lack what the screens need.
+  if (state && state.version !== version) return <Restart version={version} />;
   if (!state || state.phase === "loading") return null;
   if (state.phase === "anon") return <SignIn state={state} />;
   if (state.phase === "locked") return <Unlock state={state} />;

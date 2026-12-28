@@ -6,7 +6,7 @@ import { describeError } from "../errors";
 import { RegionSelect } from "../components/RegionSelect";
 import { VersionLine } from "../components/VersionLine";
 import { Access } from "./Access";
-import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, type KeyChangeAnswer } from "@vault/vault-client";
+import { KEY_WENT_BACK, OLD_PASSWORD_NEEDED, PASSWORD_PER_SERVER, type KeyChangeAnswer } from "@vault/vault-client";
 
 /** "https://host:port" for an https address (http only for localhost), otherwise null. */
 function parseOrigin(input: string): string | null {
@@ -121,6 +121,7 @@ export function SignIn({ state }: { state: PopupState }) {
             <div className="field">
               <label htmlFor="si-pw">Master password</label>
               <input id="si-pw" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} />
+              <p className="hint">{PASSWORD_PER_SERVER}</p>
             </div>
             {question === KEY_WENT_BACK && (
               <label className="check">
@@ -146,7 +147,7 @@ export function SignIn({ state }: { state: PopupState }) {
                     checked={answer.discardChanges === true}
                     onChange={(e) => setAnswer({ ...answer, discardChanges: e.target.checked })}
                   />
-                  I don't have it. Delete those changes.
+                  I don't have it. Delete what this device kept from before.
                 </label>
               </>
             )}

@@ -74,13 +74,24 @@ export type CachedVault = {
   discarded?: [string, DroppedRow][];
   /** Ids of `items` the server says are in a team, while no team has them (see Vault.strays). */
   strays?: string[];
+  /**
+   * My vault, from a change of the account key until the next sync: the items this device held before it, sealed under the
+   * new key. Any of which the server then only has junk goes to `rejected` (see Vault.recoverFormer).
+   */
+  former?: ItemDto[];
 };
 
 /**
  * The highest save count held of a dropped row, and its ciphertext while its count still has to be read (`more`: of
  * copies dropped after that one, before any was read).
  */
-export type DroppedRow = { count?: number; row?: ItemDto | FolderDto; more?: (ItemDto | FolderDto)[] };
+export type DroppedRow = {
+  count?: number;
+  row?: ItemDto | FolderDto;
+  more?: (ItemDto | FolderDto)[];
+  /** The count is of a save the server said it had no place for (Vault.moveItemNow): told when the row comes back older. */
+  denied?: true;
+};
 
 /**
  * Where a team's walk stopped at an admin's hand-over: who to check with, the `seq` of the list that wasn't taken, the
@@ -156,6 +167,8 @@ export type CachedTeams = {
   removedUnlisted?: { teamId: string; userIds: string[] }[];
   /** Those of removedUnlisted a trusted list later had as members: the admin's warning (TeamView.removedBack). */
   removedBack?: { teamId: string; userIds: string[] }[];
+  /** Per team, who put another signing key in whose entry of its signed list (roster-trust.ts KeyNotes). */
+  keyNotes?: { teamId: string; seq: number; members: [string, { sign: string; by: string[] }][] }[];
   /** Per team, the lowest key version this device takes after it rejoined (TeamSpace.floor). */
   versionFloors?: { teamId: string; keyVersion: number }[];
   /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */
@@ -187,6 +200,11 @@ export type CachedTeams = {
    * took a space list then counts as vouched).
    */
   spaceListVouch?: "unvouched" | "vouched" | "unknown";
+  /**
+   * When this device took itself for the account's first one (ISO), as the server had no list and showed no team it didn't
+   * know. Absent when another device or the user vouched for it.
+   */
+  spaceListSelfVouchedAt?: string;
   /** The nonce this unvouched device asked the account's other devices to answer. */
   spaceListChallenge?: string;
   /**

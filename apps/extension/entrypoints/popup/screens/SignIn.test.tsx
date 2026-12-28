@@ -21,6 +21,11 @@ describe("SignIn", () => {
     expect(screen.getByText(/^Version \S+$/)).toBeTruthy();
   });
 
+  it("says that each server needs a master password of its own", () => {
+    render(<SignIn state={popupState()} />);
+    expect(screen.getByText(/don't use for another Vault server or region/)).toBeTruthy();
+  });
+
   it("submits signIn with the email and master password", async () => {
     const user = userEvent.setup();
     render(<SignIn state={popupState()} />);

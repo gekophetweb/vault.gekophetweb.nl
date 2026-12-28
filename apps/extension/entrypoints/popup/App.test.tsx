@@ -46,9 +46,23 @@ describe("App", () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
+  // The manifest can be new while the browser still runs the old service worker: only its own answer tells.
+  it.each([
+    ["it says no version", {}],
+    ["it says another version", { version: "0.1.44" }],
+  ])("offers a restart when the manifest is current but the background is older: %s", async (_name, running) => {
+    Object.assign(fakeBrowser.runtime, { getManifest: () => ({ version: "0.1.45" }) });
+    const { version: _v, ...state } = popupState({ phase: "unlocked" });
+    const { warnings: _w, ...status } = state.status;
+    sendMock.mockImplementation((async (req: { type: string }) => (req.type === "state" ? { ...state, status, ...running } : undefined)) as never);
+    render(<App version="0.1.45" />);
+    expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Vault was updated");
+    expect(screen.getByRole("button", { name: "Restart Vault" })).toBeTruthy();
+  });
+
   it("opens as usual when the browser runs this version", async () => {
     Object.assign(fakeBrowser.runtime, { getManifest: () => ({ version: "0.1.42" }) });
-    sendMock.mockResolvedValue(popupState({ phase: "anon" }));
+    sendMock.mockResolvedValue(popupState({ phase: "anon", version: "0.1.42" }));
     render(<App version="0.1.42" />);
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
   });

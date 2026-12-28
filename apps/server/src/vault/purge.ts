@@ -22,7 +22,8 @@ type Expired = (t: typeof items | typeof folders) => SQL | undefined;
  * restore can't race the purge, and lock order is the same), it records the highest revision it
  * removed in that space's `purged_revision`; a client synced before that point can no longer learn
  * about the deletion from a delta and must reset. The moves to teams from before then go the same way. Then it
- * drops the `space_moves` rows a delta can no longer ask for (at or below their user's `purged_revision`). Returns the number of items and
+ * drops the `space_moves` rows a delta can no longer ask for (at or below their user's `purged_revision`). Team items that
+ * nobody saved for as long no longer keep the room they once took (items.reserved_size). Returns the number of items and
  * folders removed.
  */
 export async function purgeDeleted(db: Db, now: Date): Promise<number> {
@@ -44,6 +45,18 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
     // One space that can't be purged must not keep every other one's trash around.
     try {
       total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired));
+    } catch (e) {
+      failed ??= e;
+    }
+  }
+  const shrunk = and(isNotNull(items.reservedSize), lt(items.updatedAt, cutoff));
+  for (const { id } of await db.orm.selectDistinct({ id: items.teamId }).from(items).where(and(isNotNull(items.teamId), shrunk))) {
+    try {
+      // Under the team's lock, as every change to its items. No new revision: no app sees this.
+      await db.orm.transaction(async (tx) => {
+        await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, id!)).for("update");
+        await tx.update(items).set({ reservedSize: null }).where(and(eq(items.teamId, id!), shrunk));
+      });
     } catch (e) {
       failed ??= e;
     }

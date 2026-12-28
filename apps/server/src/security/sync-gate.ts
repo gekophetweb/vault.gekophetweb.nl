@@ -57,6 +57,28 @@ export const SYNC_RESERVE_PER_HOUR = 64 * 1024 * 1024;
  * own vault has the same share ("personal"): there it is the disk that would fill up (security review 2026-12-26, tenth round).
  */
 export const RESENT_BYTES_PER_HOUR = 256 * 1024 * 1024;
+/**
+ * The same over all teams and extra vaults together, which share the same tables: with a share for each of its 21 vaults, one
+ * account could write about 16 GB an hour, more than the database cleans up (security review 2026-12-26, eleventh round).
+ * Twice the share of one vault, so one that is full leaves room for the others. My vault only has its own share: apps put
+ * junk of a team member right by themselves, and that used up what the user needed for their own passwords (security audit
+ * 2026-12-27, twelfth round).
+ */
+export const WRITTEN_BYTES_PER_HOUR = 2 * RESENT_BYTES_PER_HOUR;
+/**
+ * Vault lists one session may write in an hour (ACCOUNT_LIMIT_FACTOR times as much for its account), each counted twice: the
+ * one it replaces is kept. Nothing limited them (security audit 2026-12-27, twelfth round). Apart from the shares above: a
+ * team member's junk that apps repair must not keep a list, with the key of a new vault in it, from being saved.
+ */
+export const LIST_BYTES_PER_HOUR = 64 * 1024 * 1024;
+/**
+ * What the key changes of teams by one session may write in an hour, likewise: 16 full teams. Also a share of their own, so
+ * nothing else keeps a key from changing, and one that removes a member goes over it (teams/rotate.ts): members can make a
+ * team owe key changes, and with those they would keep themselves in (security audit 2026-12-27, twelfth round).
+ */
+export const KEY_CHANGE_BYTES_PER_HOUR = 1024 * 1024 * 1024;
+/** My vault, as the routes name it to `spendWrite` (a team goes by its id). */
+export const MY_VAULT = "personal";
 /** Spaces (account and space) whose bytes are kept at most; the least recently used go first. */
 const MAX_SPACES = 100_000;
 const HOUR_MS = 3_600_000;
@@ -85,9 +107,14 @@ export type SyncGate = {
   spend(userId: string, sessionId: string, spaceId: string | null, bytes: number): boolean;
   /**
    * Charges `bytes` that a write of `userId` makes team `teamId`'s members fetch, to them and their session; false over
-   * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account.
+   * RESENT_BYTES_PER_HOUR for the session, or ACCOUNT_LIMIT_FACTOR times that for the account, and over
+   * WRITTEN_BYTES_PER_HOUR likewise for all its teams and extra vaults together (not MY_VAULT). Nothing is charged then.
    */
   spendWrite(userId: string, sessionId: string, teamId: string, bytes: number): boolean;
+  /** Charges a vault list of `bytes` that `userId` sends; false over LIST_BYTES_PER_HOUR (nothing is charged then). */
+  spendList(userId: string, sessionId: string, bytes: number): boolean;
+  /** The same for a team's key change that writes `bytes`, over KEY_CHANGE_BYTES_PER_HOUR. */
+  spendKeyChange(userId: string, sessionId: string, bytes: number): boolean;
   /**
    * True for WRITE_PAUSE_MS after spendWrite refused `sessionId` for `teamId`: what a write costs is only known once it is
    * done, so repeating a refused one would make the database do it, and undo it, every time (security review 2026-12-23).
@@ -129,15 +156,27 @@ function hourly(now: () => Date, perHour: number): Hourly {
   return { take, giveBack };
 }
 
+type HourlyPerSession = {
+  take(account: string, session: string, bytes: number): boolean;
+  /** Takes back what `take` just charged. */
+  giveBack(account: string, session: string, bytes: number): void;
+};
+
 /** `perHour` bytes for each session, and ACCOUNT_LIMIT_FACTOR times that for its account; what one refuses, neither is charged. */
-function hourlyPerSession(now: () => Date, perHour: number): (account: string, session: string, bytes: number) => boolean {
+function hourlyPerSession(now: () => Date, perHour: number): HourlyPerSession {
   const sessions = hourly(now, perHour);
   const accounts = hourly(now, perHour * ACCOUNT_LIMIT_FACTOR);
-  return (account, session, bytes) => {
-    if (!sessions.take(session, bytes)) return false;
-    if (accounts.take(account, bytes)) return true;
-    sessions.giveBack(session, bytes);
-    return false;
+  return {
+    take(account, session, bytes) {
+      if (!sessions.take(session, bytes)) return false;
+      if (accounts.take(account, bytes)) return true;
+      sessions.giveBack(session, bytes);
+      return false;
+    },
+    giveBack(account, session, bytes) {
+      sessions.giveBack(session, bytes);
+      accounts.giveBack(account, bytes);
+    },
   };
 }
 
@@ -179,6 +218,9 @@ export function syncGate(now: () => Date): SyncGate {
   const syncs = hourlyPerSession(now, SYNC_BYTES_PER_HOUR);
   const reserve = hourlyPerSession(now, SYNC_RESERVE_PER_HOUR);
   const writes = hourlyPerSession(now, RESENT_BYTES_PER_HOUR);
+  const written = hourlyPerSession(now, WRITTEN_BYTES_PER_HOUR);
+  const lists = hourlyPerSession(now, LIST_BYTES_PER_HOUR);
+  const keyChanges = hourlyPerSession(now, KEY_CHANGE_BYTES_PER_HOUR);
   const refused = new Map<string, number>();
 
   return {
@@ -189,16 +231,22 @@ export function syncGate(now: () => Date): SyncGate {
     spend(userId, sessionId, spaceId, bytes) {
       const account = `${userId}\n${spaceId ?? "-"}`;
       const session = `${sessionId}\n${spaceId ?? "-"}`;
-      return syncs(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve(account, session, bytes));
+      return syncs.take(account, session, bytes) || (bytes <= SMALL_SYNC_BYTES && reserve.take(account, session, bytes));
     },
     spendWrite(userId, sessionId, teamId, bytes) {
       const key = `${sessionId}\n${teamId}`;
-      if (writes(`${userId}\n${teamId}`, key, bytes)) return true;
+      const account = `${userId}\n${teamId}`;
+      if (writes.take(account, key, bytes)) {
+        if (teamId === MY_VAULT || written.take(userId, sessionId, bytes)) return true;
+        writes.giveBack(account, key, bytes);
+      }
       refused.delete(key);
       while (refused.size >= MAX_SPACES) refused.delete(refused.keys().next().value as string);
       refused.set(key, now().getTime());
       return false;
     },
+    spendList: (userId, sessionId, bytes) => lists.take(userId, sessionId, 2 * bytes),
+    spendKeyChange: (userId, sessionId, bytes) => keyChanges.take(userId, sessionId, bytes),
     writePaused(sessionId, teamId) {
       const key = `${sessionId}\n${teamId}`;
       const at = refused.get(key);
@@ -233,6 +281,16 @@ async function inTurn<T>(turn: Promise<(() => void) | null>, c: Context, fn: () 
   } finally {
     done();
   }
+}
+
+/** What someone reads when the writes to `space` (MY_VAULT, or a team) are over the hourly limit. */
+export const tooManyWrites = (space: string): string => `Too many large changes to ${space === MY_VAULT ? "your vault" : "this team"} in the last hour`;
+
+/** The answer to a write to `space` while the session's writes there are paused (SyncGate.writePaused), else null. */
+export function pausedWrites(gate: SyncGate, c: Context<AuthEnv>, space: string): Response | null {
+  if (!gate.writePaused(c.get("sessionId"), space)) return null;
+  c.header("Retry-After", String(WRITE_PAUSE_MS / 1000));
+  return fail(c, 429, "rate_limited", tooManyWrites(space));
 }
 
 /** The answer when a sync has to wait for a later try. */

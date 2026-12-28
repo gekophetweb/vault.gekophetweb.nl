@@ -8,6 +8,7 @@ import { SecretInput } from "../components/SecretInput";
 import { StrengthMeter, strengthOk } from "../components/StrengthMeter";
 import { RecoveryKeyStep } from "../components/RecoveryKeyStep";
 import { describeError } from "../errors";
+import { PASSWORD_PER_SERVER } from "@vault/vault-client";
 import { useSession } from "../session-context";
 
 type Step = { kind: "form" } | { kind: "key"; recoveryKey: string; email: string } | { kind: "done"; email: string };
@@ -112,6 +113,7 @@ export function RegisterPage() {
             />
           )}
           <StrengthMeter password={pw} />
+          <p className="hint">{PASSWORD_PER_SERVER}</p>
         </div>
         <div className="field">
           <label htmlFor="reg-pw2">Repeat master password</label>

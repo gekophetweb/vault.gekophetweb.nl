@@ -269,6 +269,7 @@ export class FakeApi implements VaultApi {
       revision: this.revision,
       epoch: this.epoch,
       reset: since !== undefined && base === null,
+      ...this.keySaid(),
       folders: pick(this.folderRows.values()),
       items: pick(this.itemRows.values()),
     };

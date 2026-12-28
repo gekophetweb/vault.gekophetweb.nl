@@ -1,0 +1,1 @@
+ALTER TABLE "items" ADD COLUMN "reserved_size" integer;

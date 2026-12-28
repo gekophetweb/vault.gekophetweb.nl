@@ -47,6 +47,11 @@ async function setup() {
 const PW = "violet tractor moonlit harbor 42";
 
 describe("RegisterPage", () => {
+  it("says that each server needs a master password of its own", async () => {
+    await setup();
+    expect(await screen.findByText(/don't use for another Vault server or region/)).toBeTruthy();
+  });
+
   beforeEach(() => {
     captured.setup = null;
   });

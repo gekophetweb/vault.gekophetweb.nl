@@ -30,6 +30,10 @@ class FakeVault implements VaultLike {
     this.emit();
   });
   saveItem = vi.fn<VaultLike["saveItem"]>(async (id) => id ?? "new-id");
+  refusedList: ReturnType<VaultLike["refused"]> = [];
+  refused = () => this.refusedList;
+  saveRefused = vi.fn(async () => {});
+  discardRejected = vi.fn(async () => {});
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
     return () => void this.listeners.delete(fn);
@@ -41,13 +45,15 @@ class FakeAccount implements AccountLike {
   listeners = new Set<() => void>();
   constructor(
     public personal: FakeVault,
-    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null }[] = [],
+    public teamList: { id: string; name: string; unverified: boolean; kind?: "team" | "personal"; vault: FakeVault; lastError?: { code: string; message: string } | null; removedBack?: string[] }[] = [],
     public rejoined: string[] = [],
     public mismatched: { id: string; name: string | null; role: "admin" | "member"; memberCount: number | null; canCheckAgain: boolean; heldKeyMismatch: boolean }[] = [],
   ) {}
   signedRosters = false;
   foreignSignKey = false;
   signKeyNotOurs = () => this.foreignSignKey;
+  closed: { id: string; message: string }[] = [];
+  closedWarnings = () => this.closed;
   teamsAwaitingCheck: AccountLike["teamsAwaitingCheck"] = () => [];
   teamsAwaitingReconfirm: AccountLike["teamsAwaitingReconfirm"] = () => [];
   reconfirmAdmins: AccountLike["reconfirmAdmins"] = async () => [];
@@ -332,12 +338,38 @@ describe("VaultData", () => {
     expect(d.syncStatus()).toEqual({ pending: 3, error: "Can't reach the server", rejected: 1, warnings: [], syncing: false, offline: false });
   });
 
+  it("refusedChanges names what the server refused in every usable vault, and saving or discarding goes to that vault", async () => {
+    const p = new FakeVault([]);
+    const t = new FakeVault([]);
+    const row = { id: "a", kind: "item" as const, name: "Bank", trashed: true, canSave: true, message: "Storage is full", at: "2026-12-27T10:00:00.000Z" };
+    t.refusedList = [row];
+    const d = setup(new FakeAccount(p, [{ id: "t", name: "T", unverified: false, vault: t }]));
+    expect(d.refusedChanges()).toEqual([{ ...row, vault: "t", vaultName: "Team: T" }]);
+    await d.saveRefused("t", "a");
+    await d.discardRefused("t", "a");
+    expect(t.saveRefused).toHaveBeenCalledWith("a");
+    expect(t.discardRejected).toHaveBeenCalledWith("a");
+    await expect(d.saveRefused("nope", "a")).rejects.toMatchObject({ code: "unknown_vault" });
+  });
+
   it("syncStatus warns while the account's signing key isn't the user's", () => {
     const acc = new FakeAccount(new FakeVault([], []));
     const d = setup(acc);
     expect(d.syncStatus().warnings).toEqual([]);
     acc.foreignSignKey = true;
     expect(d.syncStatus().warnings).toEqual([expect.stringMatching(/signing key on your account isn't yours.*don't save anything in a team/i)]);
+  });
+
+  it("syncStatus says that someone who was removed is back, whatever else the team reports (security audit 2026-12-27, finding 15)", () => {
+    const team = { id: "t", name: "T", unverified: false, vault: new FakeVault([], []), lastError: { code: "conflict", message: "Something else" }, removedBack: ["b"] };
+    const d = setup(new FakeAccount(new FakeVault([], []), [team]));
+    expect(d.syncStatus()).toMatchObject({ error: "Something else", warnings: [expect.stringMatching(/^Team: T: Someone you removed from this team is a member now/)] });
+  });
+
+  it("syncStatus says that a team is closed here because its list has another key for the user (security review 2026-12-26, finding 10)", () => {
+    const acc = new FakeAccount(new FakeVault([], []));
+    acc.closed = [{ id: "t9", message: "About your key." }];
+    expect(setup(acc).syncStatus().warnings).toEqual(["A team that isn't shown here: About your key."]);
   });
 
   it("syncStatus lists what every vault warns about, next to another vault's sync error", () => {

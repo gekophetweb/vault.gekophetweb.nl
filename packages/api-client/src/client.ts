@@ -76,8 +76,9 @@ export function createApiClient(opts: ApiClientOptions) {
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (access) headers.Authorization = `Bearer ${access}`;
     const text = body !== undefined ? JSON.stringify(body) : undefined;
-    // Signed for each try: the signature is for the access token it goes with.
-    const signature = sign && access && text !== undefined ? await sign({ method, path, accessToken: access, body: text }) : null;
+    // Signed for each try: the signature is for the access token it goes with. Without a body it is over an empty text, as
+    // the server reads it: unsigned, nobody could leave a team (security audit 2026-12-27, twelfth round).
+    const signature = sign && access ? await sign({ method, path, accessToken: access, body: text ?? "" }) : null;
     if (signature) headers[S.TEAM_SIGNATURE_HEADER] = signature;
     try {
       return await doFetch(base + path, {

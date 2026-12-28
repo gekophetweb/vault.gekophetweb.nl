@@ -112,10 +112,31 @@ export function hidesHost(url: string): boolean {
  * domain after them, as in "https://bank.example\u2571login.evil.com" (security review 2026-12-25, eighth round).
  */
 export function matchUrl(tabUrl: string, itemUrl: string, rule: UrlRule): UrlMatch | null {
+  const tab = readTab(tabUrl);
+  return tab && matchTab(tab, itemUrl, rule);
+}
+
+/** The page's address, taken apart; `site`: its registrable domain, null when it has none (an IP address). */
+type Tab = Parts & { site: string | null };
+
+let lastTab: { url: string; tab: Tab | null } | undefined;
+
+/** Kept for the next call: a list asks for the same page with every item. */
+function readTab(url: string): Tab | null {
+  if (lastTab?.url !== url) {
+    const p = parse(url);
+    lastTab = { url, tab: p && { ...p, site: registrable(p.host) } };
+  }
+  return lastTab.tab;
+}
+
+function matchTab(tab: Tab, itemUrl: string, rule: UrlRule): UrlMatch | null {
   if (rule === "never") return null;
-  const tab = parse(tabUrl);
+  const site = rule === "domain" ? (tab.site ?? tab.host) : tab.host;
+  // Whatever fits has this in it. Most addresses don't, and taking each apart is what takes long.
+  if (!itemUrl.toLowerCase().includes(site)) return null;
   const item = parse(itemUrl);
-  if (!tab || !item || hidesHost(itemUrl) || /[^!-~]/.test(item.host)) return null;
+  if (!item || hidesHost(itemUrl) || /[^!-~]/.test(item.host)) return null;
   if (rule === "exact") {
     return tab.scheme === item.scheme && tab.host === item.host && tab.port === item.port && tab.path === item.path
       ? "exact"
@@ -124,10 +145,8 @@ export function matchUrl(tabUrl: string, itemUrl: string, rule: UrlRule): UrlMat
   // Only exact looks at the port: wv003.example.nl matches wv003.example.nl:8443.
   const sameHost = tab.host === item.host;
   if (rule === "host") return sameHost ? "host" : null;
-  const a = registrable(tab.host);
-  const b = registrable(item.host);
-  if (a === null || b === null) return sameHost ? "domain" : null;
-  return a === b ? "domain" : null;
+  if (sameHost) return "domain";
+  return tab.site !== null && item.host.endsWith(tab.site) && registrable(item.host) === tab.site ? "domain" : null;
 }
 
 /**
@@ -142,14 +161,23 @@ export function samePort(tabUrl: string, itemUrl: string): boolean {
   return port(tab) === port(item);
 }
 
+/**
+ * Addresses of one item that are compared with the page. Nobody has this many of their own, but a team member can save
+ * thousands in each item, and then everybody's list took half a minute to open (security review 2026-12-26, eleventh round).
+ */
+const MAX_COMPARED_URLS = 500;
+
 export function matchItem(
   tabUrl: string,
   urls: readonly { url: string; match: UrlRule }[],
 ): UrlMatch | null {
   let best: UrlMatch | null = null;
-  for (const u of urls) {
-    const m = matchUrl(tabUrl, u.url, u.match);
-    if (m && (best === null || MATCH_RANK[m] > MATCH_RANK[best])) best = m;
+  const tab = readTab(tabUrl);
+  if (!tab) return null;
+  for (const u of urls.slice(0, MAX_COMPARED_URLS)) {
+    if (u.match === "never" || (best !== null && MATCH_RANK[u.match] <= MATCH_RANK[best])) continue;
+    best = matchTab(tab, u.url, u.match) ?? best;
+    if (best === "exact") break;
   }
   return best;
 }

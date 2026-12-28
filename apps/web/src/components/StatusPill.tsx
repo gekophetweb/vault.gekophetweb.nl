@@ -4,6 +4,25 @@ export type PillState = { tone: "ok" | "busy" | "warn" | "danger"; text: string;
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/**
+ * The status of all vaults and teams as one, for the pill: a team's refused or unsent change must not read "Synced" while
+ * My vault is shown (security review 2026-12-26, eleventh round). `shown` is the one on the screen; an error of another
+ * names it. One that is only a warning about copies is left to `warning`.
+ */
+export function overallStatus(spaces: readonly { id: string; label: string; status: VaultStatus }[], shown: string): VaultStatus {
+  const own = spaces.find((s) => s.id === shown)!;
+  const failing = spaces.find((s) => s !== own && s.status.lastError && s.status.lastError.code !== s.status.warning?.code);
+  const sum = (of: "pending" | "rejected") => spaces.reduce((n, s) => n + s.status[of], 0);
+  const error = failing?.status.lastError;
+  return {
+    ...own.status,
+    pending: sum("pending"),
+    rejected: sum("rejected"),
+    syncing: spaces.some((s) => s.status.syncing),
+    lastError: own.status.lastError ?? (error ? { ...error, message: `${failing.label}: ${error.message}` } : null),
+  };
+}
+
 /** What the sync pill says for a vault status. */
 export function pillState(s: VaultStatus, online: boolean, listError: SyncError | null = null, warning: SyncError | null = null): PillState {
   if (s.rejected > 0) return { tone: "danger", text: `${plural(s.rejected, "change", "changes")} rejected` };

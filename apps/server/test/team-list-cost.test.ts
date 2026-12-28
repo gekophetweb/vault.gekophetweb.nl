@@ -29,6 +29,8 @@ function world() {
     enterWrite: async () => () => undefined,
     enterChange: async () => () => undefined,
     enterSignup: async () => () => undefined,
+    spendList: () => true,
+    spendKeyChange: () => true,
     writePaused: (_sessionId, spaceId) => max.paused === spaceId,
     spendWrite: (userId, _sessionId, spaceId, bytes) => {
       if (bytes > max.write) return false;

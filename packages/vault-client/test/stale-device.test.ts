@@ -96,7 +96,7 @@ describe("trashing or restoring on a device that is behind", () => {
     await a.sync();
     // As the bug left it: the same revision, another (newer) save on the server.
     const { revision } = api.itemRows.get(id)!;
-    api.itemRows.set(id, { ...api.itemRows.get(id)!, ...(await encryptItem(key, id, login("NEW", { editSeq: 2 }))), revision });
+    api.itemRows.set(id, { ...api.itemRows.get(id)!, ...(await encryptItem(key, id, login("NEW", { editSeq: 2, passwordHistory: [{ password: "OLD", changedAt: "2026-12-23T00:00:00.000Z" }] }))), revision });
     a.heldRows(); // asked for by an account-key change, which refuses this state and says to sync
     await a.sync();
     expect(passwords(a)).toEqual(["NEW"]);

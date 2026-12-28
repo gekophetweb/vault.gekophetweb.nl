@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
 import { VaultError, createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
-import { PERSONAL_VAULT_MISSING, materialApplied, replyLost } from "@vault/vault-client";
+import { PASSWORD_PER_SERVER, PERSONAL_VAULT_MISSING, materialApplied, replyLost } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { ReauthForm } from "../components/ReauthForm";
 import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
@@ -119,6 +119,7 @@ export function PasswordSection({ twoFactorEnabled = false }: { twoFactorEnabled
           <label htmlFor={`${id}-new`}>New master password</label>
           <SecretInput id={`${id}-new`} value={next} onChange={setNext} autoComplete="new-password" />
           <StrengthMeter password={next} />
+          <p className="hint">{PASSWORD_PER_SERVER}</p>
         </div>
         <div className="field">
           <label htmlFor={`${id}-new2`}>Repeat new master password</label>

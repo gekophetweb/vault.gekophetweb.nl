@@ -9,6 +9,7 @@ import { IdbStorage } from "./storage/idb";
 import { local } from "./storage/stores";
 import { fakeServer, installFastArgon2 } from "./test/fake-server";
 import { CLIPBOARD_ALARM } from "./alarm-names";
+import { APP_VERSION } from "./version";
 
 let db = 0;
 const EMAIL = "a@example.com";
@@ -76,7 +77,7 @@ describe("handle", () => {
     const server = await fakeServer();
     const s = new ExtensionSession({ storage: new IdbStorage(`ext-handlers-${++db}`), fetch: server.fetch });
     const st = await ask<PopupState>(s, { type: "state" });
-    expect(st).toMatchObject({ phase: "anon", autoLockMinutes: 15, vaultChoice: "all", teamsToConfirm: [] });
+    expect(st).toMatchObject({ version: APP_VERSION, phase: "anon", autoLockMinutes: 15, vaultChoice: "all", teamsToConfirm: [] });
     expect(st.vaults).toEqual([]);
   });
 
@@ -275,6 +276,18 @@ describe("handle", () => {
     // Not reaching the server is no warning.
     list.mockReturnValue({ code: "network", message: "Network error", at });
     expect((await ask1()).warnings).toHaveLength(2);
+    // Someone who was removed is back: also when the team reports something else (security audit 2026-12-27, finding 15).
+    const back = [{ ...team("Ops", "roster_untrusted"), removedBack: ["b"] }, { ...team("Web", "conflict"), removedBack: ["b"] }];
+    vi.spyOn(a, "teams").mockReturnValue(back as never);
+    const said = expect.stringMatching(/^Team: (Ops|Web): Someone you removed from this team is a member now/) as string;
+    expect(await ask1()).toMatchObject({ lastError: "Server error", warnings: ["Team: Ops: about roster_untrusted", said, said] });
+  });
+
+  it("says that a team is closed here because its list has another key for the user (security review 2026-12-26, finding 10)", async () => {
+    const server = await fakeServer();
+    const s = await signedIn(server);
+    vi.spyOn(s.account()!, "closedWarnings").mockReturnValue([{ id: "t9", message: "About your key." }]);
+    expect((await ask<PopupState>(s, { type: "state" })).status.warnings).toEqual(["A team that isn't shown here: About your key."]);
   });
 
   it("status says what a mismatched team that can't be checked again here needs, without hiding a sync error", async () => {

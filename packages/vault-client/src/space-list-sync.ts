@@ -61,7 +61,7 @@ export const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
 export type VouchState = "unknown" | "unvouched" | "vouched";
 
 /** The cache fields of device vouching, spread into CachedTeams with the space list's (see `cacheFields`). */
-export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge">;
+export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge" | "spaceListSelfVouchedAt">;
 
 /** What `receive` is told about the first contact. */
 export type ReceiveOptions = {
@@ -190,6 +190,8 @@ export class SpaceListSync {
   private restoredAt: string | null = null;
   /** Device vouching (see `VouchState`; cached). */
   private vouch: VouchState = "unknown";
+  /** When this device took itself for the account's first one; null when it didn't (cached; see `endSelfVouch`). */
+  private selfVouchedAt: string | null = null;
   /** The nonce this unvouched device asked the others to answer (cached). */
   private challenge: string | null = null;
 
@@ -216,6 +218,7 @@ export class SpaceListSync {
     // A cache from before vouching that took a list has a history of its own: it is not a fresh device.
     this.vouch = v.spaceListVouch ?? (this.got ? "vouched" : "unknown");
     this.challenge = this.vouch === "unvouched" ? (v.spaceListChallenge ?? null) : null;
+    this.selfVouchedAt = this.vouch === "vouched" ? (v.spaceListSelfVouchedAt ?? null) : null;
   }
 
   /** The cache fields of the list (see CachedTeams). */
@@ -236,6 +239,7 @@ export class SpaceListSync {
       // "unknown" isn't kept: a device with a history of lists then counts as vouched on the next load.
       ...(this.vouch !== "unknown" ? { spaceListVouch: this.vouch } : {}),
       ...(this.challenge !== null ? { spaceListChallenge: this.challenge } : {}),
+      ...(this.selfVouchedAt !== null ? { spaceListSelfVouchedAt: this.selfVouchedAt } : {}),
       spaceList: this.list,
       spaceListVersion: this.accepted,
       ...(this.revision !== undefined ? { spaceListRevision: this.revision } : {}),
@@ -288,6 +292,20 @@ export class SpaceListSync {
   vouchSelf(): void {
     this.vouch = "vouched";
     this.challenge = null;
+    this.selfVouchedAt = null;
+  }
+
+  /**
+   * A device that took itself for the account's first one, as the server had no list, gets a list with an entry from before
+   * that moment which it doesn't have: there was a list, and the server hid it. What it sends now can be as old as it
+   * likes, so another device or the user has to vouch after all (security audit 2026-12-27, twelfth round).
+   */
+  private endSelfVouch(prev: SpaceList, remote: SpaceList): void {
+    if (this.selfVouchedAt === null) return;
+    const since = Date.parse(this.selfVouchedAt);
+    if (!Object.entries(remote.entries).some(([id, e]) => !(id in prev.entries) && Date.parse(e.at) <= since)) return;
+    this.vouch = "unvouched";
+    this.selfVouchedAt = null;
   }
 
   entry(id: string): SpaceListEntry | undefined {
@@ -514,6 +532,7 @@ export class SpaceListSync {
     for (const id of trustConflicts) this.noteTrustConflict(id);
     this.got = true;
     this.receiveError = null;
+    if (remote) this.endSelfVouch(prev, remote);
     this.vouchStep(remote, opts, dto === null);
     await this.apply(prev, this.list);
   }
@@ -570,6 +589,7 @@ export class SpaceListSync {
       // A caller that doesn't say (`witnessedAll` absent) doesn't take part: nothing is asked or answered.
       if (opts.witnessedAll === undefined) return;
       this.vouch = none && opts.witnessedAll ? "vouched" : "unvouched";
+      if (this.vouch === "vouched") this.selfVouchedAt = this.now();
     }
     if (this.vouch === "unvouched") {
       if (this.challenge !== null && remote && ACK_PREFIX + this.challenge in (remote.opaque ?? {})) {
@@ -732,6 +752,7 @@ export class SpaceListSync {
           this.noteConflicts(conflicts);
           for (const id of trustConflicts) this.noteTrustConflict(id);
           this.accepted = remote.version;
+          this.endSelfVouch(prev, remote);
           this.vouchStep(remote, {}, false);
           await this.apply(prev, this.list);
         } else if (remote) this.answer(remote);

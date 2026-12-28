@@ -17,7 +17,7 @@ import { DEFAULT_SERVER, DEFAULT_SETTINGS, type AppearanceChoice, type AutoLockC
 import { normalizeServer } from "./server-url";
 import type { AccountRecord, FileVaultStorage } from "./storage";
 import type { ItemFormValues } from "./item-form";
-import { VaultData, totpNow, type MismatchedTeamRow, type SyncStatus, type TeamCheck, type TeamToConfirm, type VaultOption } from "./vault-data";
+import { VaultData, totpNow, type MismatchedTeamRow, type RefusedRow, type SyncStatus, type TeamCheck, type TeamToConfirm, type VaultOption } from "./vault-data";
 import type { EditStart, FolderRow, ItemRow, TeamToCheck } from "./views";
 
 const SYNC_SOON_MS = 1000;
@@ -935,6 +935,20 @@ export class MobileSession {
     const id = await this.data.saveItem(values, start);
     this.syncSoon();
     return id;
+  }
+
+  refusedChanges(): RefusedRow[] {
+    return this.data.refusedChanges();
+  }
+
+  /** Saves a change the server refused again, and syncs soon. */
+  async saveRefused(vault: string, id: string): Promise<void> {
+    await this.data.saveRefused(vault, id);
+    this.syncSoon();
+  }
+
+  discardRefused(vault: string, id: string): Promise<void> {
+    return this.data.discardRefused(vault, id);
   }
 
   syncStatus(): SyncStatus {

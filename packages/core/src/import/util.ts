@@ -63,9 +63,9 @@ export class ResultBuilder {
   folder(path: string[]): string | undefined {
     const parts = path.map((p) => p.trim()).filter((p) => p !== "");
     let parent: string | undefined;
-    let key = "";
     for (const name of parts) {
-      key += "\u0000" + name;
+      // By its parent, not by the whole path: that took minutes for very deep folders (security review 2026-12-26, eleventh round).
+      const key = `${parent ?? ""}\u0000${name}`;
       let id = this.folderKeys.get(key);
       if (id === undefined) {
         if (this.result.folders.length >= this.limits.maxFolders) {

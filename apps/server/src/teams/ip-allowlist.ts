@@ -86,6 +86,11 @@ export function normalizeEntry(raw: string): string | null {
 
 /** Most host names one team's allowlist may hold: each one is a DNS lookup while a request waits. */
 export const MAX_HOST_ENTRIES = 10;
+/**
+ * Most addresses a host name may have (per family); one with more counts as having none. Whoever owns a domain can give a
+ * name thousands, and reading those of many names at once stalled the server (security audit 2026-12-27, twelfth round).
+ */
+export const MAX_HOST_ADDRESSES = 64;
 /** Longest comment behind an entry. */
 export const MAX_COMMENT = 60;
 
@@ -218,6 +223,17 @@ export class HostLookup {
     if (oldest !== undefined) this.known.delete(oldest);
   }
 
+  /**
+   * Forgets names nobody asked for since their addresses stopped counting. The oldest lookup comes first: each one puts
+   * its name at the end.
+   */
+  private forget(now: number): void {
+    for (const [key, k] of this.known) {
+      if (now - k.next < OUTAGE_GRACE_MS) return;
+      this.known.delete(key);
+    }
+  }
+
   private current(key: string): ReadonlySet<string> {
     const k = this.known.get(key);
     return k && this.clock() - k.answered < OUTAGE_GRACE_MS ? k.addrs : NONE;
@@ -232,6 +248,7 @@ export class HostLookup {
         timer = setTimeout(() => reject(new Error("dns timeout")), this.timeoutMs);
       });
       found = await Promise.race([this.resolve(host, family), late]);
+      if (found.length > MAX_HOST_ADDRESSES) found = [];
     } catch (e) {
       const code = (e as { code?: unknown }).code;
       // DNS says the name, or an address of this family, doesn't exist. Anything else is no answer.
@@ -242,6 +259,7 @@ export class HostLookup {
     const now = this.clock();
     const old = this.known.get(key);
     this.known.delete(key);
+    this.forget(now);
     if (this.known.size >= MAX_KNOWN) this.evict();
     this.known.set(
       key,

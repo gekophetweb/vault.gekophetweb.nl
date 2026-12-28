@@ -1136,10 +1136,10 @@ describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
 
   /** This device holds an offline edit under the old key, from when the password was still `OLD_PW`; both changed elsewhere. */
   const OLD_PW = "the password from before";
-  async function bothChanged() {
+  async function bothChanged(edit = true) {
     const { server, storage, s } = await signedIn();
-    server.state.offline = true;
-    await s.vault!.saveItem(null, newItemPayload({ name: "Made offline" }), null);
+    server.state.offline = edit;
+    if (edit) await s.vault!.saveItem(null, newItemPayload({ name: "Made offline" }), null);
     await s.syncAndWait();
     const { accountKey } = await s.confirmPassword(server.password);
     await s.updateAccountCache(USER_ID, await rewrapForNewPassword(accountKey, OLD_PW));
@@ -1164,6 +1164,19 @@ describe("Session.rotateAccountKey: things that go wrong meanwhile", () => {
     await signIn({ previousPassword: OLD_PW });
     await s.syncAndWait();
     expect(names(s)).toEqual(["Bank", "Made offline"]);
+    s.dispose();
+  });
+
+  // Security audit 2026-12-27, twelfth round, finding 4.
+  it("and so do the items held here, without any change waiting", async () => {
+    const { server, storage, s } = await bothChanged(false);
+    const signIn = async (answer?: KeyChangeAnswer) => s.completeLogin(await s.prepareLogin("a@example.com", server.password, answer));
+    await expect(signIn()).rejects.toMatchObject({ code: OLD_PASSWORD_NEEDED, message: expect.stringContaining("1 item") });
+    expect((await storage.load(USER_ID, "personal"))!.items).toHaveLength(1);
+    await signIn({ previousPassword: OLD_PW });
+    await s.syncAndWait();
+    expect(names(s)).toEqual(["Bank"]);
+    expect(s.vault!.status()).toMatchObject({ rejected: 0, lastError: null });
     s.dispose();
   });
 

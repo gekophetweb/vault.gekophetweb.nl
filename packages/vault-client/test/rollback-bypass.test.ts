@@ -282,7 +282,7 @@ describe("a team", () => {
     return api;
   };
 
-  it("keeps its readable copy of an item served broken, says so, and still catches an older copy after it", async () => {
+  it("puts its readable copy of an item served broken back, says so, and still catches an older copy after it", async () => {
     const api = team();
     const key = createTeamKey();
     const a = await openTeam(api, teamCrypto(key, ref(1)));
@@ -290,7 +290,10 @@ describe("a team", () => {
     serve({ wrappedItemKey: broken(api.itemRows.get(id)!.wrappedItemKey) });
     await a.sync();
     expect(names(a)).toEqual(["New"]);
-    expect(a.status().lastError?.code).toBe("unreadable_copy");
+    // Under the key held here it is junk, so the good copy is sent again (security review 2026-12-26, eleventh round).
+    expect(a.status()).toMatchObject({ pending: 0, warning: { code: "rolled_back" } });
+    const row = api.itemRows.get(id)!;
+    expect((await decryptTeamItem(key, ref(1), id, row.wrappedItemKey, row.payloadEnc)).name).toBe("New");
     serve(old);
     await a.sync();
     expect(names(a)).toEqual(["New"]);

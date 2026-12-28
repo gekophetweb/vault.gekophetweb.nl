@@ -73,6 +73,7 @@ export {
   laterCount,
   latestCount,
   nextCount,
+  MAX_PASSWORD_HISTORY,
   MAX_SAVE_COUNT,
   forkedSave,
   olderSave,
