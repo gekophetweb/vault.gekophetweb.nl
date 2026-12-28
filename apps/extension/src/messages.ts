@@ -63,7 +63,8 @@ export type Broadcast = { type: "changed" };
  * `id` is "personal" or a space id; `name` is "My vault" or the space name.
  * `kind`: "main" is My vault, "personal" an extra personal vault, "team" a real team.
  */
-export type VaultOption = { id: string; name: string; kind: "main" | "personal" | "team" };
+/** `ownName`: its name without what `shownName` adds, for a rename; absent when that is `name`. */
+export type VaultOption = { id: string; name: string; ownName?: string; kind: "main" | "personal" | "team" };
 
 export type PopupState = SessionState & {
   /** The version of the background that answers (APP_VERSION); missing up to 0.1.45. The popup only reads the rest when it is its own. */

@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
-import { VaultError } from "@vault/core";
-import { CLOSED_TEAM_NAME, REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
+import { VaultError, compareNames } from "@vault/core";
+import { CLOSED_TEAM_NAME, REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -39,7 +39,7 @@ function spaces(session: ExtensionSession): Spaces {
   if (!account) return { options, vaults };
   options.push({ id: PERSONAL, name: PERSONAL_NAME, kind: "main" });
   vaults.set(PERSONAL, account.personal);
-  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
+  const byName = (a: { name: string }, b: { name: string }) => compareNames(a.name, b.name);
   const groups = [
     { kind: "personal", list: [...account.personalVaults()].sort(byName) },
     { kind: "team", list: [...account.realTeams()].sort(byName) },
@@ -47,7 +47,7 @@ function spaces(session: ExtensionSession): Spaces {
   for (const { kind, list } of groups) {
     for (const t of list) {
       if (t.unverified) continue;
-      options.push({ id: t.id, name: t.name, kind });
+      options.push({ id: t.id, name: shownName(t), ...(t.since ? { ownName: t.name } : {}), kind });
       vaults.set(t.id, t.vault);
     }
   }

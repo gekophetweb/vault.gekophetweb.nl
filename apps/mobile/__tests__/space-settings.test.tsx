@@ -7,11 +7,11 @@ import { SessionProvider } from "../src/ui/session-context";
 const mockBack = jest.fn();
 jest.mock("expo-router", () => ({ useRouter: () => ({ back: mockBack, push: jest.fn() }), useLocalSearchParams: () => ({ id: "v1" }) }));
 
-async function setup(kind: "vault" | "team" = "vault") {
+async function setup(kind: "vault" | "team" = "vault", named: { name: string; ownName?: string } = { name: "Hobby" }) {
   const fake = new FakeSession({ phase: "unlocked" });
   fake.options = [
     { id: "personal", name: "My vault", kind: "mine" },
-    { id: "v1", name: "Hobby", kind },
+    { id: "v1", ...named, kind },
   ];
   await render(
     <SessionProvider session={fake.asSession()}>
@@ -24,6 +24,13 @@ async function setup(kind: "vault" | "team" = "vault") {
 beforeEach(() => jest.clearAllMocks());
 
 describe("space settings", () => {
+  // Security audit 2026-12-28, thirteenth round: "(since …)" tells two of the same name apart, and isn't part of the name.
+  it("the name to change is the vault's own, not the one that tells it apart", async () => {
+    await setup("vault", { name: "Hobby (since 2026-12-12)", ownName: "Hobby" });
+    expect(screen.getByLabelText("Name").props.value).toBe("Hobby");
+    expect(screen.getByRole("button", { name: "Save name" }).props.accessibilityState.disabled).toBe(true);
+  });
+
   it("renames", async () => {
     const fake = await setup();
     expect(screen.getByLabelText("Name").props.value).toBe("Hobby");

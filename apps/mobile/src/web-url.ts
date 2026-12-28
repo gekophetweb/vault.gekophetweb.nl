@@ -63,6 +63,8 @@ function punycode(label: string): string {
  * Cyrillic a like the real one (security review 2026-12-25, eighth round). Null when it can't be a host.
  */
 function asciiHost(host: string): string | null {
+  // No host is longer, and punycode takes seconds for a very long one (security audit 2026-12-28, thirteenth round).
+  if (host.length > 253) return null;
   if (/^[!-~]*$/.test(host)) return host;
   // Twice: a sign can turn into a capital.
   const plain = host.normalize("NFKC").toLowerCase().normalize("NFKC");

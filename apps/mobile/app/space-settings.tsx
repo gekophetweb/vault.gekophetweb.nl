@@ -47,7 +47,7 @@ export default function SpaceSettingsScreen() {
     );
   }
 
-  const shown = name ?? space.name;
+  const shown = name ?? space.ownName ?? space.name;
   const guarded = async (kind: "rename" | "delete", fn: () => Promise<void>) => {
     if (working.current) return;
     working.current = true;
@@ -73,7 +73,7 @@ export default function SpaceSettingsScreen() {
   return (
     <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ padding: 16, gap: 16 }} keyboardShouldPersistTaps="handled">
       <Field label="Name" value={shown} onChangeText={setName} maxLength={200} autoCapitalize="sentences" />
-      <Button title="Save name" primary busy={busy === "rename"} disabled={shown.trim() === "" || shown.trim() === space.name || busy !== null} onPress={() => void rename()} />
+      <Button title="Save name" primary busy={busy === "rename"} disabled={shown.trim() === "" || shown.trim() === (space.ownName ?? space.name) || busy !== null} onPress={() => void rename()} />
       <Notice>{`This deletes ${space.name} and every item in it. It can't be undone.`}</Notice>
       <Field label="Master password" value={password} onChangeText={setPassword} secureTextEntry autoComplete="current-password" />
       {needCode && <Field label="Code from your authenticator app" value={code} onChangeText={(v) => setCode(v.replace(/\s/g, ""))} keyboardType="number-pad" autoComplete="one-time-code" maxLength={10} mono />}

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { vaultLabel } from "@vault/vault-client";
+import { compareNames } from "@vault/core";
+import { shownName, vaultLabel } from "@vault/vault-client";
 import type {
   DecryptedFolder,
   DecryptedItem,
@@ -122,7 +123,7 @@ export function useSpaces(): readonly SpaceView[] | null {
         const byName = (list: readonly TeamView[]) =>
           list
             .filter((t) => !t.unverified)
-            .sort((a, b) => a.name.localeCompare(b.name))
+            .sort((a, b) => compareNames(a.name, b.name))
             .map((t) => spaceView(t.id, t.name, t, t.vault));
         view = [
           spaceView(PERSONAL, "My vault", null, account.personal),
@@ -143,7 +144,7 @@ function spaceView(id: string, name: string, team: TeamView | null, vault: Vault
   return {
     id,
     name,
-    label: vaultLabel(name, team?.kind === "team"),
+    label: vaultLabel(team ? shownName(team) : name, team?.kind === "team"),
     team,
     vault,
     items: vault.items(),
