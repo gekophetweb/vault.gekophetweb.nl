@@ -3,7 +3,7 @@
 - **Date:** 2026-12-28 (thirteenth round)
 - **Code:** `develop` at `f739f69`, the same code as `main` and release 0.1.46, which the live server runs
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again, with a control, and read the code behind it
-- **Status:** all findings are fixed on the branch `feature/security-round-thirteen`, which isn't released yet. The live server and the apps up to 0.1.46 still have them. This repository is public: anyone can read
+- **Status:** all findings are fixed in release 0.1.47. A server or app that still runs 0.1.46 or older has these problems until it is updated. This repository is public: anyone can read
   this file once it is pushed.
 
 ## Summary
@@ -213,7 +213,7 @@ updated app, or with "I have no other device".
 password was lost. A first series of the team runs still lost 10: an older save, put back after a key change, took the place of a newer one on a device that hadn't synced since. That is fixed too, with a test.
 The tests in a real browser (`e2e`) weren't run.
 
-## What to do until the fixes are out
+## What to do until everything is updated
 
 - **After a stolen session:** first unlock Vault on every device that still has your items, and let it sync. Only then change the password or re-encrypt. If another device shows refused changes after that,
   save them **before** it locks or restarts.
