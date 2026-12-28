@@ -3,7 +3,7 @@ import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { countedSize } from "../vault/size.js";
+import { countedSize, freeRoomOf } from "../vault/size.js";
 import { QUOTA_CHARS, TEAM_QUOTA_PER_USER, teamBytesBy } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
@@ -81,6 +81,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   // A signed removal: these memberships go in this transaction, recorded as pending removals
   // exactly as DELETE does (the rotation below clears them); then `members` must equal who remains.
   let removes = false;
+  const gone: string[] = [];
   for (const id of new Set((b.removeUserIds ?? []).map((x) => x.toLowerCase()))) {
     const [u] = await tx.select({ email: users.email }).from(users).where(eq(users.id, id));
     const r = await removeMemberIn(tx, teamId, id, u?.email ?? "", now, { userId, req });
@@ -88,6 +89,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     // Gone already (left, or deleted their account): nothing to remove, but a list they appended may be replaced.
     if (r.outcome === "gone") continue;
     removes = true;
+    gone.push(id);
     if (u?.email) removed.push({ email: u.email, userId: id });
   }
 
@@ -146,6 +148,8 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
         reserved_size = case when reserved_size > octet_length(v.p) + octet_length(v.k) then reserved_size end, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
       from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, k text, p text)
       where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
+    // After the counting above, which goes by the room as it was.
+    for (const id of gone) await freeRoomOf(tx, teamId, id);
     if (taken.length > 0) await tx.update(items).set({ createdBy: userId }).where(and(eq(items.teamId, teamId), inArray(items.id, taken)));
   }
   if (b.folders.length > 0) {

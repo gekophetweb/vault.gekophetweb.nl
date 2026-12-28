@@ -551,7 +551,7 @@ describe("keys someone being removed put in the list (12th round, finding 14)", 
     vi.spyOn(account, "membersToReconfirm").mockResolvedValue([B_ID]);
     vi.spyOn(account, "membersInDoubt").mockReturnValue([B_ID]);
     renderAt(w.session, `/teams/${teamId}/settings`);
-    expect(await screen.findByText(/Someone you are removing changed their key.*open this team's page in the web app/)).toBeTruthy();
+    expect(await screen.findByText(/Someone you are removing, or who has left, changed their key.*open this team's page in the web app/)).toBeTruthy();
     expect(screen.queryByText("New account key — check the safety number again")).toBeNull();
     expect(screen.getByRole("button", { name: `Check again with ${B_EMAIL}` })).toBeTruthy();
     w.session.dispose();

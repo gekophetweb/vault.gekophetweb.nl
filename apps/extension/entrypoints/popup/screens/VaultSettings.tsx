@@ -28,7 +28,7 @@ export function VaultSettings({ state, id, onBack }: { state: PopupState; id: st
     );
   }
 
-  const shown = name ?? vault.name;
+  const shown = name ?? vault.ownName ?? vault.name;
   const guarded = async (kind: "rename" | "delete", fn: () => Promise<void>) => {
     if (working.current) return;
     working.current = true;
@@ -80,7 +80,7 @@ export function VaultSettings({ state, id, onBack }: { state: PopupState; id: st
             Name saved.
           </p>
         )}
-        <button type="submit" className="btn btn-primary btn-wide" disabled={trimmed === "" || trimmed === vault.name || busy !== null}>
+        <button type="submit" className="btn btn-primary btn-wide" disabled={trimmed === "" || trimmed === (vault.ownName ?? vault.name) || busy !== null}>
           {busy === "rename" ? "Saving…" : "Save name"}
         </button>
       </form>

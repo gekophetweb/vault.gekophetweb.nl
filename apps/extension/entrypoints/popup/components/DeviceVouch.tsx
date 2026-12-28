@@ -29,7 +29,7 @@ export function DeviceVouchNotice({ onStateChanged }: { onStateChanged?: () => v
       </h2>
       <p className="hint">
         Your teams stay closed here until another of your devices confirms this browser. Open the vault in the web app
-        or on your phone where you&apos;re already signed in.
+        or on your phone where you&apos;re already signed in. The app there has to be up to date.
       </p>
       {error && (
         <p className="form-error" role="alert">

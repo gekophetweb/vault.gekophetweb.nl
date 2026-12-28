@@ -7,7 +7,7 @@ import { SIZES, useTheme } from "./theme";
 import { useVaultData } from "./use-vault-data";
 
 export const DEVICE_VOUCH_COPY =
-  "Your teams stay closed on this phone until another of your devices confirms it. Open the vault in the web app or the browser extension where you're already signed in.";
+  "Your teams stay closed on this phone until another of your devices confirms it. Open the vault in the web app or the browser extension where you're already signed in. The app there has to be up to date.";
 export const DEVICE_VOUCH_WARNING =
   "Only continue if you aren't signed in anywhere else. Without another device, this phone can't tell whether the server shows it your teams as they are now, or as they were before, for example before someone was removed.";
 

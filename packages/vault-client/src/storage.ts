@@ -72,6 +72,8 @@ export type CachedVault = {
   dropped?: [string, DroppedRow][];
   /** Refused saves the user discarded, likewise (see Vault.discarded). */
   discarded?: [string, DroppedRow][];
+  /** My vault: written by an app that keeps `strays` (see Vault.knowsMoved). Absent in older caches. */
+  knowsMoved?: true;
   /** Ids of `items` the server says are in a team, while no team has them (see Vault.strays). */
   strays?: string[];
   /**
@@ -113,6 +115,9 @@ export type ListLinks = { at: string; seq: number; lists: { h: string; by?: stri
  * the account had then, and who to check with.
  */
 export type ForkMark = { seq: number; at: string; with?: string };
+
+/** A team that got another name: what it was called before (`nameEnc` under team key `keyVersion`), and when this device saw that. */
+export type RenamedMark = { nameEnc: string; keyVersion: number; at: string };
 
 /** Up to which signed list someone being removed is known to be a member still; null: no signed list then. */
 export type RemovalMark = { seq: number; keyVersion: number } | null;
@@ -205,6 +210,11 @@ export type CachedTeams = {
    * know. Absent when another device or the user vouched for it.
    */
   spaceListSelfVouchedAt?: string;
+  /**
+   * This vouched device didn't take itself for the first one: another device or the user vouched for it. Absent with
+   * neither this nor `spaceListSelfVouchedAt`: a cache from an app before that was noted, which can't tell.
+   */
+  spaceListVouchNoted?: true;
   /** The nonce this unvouched device asked the account's other devices to answer. */
   spaceListChallenge?: string;
   /**
@@ -236,6 +246,8 @@ export type CachedTeams = {
   listLinks?: ({ teamId: string } & ListLinks)[];
   /** Teams closed as an admin signed another list in the place of one trusted here (TeamSpace.fork), until a check. */
   forks?: ({ teamId: string } & ForkMark)[];
+  /** Teams that got another name a short while ago (TeamSpace.renamed). */
+  renamed?: ({ teamId: string } & RenamedMark)[];
   /** What a team's list said wrong about this user's own keys (TeamSpace.ownEntryError), dropped teams included. */
   ownEntryErrors?: { teamId: string; message: string; at: string; list?: { seq: number; h: string } }[];
   /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */

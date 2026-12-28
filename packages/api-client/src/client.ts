@@ -103,7 +103,8 @@ export function createApiClient(opts: ApiClientOptions) {
       return new ApiError(parsed.data.code, parsed.data.message, res.status, json, true);
     // Not the server's own error body (a proxy page, an empty 502 ...): a 5xx is a server fault.
     const code = res.status >= 500 ? "internal" : "validation";
-    return new ApiError(code, res.statusText || `HTTP ${res.status}`, res.status, json);
+    // Not its status text: that is whatever the server likes (security audit 2026-12-28, thirteenth round).
+    return new ApiError(code, `HTTP ${res.status}`, res.status, json);
   }
 
   /** The server's own error code in a response body, if it has one. */

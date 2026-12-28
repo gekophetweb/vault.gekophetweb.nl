@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import * as core from "@vault/core";
 import { newItemPayload } from "@vault/core";
 import * as shared from "@vault/vault-client";
 import { filterItems, type DecryptedItem } from "@vault/vault-client";
-import { REFUSED_SHOWN, buildList, discardQuestion, folderOutline, type ItemRow } from "./views";
+import { REFUSED_SHOWN, buildList, compareNames, discardQuestion, folderOutline, type ItemRow } from "./views";
 
 let n = 0;
 function row(over: Partial<{ name: string; favorite: boolean; username: string; urls: string[]; folderId: string | null }> = {}): ItemRow {
@@ -161,4 +162,25 @@ describe("search by URL host", () => {
 it("the texts and limit for refused changes are those of the other apps", () => {
   expect(REFUSED_SHOWN).toBe(shared.REFUSED_SHOWN);
   for (const name of [null, "", "Bank"]) expect(discardQuestion({ name })).toBe(shared.discardQuestion({ name }));
+});
+
+// Security audit 2026-12-28, thirteenth round, finding 7: a team member's names of very many combining signs froze the list.
+describe("names in lists", () => {
+  const STARTS = ["e", "é", "è", "ê", "ë", "ē", "ė", "ę", "ě", "ẽ"];
+  const slow = (i: number) => STARTS[i % 10]! + "\u0f71".repeat(980) + i;
+
+  it("of very many combining signs don't hold up items or folders", { timeout: 120_000 }, () => {
+    const rows = Array.from({ length: 30 }, (_, i): ItemRow => ({
+      id: `i${i}`, vault: "t", vaultName: "Team: T", team: true, folderId: null, revision: 1, version: "v", updatedAt: "", payload: newItemPayload({ name: slow(i) }),
+    }));
+    const start = performance.now();
+    expect(JSON.stringify(buildList(rows, "", null, []))).toContain("i29");
+    expect(folderOutline(rows.map((r) => ({ id: r.id, name: r.payload.name, parentId: null, vault: "t" })))).toHaveLength(30);
+    expect(performance.now() - start).toBeLessThan(3000);
+  });
+
+  it("are compared as in @vault/core", () => {
+    const names = ["Zebra", "éclair", "bank", "Apple", "Ebay", "~old", slow(1), slow(2), "x".repeat(200) + "b", "x".repeat(200) + "a"];
+    for (const a of names) for (const b of names) expect(Math.sign(compareNames(a, b))).toBe(Math.sign(core.compareNames(a, b)));
+  });
 });

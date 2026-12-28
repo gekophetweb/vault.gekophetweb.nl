@@ -1197,7 +1197,7 @@ describe("unsupported payloads", () => {
     const storage = new MemoryStorage();
     const v = await open(api, storage);
     await v.sync();
-    expect(v.unsupported()).toEqual([{ id, reason: "unsupported_payload" }]);
+    expect(v.unsupported()).toEqual([{ id, reason: "unsupported_payload", deletedAt: null }]);
     expect(v.items()).toEqual([]);
     await expect(v.saveItem(id, login("Overwrite"), null)).rejects.toThrow();
 
@@ -1208,7 +1208,7 @@ describe("unsupported payloads", () => {
     expect(storage.snapshot(USER)?.items.find((i) => i.id === id)).toEqual(row);
 
     const v2 = await open(api, reloaded(storage));
-    expect(v2.unsupported()).toEqual([{ id, reason: "unsupported_payload" }]);
+    expect(v2.unsupported()).toEqual([{ id, reason: "unsupported_payload", deletedAt: null }]);
   });
 });
 

@@ -55,6 +55,7 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
+import { looksLike } from "./shown-name.js";
 import { RosterTrust, listedEntry, nextRoster, noteKeys, type KeyNotes, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
@@ -80,7 +81,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type RemovalMark, type VaultStorage } from "./storage.js";
+import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type CachedVault, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type RemovalMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, StaleKeyError, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -283,6 +284,15 @@ export type TeamView = {
   rotationPending: boolean;
   keyVersion: number;
   memberCount: number;
+  /**
+   * Since when the user has this team or vault, for one that shows the same name as another: an admin can choose the name,
+   * not this (`shownName`; security audit 2026-12-28, thirteenth round).
+   */
+  since?: string;
+  /** A member's key in the list was put there by someone who has left since (`membersInDoubt`): shown to admins (`teamWarnings`). */
+  keysLeftBehind?: true;
+  /** What the team was called before an admin gave it another name, for a week after this device saw that. */
+  renamedFrom?: string;
   /**
    * True while the server says this device is outside the team IP allowlist: team requests answer 403 ip_restricted
    * and no new team key is handed out. What this device already holds stays readable.
@@ -546,6 +556,8 @@ export class VaultAccount {
    */
   private readonly droppedForks = new Map<string, ForkMark>();
   private readonly droppedLinks = new Map<string, ListLinks>();
+  /** Spaces that aren't open here with changes the server doesn't have, and how many (unsentOf). */
+  private readonly leftBehind = new Map<string, number>();
   /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
   private readonly droppedOwnErrors = new Map<string, OwnEntryError>();
   /** The synced space list; its changes are applied to `known`, `tombstones` and `personalIds`. */
@@ -697,6 +709,8 @@ export class VaultAccount {
             // About this user's own keys first: a later error must not hide it.
             lastError: s.ownEntryError ? { code: s.ownEntryError.code, message: s.ownEntryError.message, at: s.ownEntryError.at } : s.lastError ? { ...s.lastError } : this.backError(s.id),
             removedBack: Object.freeze([...(this.removedBack.get(s.id) ?? [])]),
+            ...(this.keysLeftBehind(s).length > 0 ? { keysLeftBehind: true as const } : {}),
+            ...(s.formerName !== null && (s.dto.memberCount ?? 0) > 1 ? { renamedFrom: s.formerName } : {}),
             unverified: !this.known.has(s.id),
             kind: this.personalIds.has(s.id) && (s.dto.memberCount ?? 0) <= 1 ? "personal" : "team",
             trustState: s.trustState,
@@ -704,9 +718,21 @@ export class VaultAccount {
           }),
         );
       }
-      this.view = Object.freeze(out);
+      this.view = Object.freeze(this.toldApart(out));
     }
     return this.view;
+  }
+
+  /** Those of `views` that show the same name as another get `since`; two since the same day also the end of their id. */
+  private toldApart(views: readonly TeamView[]): TeamView[] {
+    const looks = views.map((t) => `${t.kind} ${looksLike(t.name)}`);
+    const day = views.map((t) => this.lists.entry(t.id)?.at.slice(0, 10) ?? "");
+    const same = (i: number, by: readonly string[]) => views.some((_, j) => j !== i && looks[j] === looks[i] && by[j] === by[i]);
+    return views.map((t, i) => {
+      if (!same(i, looks)) return t;
+      const parts = [day[i]!, ...(day[i] === "" || same(i, day) ? [t.id.slice(-4)] : [])];
+      return Object.freeze({ ...t, since: parts.filter((p) => p !== "").join(", ") });
+    });
   }
 
   team(teamId: string): TeamView | undefined {
@@ -821,11 +847,31 @@ export class VaultAccount {
   }
 
   /**
-   * Members whose listed keys someone being removed put there, which stopped the removal here (KeysInDoubtError): among
-   * `membersToReconfirm`. The member shows their code with `showCodeForReconfirm`, though nothing waits on their side.
+   * Members whose listed keys someone being removed put there, which stopped the removal here (KeysInDoubtError), or someone
+   * who is gone already (`keysLeftBehind`): among `membersToReconfirm`. The member shows their code with
+   * `showCodeForReconfirm`, though nothing waits on their side.
    */
   membersInDoubt(teamId: string): string[] {
-    return [...(this.keysInDoubt.get(teamId) ?? [])].sort();
+    const s = this.spaces.get(teamId);
+    return [...new Set([...(this.keysInDoubt.get(teamId) ?? []), ...(s ? this.keysLeftBehind(s) : [])])].sort();
+  }
+
+  /**
+   * Members of the list trusted here whose key in it was put there by someone who isn't in the team any more, as this admin's
+   * device noted, and whom this admin didn't check since: whoever removed that person may not have been told, and then every
+   * team key still goes to those keys (security audit 2026-12-28, thirteenth round).
+   */
+  private keysLeftBehind(s: TeamSpace): string[] {
+    const list = s.roster?.current();
+    const notes = this.keyNotes.get(s.id);
+    if (!list || !notes || !this.rotateSignKey || !this.signedTeam(s) || this.roleOf(s) !== "admin") return [];
+    const here = new Set(list.body.members.map((m) => m.userId.toLowerCase()));
+    return list.body.members.flatMap((m) => {
+      const note = notes.members.get(m.userId.toLowerCase());
+      const sign = canonicalKey(m.signPublicKey);
+      const checked = m.userId === this.userId || this.checkedMembers.get(`${s.id}\n${m.userId}`) === sign;
+      return !checked && note?.sign === sign && note.by.some((u) => !here.has(u)) ? [m.userId] : [];
+    });
   }
 
   /** Whether this user is an admin in the list trusted here, for a team closed at an admin's hand-over after it. */
@@ -1203,7 +1249,7 @@ export class VaultAccount {
   }
 
   /** Drops a team from the list (saved, sealed keys included), then wipes it from the device. */
-  private async dropTeam(teamId: string): Promise<void> {
+  private async dropTeam(teamId: string, byUser = false): Promise<void> {
     const s = this.spaces.get(teamId);
     if (s) await this.keepCounts(s);
     if (s?.seenSigned) this.droppedSigned.add(teamId);
@@ -1219,8 +1265,38 @@ export class VaultAccount {
     this.tombstones.set(teamId, Math.max(this.tombstones.get(teamId) ?? 0, s?.highestVersion() ?? 0));
     this.view = null;
     await this.saveCache();
-    if (s) await s.wipe(this.storage, this.userId);
-    else await this.storage.removeSpace(this.userId, teamId);
+    const kept = byUser ? null : await this.unsentOf(teamId, s?.vault);
+    if (s) await s.wipe(this.storage, this.userId, kept);
+    else if (!kept) await this.storage.removeSpace(this.userId, teamId);
+    if (kept) this.leftBehind.set(teamId, kept.pending.length + kept.rejected.length);
+    else this.leftBehind.delete(teamId);
+    this.tellLeftBehind();
+  }
+
+  /**
+   * What a space holds here that the server doesn't have, as a slot with nothing else; null when there is none. A server can
+   * leave a team out of one list, and an admin can take a suspension back: those changes went without a word (security audit
+   * 2026-12-28, thirteenth round). Its vault takes them up again when the team is back.
+   */
+  private async unsentOf(spaceId: string, open?: Vault | null): Promise<CachedVault | null> {
+    // An open vault may still be saving its newest one.
+    const slot = open ? open.unsent() : await this.storage.load(this.userId, spaceId).catch(() => null);
+    if (!slot || (!open && (slot as CachedVault).userId !== this.userId)) return null;
+    const { pending, rejected = [] } = slot;
+    return pending.length + rejected.length === 0 ? null : { userId: this.userId, spaceId, revision: 0, folders: [], items: [], pending, rejected };
+  }
+
+  private tellLeftBehind(): void {
+    const n = [...this.leftBehind.values()].reduce((sum, x) => sum + x, 0);
+    const what = n === 1 ? "1 change was" : `${n} changes were`;
+    const [stay, go] = n === 1 ? ["It stays", "it"] : ["They stay", "them"];
+    this.personal.setAccountNotice(
+      n === 0 ? null : {
+        code: "left_behind",
+        message: `${what} never saved in a team or vault you can't open now. ${stay} on this device until you can. Signing out deletes ${go}.`,
+        at: this.clock().toISOString(),
+      },
+    );
   }
 
   /**
@@ -1248,6 +1324,7 @@ export class VaultAccount {
     const ctx = this.activateContext();
     const own = s.ownEntryError;
     if (ctx) await s.activate(ctx);
+    if (s.vault && this.leftBehind.delete(s.id)) this.tellLeftBehind();
     this.view = null;
     // Saved at once: a restart right after must not lose it.
     if (s.ownEntryError !== own) await this.saveCache();
@@ -1320,7 +1397,8 @@ export class VaultAccount {
 
   /**
    * Members of the team's trusted `list` whose signing key there was put in the place of another one by someone of
-   * `removed` (themselves, or under a name whose keys they had put there), and which this admin didn't check since. From what
+   * `removed`, or someone who isn't in the team any more (themselves, or under a name whose keys they had put there), and
+   * which this admin didn't check since. From what
    * this device saw happen, else from the lists before this one as the server still has them. A server that leaves those out
    * to a device that wasn't there can keep it hidden.
    */
@@ -1341,8 +1419,10 @@ export class VaultAccount {
       );
       noteKeys(before, await s.listsBefore(ctx, lists));
     }
+    const here = new Set(list.body.members.map((m) => m.userId.toLowerCase()));
+    const gone = (u: string) => removed.has(u) || !here.has(u);
     const noteOf = (m: { id: string; sign: string | null }) => [seen, before].map((n) => n.members.get(m.id)).find((n) => n?.sign === m.sign);
-    return new Set(members.filter((m) => noteOf(m)?.by.some((u) => removed.has(u))).map((m) => m.id));
+    return new Set(members.filter((m) => noteOf(m)?.by.some(gone)).map((m) => m.id));
   }
 
   /**
@@ -1415,7 +1495,8 @@ export class VaultAccount {
         // A signed removal this device started and no key change finished yet: removed with this one, whatever the
         // server says is pending (it could have given them access back quietly).
         const signedRemoving = removing || (list && removed.size > 0) ? removed : undefined;
-        const inDoubt = list && signedRemoving ? await this.keysPutBy(s, list, signedRemoving) : undefined;
+        // At every key change, not only a removal by this device: whoever put them there may be gone already.
+        const inDoubt = list && (signedRemoving || this.rotateSignKey) ? await this.keysPutBy(s, list, removed) : undefined;
         outcome = await rotateOnce({
           api: this.api,
           userId: this.userId,
@@ -2210,7 +2291,7 @@ export class VaultAccount {
    * §4.3): the admin members view serves another signing key for them than the list holds, and that key's `keySig`
    * verifies the encryption key it serves. The admin's device re-confirms them (`reconfirm`). Only shown: the server
    * could serve a key of its own, which the check in `reconfirm` refuses. Also those whose listed keys someone being removed
-   * put there, once that stopped the removal (KeysInDoubtError). Empty unless this user is an admin in the
+   * put there, once that stopped the removal, or someone who left (`membersInDoubt`). Empty unless this user is an admin in the
    * list, and while signing-key rotation is off. Sorted by user id.
    */
   async membersToReconfirm(teamId: string, view?: MembersList): Promise<string[]> {
@@ -2219,8 +2300,9 @@ export class VaultAccount {
     const list = s.roster?.current();
     if (!list || list.body.members.find((m) => m.userId === this.userId)?.role !== "admin") return [];
     const { members } = view ?? (await this.api.listMembers(teamId));
+    const inDoubt = new Set(this.membersInDoubt(teamId));
     return list.body.members
-      .filter((entry) => entry.userId !== this.userId && (servesNewKeys(members, entry) || !!this.keysInDoubt.get(teamId)?.has(entry.userId)))
+      .filter((entry) => entry.userId !== this.userId && (servesNewKeys(members, entry) || inDoubt.has(entry.userId)))
       .map((entry) => entry.userId)
       .sort();
   }
@@ -2259,7 +2341,7 @@ export class VaultAccount {
     const snapshot = { signPublicKey: toB64url(theirs), publicKey: toB64url(pub), keySig: view.keySig };
     // The very keys the list holds, put there by someone being removed: nothing to sign then, only to check.
     const same = snapshot.signPublicKey === canonicalKey(listed.signPublicKey);
-    if (same && !(this.keysInDoubt.get(teamId)?.has(listed.userId) && snapshot.publicKey === canonicalKey(listed.publicKey))) {
+    if (same && !(this.membersInDoubt(teamId).includes(listed.userId) && snapshot.publicKey === canonicalKey(listed.publicKey))) {
       throw new VaultError(ROSTER_INVALID, "This member's signing key hasn't changed: there is nothing to re-confirm");
     }
     const gen = this.lockGen;
@@ -3052,8 +3134,7 @@ export class VaultAccount {
       const s = this.spaces.get(teamId);
       // Only the name, as sent: the rest of the answer (the key version above all) is judged like any team entry.
       if (!s || s.version !== version) return;
-      s.dto = { ...s.dto, nameEnc };
-      s.name = name;
+      s.setName(name, nameEnc);
       await this.saveCache();
       this.emit();
     });
@@ -3549,7 +3630,7 @@ export class VaultAccount {
   private async forget(teamId: string): Promise<void> {
     await this.exclusive(async () => {
       const here = this.spaces.has(teamId);
-      await this.dropTeam(teamId);
+      await this.dropTeam(teamId, true);
       // One the user leaves goes altogether; of one the server hid first, the counts stay.
       if (here) this.droppedCounts.delete(teamId);
       const kind = this.lists.entry(teamId)?.kind ?? (this.personalIds.has(teamId) ? "personal" : "team");
@@ -3893,6 +3974,7 @@ export class VaultAccount {
       for (const [id, f] of forks) if (!held.has(id)) this.droppedForks.set(id, f);
       const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
       for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
+      const renamed = new Map((cached.renamed ?? []).map(({ teamId, ...r }) => [teamId, r]));
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
@@ -3907,6 +3989,7 @@ export class VaultAccount {
         s.links = links.get(d.id) ?? null;
         s.fork = forks.get(d.id) ?? null;
         s.ownEntryError = ownErrors.get(d.id) ?? null;
+        s.renamed = renamed.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
           s.anchorMismatch = true;
@@ -3916,8 +3999,12 @@ export class VaultAccount {
       }
     }
     for (const space of await this.storage.listSpaces(this.userId)) {
-      if (space !== PERSONAL_SPACE && !this.spaces.get(space)?.confirmed) await this.storage.removeSpace(this.userId, space);
+      if (space === PERSONAL_SPACE || this.spaces.get(space)?.confirmed) continue;
+      const kept = await this.unsentOf(space);
+      if (kept) this.leftBehind.set(space, kept.pending.length + kept.rejected.length);
+      else await this.storage.removeSpace(this.userId, space);
     }
+    this.tellLeftBehind();
     await this.exclusive(async () => {
       for (const s of this.spaces.values()) await this.activate(s);
     });
@@ -3992,6 +4079,7 @@ export class VaultAccount {
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),
       ].map(([teamId, { message, at, list }]) => ({ teamId, message, at, ...(list ? { list } : {}) })),
+      renamed: [...this.spaces.values()].flatMap((s) => (s.renamed ? [{ teamId: s.id, ...s.renamed }] : [])),
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

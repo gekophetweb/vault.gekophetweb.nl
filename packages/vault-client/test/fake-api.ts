@@ -85,6 +85,10 @@ export class FakeApi implements VaultApi {
   /** Ids that belong to another user: invisible here, and a create over them is a 404. */
   readonly foreignIds = new Set<string>();
 
+  /** When true an id whose row was purged can't be used again (409 without `current`), like servers since the thirteenth round. */
+  remembersPurged = false;
+  private readonly purgedIds = new Set<string>();
+
   /** Every call made, in order, as "method id?" strings. */
   readonly calls: string[] = [];
   /** When true a team's 409 doesn't name the key version, like servers from before the fourth review. */
@@ -189,7 +193,7 @@ export class FakeApi implements VaultApi {
   purge(id: string): void {
     const row = this.itemRows.get(id) ?? this.folderRows.get(id);
     if (!row) throw new Error("purge: unknown id " + id);
-    this.itemRows.delete(id);
+    if (this.itemRows.delete(id)) this.purgedIds.add(id);
     this.folderRows.delete(id);
     this.purgedRevision = Math.max(this.purgedRevision, row.revision);
   }
@@ -291,7 +295,7 @@ export class FakeApi implements VaultApi {
     } else {
       if (b.baseRevision !== null) this.notFound();
       if (this.foreignIds.has(id)) this.notFound();
-      if (this.staleKey(b)) this.conflictNoCurrent();
+      if (this.staleKey(b) || (this.remembersPurged && this.purgedIds.has(id))) this.conflictNoCurrent();
       if (this.itemRows.size >= this.maxItems) this.invalid("Item limit reached");
     }
     let used = 0;

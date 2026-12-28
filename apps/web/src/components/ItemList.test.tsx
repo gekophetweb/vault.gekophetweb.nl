@@ -39,7 +39,7 @@ const folder = (id: string, name: string, depth: number, children: FolderNode[] 
 const renderList = (items: DecryptedItem[], unsupported = [] as { id: string; reason: string }[]) =>
   render(
     <MemoryRouter>
-      <ItemList items={items} unsupported={unsupported} selectedId={null} />
+      <ItemList items={items} unsupported={unsupported.map((u) => ({ deletedAt: null, space: "personal", ...u }))} selectedId={null} />
     </MemoryRouter>,
   );
 

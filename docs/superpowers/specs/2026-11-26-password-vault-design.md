@@ -1204,3 +1204,21 @@ Report: `docs/audits/2026-12-27-security-audit-12.md`. Migration `0032` (one nul
 - **Server messages are cut to 800 characters before they are cleaned** (`plainServerMessage`).
 - **Each server needs its own master password.** The apps say so (`PASSWORD_PER_SERVER`). Accepted for now: the login key isn't tied to the server, so with the same address and
   password on two servers, a hostile one of the two can get into the account on the other, though not into the vault.
+
+## Security audit changes, 2026-12-28, thirteenth round: Vault and Teams
+
+Report: `docs/audits/2026-12-28-security-audit-13.md`. Migration `0033` (`purged_items`, `items.reserved_at`, `items.reserved_by`).
+
+- **The id of an item that was deleted for good can't be used again in that space** (`purged_items`, `wasPurged`): a create gets a `409` without `current`, and the client saves under a
+  new id. Kept for `PURGED_ID_DAYS`, the newest `MAX_PURGED_IDS` of each space. A move into the team gets a `400`.
+- **The room of a shrunk team item counts from `reserved_at`** and no longer from the last save (changes the twelfth round's rule). `freeRoomOf` ends it for someone who leaves or is removed, only for
+  items they made both big and small again.
+- **Bodies have a limit on the number of values** (`tooDense`, `MAX_BODY_VALUES`), and the signature of a team change is checked before its body is read.
+- **Session ids are compared in small letters.**
+- **Unsent changes outlive a dropped team** (`unsentOf`): a slot with only `pending` and `rejected` stays, `unsyncedCount` counts it, and My vault's `status().warning` says so (`left_behind`). The
+  user's own leave or delete still clears everything.
+- **Answers to a new device carry `v: 2`** (`ACK_VERSION`). Unmarked ones, of older apps, are ignored. A device that vouched for itself before this version asks again only when the list names something older.
+- **Names:** `compareNames` (core, with a copy in the phone app's `views.ts`) sorts by the first 200 characters. `TeamView.since` and `shownName` tell spaces of one name apart; `renamedFrom` is told for 7 days.
+  A rename starts from the space's own name (`VaultOption.ownName`).
+- **`UnsupportedItem.deletedAt`:** the web app can move an item it can't open to the trash and take it back.
+- **`TeamView.keysLeftBehind`:** someone's keys were put in the list by an admin who is gone since; no new key goes to them until `reconfirm` passed.

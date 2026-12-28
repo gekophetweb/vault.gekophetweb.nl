@@ -328,6 +328,10 @@ export const items = pgTable(
      * when it was never bigger than it is.
      */
     reservedSize: integer("reserved_size"),
+    /** Since when, and who saved it smaller: only that starts the TRASH_DAYS, no later save or key change. */
+    reservedAt: ts("reserved_at"),
+    /** No foreign key: only compared with someone who is removed. */
+    reservedBy: uuid("reserved_by"),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),
@@ -360,6 +364,26 @@ export const spaceMoves = pgTable(
     primaryKey({ columns: [t.itemId, t.userId, t.revision] }),
     // Every delta sync asks for one user's.
     index("space_moves_user_revision_idx").on(t.userId, t.revision),
+  ],
+);
+
+/**
+ * Ids of items deleted for good, for PURGED_ID_DAYS (vault/purge.ts). Used again, a device that hadn't synced took the row for
+ * a damaged one and sent its old copy back (security audit 2026-12-28, thirteenth round).
+ */
+export const purgedItems = pgTable(
+  "purged_items",
+  {
+    itemId: uuid("item_id").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "cascade" }),
+    purgedAt: ts("purged_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("purged_items_user_idx").on(t.userId, t.itemId),
+    uniqueIndex("purged_items_team_idx").on(t.teamId, t.itemId),
+    index("purged_items_at_idx").on(t.purgedAt),
+    check("purged_items_space_check", sql`(${t.userId} IS NULL) <> (${t.teamId} IS NULL)`),
   ],
 );
 

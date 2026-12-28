@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { compareNames } from "@vault/core";
 import type { DecryptedItem, UnsupportedItem } from "@vault/vault-client";
 import { hidesHost, urlHost } from "@vault/vault-client";
 import { copyWithAutoClear } from "../clipboard";
@@ -11,7 +12,7 @@ import { flatten, MAX_NESTING, type FolderNode } from "./FolderTree";
 export function sortItems(items: readonly DecryptedItem[]): DecryptedItem[] {
   return [...items].sort((a, b) => {
     if (a.payload.favorite !== b.payload.favorite) return a.payload.favorite ? -1 : 1;
-    const n = a.payload.name.localeCompare(b.payload.name, undefined, { sensitivity: "base" });
+    const n = compareNames(a.payload.name, b.payload.name);
     return n !== 0 ? n : b.updatedAt.localeCompare(a.updatedAt);
   });
 }
@@ -116,6 +117,7 @@ type Menu = { x: number; y: number; ids: string[]; view: "main" | "move"; trigge
 export function ItemList({
   items,
   unsupported,
+  onTrashUnsupported,
   selectedId,
   empty,
   search = "",
@@ -127,7 +129,10 @@ export function ItemList({
   tree,
 }: {
   items: readonly DecryptedItem[];
-  unsupported: readonly UnsupportedItem[];
+  /** Items this app can't open; `space` tells which one `onTrashUnsupported` is about. */
+  unsupported: readonly (UnsupportedItem & { space: string })[];
+  /** Nothing else can be done with one, so without this nobody could get rid of it (security audit 2026-12-28, thirteenth round). */
+  onTrashUnsupported?: (item: { id: string; space: string }) => Promise<void> | void;
   selectedId: string | null;
   empty?: string;
   /** The list's search string, kept on item links (space and folder stay selected). */
@@ -474,7 +479,7 @@ export function ItemList({
           );
         })}
         {unsupported.map((u) => (
-          <li key={u.id} className="unsupported">
+          <li key={`${u.space}/${u.id}`} className="unsupported">
             <div className="item-row" aria-disabled="true">
               <span className="item-mark" aria-hidden="true">
                 !
@@ -488,6 +493,11 @@ export function ItemList({
                 <span className="item-sub">Read-only. It stays in your vault unchanged.</span>
               </span>
             </div>
+            {onTrashUnsupported && (
+              <button type="button" className="btn btn-small" onClick={() => void onTrashUnsupported(u)}>
+                Move to trash
+              </button>
+            )}
           </li>
         ))}
       </ul>

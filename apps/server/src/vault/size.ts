@@ -1,5 +1,6 @@
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { items } from "../db/schema.js";
+import type { Tx } from "./revision.js";
 
 /** What an item stores. octet_length reads the stored size without unpacking the value (the columns are ASCII: characters). */
 const storedSize = sql<number>`(octet_length(${items.payloadEnc}) + octet_length(${items.wrappedItemKey}))`;
@@ -13,3 +14,12 @@ export const countedSize = sql<number>`greatest(${storedSize}, coalesce(${items.
 
 /** items.reserved_size for an item that counted for `counted` and is now `size`. */
 export const reserve = (counted: number, size: number): number | null => (counted > size ? counted : null);
+
+/**
+ * Frees the room `userId` made for nothing in a team they no longer are in: of items they made big and small again
+ * themselves. With that a member could fill a team without it showing, also after they were removed (security audit 2026-12-28,
+ * thirteenth round). What they saved over an item someone else made big stays kept.
+ */
+export async function freeRoomOf(tx: Tx, teamId: string, userId: string): Promise<void> {
+  await tx.update(items).set({ reservedSize: null }).where(and(eq(items.teamId, teamId), eq(items.createdBy, userId), eq(items.reservedBy, userId)));
+}

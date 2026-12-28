@@ -1,5 +1,5 @@
-import { VaultError, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
+import { VaultError, compareNames, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
+import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -54,6 +54,11 @@ type SpaceView = {
   lastError?: { code: string; message: string } | null;
   /** People removed here who are members again (TeamView.removedBack). */
   removedBack?: readonly string[];
+  /** For one with the same name as another, what an admin can't choose, and the name it had a short while ago (TeamView). */
+  since?: string;
+  renamedFrom?: string;
+  /** A member's key was put there by someone who left (TeamView.keysLeftBehind). */
+  keysLeftBehind?: true;
   /** How this phone trusts the team's member list (signed lists on). */
   trustState?: string;
   /** The admin to check with, by email, when the account knows it (R38). */
@@ -125,7 +130,8 @@ export type AccountLike = {
 };
 
 /** "mine" is My vault, "vault" a personal vault, "team" a team. */
-export type VaultOption = { id: string; name: string; kind: "mine" | "vault" | "team" };
+/** `ownName`: its name without what `shownName` adds, for a rename; absent when that is `name`. */
+export type VaultOption = { id: string; name: string; ownName?: string; kind: "mine" | "vault" | "team" };
 export type TeamToConfirm = { id: string; name: string; rejoined: boolean };
 /**
  * A team whose key doesn't match the anchor: its name, or a stand-in with what the server says of it (`hint`).
@@ -150,20 +156,20 @@ export class VaultData {
    * My vault, then personal vaults by name, then teams by name (as on the web); the ones that are unverified are
    * left out (an unverified space is not used until acknowledged).
    */
-  private spaces(): Map<string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }> {
-    const out = new Map<string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }>();
+  private spaces(): Map<string, { name: string; ownName?: string; kind: VaultOption["kind"]; vault: VaultLike }> {
+    const out = new Map<string, { name: string; ownName?: string; kind: VaultOption["kind"]; vault: VaultLike }>();
     const account = this.account();
     if (!account) return out;
     out.set(PERSONAL, { name: PERSONAL_NAME, kind: "mine", vault: account.personal });
-    const byName = (a: SpaceView, b: SpaceView) => a.name.localeCompare(b.name);
+    const byName = (a: SpaceView, b: SpaceView) => compareNames(a.name, b.name);
     for (const [list, kind] of [[account.personalVaults(), "vault"], [account.realTeams(), "team"]] as const) {
-      for (const t of [...list].sort(byName)) if (!t.unverified) out.set(t.id, { name: t.name, kind, vault: t.vault });
+      for (const t of [...list].sort(byName)) if (!t.unverified) out.set(t.id, { name: shownName(t), ...(t.since ? { ownName: t.name } : {}), kind, vault: t.vault });
     }
     return out;
   }
 
   vaultOptions(): VaultOption[] {
-    return [...this.spaces()].map(([id, s]) => ({ id, name: s.name, kind: s.kind }));
+    return [...this.spaces()].map(([id, s]) => ({ id, name: s.name, ...(s.ownName ? { ownName: s.ownName } : {}), kind: s.kind }));
   }
 
   private open(): AccountLike {
@@ -191,7 +197,7 @@ export class VaultData {
   }
 
   /** The vaults a choice stands for. A choice that is gone (team left, not acknowledged) falls back to everything. */
-  private chosen(choice: VaultChoice): [string, { name: string; kind: VaultOption["kind"]; vault: VaultLike }][] {
+  private chosen(choice: VaultChoice): [string, { name: string; ownName?: string; kind: VaultOption["kind"]; vault: VaultLike }][] {
     const spaces = this.spaces();
     const one = choice !== "all" ? spaces.get(choice) : undefined;
     return one ? [[choice, one]] : [...spaces];
@@ -452,7 +458,7 @@ export class VaultData {
     // Then what a team says about the key this phone holds for it (a key refused or not checked yet, or
     // another of the user's devices trusting a different key).
     for (const t of this.account()?.teams() ?? []) {
-      if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${vaultLabel(t.name, t.kind === "team")}: ${w}`);
+      if (!t.unverified) for (const w of teamWarnings(t)) warnings.push(`${vaultLabel(shownName(t), t.kind === "team")}: ${w}`);
     }
     for (const t of this.account()?.closedWarnings() ?? []) warnings.push(`${CLOSED_TEAM_NAME}: ${t.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
