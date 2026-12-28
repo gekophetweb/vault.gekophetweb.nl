@@ -13,11 +13,33 @@ export const ipRestrictedResponse = (c: Context) =>
 
 export class BadBody extends Error {}
 
+/**
+ * The values a request body may hold: the largest there is, a key change of a team that is full, has three fields for each
+ * item, two for each folder and member, and a few thousand ids at most.
+ */
+const MAX_BODY_VALUES = 4 * S.MAX_ITEMS_PER_USER + 3 * S.MAX_FOLDERS_PER_USER + 10_000;
+
+/**
+ * Whether `text` holds more values than any request has. Only the size of a body was limited, and one of a few megabytes with
+ * nothing but empty items takes so long to parse and check that nobody else gets an answer meanwhile (security audit 2026-12-28,
+ * thirteenth round). Looks for the signs a value comes with, wherever they are: ciphertext has none of them. Quick for an
+ * ordinary body, and it stops at the limit for any other.
+ */
+export function tooDense(text: string): boolean {
+  let left = MAX_BODY_VALUES;
+  for (const sign of [",", "{", "["]) {
+    for (let i = text.indexOf(sign); i >= 0; i = text.indexOf(sign, i + 1)) if (--left < 0) return true;
+  }
+  return false;
+}
+
 /** Validates the JSON body with a shared schema. Never echoes values back (they may be secrets). */
 export async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise<z.infer<T>> {
+  const text = await c.req.text();
+  if (tooDense(text)) throw new BadBody("Invalid request: too many values");
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    raw = JSON.parse(text);
   } catch {
     throw new BadBody("Invalid JSON body");
   }

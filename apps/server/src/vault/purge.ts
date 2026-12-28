@@ -1,7 +1,8 @@
 import { and, count, desc, eq, inArray, isNotNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { folders, items, spaceMoves, teams, users } from "../db/schema.js";
+import { folders, items, purgedItems, spaceMoves, teams, users } from "../db/schema.js";
 import { nextRevision, type Tx } from "./revision.js";
+import type { Space } from "./space.js";
 
 export const TRASH_DAYS = 30;
 const DAY_MS = 86_400_000;
@@ -11,6 +12,10 @@ const DAY_MS = 86_400_000;
  * them (security review 2026-12-26, tenth round).
  */
 export const MAX_MOVES = 10_000;
+/** How long the id of an item that was deleted for good can't be used again: for a device that was off that long. */
+export const PURGED_ID_DAYS = 180;
+/** The newest of them kept for each space. */
+export const MAX_PURGED_IDS = 50_000;
 
 type Owner = { col: "userId" | "teamId"; id: string };
 /** Which trashed rows go. */
@@ -23,7 +28,8 @@ type Expired = (t: typeof items | typeof folders) => SQL | undefined;
  * removed in that space's `purged_revision`; a client synced before that point can no longer learn
  * about the deletion from a delta and must reset. The moves to teams from before then go the same way. Then it
  * drops the `space_moves` rows a delta can no longer ask for (at or below their user's `purged_revision`). Team items that
- * nobody saved for as long no longer keep the room they once took (items.reserved_size). Returns the number of items and
+ * got smaller that long ago no longer keep the room they once took (items.reserved_size). Ids of items deleted for good go after
+ * PURGED_ID_DAYS. Returns the number of items and
  * folders removed.
  */
 export async function purgeDeleted(db: Db, now: Date): Promise<number> {
@@ -44,12 +50,12 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   for (const o of spaces) {
     // One space that can't be purged must not keep every other one's trash around.
     try {
-      total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired));
+      total += await db.orm.transaction((tx) => purgeSpace(tx, o, expired, now));
     } catch (e) {
       failed ??= e;
     }
   }
-  const shrunk = and(isNotNull(items.reservedSize), lt(items.updatedAt, cutoff));
+  const shrunk = and(isNotNull(items.reservedSize), lt(sql`coalesce(${items.reservedAt}, ${items.updatedAt})`, cutoff.toISOString()));
   for (const { id } of await db.orm.selectDistinct({ id: items.teamId }).from(items).where(and(isNotNull(items.teamId), shrunk))) {
     try {
       // Under the team's lock, as every change to its items. No new revision: no app sees this.
@@ -73,6 +79,7 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
   await db.orm
     .delete(spaceMoves)
     .where(sql`${spaceMoves.revision} <= (select ${users.purgedRevision} from ${users} where ${users.id} = ${spaceMoves.userId})`);
+  await db.orm.delete(purgedItems).where(lt(purgedItems.purgedAt, new Date(now.getTime() - PURGED_ID_DAYS * DAY_MS)));
   if (failed !== undefined) throw failed;
   return total;
 }
@@ -105,13 +112,14 @@ export async function trimMoves(tx: Tx, userId: string): Promise<void> {
 export function purgeTeamTrash(
   tx: Tx,
   teamId: string,
+  now: Date,
   also: { itemIds?: readonly string[] | undefined; folderIds?: readonly string[] | undefined; revision?: number | undefined } = {},
 ): Promise<number> {
   return purgeSpace(tx, { col: "teamId", id: teamId }, (t) => {
     const named = [...((t === items ? also.itemIds : also.folderIds) ?? [])];
     const going = named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named));
     return also.revision === undefined ? going : and(going, lte(t.revision, also.revision));
-  });
+  }, now);
 }
 
 /**
@@ -125,6 +133,7 @@ export function purgeTeamTrash(
 export async function emptyPersonalTrash(
   tx: Tx,
   userId: string,
+  now: Date,
   also: { itemIds: readonly string[]; folderIds: readonly string[] },
   upTo?: number,
 ): Promise<{ removed: number; kept: number }> {
@@ -132,7 +141,7 @@ export async function emptyPersonalTrash(
     const named = [...(t === items ? also.itemIds : also.folderIds)];
     return (named.length === 0 ? isNotNull(t.deletedAt) : or(isNotNull(t.deletedAt), inArray(t.id, named)))!;
   };
-  const removed = await purgeSpace(tx, { col: "userId", id: userId }, (t) => (upTo === undefined ? meant(t) : and(meant(t), lte(t.revision, upTo))!));
+  const removed = await purgeSpace(tx, { col: "userId", id: userId }, (t) => (upTo === undefined ? meant(t) : and(meant(t), lte(t.revision, upTo))!), now);
   let kept = 0;
   if (upTo !== undefined) {
     for (const t of [items, folders]) {
@@ -146,18 +155,38 @@ export async function emptyPersonalTrash(
   return { removed, kept };
 }
 
-async function purgeSpace(tx: Tx, o: Owner, expired: Expired): Promise<number> {
+/** Remembers the ids of items that are gone for good, the newest MAX_PURGED_IDS of the space. */
+async function rememberPurged(tx: Tx, o: Owner, ids: string[], now: Date): Promise<void> {
+  const space = o.col === "userId" ? sql`user_id` : sql`team_id`;
+  await tx.execute(sql`
+    insert into ${purgedItems} (item_id, ${space}, purged_at)
+    select v::uuid, ${o.id}::uuid, ${now.toISOString()}::timestamptz from jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb) as v
+    on conflict (${space}, item_id) do update set purged_at = excluded.purged_at`);
+  await tx.execute(sql`
+    delete from ${purgedItems} where ${space} = ${o.id}::uuid and item_id in (
+      select item_id from ${purgedItems} where ${space} = ${o.id}::uuid order by purged_at desc, item_id offset ${MAX_PURGED_IDS})`);
+}
+
+/** Whether an item with this id was in the space and is gone for good. */
+export async function wasPurged(tx: Tx, space: Space, id: string): Promise<boolean> {
+  const own = space.kind === "team" ? eq(purgedItems.teamId, space.teamId) : eq(purgedItems.userId, space.userId);
+  return (await tx.select({ id: purgedItems.itemId }).from(purgedItems).where(and(own, eq(purgedItems.itemId, id))).limit(1)).length > 0;
+}
+
+async function purgeSpace(tx: Tx, o: Owner, expired: Expired, now: Date): Promise<number> {
   const head = o.col === "userId" ? users : teams;
   await tx.select({ id: head.id }).from(head).where(eq(head.id, o.id)).for("update");
   // Rows that stay never keep pointing at a folder that goes (a foreign key): normally none do.
   const going = tx.select({ id: folders.id }).from(folders).where(and(eq(folders[o.col], o.id), expired(folders)));
   await tx.update(items).set({ folderId: null }).where(and(eq(items[o.col], o.id), inArray(items.folderId, going)));
   await tx.update(folders).set({ parentId: null }).where(and(eq(folders[o.col], o.id), inArray(folders.parentId, going)));
+  const goneItems = await tx
+    .delete(items)
+    .where(and(eq(items[o.col], o.id), expired(items)))
+    .returning({ id: items.id, revision: items.revision });
+  if (goneItems.length > 0) await rememberPurged(tx, o, goneItems.map((i) => i.id), now);
   const gone = [
-    ...(await tx
-      .delete(items)
-      .where(and(eq(items[o.col], o.id), expired(items)))
-      .returning({ revision: items.revision })),
+    ...goneItems,
     ...(await tx
       .delete(folders)
       .where(and(eq(folders[o.col], o.id), expired(folders)))

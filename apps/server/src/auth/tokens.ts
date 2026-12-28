@@ -38,11 +38,18 @@ export const makeRefreshToken = (jwtSecret: string, sessionId: string): { token:
   const secret = Buffer.concat([nonce, refreshTag(jwtSecret, sessionId, nonce)]).toString("base64url");
   return { token: `${sessionId}.${secret}`, hash: hashToken(secret) };
 };
+/**
+ * A session id as this server writes it. The database compares ids without looking at letter case, but the limits per session
+ * (wrong passwords, requests, uploads) count by text: spelled another way, one session had them again, time after time
+ * (security audit 2026-12-28, thirteenth round). So no other spelling comes out of a token.
+ */
+const ownSpelling = (sessionId: string): string => sessionId.toLowerCase();
+
 /** `issued`: the secret carries this server's tag for this session (any token it made; older ones have none). */
 export function parseRefreshToken(jwtSecret: string, token: string): { sessionId: string; hash: string; issued: boolean } | null {
   const i = token.indexOf(".");
   if (i < 0) return null;
-  const sessionId = token.slice(0, i);
+  const sessionId = ownSpelling(token.slice(0, i));
   const secret = token.slice(i + 1);
   if (!UUID.test(sessionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(secret)) return null;
   let issued = false;
@@ -72,7 +79,7 @@ export function parseSignOutToken(jwtSecret: string, token: string): string | nu
   if (rest.length > 0 || !UUID.test(sessionId)) return null;
   const given = Buffer.from(tag, "base64url");
   const want = signOutTag(jwtSecret, sessionId);
-  return given.length === want.length && timingSafeEqual(given, want) ? sessionId : null;
+  return given.length === want.length && timingSafeEqual(given, want) ? ownSpelling(sessionId) : null;
 }
 
 /** `gen`: the session's token generation (sessions.tokenGen); tokens from before it existed have none, which is 0. */
@@ -92,7 +99,7 @@ export async function verifyAccessToken(config: Config, now: Date, token: string
     if (p.exp <= Math.floor(now.getTime() / 1000)) return null;
     const gen = p.gen ?? 0;
     if (typeof gen !== "number") return null;
-    return { userId: p.sub, sessionId: p.sid, gen };
+    return { userId: p.sub, sessionId: ownSpelling(p.sid), gen };
   } catch {
     return null;
   }

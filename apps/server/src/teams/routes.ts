@@ -338,9 +338,10 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
   app.post("/:id/rotate", oneAtATime, rotations, adminFirst, rotateLimit, async (c) => {
     const teamId = idParam(c);
     if (!teamId) return notFound(c);
-    const b = await parseBody(c, S.RotateTeamRequest);
+    // Before the body is parsed: with just a session, nobody makes the server read a large one.
     const signed = await teamSignature(deps, c);
     if (signed instanceof Response) return signed;
+    const b = await parseBody(c, S.RotateTeamRequest);
     // A list is only dropped for someone who has the account's key, never for just a session.
     if (!signed) b.replaceOwnRosters = false;
     const userId = c.get("userId");
@@ -411,7 +412,7 @@ export function teamRoutes(deps: AppDeps): Hono<AuthEnv> {
         await requireNotHeld(t, teamId, holder(c), deps.clock());
         // A device with an older key opens none of the team's rows, and would name them all.
         if (named && b.keyVersion !== access.keyVersion) throw new Stop(fail(c, 409, "conflict", "The team key has changed"));
-        const removed = await purgeTeamTrash(t, teamId, b);
+        const removed = await purgeTeamTrash(t, teamId, deps.clock(), b);
         // Every member's next sync is a full one, so the trash goes from their devices too.
         if (removed > 0) await t.update(teams).set({ purgedRevision: revision }).where(eq(teams.id, teamId));
         await auditIn(t, userId, "team_trash_emptied", auditReq(c, deps.config.preloginSecret), teamId, { detail: String(removed) });
