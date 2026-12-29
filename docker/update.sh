@@ -1,7 +1,7 @@
 #!/bin/sh
 # Update the production stack to the newest release, safe to run from cron.
 #
-#   sh docker/update.sh                  update to the newest release tag (does nothing when already there)
+#   sh docker/update.sh                  update to the newest release tag (does nothing when it runs already)
 #   sh docker/update.sh --branch main    follow a branch instead of release tags
 #   sh docker/update.sh --skip-ci-check  also install code whose tests did not pass on GitHub (by hand, in a hurry)
 #   sh docker/update.sh --skip-signature-check  also install a release tag without a valid signature (by hand)
@@ -10,16 +10,21 @@
 # What it does, in order:
 #   1. Takes a lock, so two runs never overlap.
 #   2. Fetches origin and picks the target: the newest tag (version order), or origin/<branch>.
-#      It never moves backwards and stops when the checkout has local changes to tracked files
-#      or has diverged from the target. A new release tag must be signed with a key in
-#      /etc/vault/allowed_signers (docs/deploy.md, "Signed releases"); a branch has no signature to check. New code is only taken when its tests passed on GitHub (the
-#      CI jobs in CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and
-#      waits for the next run while they are still running.
+#      Tags that are gone on origin go here too. It never moves backwards and stops when the
+#      checkout has local changes to tracked files or has diverged from the target. The newest tag
+#      must be signed with a key in /etc/vault/allowed_signers (docs/deploy.md, "Signed releases"),
+#      also when it is on code that is here already: it hides the releases below it. A branch has no
+#      signature to check. New code is only taken when its tests passed on GitHub (the CI jobs in
+#      CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and waits for the
+#      next run while they are still running.
 #   3. Takes a manual backup (`backup.sh once`) when the update contains a database migration.
-#   4. Checks out the target and runs `docker compose up -d --build --wait`.
-#   5. On failure without a migration, goes back to the previous commit and rebuilds that. With a
-#      migration it does not roll back (the old code may not run on the migrated schema): it exits
-#      with an error and leaves the backup from step 3 for a restore (docs/deploy.md).
+#   4. Checks out the target and runs `docker compose up -d --build --wait`. Once that is healthy it
+#      notes the commit in .git/vault-deployed. A run that finds another commit there than the one
+#      that is checked out, or a deploy that wasn't finished, deploys what is checked out again.
+#   5. On failure without a migration, goes back to the commit that was healthy last and rebuilds
+#      that. With a migration it does not roll back (the old code may not run on the migrated
+#      schema): it exits with an error and leaves the backup from step 3 for a restore
+#      (docs/deploy.md). The next run tries again.
 #   6. Removes dangling images.
 #
 # It prints nothing when there is nothing to do, so cron only mails (or logs) real updates and
@@ -68,7 +73,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -121,7 +126,8 @@ command -v docker >/dev/null 2>&1 || fail "docker not found in PATH"
 # --- 2. Pick the target --------------------------------------------------------------------
 git diff --quiet HEAD -- || fail "the checkout has local changes to tracked files; commit or discard them first"
 
-git fetch --quiet --tags --force --prune origin || fail "git fetch failed"
+# --prune-tags: a tag that was removed on origin would otherwise stay the newest one here (security audit 2026-12-28, fourteenth round).
+git fetch --quiet --tags --force --prune --prune-tags origin || fail "git fetch failed"
 
 if [ -n "$BRANCH" ]; then
   git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null || fail "no branch origin/$BRANCH"
@@ -136,27 +142,46 @@ fi
 CURRENT=$(git rev-parse HEAD)
 CURRENT_NAME=$(git describe --tags --always HEAD)
 
-CODE_CHANGED=1
-if [ "$CURRENT" = "$TARGET" ] || git merge-base --is-ancestor "$TARGET" "$CURRENT"; then
-  # Already there, or ahead of it: never move backwards.
-  CODE_CHANGED=0
-elif ! git merge-base --is-ancestor "$CURRENT" "$TARGET"; then
-  fail "HEAD ($CURRENT_NAME) and $TARGET_NAME have diverged; update by hand"
-fi
-
-if [ "$CODE_CHANGED" -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
-  exit 0 # nothing to do, stay quiet for cron
-fi
-
-# Made by the owner of the release key: whoever can push to GitHub can also set a tag there.
-if [ "$CODE_CHANGED" -eq 1 ] && [ -z "$BRANCH" ] && [ "$SIGNATURE_CHECK" -eq 1 ]; then
-  [ -s "$ALLOWED_SIGNERS" ] || fail "no release key in $ALLOWED_SIGNERS, so the signature of $TARGET_NAME can't be checked; not updating (docs/deploy.md, \"Signed releases\")"
+# What is wrong with the newest tag, or nothing. Releases are made by the owner of the release key: whoever can push to GitHub
+# can also set a tag there.
+tag_problem() {
+  if [ -n "$BRANCH" ] || [ "$SIGNATURE_CHECK" -eq 0 ]; then return; fi
+  if [ ! -s "$ALLOWED_SIGNERS" ]; then
+    echo "no release key in $ALLOWED_SIGNERS, so the signature of $TARGET_NAME can't be checked; not updating (docs/deploy.md, \"Signed releases\")"
+    return
+  fi
   # Only SSH signatures count: a PGP one would be checked against whatever keys this user happens to have.
-  signature=$(git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
-    -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag "refs/tags/$TARGET_NAME" 2>&1) ||
-    fail "$TARGET_NAME has no valid signature of a key in $ALLOWED_SIGNERS; not updating. Git says: $(echo "$signature" | tail -n 1)"
+  if ! signature=$(git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
+    -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag "refs/tags/$TARGET_NAME" 2>&1); then
+    echo "$TARGET_NAME has no valid signature of a key in $ALLOWED_SIGNERS; not updating. Git says: $(echo "$signature" | tail -n 1)"
   # The signature covers the name in the tag, not the name it was pushed under.
-  [ "$(git for-each-ref --format='%(tag)' "refs/tags/$TARGET_NAME")" = "$TARGET_NAME" ] || fail "the tag $TARGET_NAME was signed under another name; not updating"
+  elif [ "$(git for-each-ref --format='%(tag)' "refs/tags/$TARGET_NAME")" != "$TARGET_NAME" ]; then
+    echo "the tag $TARGET_NAME was signed under another name; not updating"
+  fi
+}
+TAG_PROBLEM=$(tag_problem)
+
+CODE_CHANGED=0
+# Already there, or ahead of it: never move backwards.
+if [ "$CURRENT" != "$TARGET" ] && ! git merge-base --is-ancestor "$TARGET" "$CURRENT"; then
+  CODE_CHANGED=1
+  [ -z "$TAG_PROBLEM" ] || fail "$TAG_PROBLEM"
+  git merge-base --is-ancestor "$CURRENT" "$TARGET" || fail "HEAD ($CURRENT_NAME) and $TARGET_NAME have diverged; update by hand"
+fi
+
+# The commit that was healthy last, and a file that is there while a deploy isn't finished. What is checked out says nothing about
+# what runs: an update that failed or was cut off has moved it already (security audit 2026-12-28, fourteenth round).
+DEPLOYED_FILE=.git/vault-deployed
+DEPLOYING_FILE=.git/vault-deploying
+DEPLOYED=$(cat "$DEPLOYED_FILE" 2>/dev/null || true)
+[ -n "$DEPLOYED" ] && git cat-file -e "$DEPLOYED^{commit}" 2>/dev/null || DEPLOYED=""
+UNFINISHED=0
+if [ "$DEPLOYED" != "$CURRENT" ] || [ -e "$DEPLOYING_FILE" ]; then UNFINISHED=1; fi
+
+if [ "$CODE_CHANGED" -eq 0 ] && [ "$REBUILD" -eq 0 ] && [ "$UNFINISHED" -eq 0 ]; then
+  # A tag on code that is here already installs nothing, but every release below it stays unseen (same round).
+  [ -z "$TAG_PROBLEM" ] || fail "$TAG_PROBLEM"
+  exit 0 # nothing to do, stay quiet for cron
 fi
 
 # Tested before it runs here: a tag can be set on any commit (security review 2026-12-23, fourth round).
@@ -181,18 +206,33 @@ if [ "$CODE_CHANGED" -eq 1 ] && [ "$CI_CHECK" -eq 1 ]; then
 fi
 
 # --- 3. Backup before a migration ----------------------------------------------------------
-MIGRATION=0
+migrates() { [ -n "$(git diff --name-only "$1" "$2" -- apps/server/drizzle)" ]; }
+
+NEW=$CURRENT
 if [ "$CODE_CHANGED" -eq 1 ]; then
+  NEW=$TARGET
   log "updating $CURRENT_NAME -> $TARGET_NAME"
   git log --oneline --no-decorate "$CURRENT..$TARGET" | sed 's/^/  /'
-  if [ -n "$(git diff --name-only "$CURRENT" "$TARGET" -- apps/server/drizzle)" ]; then
-    MIGRATION=1
+  # Only for what is new here: before a migration that was tried already there was a backup.
+  if migrates "$CURRENT" "$TARGET"; then
     log "the update contains a database migration: taking a manual backup first"
     docker compose exec -T backup backup.sh once || fail "backup failed; not updating"
   fi
+elif [ "$UNFINISHED" -eq 1 ]; then
+  log "no new code, but not sure that $CURRENT_NAME runs (the last update failed or was cut off, or was done by hand); deploying it"
 else
   log "no new code ($CURRENT_NAME); rebuilding to pick up fresh images"
 fi
+
+# Where to go back to when it fails: what was healthy last, or what is checked out now.
+PREVIOUS=""
+if [ -n "$DEPLOYED" ] && [ "$DEPLOYED" != "$NEW" ] && git merge-base --is-ancestor "$DEPLOYED" "$NEW"; then
+  PREVIOUS=$DEPLOYED
+elif [ "$CODE_CHANGED" -eq 1 ]; then
+  PREVIOUS=$CURRENT
+fi
+MIGRATION=0
+if [ -n "$PREVIOUS" ] && migrates "$PREVIOUS" "$NEW"; then MIGRATION=1; fi
 
 # --- 4. Deploy -----------------------------------------------------------------------------
 # Following a branch while it is checked out: move that branch (forward to update, back to roll
@@ -209,7 +249,9 @@ deploy() {
   # The web app shows this release tag; .git is not in the Docker build context.
   APP_VERSION="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true)"
   export APP_VERSION
-  docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
+  : >"$DEPLOYING_FILE" || return 1
+  docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" || return 1
+  git rev-parse HEAD >"$DEPLOYED_FILE" && rm -f "$DEPLOYING_FILE"
 }
 
 if [ "$CODE_CHANGED" -eq 1 ]; then
@@ -223,19 +265,24 @@ else
   docker compose ps >&2 || true
   docker compose logs --no-color --tail 40 app db >&2 || true
   # --- 5. Roll back ------------------------------------------------------------------------
-  if [ "$CODE_CHANGED" -eq 0 ]; then
-    fail "rebuild of $CURRENT_NAME failed (a new PostgreSQL major? see docs/deploy.md)"
+  NEW_NAME=$(git describe --tags --always HEAD)
+  if [ -z "$PREVIOUS" ]; then
+    fail "rebuild of $NEW_NAME failed (a new PostgreSQL major? see docs/deploy.md)"
   fi
   if [ "$MIGRATION" -eq 1 ]; then
-    fail "not rolling back: $TARGET_NAME migrated the database. Fix forward, or restore the manual backup (docs/deploy.md)"
+    fail "not rolling back: $NEW_NAME migrated the database. The next run tries it again. Fix forward, or restore the manual backup (docs/deploy.md)"
   fi
-  log "rolling back to $CURRENT_NAME" >&2
-  checkout "$CURRENT" || fail "rollback checkout failed; the checkout is at $TARGET_NAME"
+  PREVIOUS_NAME=$(git describe --tags --always "$PREVIOUS")
+  log "rolling back to $PREVIOUS_NAME" >&2
+  checkout "$PREVIOUS" || fail "rollback checkout failed; the checkout is at $NEW_NAME"
   if deploy; then
-    fail "rolled back to $CURRENT_NAME, which is up again; $TARGET_NAME needs a look"
+    fail "rolled back to $PREVIOUS_NAME, which is up again; $NEW_NAME needs a look"
   fi
-  fail "rollback to $CURRENT_NAME did not come up healthy either"
+  fail "rollback to $PREVIOUS_NAME did not come up healthy either"
 fi
 
 # --- 6. Clean up ---------------------------------------------------------------------------
 docker image prune -f >/dev/null || log "image prune failed (ignored)"
+
+# What was here is deployed again, but no release will come through until this is solved.
+[ -z "$TAG_PROBLEM" ] || fail "$TAG_PROBLEM"
