@@ -256,7 +256,7 @@ export class VaultData {
   teamsToConfirm(): TeamToConfirm[] {
     const account = this.account();
     if (!account) return [];
-    const out: TeamToConfirm[] = account.teams().filter((t) => t.unverified).map((t) => ({ id: t.id, name: t.name, rejoined: false }));
+    const out: TeamToConfirm[] = account.teams().filter((t) => t.unverified).map((t) => ({ id: t.id, name: shownName(t), rejoined: false }));
     const seen = new Set(out.map((t) => t.id));
     for (const id of account.rejoinedTeams()) if (!seen.has(id)) out.push({ id, name: REJOINED_TEAM_NAME, rejoined: true });
     return out;
@@ -283,7 +283,7 @@ export class VaultData {
         ? [{ id: t.id, trustState: t.trustState as "waiting_check" | "unverifiable", adminEmail: t.checkAdminEmail }]
         : [],
     );
-    const rows = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, t.name] as const)));
+    const rows = awaitingCheckRows([...account.teamsAwaitingCheck(), ...open], new Map(teams.map((t) => [t.id, shownName(t)] as const)));
     // A phone waiting to be confirmed by another device: its closed teams wait for that (`deviceUnvouched`), not a check.
     return account.deviceUnvouched() ? rows.filter((t) => t.trustState !== "unverifiable") : rows;
   }
@@ -296,7 +296,7 @@ export class VaultData {
   teamsAwaitingReconfirm(): { id: string; name: string }[] {
     const account = this.account();
     if (!account?.signedRosters) return [];
-    const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
+    const names = new Map(account.teams().map((t) => [t.id, shownName(t)] as const));
     return account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? "A team" }));
   }
 
@@ -463,7 +463,7 @@ export class VaultData {
     for (const t of this.account()?.closedWarnings() ?? []) warnings.push(`${CLOSED_TEAM_NAME}: ${t.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of this.account()?.teams() ?? []) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) error ??= t.lastError.message;
-    for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(t.name);
+    for (const t of this.account()?.teams() ?? []) if (t.role === "admin" && t.rotationPending) error ??= unfinishedRemoval(shownName(t));
     // The server sent an older (or unreadable) list of the user's teams, or their devices disagree about a team's key.
     const listError = this.account()?.spaceListError?.();
     if (listError?.code === "network") {

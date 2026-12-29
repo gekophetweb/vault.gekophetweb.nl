@@ -107,7 +107,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   };
   if (account) {
     if (account.signKeyNotOurs()) warnings.push(SIGN_KEY_NOT_OURS_WARNING);
-    for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: t.name });
+    for (const t of account.teams()) if (t.unverified) teamsToConfirm.push({ id: t.id, name: shownName(t) });
     for (const id of account.rejoinedTeams()) if (!teamsToConfirm.some((t) => t.id === id)) teamsToConfirm.push({ id, name: null });
     for (const [id, v] of vaults) {
       const st = v.status();
@@ -124,7 +124,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
     for (const t of account.closedWarnings()) warnings.push(`${CLOSED_TEAM_NAME}: ${t.message}`);
     // Then anything else a team reports (a key change that failed), and a removal the user started that isn't finished.
     for (const t of account.teams()) if (!t.unverified && t.lastError && !isTeamWarning(t.lastError)) lastError ??= t.lastError.message;
-    for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(t.name);
+    for (const t of account.teams()) if (t.role === "admin" && t.rotationPending) lastError ??= unfinishedRemoval(shownName(t));
     // A team whose key failed the anchor check has no vault here: offered "Check again on this device"
     // when that applies, otherwise said what to do.
     for (const t of account.mismatchedTeamDetails()) {
@@ -141,7 +141,7 @@ async function popupState(session: ExtensionSession): Promise<PopupState> {
   else if (listError) warnings.push(listError.message);
   if (account?.signedRosters) {
     // Release B only: closed teams (no vault here), then the open ones that keep their old key until the check.
-    const names = new Map(account.teams().map((t) => [t.id, t.name] as const));
+    const names = new Map(account.teams().map((t) => [t.id, shownName(t)] as const));
     const open = account
       .teams()
       .flatMap((t) =>

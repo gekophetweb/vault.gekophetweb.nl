@@ -33,48 +33,51 @@ export type RosterTrustResult =
  * signed that list, and before them whoever had put that admin's own key there. Empty: nobody but the member.
  */
 export type KeyNote = { sign: string; by: string[] };
-/** The KeyNotes of a team by (lower-case) user id, as of the list `seq`; members without one kept the key they came with. */
-export type KeyNotes = { seq: number; members: Map<string, KeyNote> };
+/** What the notes need of the list they go up to: its hash `h`, and per (lower-case) user id the signing key and "a" for an admin. */
+export type NotedList = { seq: number; h: string; members: [string, string, "a"?][] };
+/**
+ * The KeyNotes of a team by (lower-case) user id, up to the list `last`; members without one kept the key they came with. The
+ * list is kept with them: what changed since then has to be noted also when the app was closed meanwhile, or when the next
+ * list trusted here takes its place (security audit 2026-12-28, fourteenth round).
+ */
+export type KeyNotes = { last?: NotedList; members: Map<string, KeyNote> };
 
 /**
- * Notes who changed whose signing key in `steps`, lists that each follow from the one before. Someone taken out and put back
- * with another key counts as changed. An encryption key alone isn't looked at: the member's own signing key vouches for it.
- * Between two lists that don't follow each other (a check rooted the team on the later one) any admin of either can have done it.
- * True when a note changed.
+ * Notes who changed whose signing key from the list the notes go up to through `steps`, the lists trusted here since, oldest
+ * first (those up to that list may be in it too). Someone taken out and put back with another key counts as changed. An
+ * encryption key alone isn't looked at: the member's own signing key vouches for it. Between two lists that don't follow each
+ * other (a check rooted the team on the later one) any admin of either can have done it. True when the notes changed.
  */
-export function noteKeys(notes: KeyNotes, steps: readonly SignedRoster[]): boolean {
+export async function noteKeys(notes: KeyNotes, steps: readonly SignedRoster[]): Promise<boolean> {
   const id = (u: string) => u.toLowerCase();
-  let changed = false;
-  for (let i = 1; i < steps.length; i++) {
-    const before = steps[i - 1]!.body;
+  const hashes = await Promise.all(steps.map((l) => rosterHash(l)));
+  const from = notes.last ? hashes.lastIndexOf(notes.last.h) + 1 : 0;
+  for (let i = from; i < steps.length; i++) {
     const now = steps[i]!.body;
-    if (now.seq <= notes.seq) continue;
+    const members = now.members.map((m): NotedList["members"][number] => {
+      const sign = canonicalKey(m.signPublicKey) ?? "";
+      return m.role === "admin" ? [id(m.userId), sign, "a"] : [id(m.userId), sign];
+    });
+    const before = notes.last;
+    notes.last = { seq: now.seq, h: hashes[i]!, members };
+    if (!before) continue;
     const signer = id(now.signer);
-    const next = now.seq === before.seq + 1;
-    const admins = [...before.members, ...now.members].flatMap((m) => (m.role === "admin" ? [id(m.userId)] : []));
-    const signers = next ? [signer] : [signer, ...admins];
+    const next = now.prevHash === before.h;
+    const signers = next ? [signer] : [signer, ...[...before.members, ...members].flatMap(([u, , admin]) => (admin ? [u] : []))];
     // Whoever put the keys of one of them there can have done it under that name.
     const signersBy = signers.flatMap((x) => notes.members.get(x)?.by ?? []);
-    const had = new Map(before.members.map((m) => [id(m.userId), canonicalKey(m.signPublicKey) ?? ""]));
-    for (const m of now.members) {
-      const u = id(m.userId);
-      const sign = canonicalKey(m.signPublicKey) ?? "";
+    const had = new Map(before.members.map(([u, sign]) => [u, sign]));
+    for (const [u, sign] of members) {
       const note = notes.members.get(u);
       const was = had.get(u) ?? note?.sign;
       had.delete(u);
       if (was === undefined || was === sign) continue;
       notes.members.set(u, { sign, by: next && u === signer ? (note?.by ?? []) : [...new Set([...signers, ...signersBy])].filter((x) => next || x !== u) });
-      changed = true;
     }
     // Who left: their key stays known, for when they are put back.
-    for (const [u, sign] of had) {
-      if (notes.members.get(u)?.sign === sign) continue;
-      notes.members.set(u, { sign, by: [] });
-      changed = true;
-    }
+    for (const [u, sign] of had) if (notes.members.get(u)?.sign !== sign) notes.members.set(u, { sign, by: [] });
   }
-  notes.seq = Math.max(notes.seq, steps.at(-1)?.body.seq ?? 0);
-  return changed;
+  return from < steps.length;
 }
 
 /** `VaultError` code: the team's member list can't be read or trusted here, or the next one wouldn't follow from it. */
@@ -112,12 +115,7 @@ export class RosterTrust {
   private root: TeamTrust | null = null;
   /** `keyCommit` per key version, of every list verified since the root. */
   private readonly commits = new Map<number, string>();
-  /**
-   * The lists trusted here one after the other since `takeSteps` was last asked, the one it ended on first. Kept when the
-   * team is rooted anew: what changed before that still has to be noted.
-   */
-  private steps: SignedRoster[] = [];
-  /** The lists the last `adopt` took, oldest first. */
+  /** The lists the last `adopt` or `rootAt` took, oldest first. */
   private taken: SignedRoster[] = [];
   /** Who a step of the last `adopt` took off the list under a new team key (lower-case ids), and the `seq` of that list. */
   private readonly left = new Map<string, number>();
@@ -139,19 +137,9 @@ export class RosterTrust {
     return this.cur;
   }
 
-  /** The lists the last `adopt` took, oldest first: each was the team's member list for a while. */
+  /** The lists the last `adopt` or `rootAt` took, oldest first: each was the team's member list for a while. */
   lastTaken(): readonly SignedRoster[] {
     return this.taken;
-  }
-
-  /**
-   * The lists trusted here since the last call, each following from the one before (the first: where that call ended),
-   * except the one a new check rooted the team on.
-   */
-  takeSteps(): readonly SignedRoster[] {
-    const steps = this.steps;
-    this.steps = steps.slice(-1);
-    return steps;
   }
 
   /**
@@ -190,10 +178,7 @@ export class RosterTrust {
   rootAt(list: SignedRoster, trust: TeamTrust): void {
     this.clear();
     this.cur = list;
-    const last = this.steps.at(-1);
-    // The very list the walk had got to: nothing in between.
-    if (last?.body.seq === list.body.seq) this.steps.pop();
-    this.steps.push(list);
+    this.taken = [list];
     this.root = trust;
     this.from = list.body.seq;
     this.commits.set(list.body.keyVersion, list.body.keyCommit);
@@ -245,7 +230,6 @@ export class RosterTrust {
     if (!rooted0) {
       const rooted = await this.findRoot(sorted, keyFor, trust, conflictIf, floor);
       if (rooted.state !== "trusted") return rooted;
-      this.taken.push(this.cur!);
     }
     this.from = this.cur!.body.seq;
     const s = trust.s ?? 0;
@@ -277,7 +261,6 @@ export class RosterTrust {
         for (const m of cur.body.members) if (!still.has(m.userId.toLowerCase())) this.left.set(m.userId.toLowerCase(), next.body.seq);
       }
       this.cur = next;
-      this.steps.push(next);
       this.taken.push(next);
       this.commits.set(next.body.keyVersion, next.body.keyCommit);
     }

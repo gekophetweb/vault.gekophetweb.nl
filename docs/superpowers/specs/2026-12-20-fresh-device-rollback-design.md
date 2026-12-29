@@ -61,7 +61,10 @@ user has said in so many words that there is no such device.
 entries as they are, carries them through merges and never reads them as trust, so `packages/core` needs no change.
 
 - The question: `device-check:<nonce>` = `{"c":1,"at":…}`, with a 128-bit random nonce.
-- The answer: `device-ack:<nonce>` = `{"a":1,"at":…}`.
+- The answer: `device-ack:<nonce>` = `{"a":1,"at":…}`. *(Thirteenth round: with `"v":2`. Fourteenth round, 2026-12-28: with `"v":3` and
+  `"s":<since>` when the answering device goes back to one that vouched for itself; other answers are ignored.)*
+- *(Fourteenth round)* What a device had when it vouched for itself: `device-since:<since>`, with `<since>` that moment. A device that is
+  confirmed by an answer takes over its `s`.
 
 **How a device handles them:**
 
@@ -76,7 +79,10 @@ entries as they are, carries them through merges and never reads them as trust, 
 - The server can't have an answer to the nonce from before the nonce existed.
 - A list that holds the answer was written by the answering device after it merged its own newest state, and it is
   one ciphertext, so that state can't be stripped from it.
-- An unvouched device never answers, so two replayed devices can't vouch for each other.
+- An unvouched device never answers. *(Fourteenth round)* That alone doesn't stop two replayed devices from vouching for each other: a new
+  device that saw nothing vouched for itself, and could then answer another one that was shown an old list. An answer now names the
+  moment its trust goes back to, and the list holds what was known then. When the list names something older that wasn't, the answer counts
+  for nothing, and a device that vouched for itself stops doing so.
 - The server can still withhold the question or the answer. The device then stays closed: a denial of service,
   which the server can cause anyway.
 
@@ -104,7 +110,8 @@ signed in; otherwise open the vault there".
   entry from before that moment that it doesn't have ends it (`endSelfVouch`), also one in the answer to a refused
   upload: the device is unvouched again and asks. Without a list, teams appearing later show as "unverified" until
   acknowledged. Items in the account are no sign, as an account without teams has no list. *Residual:* a new device whose
-  clock is behind the old list doesn't notice.
+  clock is behind the old list doesn't notice. *(Fourteenth round)* When a device stops trusting itself, the keys of teams it took
+  since then go as well, unless the team was made on it or its invite was accepted there. They stayed open on the old key.
 - **Devices from before this release keep any rolled-back view they already took.**
 - **`vouchSelf` is the user's word.** It is only as good as the user's knowledge that no other device exists.
 - **Forked views of rosters across members stay as before** (signed rosters spec §8).

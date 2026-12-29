@@ -1192,8 +1192,10 @@ describe("VaultAccount team key anchors: held keys, resets and conflicts (writin
       const n = await open(w, A, storage, true);
       await n.sync();
       expect(n.team(teamId)?.keyVersion).toBe(2);
-      expect(storage.teamsSnapshot(A)!.sealedKeys.filter((k) => k.teamId === teamId).map((k) => k.keyVersion)).toEqual([2]);
       n.lock();
+      // As an app from before the older keys were kept left it: version 1 can't be compared here.
+      const cached = storage.teamsSnapshot(A)!;
+      await storage.saveTeams(A, { ...cached, sealedKeys: cached.sealedKeys.filter((k) => k.teamId !== teamId || k.keyVersion === 2) });
       w.server.team(teamId).keyLinks.delete(2);
       const n2 = await open(w, A, storage, true);
       await n2.sync();

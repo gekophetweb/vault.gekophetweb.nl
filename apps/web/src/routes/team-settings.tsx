@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "@vault/api-client";
 import { VaultError } from "@vault/core";
-import { CHECK_REQUIRED, DEPARTURE_UNCONFIRMED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
+import { CHECK_REQUIRED, DEPARTURE_UNCONFIRMED, REMOVED_MEMBER_BACK, TEAM_KEY_UNTRUSTED, shownName, type FirstListDraft, type TeamView, type VaultAccount } from "@vault/vault-client";
 import { ConfirmMember } from "../components/ConfirmMember";
 import { AdminMemberCheck, AdminReconfirmCheck, ShowMyCode } from "../components/TeamCheck";
 import { InvitesBlock, PasswordsToChange } from "../components/TeamAdmin";
@@ -143,7 +143,7 @@ function TeamSettings({ team }: { team: TeamView }) {
   };
 
   const leave = async () => {
-    if (!window.confirm(`Leave ${team.name}? Its items are removed from your devices. An admin has to invite you again.`)) return;
+    if (!window.confirm(`Leave ${shownName(team)}? Its items are removed from your devices. An admin has to invite you again.`)) return;
     if (await act(() => account.leave(team.id))) navigate("/teams", { replace: true });
   };
 
@@ -162,7 +162,7 @@ function TeamSettings({ team }: { team: TeamView }) {
       <p>
         <Link to="/teams">‹ Teams</Link>
       </p>
-      <h1>{team.name}</h1>
+      <h1>{shownName(team)}</h1>
       <p className="lead">
         You are {admin ? "an admin" : "a member"} of this team. {team.memberCount}{" "}
         {team.memberCount === 1 ? "member" : "members"}.
@@ -199,7 +199,7 @@ function TeamSettings({ team }: { team: TeamView }) {
             className="btn danger"
             disabled={busy}
             onClick={() => {
-              if (!window.confirm(`Remove everyone the server doesn't show from ${team.name}? The team key is changed without them.`)) return;
+              if (!window.confirm(`Remove everyone the server doesn't show from ${shownName(team)}? The team key is changed without them.`)) return;
               void act(async () => {
                 await account.confirmDepartures(team.id, hidden.map((userId) => ({ userId, email: "" })));
                 await load();
@@ -356,7 +356,7 @@ function TeamSettings({ team }: { team: TeamView }) {
                         // A key change stops at everyone whose removal isn't finished: those are finished with this one.
                         const along = members.members.filter((x) => x.suspended && x.userId && x.userId !== m.userId);
                         const also = along.length > 0 ? ` This also finishes removing ${along.map((x) => x.email).join(", ")}.` : "";
-                        if ((!m.suspended || also) && !window.confirm(`${m.suspended ? "Finish removing" : "Remove"} ${m.email} from ${team.name}?${also}`)) return;
+                        if ((!m.suspended || also) && !window.confirm(`${m.suspended ? "Finish removing" : "Remove"} ${m.email} from ${shownName(team)}?${also}`)) return;
                         void act(async () => {
                           try {
                             await account.remove(team.id, m.userId!, {
@@ -694,7 +694,7 @@ function TrashBlock({ account, team }: { account: VaultAccount; team: TeamView }
   const some = (n: number, what: string) => (n === 0 ? [] : [`${n} ${what}${n === 1 ? "" : "s"}`]);
   const those = [...some(closed.itemIds.length, "item"), ...some(closed.folderIds.length, "folder")].join(" and ");
   const empty = async () => {
-    if (busy || !window.confirm(`Delete everything in the trash of ${team.name} (${items}) for good? This can't be undone.`)) return;
+    if (busy || !window.confirm(`Delete everything in the trash of ${shownName(team)} (${items}) for good? This can't be undone.`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -841,8 +841,8 @@ export function DeleteTeamBlock({ account, team, vault = false }: { account: Vau
     <Block title={vault ? "Delete vault" : "Delete team"}>
       <p className="notice notice-danger">
         {vault
-          ? `This deletes ${team.name} and every item in it. It can't be undone.`
-          : `This deletes ${team.name} and every item in it for all its members. It can't be undone.`}
+          ? `This deletes ${shownName(team)} and every item in it. It can't be undone.`
+          : `This deletes ${shownName(team)} and every item in it for all its members. It can't be undone.`}
       </p>
       <form onSubmit={submit} noValidate>
         <MasterPasswordField value={pw} onChange={setPw} hint="Enter your master password to confirm it's you." />

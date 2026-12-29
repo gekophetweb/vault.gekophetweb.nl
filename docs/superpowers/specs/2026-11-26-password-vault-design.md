@@ -1222,3 +1222,21 @@ Report: `docs/audits/2026-12-28-security-audit-13.md`. Migration `0033` (`purged
   A rename starts from the space's own name (`VaultOption.ownName`).
 - **`UnsupportedItem.deletedAt`:** the web app can move an item it can't open to the trash and take it back.
 - **`TeamView.keysLeftBehind`:** someone's keys were put in the list by an admin who is gone since; no new key goes to them until `reconfirm` passed.
+
+## Security audit changes, 2026-12-28, fourteenth round: Vault and Teams
+
+Report: `docs/audits/2026-12-28-security-audit-14.md`. Migration `0034` (`items.next_size`, `items.next_at`, `items.others_size`; `items.reserved_by` is gone).
+
+- **The room of a shrunk team item** (changes the twelfth and thirteenth round's rules; `roomAfter` in `vault/size.ts`, used by saves and by key changes): each time an item gets smaller, what it held keeps its room for
+  30 days from then. An item remembers two sizes with a date of their own, `reserved_size` and the smaller `next_size` that came after it, so an older one that runs out can't take a newer one with it. `others_size` is what the item counted for before
+  `created_by` made it bigger, or the biggest someone else saved since. When `created_by` leaves the team, or their junk is replaced within 30 days after they left, only that much keeps its room. An item that only `created_by` ever
+  made bigger keeps its room: a colleague's app puts the good copy back at nobody's cost.
+- **Copies this device keeps** (`sealedCopies`, `takeCovered`): kept copies are under the newest key before the cache with that key is saved, also when the app is locked in the middle of a re-encrypt. A row that opens but
+  can't be read counts as one that doesn't open. A copy that waits for the user only goes when it was compared with what the server has.
+- **New devices:** answers carry `v: 3` and, when the trust goes back to a device that vouched for itself, that moment; what it had then is in the list (`device-since`); see the fresh-device design, section 3. When a device stops trusting itself, the keys of teams it took on trust go too (`forgetTakenOnTrust`).
+- **`KeyNotes` hold the last signed list that was read** (`last`: number, hash, members with their keys), saved at once and compared by hash. A restart between reading a list and checking a safety number no longer loses who gave a member their keys.
+- **Names:** with two or more teams, every team shows since when you have it. A name next to a date shows no unseen or direction signs and at most 40 characters (`shownName`). The last name that showed something is kept
+  (`names`, also for a team that was dropped), and a new name is compared with that one. The extension and the phone app use `shownName` in their notices too.
+- **The host of an address is searched for, not split off** (`url-match.ts`, `urlHost`, `totp-link.ts`, the phone app's `views.ts` and `web-url.ts`).
+- **`docker/update.sh`** notes the commit that came up healthy (`.git/vault-deployed`) and deploys again when that isn't the one checked out. Tags that are gone on origin are removed, and the newest tag's signature is checked on every run.
+  `docker/update-test.sh` tests this in CI.

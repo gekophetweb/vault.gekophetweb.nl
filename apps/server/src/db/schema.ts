@@ -328,10 +328,16 @@ export const items = pgTable(
      * when it was never bigger than it is.
      */
     reservedSize: integer("reserved_size"),
-    /** Since when, and who saved it smaller: only that starts the TRASH_DAYS, no later save or key change. */
+    /** When it got smaller: only that starts the TRASH_DAYS, no later save or key change. */
     reservedAt: ts("reserved_at"),
-    /** No foreign key: only compared with someone who is removed. */
-    reservedBy: uuid("reserved_by"),
+    /** A smaller size it had after that, whose room it keeps from `next_at` on: it takes the place of the first when that runs out. */
+    nextSize: integer("next_size"),
+    nextAt: ts("next_at"),
+    /**
+     * Team items: the size it counted for before `created_by` made it bigger, or the biggest someone else saved since: what
+     * keeps its room when they leave the team. Null when nobody else made it (or that isn't known, from before this column).
+     */
+    othersSize: integer("others_size"),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),

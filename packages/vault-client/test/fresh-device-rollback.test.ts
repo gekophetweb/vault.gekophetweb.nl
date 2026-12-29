@@ -393,14 +393,20 @@ describe("SpaceListSync vouching", () => {
     const asked = s.cacheFields().spaceList!;
     expect(asked.opaque).toEqual({ [`device-check:${nonce}`]: { c: 1, at: at().toISOString() } });
     // An answer to some other (older) nonce, and the device's own question coming back: still unvouched.
-    await s.receive(await dto({ ...asked, version: 7, opaque: { ...asked.opaque, "device-ack:old": { a: 1, v: 2, at: "x" } } }, 2), local, {
+    await s.receive(await dto({ ...asked, version: 7, opaque: { ...asked.opaque, "device-ack:old": { a: 1, v: 3, at: "x" } } }, 2), local, {
       witnessedAll: true,
     });
     expect(s.unvouched()).toBe(true);
     // An answer in a list older than one accepted is refused, and doesn't vouch.
-    await s.receive(await dto(list(3, { [`device-ack:${nonce}`]: { a: 1, v: 2, at: "x" } }), 3), local, { witnessedAll: true });
+    await s.receive(await dto(list(3, { [`device-ack:${nonce}`]: { a: 1, v: 3, at: "x" } }), 3), local, { witnessedAll: true });
     expect(s.unvouched()).toBe(true);
-    await s.receive(await dto(list(9, { [`device-ack:${nonce}`]: { a: 1, v: 2, at: "x" } }), 4), local, { witnessedAll: true });
+    // Nor does one from an app that doesn't say since when that device trusts itself (0.1.47 and before), or one that says so
+    // without what that device had then.
+    await s.receive(await dto(list(8, { [`device-ack:${nonce}`]: { a: 1, v: 2, at: "x" } }), 4), local, { witnessedAll: true });
+    expect(s.unvouched()).toBe(true);
+    await s.receive(await dto(list(9, { [`device-ack:${nonce}`]: { a: 1, v: 3, at: "y", s: at().toISOString() } }), 5), local, { witnessedAll: true });
+    expect(s.unvouched()).toBe(true);
+    await s.receive(await dto(list(10, { [`device-ack:${nonce}`]: { a: 1, v: 3, at: "z" } }), 6), local, { witnessedAll: true });
     expect(s.vouchState()).toBe("vouched");
     expect(s.cacheFields().spaceListChallenge).toBeUndefined();
   });
@@ -410,7 +416,10 @@ describe("SpaceListSync vouching", () => {
     v.load({ userId: A, teams: [], sealedKeys: [], spaceListReceived: true, spaceListVersion: 10, spaceListRevision: 1, spaceList: list(10) });
     await v.receive(await dto(list(4, { "device-check:n1": { c: 1, at: "x" } }), 2), local, { witnessedAll: false });
     expect(v.lastError()?.code).toBe("space_list_rollback");
-    expect(v.cacheFields().spaceList!.opaque?.["device-ack:n1"]).toEqual({ a: 1, v: 2, at: at().toISOString() });
+    // In use since before apps noted when they took themselves for the first device: it says since when it does, and what it had.
+    const since = at().toISOString();
+    expect(v.cacheFields().spaceList!.opaque?.["device-ack:n1"]).toEqual({ a: 1, v: 3, at: since, s: since });
+    expect(v.cacheFields().spaceList!.opaque?.[`device-since:${since}`]).toEqual({ at: since, k: { t1: "e--" } });
     expect(v.cacheFields().pendingSpaceList).toBe(true);
 
     const u = new SpaceListSync(crypto(), async () => {}, at);

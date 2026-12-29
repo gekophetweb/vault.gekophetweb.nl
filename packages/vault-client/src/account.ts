@@ -81,7 +81,7 @@ import {
   startCheck,
   type CheckSession,
 } from "./team-check.js";
-import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type CachedVault, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type RemovalMark, type VaultStorage } from "./storage.js";
+import { AccountStorage, PERSONAL_SPACE, type CachedTeams, type CachedVault, type DroppedRow, type ForkMark, type HandoverMark, type ListLinks, type NameMark, type RemovalMark, type RenamedMark, type VaultStorage } from "./storage.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT, TeamSpace, type ActivateContext, type OwnEntryError, type TrustState } from "./team-space.js";
 import { DISCARDED_PREFIX, ITEM_TOO_LARGE, ITEM_TOO_LARGE_MESSAGE, StaleKeyError, VAULT_KEY_CHANGE_MESSAGE, VAULT_KEY_CHANGE_NEEDED, Vault, VaultLockedError, mergeDropped, type SyncError, type VaultApi } from "./vault.js";
 
@@ -285,8 +285,9 @@ export type TeamView = {
   keyVersion: number;
   memberCount: number;
   /**
-   * Since when the user has this team or vault, for one that shows the same name as another: an admin can choose the name,
-   * not this (`shownName`; security audit 2026-12-28, thirteenth round).
+   * Since when the user has this team or vault: an admin can choose the name, not this (`shownName`). For every team as soon
+   * as there are two, as no comparison finds each name that only looks the same (security audits 2026-12-28, thirteenth and
+   * fourteenth round); for a personal vault, which only the user names, next to one of the same name.
    */
   since?: string;
   /** A member's key in the list was put there by someone who has left since (`membersInDoubt`): shown to admins (`teamWarnings`). */
@@ -556,6 +557,9 @@ export class VaultAccount {
    */
   private readonly droppedForks = new Map<string, ForkMark>();
   private readonly droppedLinks = new Map<string, ListLinks>();
+  /** Likewise the last names of dropped teams (with those held: CachedTeams.names), and the notices about them (.renamed). */
+  private readonly droppedNamed = new Map<string, NameMark>();
+  private readonly droppedRenamed = new Map<string, RenamedMark>();
   /** Spaces that aren't open here with changes the server doesn't have, and how many (unsentOf). */
   private readonly leftBehind = new Map<string, number>();
   /** The warnings about this user's own entry of teams dropped here (TeamSpace.ownEntryError; persisted): one that comes back keeps it. */
@@ -615,7 +619,21 @@ export class VaultAccount {
       spaceListCrypto(o.accountKey, o.userId, this.signedRosters),
       (prev, next) => this.applySpaceList(prev, next),
       this.clock,
+      (since, hidden) => this.forgetTakenOnTrust(since, hidden),
     );
+  }
+
+  /**
+   * This device took itself for the account's first one at `since`, and the server had hidden something older of `hidden`
+   * (SpaceListSync.endSelfVouch). The team keys it took since then rest on what the server chose to show, such as a team from
+   * before someone was removed: they go, and those teams wait until this device is confirmed. Teams made here stay, and so do
+   * those joined here, unless the account had them before (security audit 2026-12-28, fourteenth round).
+   */
+  private forgetTakenOnTrust(since: string, hidden: ReadonlySet<string>): void {
+    for (const s of this.spaces.values()) {
+      if (hidden.has(s.id)) this.witnessed.delete(s.id);
+      if (!this.witnessed.has(s.id) && s.trustedAt !== null && s.trustedAt >= since) s.forgetKeys();
+    }
   }
 
   /**
@@ -723,9 +741,9 @@ export class VaultAccount {
     return this.view;
   }
 
-  /** Those of `views` that show the same name as another get `since`; two since the same day also the end of their id. */
+  /** `views` with `since` where it is needed (TeamView.since); two since the same day also get the end of their id. */
   private toldApart(views: readonly TeamView[]): TeamView[] {
-    const looks = views.map((t) => `${t.kind} ${looksLike(t.name)}`);
+    const looks = views.map((t) => (t.kind === "team" ? "team" : `personal ${looksLike(t.name)}`));
     const day = views.map((t) => this.lists.entry(t.id)?.at.slice(0, 10) ?? "");
     const same = (i: number, by: readonly string[]) => views.some((_, j) => j !== i && looks[j] === looks[i] && by[j] === by[i]);
     return views.map((t, i) => {
@@ -1233,6 +1251,10 @@ export class VaultAccount {
         this.droppedForks.delete(d.id);
         s.links = this.droppedLinks.get(d.id) ?? null;
         this.droppedLinks.delete(d.id);
+        s.named = this.droppedNamed.get(d.id) ?? null;
+        this.droppedNamed.delete(d.id);
+        s.renamed = this.droppedRenamed.get(d.id) ?? null;
+        this.droppedRenamed.delete(d.id);
         s.ownEntryError = this.droppedOwnErrors.get(d.id) ?? null;
         this.droppedOwnErrors.delete(d.id);
       }
@@ -1256,6 +1278,8 @@ export class VaultAccount {
     if (s?.handover) this.droppedHandovers.set(teamId, s.handover);
     if (s?.fork) this.droppedForks.set(teamId, s.fork);
     if (s?.links) this.droppedLinks.set(teamId, s.links);
+    if (s?.named) this.droppedNamed.set(teamId, s.named);
+    if (s?.renamed) this.droppedRenamed.set(teamId, s.renamed);
     if (s?.ownEntryError) this.droppedOwnErrors.set(teamId, s.ownEntryError);
     if (s?.name && this.userKeys && this.personalIds.has(teamId)) this.droppedNames.set(teamId, s.name);
     this.spaces.delete(teamId);
@@ -1364,6 +1388,7 @@ export class VaultAccount {
               conflict: (id: string) => this.lists.trustConflicts().includes(id),
               noteConflict: (id: string) => this.lists.noteTrustConflict(id),
               clearConflict: (id: string) => this.lists.clearTrustConflict(id),
+              walked: (id: string, since: (seq: number) => Promise<SignedRoster[]>) => this.noteTaken(id, since),
               verified: (id: string, roster: SignedRoster) => this.recordVerified(id, roster),
               // Rooted on a list this account signed itself, with no check stored (R37): the trust it gives.
               selfRooted: (id: string, trust: TeamTrust) => !this.lists.entry(id)?.trust && this.lists.setTrust(id, trust),
@@ -1390,9 +1415,28 @@ export class VaultAccount {
   }
 
   private keyNotesOf(teamId: string): KeyNotes {
-    const notes = this.keyNotes.get(teamId) ?? { seq: 0, members: new Map() };
+    const notes = this.keyNotes.get(teamId) ?? { members: new Map() };
     this.keyNotes.set(teamId, notes);
     return notes;
+  }
+
+  /**
+   * Notes whose keys were replaced in the lists this device took since the one its notes go up to (`noteKeys`), and saves
+   * that at once: also while the team waits for a check, as the app may be closed before it. `since` gives the lists from
+   * that number to the current one, for when those just taken don't follow from it (the app was closed meanwhile).
+   */
+  private async noteTaken(id: string, since?: (seq: number) => Promise<SignedRoster[]>): Promise<void> {
+    const roster = this.spaces.get(id)?.roster;
+    const cur = roster?.current();
+    if (!roster || !cur) return;
+    const notes = this.keyNotesOf(id);
+    const last = notes.last;
+    let steps = roster.lastTaken().length > 0 ? roster.lastTaken() : [cur];
+    if (last && since && steps[0]!.body.prevHash !== last.h) {
+      const known = await Promise.all(steps.map((l) => rosterHash(l)));
+      if (!known.includes(last.h)) steps = await since(last.seq);
+    }
+    if (await noteKeys(notes, steps)) await this.saveCache();
   }
 
   /**
@@ -1407,7 +1451,7 @@ export class VaultAccount {
     const members = list.body.members
       .map((m) => ({ id: m.userId.toLowerCase(), userId: m.userId, sign: canonicalKey(m.signPublicKey) }))
       .filter((m) => m.id !== this.userId.toLowerCase() && !removed.has(m.id) && this.checkedMembers.get(`${s.id}\n${m.userId}`) !== m.sign);
-    const before: KeyNotes = { seq: 0, members: new Map() };
+    const before: KeyNotes = { members: new Map() };
     const ctx = this.activateContext();
     if (ctx && members.some((m) => seen.members.get(m.id)?.sign !== m.sign)) {
       const lists = await this.api.teamRosters(s.id, 0).then(
@@ -1417,7 +1461,7 @@ export class VaultAccount {
           return [];
         },
       );
-      noteKeys(before, await s.listsBefore(ctx, lists));
+      await noteKeys(before, await s.listsBefore(ctx, lists));
     }
     const here = new Set(list.body.members.map((m) => m.userId.toLowerCase()));
     const gone = (u: string) => removed.has(u) || !here.has(u);
@@ -1430,8 +1474,7 @@ export class VaultAccount {
    * when it is newer than the one recorded and rests on the same check (its `at` stays: the check's time).
    */
   private async recordVerified(id: string, roster: SignedRoster): Promise<void> {
-    const steps = this.spaces.get(id)?.roster?.takeSteps() ?? [];
-    if (noteKeys(this.keyNotesOf(id), steps)) await this.saveCache();
+    await this.noteTaken(id);
     await this.removalsDone(id, roster);
     await this.owedIfListed(id, roster);
     const t = this.teamTrust(id);
@@ -3954,7 +3997,7 @@ export class VaultAccount {
       }
       for (const r of cached.removedUnlisted ?? []) this.removedUnlisted.set(r.teamId, new Set(r.userIds));
       for (const r of cached.removedBack ?? []) this.removedBack.set(r.teamId, new Set(r.userIds));
-      for (const n of cached.keyNotes ?? []) this.keyNotes.set(n.teamId, { seq: n.seq, members: new Map(n.members) });
+      for (const n of cached.keyNotes ?? []) this.keyNotes.set(n.teamId, { ...(n.last ? { last: n.last } : {}), members: new Map(n.members) });
       for (const f of cached.versionFloors ?? []) this.floors.set(f.teamId, f.keyVersion);
       this.lists.load(cached);
       for (const t of cached.dropped ?? []) this.tombstones.set(t.teamId, t.highestVersion);
@@ -3974,7 +4017,10 @@ export class VaultAccount {
       for (const [id, f] of forks) if (!held.has(id)) this.droppedForks.set(id, f);
       const ownErrors = new Map((cached.ownEntryErrors ?? []).map(({ teamId, ...e }) => [teamId, { code: TEAM_KEY_UNTRUSTED, ...e }]));
       for (const [id, e] of ownErrors) if (!held.has(id)) this.droppedOwnErrors.set(id, e);
+      const names = new Map((cached.names ?? []).map(({ teamId, ...n }) => [teamId, n]));
       const renamed = new Map((cached.renamed ?? []).map(({ teamId, ...r }) => [teamId, r]));
+      for (const [id, n] of names) if (!held.has(id)) this.droppedNamed.set(id, n);
+      for (const [id, r] of renamed) if (!held.has(id)) this.droppedRenamed.set(id, r);
       this.checkLevels.load(cached.checkLevels ?? []);
       const at = this.clock().toISOString();
       const sealedKeys = (await this.heldKeysStillOpen(cached)) ? cached.sealedKeys : this.forgetHeldKeys(cached);
@@ -3989,6 +4035,7 @@ export class VaultAccount {
         s.links = links.get(d.id) ?? null;
         s.fork = forks.get(d.id) ?? null;
         s.ownEntryError = ownErrors.get(d.id) ?? null;
+        s.named = names.get(d.id) ?? null;
         s.renamed = renamed.get(d.id) ?? null;
         if (mismatched.has(d.id)) {
           // Still closed after a reload (no key is taken by it); activation checks a held key again.
@@ -4056,7 +4103,9 @@ export class VaultAccount {
       removedMembers: [...this.removedMembers].map(([teamId, ids]) => ({ teamId, userIds: [...ids.keys()], marks: [...ids.values()] })),
       removedUnlisted: [...this.removedUnlisted].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
       removedBack: [...this.removedBack].map(([teamId, ids]) => ({ teamId, userIds: [...ids] })),
-      keyNotes: [...this.keyNotes].flatMap(([teamId, n]) => (n.members.size > 0 ? [{ teamId, seq: n.seq, members: [...n.members] }] : [])),
+      keyNotes: [...this.keyNotes].flatMap(([teamId, n]) =>
+        n.last || n.members.size > 0 ? [{ teamId, ...(n.last ? { last: n.last } : {}), members: [...n.members] }] : [],
+      ),
       versionFloors: [...this.floors].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
       ...this.lists.cacheFields(),
       anchorMismatch: [...this.spaces.values()].filter((s) => s.anchorMismatch).map((s) => s.id),
@@ -4079,7 +4128,14 @@ export class VaultAccount {
         ...this.droppedOwnErrors,
         ...[...this.spaces.values()].flatMap((s) => (s.ownEntryError ? [[s.id, s.ownEntryError] as const] : [])),
       ].map(([teamId, { message, at, list }]) => ({ teamId, message, at, ...(list ? { list } : {}) })),
-      renamed: [...this.spaces.values()].flatMap((s) => (s.renamed ? [{ teamId: s.id, ...s.renamed }] : [])),
+      renamed: [
+        ...[...this.droppedRenamed].map(([teamId, r]) => ({ teamId, ...r })),
+        ...[...this.spaces.values()].flatMap((s) => (s.renamed ? [{ teamId: s.id, ...s.renamed }] : [])),
+      ],
+      names: [
+        ...[...this.droppedNamed].map(([teamId, n]) => ({ teamId, ...n })),
+        ...[...this.spaces.values()].flatMap((s) => (s.named ? [{ teamId: s.id, ...s.named }] : [])),
+      ],
       checkLevels: this.checkLevels.entries(),
       trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),

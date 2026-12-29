@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { InviteForMeDto } from "@vault/api-client";
-import { TEAM_KEY_UNTRUSTED, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
+import { TEAM_KEY_UNTRUSTED, shownName, type MismatchedTeam as MismatchedTeamInfo, type VaultAccount } from "@vault/vault-client";
 import { MemberCheck, MemberReconfirmCheck } from "../components/TeamCheck";
 import { OwnVaultsToAccept, TeamsThatDontOpen, useClosedTeams } from "../components/ClosedTeams";
 import { DeviceVouchBanner } from "../components/DeviceVouch";
@@ -242,7 +242,10 @@ export function TeamsPage() {
           (id, i, all) => all.indexOf(id) === i && !apart.has(id),
         )
       : [];
-  const nameOf = (id: string) => teams.find((t) => t.id === id)?.name;
+  const nameOf = (id: string) => {
+    const t = teams.find((x) => x.id === id);
+    return t && shownName(t);
+  };
   // After this account's key change: teams whose list still names the old signing key until an admin checks the new one.
   const reconfirmWait = signed ? account.teamsAwaitingReconfirm() : [];
 
@@ -512,7 +515,7 @@ export function TeamsPage() {
             {unverified.map((t) => (
               <li key={t.id}>
                 <div>
-                  <strong>{t.name}</strong>
+                  <strong>{shownName(t)}</strong>
                   <span className="hint">
                     {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
                   </span>
@@ -541,7 +544,7 @@ export function TeamsPage() {
             {verified.map((t) => (
               <li key={t.id}>
                 <div>
-                  <strong>{t.name}</strong>
+                  <strong>{shownName(t)}</strong>
                   <span className="hint">
                     {roleLabel(t.role)}. {t.memberCount} {t.memberCount === 1 ? "member" : "members"}.
                   </span>
@@ -560,7 +563,7 @@ export function TeamsPage() {
                   <Link className="btn btn-small" to={{ pathname: "/vault", search: spaceSearch(t.id) }}>
                     Open
                   </Link>
-                  <Link className="btn btn-small btn-quiet" to={`/teams/${t.id}/settings`} aria-label={`Settings for ${t.name}`}>
+                  <Link className="btn btn-small btn-quiet" to={`/teams/${t.id}/settings`} aria-label={`Settings for ${shownName(t)}`}>
                     Settings
                   </Link>
                 </div>

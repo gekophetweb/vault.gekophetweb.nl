@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
 import { ApiError, type SessionDto } from "@vault/api-client";
 import { VaultError, createRecoveryMaterial, rewrapForNewPassword } from "@vault/core";
-import { PASSWORD_PER_SERVER, PERSONAL_VAULT_MISSING, materialApplied, replyLost } from "@vault/vault-client";
+import { PASSWORD_PER_SERVER, PERSONAL_VAULT_MISSING, materialApplied, replyLost, shownName } from "@vault/vault-client";
 import { MasterPasswordField } from "../components/MasterPasswordField";
 import { ReauthForm } from "../components/ReauthForm";
 import { RecoveryKeyBox } from "../components/RecoveryKeyStep";
@@ -264,14 +264,14 @@ export function RecoveryKeySection({ twoFactorEnabled = false }: { twoFactorEnab
 // ---- account-key rotation ----
 
 /** Teams still waiting for an admin to change their key after a re-encryption (none: nothing shown). */
-function WaitingTeams({ teams }: { teams: readonly { id: string; name: string }[] }) {
+function WaitingTeams({ teams }: { teams: readonly { id: string; name: string; since?: string }[] }) {
   if (teams.length === 0) return null;
   return (
     <div className="notice" role="status">
       <p>Waiting for an admin to change the key of:</p>
       <ul>
         {teams.map((t) => (
-          <li key={t.id}>{t.name}</li>
+          <li key={t.id}>{shownName(t)}</li>
         ))}
       </ul>
       <p className="hint">This happens the next time one of their admins opens the vault app.</p>
@@ -375,7 +375,7 @@ export function ReencryptSection({ twoFactorEnabled = false }: { twoFactorEnable
               {recheck.length > 0 && (
                 <ul>
                   {recheck.map((t) => (
-                    <li key={t.id}>{t.name}</li>
+                    <li key={t.id}>{shownName(t)}</li>
                   ))}
                 </ul>
               )}
@@ -799,12 +799,12 @@ async function lastAdminTeam(session: ReturnType<typeof useSession>): Promise<st
   for (const t of mine) {
     try {
       const { members } = await account.members(t.id);
-      if (!members.some((m) => m.userId !== me && m.role === "admin" && m.status === "confirmed")) return t.name;
+      if (!members.some((m) => m.userId !== me && m.role === "admin" && m.status === "confirmed")) return shownName(t);
     } catch {
       // Unknown: try the next team, and fall back to the first one below.
     }
   }
-  return mine[0]?.name ?? null;
+  return mine[0] ? shownName(mine[0]) : null;
 }
 
 export function DeleteSection({ email, twoFactorEnabled }: { email: string | null; twoFactorEnabled: boolean }) {

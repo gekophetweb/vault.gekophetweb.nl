@@ -61,7 +61,12 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
       // Under the team's lock, as every change to its items. No new revision: no app sees this.
       await db.orm.transaction(async (tx) => {
         await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, id!)).for("update");
-        await tx.update(items).set({ reservedSize: null }).where(and(eq(items.teamId, id!), shrunk));
+        // A smaller size it had later takes its place, for as long as that one has left.
+        const next = sql`${items.nextSize} is not null and ${items.nextAt} >= ${cutoff.toISOString()}::timestamptz`;
+        await tx
+          .update(items)
+          .set({ reservedSize: sql`case when ${next} then ${items.nextSize} end`, reservedAt: sql`case when ${next} then ${items.nextAt} end`, nextSize: null, nextAt: null })
+          .where(and(eq(items.teamId, id!), shrunk));
       });
     } catch (e) {
       failed ??= e;
