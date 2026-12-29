@@ -3,7 +3,7 @@
 - **Date:** 2026-12-28 (fourteenth round)
 - **Code:** `develop` at `bdc1669`, release 0.1.47
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again, with a control, and read the code behind it
-- **Status:** all findings are fixed on the branch `feature/security-round-fourteen`, which isn't released yet. A server or app that runs 0.1.47 or older has these problems until it is updated. This repository is public: anyone
+- **Status:** all findings are fixed in release 0.1.48. A server or app that runs 0.1.47 or older has these problems until it is updated. This repository is public: anyone
   can read this file once it is pushed.
 
 ## Summary
