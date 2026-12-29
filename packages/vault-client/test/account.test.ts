@@ -369,10 +369,10 @@ describe("VaultAccount", () => {
       const w = world();
       const a = await open(w, A);
       const b = await open(w, B);
-      const teamId = await a.createTeam("Ops");
-      expect(a.teams().map((t) => [t.name, t.role])).toEqual([["Ops", "admin"]]);
-      // The server holds no plaintext name.
-      expect(w.server.team(teamId).nameEnc).not.toContain("Ops");
+      const teamId = await a.createTeam("Ops team");
+      expect(a.teams().map((t) => [t.name, t.role])).toEqual([["Ops team", "admin"]]);
+      // The server holds no plaintext name. With a space, which encrypted text never has: three letters turn up in it by chance.
+      expect(w.server.team(teamId).nameEnc).not.toContain("Ops team");
 
       await a.invite(teamId, EMAIL[B]!);
       const [invite] = await b.invites();
@@ -388,7 +388,7 @@ describe("VaultAccount", () => {
       await a.sync();
 
       await b.sync();
-      expect(b.teams().map((t) => [t.id, t.name, t.role])).toEqual([[teamId, "Ops", "member"]]);
+      expect(b.teams().map((t) => [t.id, t.name, t.role])).toEqual([[teamId, "Ops team", "member"]]);
       expect(names(b.team(teamId)!.vault.items())).toEqual(["Shared"]);
     });
 

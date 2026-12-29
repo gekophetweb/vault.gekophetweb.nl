@@ -22,7 +22,7 @@ async function setup() {
   const { session } = await signedIn(server);
   const vault = session.vault!;
   const folder = await vault.saveFolder(null, "Work", null);
-  await vault.saveItem(null, newItemPayload({ name: "Mail", username: "bob", password: "=cmd|calc" }), folder);
+  await vault.saveItem(null, newItemPayload({ name: "Mail", username: "bob@example.com", password: "=cmd|calc" }), folder);
   const trashed = await vault.saveItem(null, newItemPayload({ name: "Gone" }), null);
   await vault.deleteItem(trashed);
   const events: string[] = [];
@@ -86,7 +86,8 @@ describe("export page: encrypted", () => {
     const [name, text, mime] = download.mock.calls[0] as unknown as [string, string, string];
     expect(name).toMatch(/^vault-export-\d{4}-\d{2}-\d{2}\.json$/);
     expect(mime).toContain("json");
-    expect(text).not.toContain("bob");
+    // Both have a character that encrypted text never has: "bob" alone turned up in it by chance, once in 500 runs.
+    expect(text).not.toContain("bob@example.com");
     expect(text).not.toContain("=cmd");
     const data = await importEncrypted(text, STRONG);
     expect(data.items.map((i) => i.payload.name)).toEqual(["Mail"]); // the trashed item stays out
@@ -189,7 +190,7 @@ describe("export page: plain", () => {
     const [name, text] = download.mock.calls[0] as unknown as [string, string];
     expect(name).toMatch(/^vault-export-\d{4}-\d{2}-\d{2}\.csv$/);
     expect(text.split("\n")[0]).toBe("folder,name,username,password,url,totp,notes");
-    expect(text).toContain("Work,Mail,bob,=cmd|calc");
+    expect(text).toContain("Work,Mail,bob@example.com,=cmd|calc");
     session.dispose();
   });
 });
