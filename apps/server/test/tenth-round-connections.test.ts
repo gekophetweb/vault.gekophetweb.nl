@@ -81,14 +81,27 @@ it("a key check that is opened again writes nothing", async () => {
 });
 
 it("a folder that goes for good is looked for with an index, not by reading every vault", async () => {
-  await world();
-  // As Postgres checks the foreign keys: with sequential scans off, a plan without an index still shows one.
-  const plan = (table: string, col: string) =>
-    db.sql.begin(async (sql) => {
-      await sql`set local enable_seqscan = off`;
-      return (await sql.unsafe(`explain select 1 from ${table} where ${col} = '${randomUUID()}' and user_id = '${randomUUID()}'`)).map((r) => r["QUERY PLAN"]).join("\n");
+  const { admin } = await world();
+  const undo = new Error("undo");
+  const plans: string[] = [];
+  // In a vault with a lot in it, as Postgres checks the foreign keys. On an empty table every index costs the same, and the one on
+  // user_id, which reads the whole vault, was sometimes the one it took.
+  await db.sql
+    .begin(async (sql) => {
+      await sql`insert into folders (id, user_id, name_enc, revision) select gen_random_uuid(), ${admin.userId}, 'x', n from generate_series(1, 2000) n`;
+      await sql`update folders set parent_id = (select id from folders where user_id = ${admin.userId} and revision = 1) where user_id = ${admin.userId} and revision between 2 and 5`;
+      await sql`insert into items (id, user_id, folder_id, wrapped_item_key, payload_enc, revision) select gen_random_uuid(), user_id, id, 'x', 'x', revision from folders where user_id = ${admin.userId}`;
+      await sql`analyze folders`;
+      await sql`analyze items`;
+      for (const [table, col] of [["items", "folder_id"], ["folders", "parent_id"]] as const) {
+        const rows = await sql.unsafe(`explain select 1 from ${table} where ${col} = '${randomUUID()}' and user_id = '${admin.userId}'`);
+        plans.push(rows.map((r) => r["QUERY PLAN"]).join("\n"));
+      }
+      throw undo;
+    })
+    .catch((e: unknown) => {
+      if (e !== undo) throw e;
     });
-  const cond = async (table: string, col: string) => expect(await plan(table, col)).toMatch(new RegExp(`Index Cond: \\(${col} =`));
-  await cond("items", "folder_id");
-  await cond("folders", "parent_id");
+  expect(plans[0]).toMatch(/Index Cond: \(folder_id =/);
+  expect(plans[1]).toMatch(/Index Cond: \(parent_id =/);
 });
