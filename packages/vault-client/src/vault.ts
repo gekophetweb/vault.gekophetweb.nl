@@ -3388,7 +3388,9 @@ export function urlHost(url: string): string {
   // "https://evil.example\@bank.example" would show bank.example and open evil.example).
   let s = url.replace(/[\t\n\r]/g, "").trim().toLowerCase();
   s = s.replace(/^[a-z][a-z0-9+.-]*:[/\\]{2}/, "");
-  s = s.split(/[/\\?#]/)[0] ?? "";
+  // Not by `split`, which is slow for an address with tens of thousands of these (security audit 2026-12-28, fourteenth round).
+  const path = s.search(/[/\\?#]/);
+  if (path >= 0) s = s.slice(0, path);
   const at = s.lastIndexOf("@");
   if (at >= 0) s = s.slice(at + 1);
   if (s.startsWith("[")) {
