@@ -20,6 +20,7 @@ import {
   toB64url,
 } from "@vault/core";
 import type { CachedTeams } from "./storage.js";
+import { SELF_ROOT_AT } from "./team-space.js";
 import type { SyncError } from "./vault.js";
 
 /** `SyncError` code: the server sent a space list older than one this device already accepted. */
@@ -41,18 +42,55 @@ const MAX_EARLIER_PAGES = 64;
  * written by a vouched device after this one asked, so it is at least as new as what that device had then.
  *
  * Both travel as opaque entries (every client keeps them as they are, none reads them as trust): the question
- * `device-check:<nonce>` = `{"c":1,"at":…}` and the answer `device-ack:<nonce>` = `{"a":1,"v":2,"at":…}`. The server can't
+ * `device-check:<nonce>` = `{"c":1,"at":…}` and the answer `device-ack:<nonce>` = `{"a":1,"v":3,"at":…}`. The server can't
  * write either (the list is encrypted under the account key), nor have answered a nonce made after its replay.
+ *
+ * A device that took itself for the account's first one only knows what the server told it, so its answer is worth no more
+ * than that: it says since when (`"s"`), and the device that asked goes on as if it did so itself at that moment. What the
+ * device that answered already had then is in the list as `device-since:<s>` = `{"at":…,"k":{"<id>":"eta"}}`: per entry
+ * whether it, its check and its team key were from before (`partsBefore`). Anything else from before that moment, whenever it
+ * turns up, shows that the server hid it (security audit 2026-12-28, fourteenth round: two new devices, each shown
+ * something else, confirmed each other).
  */
 const CHALLENGE_PREFIX = "device-check:";
 const ACK_PREFIX = "device-ack:";
+const SINCE_PREFIX = "device-since:";
 /**
- * The `v` of an answer from an app that notes when it took itself for the account's first device (`selfVouchedAt`). One without
- * it, from an app before that, says nothing: that device may have been told itself that the account has nothing (security audit
- * 2026-12-28, thirteenth round). Apps from before it take any answer.
+ * The `v` of an answer that says since when the device that gave it trusts itself. One without it, from an app before that,
+ * says nothing: that device may have been told itself that the account has nothing. Apps from before 2 take any answer.
  */
-const ACK_VERSION = 2;
-const isAnswer = (raw: unknown): boolean => typeof raw === "object" && raw !== null && ((raw as { v?: unknown }).v as number) >= ACK_VERSION;
+const ACK_VERSION = 3;
+const isAnswer = (raw: unknown): raw is { s?: unknown; at?: unknown } =>
+  typeof raw === "object" && raw !== null && ((raw as { v?: unknown }).v as number) >= ACK_VERSION;
+
+/**
+ * What `list` has from `since` or before, per id: the entry ("e"), its check ("t") and its team key ("a"), each a dash when
+ * not (always three characters: the length of a list doesn't tell a team from a vault). The time of a check the account
+ * gave itself (SELF_ROOT_AT) is none.
+ */
+function partsBefore(list: SpaceList, since: string): Map<string, string> {
+  const limit = Date.parse(since);
+  const old = (at: string | undefined, part: string) => (at !== undefined && at !== SELF_ROOT_AT && Date.parse(at) <= limit ? part : "-");
+  const out = new Map<string, string>();
+  for (const [id, e] of Object.entries(list.entries)) {
+    const parts = old(e.at, "e") + old(e.trust?.at, "t") + old(e.anchor?.at, "a");
+    if (parts !== "---") out.set(id, parts);
+  }
+  return out;
+}
+
+/** The ids in `parts` with a part that none of `known` has. */
+function notIn(parts: ReadonlyMap<string, string>, ...known: ReadonlyMap<string, string>[]): Set<string> {
+  const has = (id: string, part: string) => part === "-" || known.some((k) => k.get(id)?.includes(part));
+  return new Set([...parts].flatMap(([id, p]) => ([...p].every((x) => has(id, x)) ? [] : [id])));
+}
+
+/** What the device that trusts itself since `since` had then, as `list` says; null when it doesn't. */
+function knownAt(list: SpaceList, since: string): Map<string, string> | null {
+  const raw = list.opaque?.[SINCE_PREFIX + since] as { k?: unknown } | null | undefined;
+  if (typeof raw?.k !== "object" || raw.k === null) return null;
+  return new Map(Object.entries(raw.k).filter((x): x is [string, string] => typeof x[1] === "string"));
+}
 
 /**
  * A signing key this account no longer uses travels as the opaque entry `former-sign-key:<b64url public key>` =
@@ -68,7 +106,10 @@ export const FORMER_SIGN_KEY_PREFIX = "former-sign-key:";
 export type VouchState = "unknown" | "unvouched" | "vouched";
 
 /** The cache fields of device vouching, spread into CachedTeams with the space list's (see `cacheFields`). */
-export type VouchCache = Pick<CachedTeams, "spaceListVouch" | "spaceListChallenge" | "spaceListSelfVouchedAt" | "spaceListVouchNoted">;
+export type VouchCache = Pick<
+  CachedTeams,
+  "spaceListVouch" | "spaceListChallenge" | "spaceListSelfVouchedAt" | "spaceListVouchedAt" | "spaceListVouchNoted"
+>;
 
 /** What `receive` is told about the first contact. */
 export type ReceiveOptions = {
@@ -197,8 +238,13 @@ export class SpaceListSync {
   private restoredAt: string | null = null;
   /** Device vouching (see `VouchState`; cached). */
   private vouch: VouchState = "unknown";
-  /** When this device took itself for the account's first one; null when it didn't (cached; see `endSelfVouch`). */
+  /**
+   * When this device took itself for the account's first one, or the one that confirmed it did; null when neither did
+   * (cached; see `endSelfVouch`).
+   */
   private selfVouchedAt: string | null = null;
+  /** When such a device confirmed this one, by this device's own clock (cached). */
+  private vouchedAt: string | null = null;
   /** The nonce this unvouched device asked the others to answer (cached). */
   private challenge: string | null = null;
 
@@ -206,6 +252,11 @@ export class SpaceListSync {
     crypto: SpaceListCrypto,
     private readonly apply: (prev: SpaceList, next: SpaceList) => Promise<void>,
     private readonly clock: () => Date,
+    /**
+     * Told at once when this device turns out to have trusted itself wrongly (`endSelfVouch`): since when, by its own clock,
+     * and the ids the server hid something older of. What was taken on the server's word since then has to go.
+     */
+    private readonly vouchEnded: (since: string, hidden: ReadonlySet<string>) => void = () => {},
   ) {
     this.crypto = crypto;
   }
@@ -229,6 +280,7 @@ export class SpaceListSync {
     // as if it did so now: only a list with something older that isn't known here makes it ask after all.
     const noted = v.spaceListSelfVouchedAt ?? (v.spaceListVouchNoted ? null : this.now());
     this.selfVouchedAt = this.vouch === "vouched" ? noted : null;
+    this.vouchedAt = this.selfVouchedAt !== null ? (v.spaceListVouchedAt ?? null) : null;
   }
 
   /** The cache fields of the list (see CachedTeams). */
@@ -250,6 +302,7 @@ export class SpaceListSync {
       ...(this.vouch !== "unknown" ? { spaceListVouch: this.vouch } : {}),
       ...(this.challenge !== null ? { spaceListChallenge: this.challenge } : {}),
       ...(this.selfVouchedAt !== null ? { spaceListSelfVouchedAt: this.selfVouchedAt } : {}),
+      ...(this.vouchedAt !== null ? { spaceListVouchedAt: this.vouchedAt } : {}),
       ...(this.vouch === "vouched" && this.selfVouchedAt === null ? { spaceListVouchNoted: true as const } : {}),
       spaceList: this.list,
       spaceListVersion: this.accepted,
@@ -304,26 +357,59 @@ export class SpaceListSync {
     this.vouch = "vouched";
     this.challenge = null;
     this.selfVouchedAt = null;
+    this.vouchedAt = null;
   }
 
   /**
    * A device that took itself for the account's first one, as the server had no list, gets a list with an entry from before
-   * that moment which it doesn't have: there was a list, and the server hid it. What it sends now can be as old as it
+   * that moment which it didn't have then: there was a list, and the server hid it. What it sends now can be as old as it
    * likes, so another device or the user has to vouch after all (security audit 2026-12-27, twelfth round). The same for a
-   * check or a team key from before that moment in an entry that has none here: an invite the server made up puts an entry of
-   * the account's own team here first (security audit 2026-12-28, thirteenth round).
+   * check or a team key from before that moment. That this device has a later one of its own by now changes nothing: an
+   * invite the server made up puts an entry, a check and a key of the account's own team here first (security audits
+   * 2026-12-28, thirteenth and fourteenth round).
    */
   private endSelfVouch(prev: SpaceList, remote: SpaceList): void {
     if (this.selfVouchedAt === null) return;
-    const since = Date.parse(this.selfVouchedAt);
-    const older = (at: string | undefined) => at !== undefined && Date.parse(at) <= since;
-    const unknown = ([id, e]: [string, SpaceListEntry]): boolean => {
-      const mine = prev.entries[id];
-      return (!mine && older(e.at)) || (!mine?.trust && older(e.trust?.at)) || (!mine?.anchor && older(e.anchor?.at));
-    };
-    if (!Object.entries(remote.entries).some(unknown)) return;
+    const known = [prev, remote].map((l) => knownAt(l, this.selfVouchedAt!) ?? new Map<string, string>());
+    const hidden = notIn(partsBefore(remote, this.selfVouchedAt), partsBefore(prev, this.selfVouchedAt), ...known);
+    if (hidden.size === 0) return;
+    const since = this.vouchedAt ?? this.selfVouchedAt;
     this.vouch = "unvouched";
     this.selfVouchedAt = null;
+    this.vouchedAt = null;
+    this.vouchEnded(since, hidden);
+  }
+
+  /**
+   * Puts in a list that goes up what this device had when it took itself for the first one (`device-since:`), and what it
+   * made itself since then that seems older (its clock was ahead then). Nothing the server hid gets in: a device that gets
+   * such a list doesn't trust itself any more (`endSelfVouch`). No reason to upload one: an account without teams and vaults
+   * has no list, so its next device needs no confirming.
+   */
+  private noteSince(): void {
+    if (this.selfVouchedAt === null) return;
+    const id = SINCE_PREFIX + this.selfVouchedAt;
+    const parts = partsBefore(this.list, this.selfVouchedAt);
+    const known = knownAt(this.list, this.selfVouchedAt);
+    if (known && notIn(parts, known).size === 0) return;
+    const all = new Map(known ?? []);
+    for (const [k, p] of parts) all.set(k, [...p].map((x, i) => (x === "-" ? (known?.get(k)?.[i] ?? x) : x)).join(""));
+    const before = Date.parse((this.list.opaque?.[id] as { at?: string } | undefined)?.at ?? "");
+    const at = known ? new Date(Math.max(this.clock().getTime(), (before || 0) + 1)).toISOString() : this.selfVouchedAt;
+    this.addOpaque(id, { at, k: Object.fromEntries(all) });
+  }
+
+  /**
+   * What an answer in this device's list is worth here: null when nothing (see `ACK_VERSION`), else since when the device
+   * that gave it trusts itself, `since` null when another one or the user vouched for that. An answer with a date counts only
+   * while the list has nothing from before it that the device that answered didn't know: that one was fooled.
+   */
+  private worthOf(answer: unknown): { since: string | null } | null {
+    if (!isAnswer(answer)) return null;
+    if (answer.s === undefined) return { since: null };
+    if (typeof answer.s !== "string" || !Number.isFinite(Date.parse(answer.s))) return null;
+    const known = knownAt(this.list, answer.s);
+    return known && notIn(partsBefore(this.list, answer.s), known).size === 0 ? { since: answer.s } : null;
   }
 
   entry(id: string): SpaceListEntry | undefined {
@@ -613,8 +699,11 @@ export class SpaceListSync {
       if (this.vouch === "vouched") this.selfVouchedAt = this.now();
     }
     if (this.vouch === "unvouched") {
-      if (this.challenge !== null && isAnswer(remote?.opaque?.[ACK_PREFIX + this.challenge])) {
+      const answer = this.challenge !== null ? this.worthOf(remote?.opaque?.[ACK_PREFIX + this.challenge]) : null;
+      if (answer) {
         this.vouchSelf();
+        this.selfVouchedAt = answer.since;
+        if (answer.since !== null) this.vouchedAt = this.now();
       } else if (this.challenge === null || !(CHALLENGE_PREFIX + this.challenge in (this.list.opaque ?? {}))) {
         this.challenge ??= toB64url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
         this.addOpaque(CHALLENGE_PREFIX + this.challenge, { c: 1, at: this.now() });
@@ -623,18 +712,24 @@ export class SpaceListSync {
     if (this.vouch === "vouched") this.answer(this.list);
   }
 
-  /** A vouched device answers every question in `from` that its own list doesn't answer yet. */
+  /** A vouched device answers every question in `from` that its own list doesn't answer yet (`worthOf`). */
   private answer(from: SpaceList): void {
     if (this.vouch !== "vouched") return;
     for (const id of Object.keys(from.opaque ?? {})) {
       if (!id.startsWith(CHALLENGE_PREFIX)) continue;
       const ack = ACK_PREFIX + id.slice(CHALLENGE_PREFIX.length);
       const there = this.list.opaque?.[ack];
-      if (isAnswer(there)) continue;
+      if (this.worthOf(there) || (isAnswer(there) && there.s !== undefined && there.s === this.selfVouchedAt)) continue;
       // Later than an answer that doesn't count, so that this one wins every merge.
       const at = Date.parse(String((there as { at?: unknown } | undefined)?.at));
       const now = this.clock().getTime();
-      this.addOpaque(ack, { a: 1, v: ACK_VERSION, at: new Date(at >= now ? at + 1 : now).toISOString() });
+      this.noteSince();
+      this.addOpaque(ack, {
+        a: 1,
+        v: ACK_VERSION,
+        at: new Date(at >= now ? at + 1 : now).toISOString(),
+        ...(this.selfVouchedAt !== null ? { s: this.selfVouchedAt } : {}),
+      });
     }
   }
 
@@ -751,6 +846,7 @@ export class SpaceListSync {
   async uploadOnce(putSpaceList: (b: { enc: string; baseRevision: number }) => Promise<{ revision: number }>): Promise<UploadOutcome> {
     const crypto = this.crypto;
     if (!this.canUpload() || !crypto) return "done";
+    this.noteSince();
     const list = this.list;
     try {
       const enc = await crypto.encrypt(list);

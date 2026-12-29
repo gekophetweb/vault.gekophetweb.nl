@@ -262,6 +262,18 @@ describe("handle", () => {
     ]);
   });
 
+  it("a team to confirm or to check says since when the user has it, like everywhere (security audit 2026-12-28, fourteenth round)", async () => {
+    const s = await signedIn(await fakeServer());
+    const a = s.account()!;
+    const team = (id: string, more: object) => ({ id, name: "Family", since: `2026-12-1${id}`, unverified: false, kind: "team", role: "admin", vault: a.personal, ...more });
+    vi.spyOn(a, "teams").mockReturnValue([team("1", { unverified: true }), team("2", { trustState: "waiting_check" }), team("3", { rotationPending: true })] as never);
+    Object.defineProperty(a, "signedRosters", { value: true });
+    const st = await ask<PopupState>(s, { type: "state" });
+    expect(st.teamsToConfirm).toEqual([{ id: "1", name: "Family (since 2026-12-11)" }]);
+    expect(st.teamsAwaitingCheck).toEqual([{ id: "2", name: "Family (since 2026-12-12)", trustState: "waiting_check", admin: "an admin of Family (since 2026-12-12)" }]);
+    expect(st.status.lastError).toContain("Removing someone from Family (since 2026-12-13) isn't finished");
+  });
+
   it("a failing sync doesn't hide what is wrong with a team or the list of teams (security review 2026-12-23)", async () => {
     const server = await fakeServer();
     const s = await signedIn(server);

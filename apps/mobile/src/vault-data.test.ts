@@ -135,6 +135,18 @@ describe("VaultData", () => {
     expect(d.vaultOptions()[1]).toEqual({ id: "p", name: "Hobby (since 2026-12-12)", ownName: "Hobby", kind: "vault" });
   });
 
+  it("a team to confirm or to check says since when the user has it, like everywhere (security audit 2026-12-28, fourteenth round)", () => {
+    const team = (id: string, more: object) => ({ id, name: "Family", since: `2026-12-1${id}`, unverified: false, kind: "team" as const, vault: new FakeVault([]), ...more });
+    const acc = new FakeAccount(new FakeVault([]), [team("1", { unverified: true }), team("2", { trustState: "waiting_check" }), team("3", { role: "admin", rotationPending: true })] as never);
+    acc.signedRosters = true;
+    acc.teamsAwaitingReconfirm = () => ["2"];
+    const d = setup(acc);
+    expect(d.teamsToConfirm()).toEqual([{ id: "1", name: "Family (since 2026-12-11)", rejoined: false }]);
+    expect(d.teamsToCheck().map((t) => t.name)).toEqual(["Family (since 2026-12-12)"]);
+    expect(d.teamsAwaitingReconfirm()).toEqual([{ id: "2", name: "Family (since 2026-12-12)" }]);
+    expect(d.syncStatus().error).toContain("Removing someone from Family (since 2026-12-13) isn't finished");
+  });
+
   it("orders My vault, personal vaults by name, then teams by name", () => {
     const v = () => new FakeVault([]);
     const d = setup(

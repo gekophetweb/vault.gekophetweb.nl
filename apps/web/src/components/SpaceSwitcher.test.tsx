@@ -47,7 +47,7 @@ describe("space switcher", () => {
     renderAt(w.session, "/vault");
     const switcher = (await screen.findByLabelText("Space")) as HTMLSelectElement;
     await waitFor(() =>
-      expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Boat", "Yard", "Team: Alpha", "Team: Zulu", "All items"]),
+      expect([...switcher.options].map((o) => o.textContent)).toEqual(["My vault", "Boat", "Yard", expect.stringMatching(/^Team: Alpha \(since /), expect.stringMatching(/^Team: Zulu \(since /), "All items"]),
     );
     w.session.dispose();
   });

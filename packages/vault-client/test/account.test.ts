@@ -1454,8 +1454,8 @@ describe("VaultAccount", () => {
       expect(b.team(teamId)!.keyVersion).toBe(3);
       expect(b.team(teamId)!.lastError).toBeNull();
       expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
-      expect(sealedVersions(storage, A, teamId)).toEqual([3]);
-      // The keys passed on the way are kept (the vault's `previous`).
+      // The keys passed on the way are kept (the vault's `previous`), also after a restart.
+      expect(sealedVersions(storage, A, teamId)).toEqual([1, 2, 3]);
       expect([...space(b, teamId).keys.keys()].sort()).toEqual([1, 2, 3]);
     });
 
@@ -1517,7 +1517,7 @@ describe("VaultAccount", () => {
       expect(b.team(teamId)!.keyVersion).toBe(2);
       expect(b.team(teamId)!.lastError).toBeNull();
       expect(names(b.team(teamId)!.vault.items())).toEqual(["One"]);
-      expect(sealedVersions(storage, A, teamId)).toEqual([2]);
+      expect(sealedVersions(storage, A, teamId)).toEqual([1, 2]);
     });
 
     it("locked during the check: nothing is stored", async () => {

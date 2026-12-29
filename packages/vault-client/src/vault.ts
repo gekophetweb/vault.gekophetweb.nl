@@ -2018,7 +2018,7 @@ export class Vault {
     }
     if (olderFolders.length > 0 && under === this.keyVersion) this.sendFoldersAgain(olderFolders, under);
     const goneBack = await this.underOlderKey(res.items.filter((i) => !heldOther.has(i.id)));
-    if (sameKey) await this.recoverFormer([...replaced, ...goneBack]);
+    if (sameKey) newerNames.push(...(await this.recoverFormer([...replaced, ...goneBack])));
     // An answer that doesn't say it is under this key says nothing about junk: what went for it waits for one that does
     // (security audit 2026-12-28, thirteenth round).
     else for (const i of [...replaced, ...goneBack]) if (!this.former.has(i.id)) this.former.set(i.id, i);
@@ -2138,16 +2138,21 @@ export class Vault {
    * one (security audit 2026-12-27, twelfth round): this may be the last one. Whoever had the
    * older key could have made it as well, so it isn't sent for everyone on its own: the user decides (a refused write). An
    * edit of the user's own that still waits says enough. Not while locked: `former` then waits for the next pull, and
-   * `replaced` with it.
+   * `replaced` with it. So does a copy of an item with another change that waits, such as a restore: that says nothing about
+   * its content (security audit 2026-12-28, fourteenth round).
    *
    * My vault: likewise for one that is gone from the server and wasn't in the trash here. The user may have deleted it with
    * what couldn't be opened, not knowing that this device had the good copy. Not when a team has it now.
+   *
+   * Returns the ids and names of those the server now has in a form this app doesn't know: told as without a key change.
    */
-  private async recoverFormer(replaced: readonly ItemDto[]): Promise<void> {
+  private async recoverFormer(replaced: readonly ItemDto[]): Promise<[string, string][]> {
     const personal = this.keyVersion === null;
     const gone = this.key && personal ? [...this.former.values()].filter((i) => i.deletedAt === null && !this.srvItems.has(i.id)) : [];
     const inTeams = gone.length > 0 ? await this.inTeams(gone) : new Set<string>();
+    const newer: [string, string][] = [];
     const wait = () => {
+      newer.length = 0;
       if (!personal) for (const i of replaced) if (!this.former.has(i.id)) this.former.set(i.id, i);
     };
     await this.usingKey(async () => {
@@ -2160,14 +2165,23 @@ export class Vault {
           (e: unknown) => ({ opens: !(e instanceof VaultError && e.code === "decrypt") }),
         );
       const at = this.clock().toISOString();
-      const waiting = () => new Set([...this.pending, ...this.rejectedEntries].map((w) => w.id));
-      const before = waiting();
-      const kept: { write: PutItemWrite; message: string }[] = [];
+      const waiting = () => {
+        const all = [...this.pending, ...this.rejectedEntries.map((r) => r.write)];
+        const saved = new Set(all.flatMap((w) => (w.op === "putItem" ? [w.id] : [])));
+        return { saved, other: new Set(all.flatMap((w) => (saved.has(w.id) ? [] : [w.id]))) };
+      };
+      const { saved: before, other } = waiting();
+      const kept: { held: ItemDto; write: PutItemWrite; message: string }[] = [];
+      const later = new Map<string, ItemDto>();
       for (const held of [...replaced, ...this.former.values()]) {
+        if (other.has(held.id)) {
+          if (!personal || this.former.has(held.id)) later.set(held.id, held);
+          continue;
+        }
         const srv = this.srvItems.get(held.id);
         if (!srv && !before.has(held.id) && gone.includes(held) && !inTeams.has(held.id)) {
           const body = { folderId: held.folderId, wrappedItemKey: held.wrappedItemKey, payloadEnc: held.payloadEnc, ...keyVersionOf(key) };
-          if ((await read(key, held)).plain) kept.push({ write: { op: "putItem", id: held.id, body, baseRevision: null, queuedAt: held.updatedAt }, message: GONE_COPY_MESSAGE });
+          if ((await read(key, held)).plain) kept.push({ held, write: { op: "putItem", id: held.id, body, baseRevision: null, queuedAt: held.updatedAt }, message: GONE_COPY_MESSAGE });
         }
         if (srv && !before.has(held.id)) {
           const now = await read(key, srv);
@@ -2186,21 +2200,27 @@ export class Vault {
             // Under the current key at once: after a lock the older one may be gone, sealed to an account key that was
             // replaced, and nobody could open this any more (security audit 2026-12-28, thirteenth round).
             if (!personal) await this.upgradeWrite(write);
-            kept.push({ write, message: now.opens ? NEWER_KEY_COPY_MESSAGE : OLDER_KEY_COPY_MESSAGE });
-          }
+            kept.push({ held, write, message: now.opens ? NEWER_KEY_COPY_MESSAGE : OLDER_KEY_COPY_MESSAGE });
+          } else if (mine && now.opens && !now.plain) newer.push([held.id, mine.name]);
         }
         if (this.key !== key) return wait();
       }
       // An edit the user made while this ran says enough, too.
       const since = waiting();
-      for (const { write, message } of kept) {
-        if (since.has(write.id)) continue;
+      for (const { held, write, message } of kept) {
+        if (since.saved.has(write.id)) continue;
+        if (since.other.has(write.id)) {
+          later.set(held.id, held);
+          continue;
+        }
         this.rejectedEntries.push({ id: write.id, op: write.op, message, at, write });
         this.lastError = { code: "validation", message, at };
         this.rejectedThisRun++;
       }
       this.former.clear();
+      for (const [id, held] of later) this.former.set(id, held);
     });
+    return newer;
   }
 
   /**

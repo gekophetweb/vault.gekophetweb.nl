@@ -214,11 +214,11 @@ describe("keys put in someone's entry before a check that roots the team anew (f
     });
   }
 
-  it("a list that doesn't follow the one before it puts a changed key down to every admin of both", () => {
+  it("a list that doesn't follow the one before it puts a changed key down to every admin of both", async () => {
     const list = (seq: number, signer: string, members: [string, "admin" | "member", string][]) =>
-      ({ body: { seq, signer, members: members.map(([userId, role, k]) => ({ userId, role, signPublicKey: toB64url(new Uint8Array(32).fill(k.charCodeAt(0))) })) } }) as never;
-    const notes: KeyNotes = { seq: 0, members: new Map() };
-    noteKeys(notes, [
+      ({ sig: "", body: { seq, prevHash: null, signer, members: members.map(([userId, role, k]) => ({ userId, role, signPublicKey: toB64url(new Uint8Array(32).fill(k.charCodeAt(0))) })) } }) as never;
+    const notes: KeyNotes = { members: new Map() };
+    await noteKeys(notes, [
       list(4, A, [[A, "admin", "a"], [B, "admin", "b"], [E, "member", "e"]]),
       list(7, C, [[A, "admin", "a"], [C, "admin", "c"], [E, "member", "x"]]),
     ]);
