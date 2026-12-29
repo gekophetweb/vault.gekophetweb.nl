@@ -15,7 +15,7 @@ import { accountKeyRefusal } from "../account/account-key.js";
 import { BadBody, fail, ipRestrictedResponse, parseBody } from "../http.js";
 import { IpRestricted, blockedByIp, teamAccess } from "../teams/access.js";
 import { heldAnswer, heldFor } from "../teams/hold.js";
-import { countedSize, reserve } from "./size.js";
+import { countedSize, inTeam, recent, roomAfter } from "./size.js";
 import { lookUpTeams, myTeams, spendTeamList } from "../teams/routes.js";
 import { teamSignature } from "../teams/signed-change.js";
 import { folderDto, itemDto, type FolderRow, type ItemRow } from "./dto.js";
@@ -334,18 +334,18 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       // it (ninth review), and the item becomes theirs to count: a member can't fill someone else's quota with their
       // edits, nor be stopped by the quota of a creator who left or was deleted. Saves that don't grow it change
       // nothing, nor does one that puts a good copy back over short junk.
-      let chargeTo: string | undefined;
-      if (space.kind === "team") {
-        const me = c.get("userId");
-        if (!cur || size > counted) {
-          const mine = !cur || cur.createdBy === me;
-          const adds = mine ? size - counted : size;
-          if ((await teamBytesBy(tx, me)) + adds > TEAM_QUOTA_PER_USER) return invalid("Invalid request: quota exceeded");
-          if (cur && !mine) chargeTo = me;
-        }
+      const me = c.get("userId");
+      if (space.kind === "team" && (!cur || size > counted)) {
+        const adds = !cur || cur.createdBy === me ? size - counted : size;
+        if ((await teamBytesBy(tx, me)) + adds > TEAM_QUOTA_PER_USER) return invalid("Invalid request: quota exceeded");
       }
       if (b.folderId !== null && !(await liveFolder(tx, space, b.folderId))) return invalid("Invalid request: folderId", "folderId");
-      const room = space.kind === "team" ? reserve(counted, size) : null;
+      let room = {};
+      if (cur && space.kind === "team") {
+        const stored = cur.payloadEnc.length + cur.wrappedItemKey.length;
+        const asks = size < stored && cur.othersSize !== null && recent(cur.updatedAt, now);
+        room = roomAfter(cur, stored, size, me, now, { madeByGone: asks && !(await inTeam(tx, space.teamId, cur.createdBy)) });
+      }
       const values = {
         folderId: b.folderId,
         wrappedItemKey: b.wrappedItemKey,
@@ -353,10 +353,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         revision: rev,
         updatedAt: now,
         ...keyColumn(space),
-        ...(space.kind === "team" ? { reservedSize: room } : {}),
-        // The room it already kept isn't kept any longer for this save.
-        ...(room !== null && room !== cur?.reservedSize ? { reservedAt: now, reservedBy: c.get("userId") } : {}),
-        ...(chargeTo ? { createdBy: chargeTo } : {}),
+        ...room,
       };
       if (cur) {
         const [row] = await tx.update(items).set(values).where(and(eq(items.id, id), itemsOf(space))).returning();

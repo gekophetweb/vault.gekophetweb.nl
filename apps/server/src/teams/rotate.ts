@@ -1,9 +1,9 @@
-import { and, count, eq, inArray, sql } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { countedSize, freeRoomOf } from "../vault/size.js";
+import { countedSize, freeRoomOf, recent, roomAfter, storedSize, type Room } from "../vault/size.js";
 import { QUOTA_CHARS, TEAM_QUOTA_PER_USER, teamBytesBy } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
@@ -100,7 +100,10 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   // Someone an admin is removing never gets the new key: the rotation that comes next takes them out.
   if (members.some((m) => m.suspendedAt !== null)) return "conflict";
   const itemIds = await tx
-    .select({ id: items.id, createdBy: items.createdBy, size: countedSize })
+    .select({
+      id: items.id, updatedAt: items.updatedAt, stored: storedSize,
+      createdBy: items.createdBy, othersSize: items.othersSize, reservedSize: items.reservedSize, reservedAt: items.reservedAt, nextSize: items.nextSize, nextAt: items.nextAt,
+    })
     .from(items)
     .where(eq(items.teamId, teamId));
   const folderIds = await tx.select({ id: folders.id }).from(folders).where(eq(folders.teamId, teamId));
@@ -113,16 +116,21 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   if (!covers) return "conflict";
   const used = b.items.reduce((n, i) => n + i.payloadEnc.length + i.wrappedItemKey.length, 0);
   if (used > QUOTA_CHARS) return "quota";
-  const held = new Map(itemIds.map((r) => [r.id, { size: Number(r.size), mine: r.createdBy === userId }]));
-  const taken: string[] = [];
+  const held = new Map(itemIds.map((r) => [r.id, r]));
+  const all = await tx.select({ id: teamMembers.userId }).from(teamMembers).where(eq(teamMembers.teamId, teamId));
+  const inTeam = new Set<string | null>(ids(all));
+  /** What an item that comes back at another size keeps from now on, as after a save (roomAfter). */
+  const rooms = new Map<string, Room>();
   let adds = 0;
   for (const i of b.items) {
     const id = i.id.toLowerCase();
     const was = held.get(id)!; // `covers`
     const size = i.payloadEnc.length + i.wrappedItemKey.length;
-    if (size <= was.size + ROTATE_ITEM_SLACK) continue;
-    adds += was.mine ? size - was.size : size;
-    if (!was.mine) taken.push(id);
+    if (size === was.stored) continue;
+    const madeByGone = !inTeam.has(was.createdBy) && recent(was.updatedAt, now);
+    rooms.set(id, roomAfter(was, was.stored, size, userId, now, { slack: ROTATE_ITEM_SLACK, madeByGone }));
+    const counted = Math.max(was.stored, was.reservedSize ?? 0);
+    if (size > counted + ROTATE_ITEM_SLACK) adds += was.createdBy === userId ? size - counted : size;
   }
   if (adds > 0 && (await teamBytesBy(tx, userId)) + adds > TEAM_QUOTA_PER_USER) return "quota";
 
@@ -140,17 +148,22 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   if (!spend(bytes) && !removes) return "busy";
   const kv = b.keyVersion;
   const at = now.toISOString();
-  // One statement per table, the rows passed as a single JSON parameter. An item keeps its room when it isn't back at that size.
+  // One statement per table, the rows passed as a single JSON parameter.
   if (b.items.length > 0) {
     const rows = JSON.stringify(b.items.map((i) => ({ id: i.id, k: i.wrappedItemKey, p: i.payloadEnc })));
     await tx.execute(sql`
-      update ${items} set wrapped_item_key = v.k, payload_enc = v.p,
-        reserved_size = case when reserved_size > octet_length(v.p) + octet_length(v.k) then reserved_size end, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
+      update ${items} set wrapped_item_key = v.k, payload_enc = v.p, key_version = ${kv}, revision = ${rev}, updated_at = ${at}::timestamptz
       from jsonb_to_recordset(${rows}::jsonb) as v(id uuid, k text, p text)
       where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
+    if (rooms.size > 0) {
+      const kept = JSON.stringify([...rooms].map(([id, r]) => ({ id, r: r.reservedSize, ra: r.reservedAt, n: r.nextSize, na: r.nextAt, o: r.othersSize, c: r.createdBy })));
+      await tx.execute(sql`
+        update ${items} set reserved_size = v.r, reserved_at = v.ra, next_size = v.n, next_at = v.na, others_size = v.o, created_by = v.c
+        from jsonb_to_recordset(${kept}::jsonb) as v(id uuid, r integer, ra timestamptz, n integer, na timestamptz, o integer, c uuid)
+        where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
+    }
     // After the counting above, which goes by the room as it was.
     for (const id of gone) await freeRoomOf(tx, teamId, id);
-    if (taken.length > 0) await tx.update(items).set({ createdBy: userId }).where(and(eq(items.teamId, teamId), inArray(items.id, taken)));
   }
   if (b.folders.length > 0) {
     const rows = JSON.stringify(b.folders.map((f) => ({ id: f.id, n: f.nameEnc })));

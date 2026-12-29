@@ -111,7 +111,10 @@ contains a migration (see below). Old images can be removed with `docker image p
 backup first when the release contains a migration, rebuilds, and waits until every container is healthy. When
 it does not get there it rolls back to the previous release, unless that release migrated the database: then it
 leaves it as it is and exits with an error, so you can fix forward or restore the backup. It never moves
-backwards, and stops when the checkout has local changes. New code is only installed when its tests passed on GitHub:
+backwards, and stops when the checkout has local changes. After a healthy deploy it notes the commit in
+`.git/vault-deployed`. When that isn't the commit that is checked out, because an update failed or was cut off, the next
+run deploys it again. The same happens once after an update by hand, and once on a server that had no such note yet.
+Git tags that were removed on GitHub are removed from the checkout too. New code is only installed when its tests passed on GitHub:
 it asks GitHub for the results of the CI jobs `check` and `e2e` (this needs `curl` on the server), waits for the next run while they are
 still running, and exits with an error when they failed or can't be looked up. `--skip-ci-check` installs it anyway. A release tag must also be signed (see "Signed releases"). It prints nothing when there is nothing new, so cron
 only reports real updates and failures.
@@ -133,8 +136,9 @@ backup, and rebuild once a week for new base images and security fixes.
 ```
 
 Check the log, or drop the redirect so cron mails the output. A release that keeps failing is retried (and rolled
-back) on every run until a fixed release is tagged. Manual backups from updates are never rotated; delete old
-ones from `/backups/manual` now and then.
+back, unless it migrated the database) on every run until a fixed release is tagged. Manual backups from updates are
+never rotated; delete old ones from `/backups/manual` now and then. `sh docker/update-test.sh` tests the script itself,
+without Docker or a server.
 
 ### Signed releases
 
@@ -168,7 +172,10 @@ git tag -s 0.1.38 origin/main -m "0.1.38"
 git push origin refs/tags/0.1.38
 ```
 
-A tag pushed without a signature stops the updates until it is removed or a newer, signed one is there.
+A newest tag without a valid signature stops the updates until it is removed on GitHub or a newer, signed one is there.
+Every run then exits with an error, also when the tag is on a version that is installed already: it hides the releases
+below it. `--rebuild` still rebuilds what is installed, and then exits with that error. If you didn't push the tag
+yourself, someone else can push to the repository.
 
 ### PostgreSQL major versions
 

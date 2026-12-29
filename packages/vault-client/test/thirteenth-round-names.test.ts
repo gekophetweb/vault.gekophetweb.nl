@@ -36,14 +36,13 @@ async function twoTeams() {
 }
 
 describe("a team that gets the name of another one", () => {
-  it("both say since when the user has them; teams with a name of their own don't", async () => {
+  it("both say since when the user has them", async () => {
     const w = await twoTeams();
-    expect(w.shown(w.a)).toEqual({ [w.family]: "Family", [w.contractors]: "Contractors" });
     // Also when it only looks the same: another case, and signs that don't show.
-    for (const name of ["Family", " fam\u200bily", "F\u00adamily\u2060"]) {
+    for (const [name, seen] of [["Family", "Family"], [" fam\u200bily", "family"], ["F\u00adamily\u2060", "Family"]] as const) {
       await w.b.rename(w.contractors, name);
       await w.a.sync();
-      expect(w.shown(w.a)).toEqual({ [w.family]: "Family (since 2026-12-01)", [w.contractors]: `${name} (since 2026-12-12)` });
+      expect(w.shown(w.a)).toEqual({ [w.family]: "Family (since 2026-12-01)", [w.contractors]: `${seen} (since 2026-12-12)` });
       expect(w.a.team(w.contractors)!.name).toBe(name);
     }
   });

@@ -17,7 +17,10 @@ export function hidesHost(url: string): boolean {
   // "https:8080" is a host and port, not a scheme.
   const scheme = /^https?:(?!\d+(?:[/?#]|$))/i.exec(s)?.[0] ?? "";
   if (scheme && !s.startsWith("//", scheme.length)) return true;
-  const host = s.slice(scheme ? scheme.length + 2 : 0).split(/[/?#]/)[0]!;
+  // Not by `split`, which is slow for an address with tens of thousands of these (security audit 2026-12-28, fourteenth round).
+  const rest = s.slice(scheme ? scheme.length + 2 : 0);
+  const path = rest.search(/[/?#]/);
+  const host = path < 0 ? rest : rest.slice(0, path);
   return host === "" || /[@%]/.test(host) || UNCLEAR_IN_HOST.test(host);
 }
 

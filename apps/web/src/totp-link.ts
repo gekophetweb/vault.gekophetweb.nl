@@ -16,8 +16,12 @@ export type LinkRow = {
 const norm = (s: string | undefined) => (s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 const hostLabels = (url: string): string[] => {
-  const host = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#:]/)[0] ?? "";
-  return host.replace(/^[^@]*@/, "").toLowerCase().split(".").map(norm);
+  // The end is searched for, not split at: an address can hold tens of thousands of "?" (security audit 2026-12-28, fourteenth round).
+  const rest = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const end = rest.search(/[/?#:]/);
+  const host = (end < 0 ? rest : rest.slice(0, end)).replace(/^[^@]*@/, "");
+  // No host is longer, and each of its parts would be compared.
+  return host.length > 253 ? [] : host.toLowerCase().split(".").map(norm);
 };
 
 /** Items the user can pick: not in the trash, not a conflict copy. */

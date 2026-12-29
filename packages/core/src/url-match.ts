@@ -14,6 +14,15 @@ interface Parts {
   path: string;
 }
 
+/**
+ * What comes before the first of `end`. Not by `split`: that makes a part for each one after it, and an address can hold tens of
+ * thousands of them, in every item of a team (security audit 2026-12-28, fourteenth round).
+ */
+function before(s: string, end: RegExp): string {
+  const at = s.search(end);
+  return at < 0 ? s : s.slice(0, at);
+}
+
 /** Hand-parsed (no WHATWG URL in core). A missing scheme reads as https; non-web schemes give null. */
 function parse(input: string): Parts | null {
   let s = input.trim().toLowerCase();
@@ -30,7 +39,7 @@ function parse(input: string): Parts | null {
   }
   if (scheme !== "http" && scheme !== "https") return null;
   // Browsers read a backslash as a slash in http(s) URLs: `https://evil.test\@bank.com` is evil.test.
-  s = (s.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
+  s = before(s, /[?#]/).replace(/\\/g, "/");
   const slash = s.indexOf("/");
   let auth = slash >= 0 ? s.slice(0, slash) : s;
   const path = slash >= 0 ? s.slice(slash) : "";
@@ -101,7 +110,7 @@ export function hidesHost(url: string): boolean {
   // "https:8080" is a host and port, not a scheme.
   const scheme = /^https?:(?!\d+(?:[/?#]|$))/i.exec(s)?.[0] ?? "";
   if (scheme && !s.startsWith("//", scheme.length)) return true;
-  const host = s.slice(scheme ? scheme.length + 2 : 0).split(/[/?#]/)[0]!;
+  const host = before(s.slice(scheme ? scheme.length + 2 : 0), /[/?#]/);
   return host === "" || /[@%]/.test(host) || UNCLEAR_IN_HOST.test(host);
 }
 

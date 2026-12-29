@@ -1,5 +1,6 @@
 import type { FolderDto, ItemDto, TeamDto } from "@vault/api-client";
 import type { SpaceList, TeamKeyAnchor } from "@vault/core";
+import type { KeyNote, NotedList } from "./roster-trust.js";
 
 export type PendingOp =
   | "putItem"
@@ -116,8 +117,10 @@ export type ListLinks = { at: string; seq: number; lists: { h: string; by?: stri
  */
 export type ForkMark = { seq: number; at: string; with?: string };
 
-/** A team that got another name: what it was called before (`nameEnc` under team key `keyVersion`), and when this device saw that. */
-export type RenamedMark = { nameEnc: string; keyVersion: number; at: string };
+/** A team's name as it was encrypted: under team key `keyVersion`. */
+export type NameMark = { nameEnc: string; keyVersion: number };
+/** A team that got another name: what it was called before, and when this device saw that. */
+export type RenamedMark = NameMark & { at: string };
 
 /** Up to which signed list someone being removed is known to be a member still; null: no signed list then. */
 export type RemovalMark = { seq: number; keyVersion: number } | null;
@@ -172,8 +175,11 @@ export type CachedTeams = {
   removedUnlisted?: { teamId: string; userIds: string[] }[];
   /** Those of removedUnlisted a trusted list later had as members: the admin's warning (TeamView.removedBack). */
   removedBack?: { teamId: string; userIds: string[] }[];
-  /** Per team, who put another signing key in whose entry of its signed list (roster-trust.ts KeyNotes). */
-  keyNotes?: { teamId: string; seq: number; members: [string, { sign: string; by: string[] }][] }[];
+  /**
+   * Per team, who put another signing key in whose entry of its signed list, up to the list `last` (roster-trust.ts KeyNotes;
+   * absent in caches written before it was kept).
+   */
+  keyNotes?: { teamId: string; last?: NotedList; members: [string, KeyNote][] }[];
   /** Per team, the lowest key version this device takes after it rejoined (TeamSpace.floor). */
   versionFloors?: { teamId: string; keyVersion: number }[];
   /** Teams the space list marks as personal vaults (TeamView.kind). Absent in caches written before it. */
@@ -207,9 +213,11 @@ export type CachedTeams = {
   spaceListVouch?: "unvouched" | "vouched" | "unknown";
   /**
    * When this device took itself for the account's first one (ISO), as the server had no list and showed no team it didn't
-   * know. Absent when another device or the user vouched for it.
+   * know; or when the one that confirmed this device did. Absent when the user vouched for it, or a device the user did.
    */
   spaceListSelfVouchedAt?: string;
+  /** With `spaceListSelfVouchedAt` from another device: when that one confirmed this device, by this device's clock. */
+  spaceListVouchedAt?: string;
   /**
    * This vouched device didn't take itself for the first one: another device or the user vouched for it. Absent with
    * neither this nor `spaceListSelfVouchedAt`: a cache from an app before that was noted, which can't tell.
@@ -246,8 +254,10 @@ export type CachedTeams = {
   listLinks?: ({ teamId: string } & ListLinks)[];
   /** Teams closed as an admin signed another list in the place of one trusted here (TeamSpace.fork), until a check. */
   forks?: ({ teamId: string } & ForkMark)[];
-  /** Teams that got another name a short while ago (TeamSpace.renamed). */
+  /** Teams that got another name a short while ago (TeamSpace.renamed), dropped teams included. */
   renamed?: ({ teamId: string } & RenamedMark)[];
+  /** Per team, the last name this device could show (TeamSpace.named), dropped teams included. */
+  names?: ({ teamId: string } & NameMark)[];
   /** What a team's list said wrong about this user's own keys (TeamSpace.ownEntryError), dropped teams included. */
   ownEntryErrors?: { teamId: string; message: string; at: string; list?: { seq: number; h: string } }[];
   /** Misses per check (R18 escalation): admin side per (team, member), member side per team. */

@@ -8,6 +8,7 @@ import {
   verifyEncryptionKey,
   openTeamKey,
   rosterHash,
+  sealTeamKey,
   signKeyHash,
   unwrapTeamKeyLink,
   verifyRosterStep,
@@ -31,8 +32,9 @@ import {
   type RosterListDto,
   type RosterTrustResult,
 } from "./roster-trust.js";
+import { looksLike } from "./shown-name.js";
 import { spaceApi, teamCrypto, type SpaceApiSource, type SpaceCrypto } from "./space.js";
-import type { CachedVault, DroppedRow, ForkMark, HandoverMark, ListLinks, RenamedMark, VaultStorage } from "./storage.js";
+import type { CachedVault, DroppedRow, ForkMark, HandoverMark, ListLinks, NameMark, RenamedMark, VaultStorage } from "./storage.js";
 import { Vault, VaultLockedError, type SyncError } from "./vault.js";
 
 /** How many lists back from the trusted one are remembered (TeamSpace.links): more than an admin plausibly adds in a row. */
@@ -144,6 +146,8 @@ export type SignedContext = {
   clearConflict(teamId: string): void;
   /** The newest list now trusted here, to record in the space list (`trust.s`/`h`). */
   verified(teamId: string, roster: SignedRoster): Promise<void>;
+  /** After every walk over the lists, however it ended; `since` gives the trusted list and those before it, back to a number. */
+  walked?(teamId: string, since: (seq: number) => Promise<SignedRoster[]>): Promise<void>;
   /**
    * The account had no check for the team and this device rooted it on a list the account signed itself
    * (`selfRoot`): records `trust` in the space list. False when it can't (the list doesn't hold the team as a
@@ -266,8 +270,14 @@ export class TeamSpace {
   /** The key version the vault was last handed (null: not since it was opened or unlocked). */
   vaultVersion: number | null = null;
   name = "";
-  /** What `name` was opened from; null until it was, and after a lock. */
-  private named: { nameEnc: string; keyVersion: number } | null = null;
+  /**
+   * The last name of the team that showed something, as it was encrypted: what a new one is compared with. A name that is
+   * blank, or that nobody can open, doesn't take its place (security audit 2026-12-28, fourteenth round). Persisted
+   * (CachedTeams.names), and kept when the team is dropped.
+   */
+  named: NameMark | null = null;
+  /** The name in `named`; null until it was opened. */
+  private lastName: string | null = null;
   /**
    * The name before an admin gave the team another one: said for a while (TeamView.renamedFrom), as the new one can be that of
    * another team of the user (security audit 2026-12-28, thirteenth round). Persisted (CachedTeams.renamed), encrypted as it was.
@@ -397,6 +407,19 @@ export class TeamSpace {
   addKey(v: number, key: Uint8Array): void {
     if (this.keys.has(v)) key.fill(0);
     else this.keys.set(v, key);
+  }
+
+  /**
+   * Older keys that were walked down to, sealed to this user as the server's own copies are (`sealed`). Held in memory
+   * only, they were gone after a lock or a restart. After an account-key change nothing else opens the rows held here, and
+   * those may be the last good copies until a pull was compared with them (security audit 2026-12-28, fourteenth round).
+   */
+  private async sealedCopies(ctx: ActivateContext, keys: readonly [number, Uint8Array][]): Promise<[number, string][]> {
+    const out: [number, string][] = [];
+    for (const [v, key] of keys) {
+      if (!this.sealed.has(v)) out.push([v, await sealTeamKey(key, ctx.me.publicKey, { teamId: this.id, keyVersion: v }, ctx.userId)]);
+    }
+    return out;
   }
 
   private untrusted(message: string, at: string): void {
@@ -553,23 +576,30 @@ export class TeamSpace {
   private async openName(key: Uint8Array | undefined, keyVersion: number, now: Date): Promise<void> {
     const enc = this.dto.nameEnc;
     const name = key && enc ? await decryptTeamName(key, { teamId: this.id, keyVersion }, enc) : "";
-    const before = this.named;
-    if (before && enc && this.name !== "" && name !== this.name) {
-      // The first name the user knew stays the one that is said, also after more changes.
-      if (this.renamed === null) {
-        this.renamed = { ...before, at: now.toISOString() };
-        this.formerName = this.name;
-      } else this.renamed = { ...this.renamed, at: now.toISOString() };
+    if (key && enc) {
+      const last = this.named && (this.lastName ?? (await this.nameIn(this.named)));
+      if (this.named && last !== null && name !== last) {
+        // The first name the user knew stays the one that is said, also after more changes.
+        if (this.renamed === null) {
+          this.renamed = { ...this.named, at: now.toISOString() };
+          this.formerName = last;
+        } else this.renamed = { ...this.renamed, at: now.toISOString() };
+      }
+      if (looksLike(name) !== "") {
+        this.named = { nameEnc: enc, keyVersion };
+        this.lastName = name;
+      }
     }
     this.name = name;
-    this.named = key && enc ? { nameEnc: enc, keyVersion } : null;
     if (this.renamed === null) return;
-    if (this.formerName === null) {
-      const old = this.keys.get(this.renamed.keyVersion);
-      const ref = { teamId: this.id, keyVersion: this.renamed.keyVersion };
-      this.formerName = old ? await decryptTeamName(old, ref, this.renamed.nameEnc).catch(() => null) : null;
-    }
+    this.formerName ??= await this.nameIn(this.renamed);
     if (this.formerName === name || !(Date.parse(this.renamed.at) > now.getTime() - RENAMED_SHOWN_MS)) this.nameKnown();
+  }
+
+  /** The name in `mark`; null when it can't be opened here. */
+  private async nameIn(mark: NameMark): Promise<string | null> {
+    const key = this.keys.get(mark.keyVersion);
+    return key ? decryptTeamName(key, { teamId: this.id, keyVersion: mark.keyVersion }, mark.nameEnc).catch(() => null) : null;
   }
 
   /** Nothing to say about the name (any more). */
@@ -583,6 +613,7 @@ export class TeamSpace {
     this.dto = { ...this.dto, nameEnc };
     this.name = name;
     this.named = { nameEnc, keyVersion: this.version };
+    this.lastName = name;
     this.nameKnown();
   }
 
@@ -1130,6 +1161,7 @@ export class TeamSpace {
         return;
       }
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
+      await sc.walked?.(this.id, (seq) => this.listsBefore(ctx, lists, seq));
       await this.keepLinks(trust, lists, keyFor);
       // Nothing here follows from what is trusted, or commits to the key offered: another list may have taken its place.
       const stuck =
@@ -1321,10 +1353,15 @@ export class TeamSpace {
       if (!ctx.listKnown()) return;
       return this.trustFirst(ctx, d);
     }
+    const taken: [number, Uint8Array][] = [];
+    for (const [v, k] of derived) if (v === target || (!this.keys.has(v) && (await rt.covers(v, k)))) taken.push([v, k]);
+    const older = await this.sealedCopies(ctx, taken.filter(([v]) => v !== target));
+    if (!ctx.stillUnlocked()) throw new VaultLockedError();
+    if (this.pending !== d) return; // replaced meanwhile; the next activation looks at that one
     this.pending = null;
     this.sealed.set(target, d.wrappedTeamKey!);
-    for (const [v, k] of [...derived]) {
-      if (v !== target && (this.keys.has(v) || !(await rt.covers(v, k)))) continue;
+    for (const [v, s] of older) this.sealed.set(v, s);
+    for (const [v, k] of taken) {
       derived.delete(v);
       this.addKey(v, k);
     }
@@ -1380,15 +1417,18 @@ export class TeamSpace {
   }
 
   /**
-   * The list trusted here and those it came from, oldest first, as far back as `lists` has them and they open: every step
-   * checked, so nobody but the admins of the time can have made them.
+   * The list trusted here and those it came from, oldest first, back to number `from` or as far as `lists` has them and they
+   * open: every step checked, so nobody but the admins of the time can have made them.
    */
-  async listsBefore(ctx: ActivateContext, lists: readonly RosterListDto[]): Promise<SignedRoster[]> {
+  async listsBefore(ctx: ActivateContext, lists: readonly RosterListDto[], from = 0): Promise<SignedRoster[]> {
     const derived = new Map<number, Uint8Array>();
     const d = this.pending?.wrappedTeamKey ? this.pending : null;
     const out: SignedRoster[] = [];
     try {
-      for (let cur = this.roster?.current() ?? null; cur; cur = await this.stepBefore(cur, lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null))) out.unshift(cur);
+      for (let cur = this.roster?.current() ?? null; cur; ) {
+        out.unshift(cur);
+        cur = cur.body.seq > from ? await this.stepBefore(cur, lists, (v) => this.keyFor(ctx, v, d, derived).catch(() => null)) : null;
+      }
       return out;
     } finally {
       for (const k of derived.values()) k.fill(0);
@@ -1649,6 +1689,7 @@ export class TeamSpace {
       const [v, reached] = chain[chain.length - 1]!;
       ok = v === anchor.v && (await checkTeamKeyAnchor(reached, { teamId: this.id, keyVersion: v }, anchor.h));
     }
+    const older = ok ? await this.sealedCopies(ctx, chain.slice(1)) : [];
     if (!ok || !ctx.stillUnlocked()) {
       for (const [, k] of chain) k.fill(0);
       if (!ok) mismatch(`This team's key (version ${target}) doesn't match the one your account trusts; it was not taken`);
@@ -1656,6 +1697,7 @@ export class TeamSpace {
       return;
     }
     this.sealed.set(target, d.wrappedTeamKey!);
+    for (const [v, s] of older) this.sealed.set(v, s);
     for (const [v, k] of chain) this.addKey(v, k);
     this.dto = d;
     this.anchorMismatch = false;
@@ -1797,6 +1839,27 @@ export class TeamSpace {
     }
   }
 
+  /**
+   * Drops the keys held and what was trusted with them, as if the team was never opened here: the next one is taken as a
+   * first key. The cached rows stay, with the changes that weren't sent yet.
+   */
+  forgetKeys(): void {
+    this.closeVault();
+    for (const k of this.keys.values()) k.fill(0);
+    this.keys.clear();
+    this.sealed.clear();
+    this.pending = this.dto.wrappedTeamKey ? this.dto : null;
+    this.trustedAt = null;
+    this.checkedAnchor = null;
+    this.links = null;
+    this.partner = null;
+    this.selfConflict = false;
+    this.roster = null;
+    this.trustState = "legacy";
+    this.checkAdmin = undefined;
+    this.firstSigner = undefined;
+  }
+
   /** Locks the vault and wipes the opened keys (the sealed ones stay). */
   lock(): void {
     this.vault?.lock();
@@ -1825,6 +1888,7 @@ export class TeamSpace {
     this.links = null;
     this.fork = null;
     this.renamed = null;
+    this.named = null;
     this.partner = null;
     this.selfConflict = false;
     this.roster = null;
