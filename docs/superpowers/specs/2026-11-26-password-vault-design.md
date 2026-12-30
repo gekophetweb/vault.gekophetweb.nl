@@ -1240,3 +1240,24 @@ Report: `docs/audits/2026-12-28-security-audit-14.md`. Migration `0034` (`items.
 - **The host of an address is searched for, not split off** (`url-match.ts`, `urlHost`, `totp-link.ts`, the phone app's `views.ts` and `web-url.ts`).
 - **`docker/update.sh`** notes the commit that came up healthy (`.git/vault-deployed`) and deploys again when that isn't the one checked out. Tags that are gone on origin are removed, and the newest tag's signature is checked on every run.
   `docker/update-test.sh` tests this in CI.
+
+## Security audit changes, 2026-12-29, fifteenth round: Vault and Teams
+
+Report: `docs/audits/2026-12-29-security-audit-15.md`. Migration `0035` (`items.content_at`).
+
+- **A write that puts back a held copy is marked** (`PendingWrite.repair`) and never goes over a refused save the user made themselves (`ownRefused`, `toldRefused`): not in what is shown, nor in "Save again" and "Discard".
+  When that save wasn't made on the held copy, the copy stays beside it as a conflict copy.
+- **An edit that wasn't made on the copy held here keeps that copy as a conflict copy** (`copiesBeside`; changes the twelfth and fourteenth round's rules), also when the server was restored from a backup and after a key change (`copyBesideEdit`).
+- **Of two copies kept from before a key change the earlier one stays,** unless the later one was built on it (`formerItems`, `losesSave` in `saves.ts`).
+- **Each device marks the vault keys it held under an account key that was replaced elsewhere** (`noteHeldBefore`), and an account-key change is refused on a device that waits to be confirmed (`refuseUnconfirmed`, code `device_unvouched`).
+- **The result of a key change counts only when the team's keys weren't dropped since it started** (`TeamSpace.forgets`), and whether a key was taken on trust is noted with it (`takenOnTrust`), not worked out from times (changes the fourteenth round's rule).
+- **Names:** `drawn` cuts names of items, users and folders at 150 characters wherever they are drawn. `shownName` puts the date before a team's name, and cleans and cuts it without a date too. `quotedName` is for a name inside a sentence.
+- **The room of a team item** (changes the fourteenth round's rules; `roomAfter`): `content_at` is when its content last changed. The trash, a restore and a key change that keeps the lengths don't set it. Content that stood for `TRASH_DAYS` counts as the
+  team's, whoever made it. `others_size` is also noted at the first save by someone else. A key change may make nothing bigger for free: `ROTATE_ITEM_SLACK` of the eleventh round is gone.
+- **Earlier space lists:** a session keeps the first `MORE_OF_DAY` of a day, at most `FIRST_CHARS_OF_DAY` together (changes the ninth and twelfth round's rule).
+- **A sign-in only starts the email-wide count over** (`clearAttempts`; changes the rule for the counts per network and IPv6 site). Its own try is given back with its time, so nobody on the same network sees it. AR-1 stays as it is.
+- **The mail about a new sign-in has no text of the client** (`appName`). One that couldn't be sent goes out at the next sign-in from that network, and a sign-in waits at most `SIGN_IN_MAIL_WAIT_MS` for it.
+- **Lists are checked up to the first wrong entry before the schema** (`wrongInList`, `@vault/core/first-wrong`), in items and in answers of the server.
+- **Imports:** a CSV with more rows than fit is refused, and more than `maxWarnings` entries that can't be used end an import. **Master passwords:** `estimateStrength` counts common words, keyboard rows, repeats and years for next to nothing.
+- **`docker/update.sh`** only shows the name of a tag with a valid signature (`name_of`), and notes the newest signed release it saw (`.git/vault-release`): when that one is gone, it is an error. **`docker/pg-upgrade.sh`** makes the new cluster in `.pgup-new` and
+  renames it at the very end. **`docker/backup/backup.sh`** compares the weekly copy with the dump, and tries again the next day. `docker/pg-upgrade-test.sh` and `docker/backup-test.sh` test the last two in CI.

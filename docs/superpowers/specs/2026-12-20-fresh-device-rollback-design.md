@@ -112,6 +112,8 @@ signed in; otherwise open the vault there".
   acknowledged. Items in the account are no sign, as an account without teams has no list. *Residual:* a new device whose
   clock is behind the old list doesn't notice. *(Fourteenth round)* When a device stops trusting itself, the keys of teams it took
   since then go as well, unless the team was made on it or its invite was accepted there. They stayed open on the old key.
+  *(Fifteenth round, 2026-12-29)* Whether a key was taken in that time is noted with the key itself, as the clock can be put back meanwhile. An
+  account-key change is refused on a device that is still unvouched: it would mark only the vault keys the server showed it.
 - **Devices from before this release keep any rolled-back view they already took.**
 - **`vouchSelf` is the user's word.** It is only as good as the user's knowledge that no other device exists.
 - **Forked views of rosters across members stay as before** (signed rosters spec §8).
