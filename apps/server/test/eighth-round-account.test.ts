@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
-import { FIRST_OF_DAY, LONGEST_OF_DAY, SPACE_LISTS_CHARS, SPACE_LISTS_KEPT_MS, SPACE_LISTS_PAGE_CHARS, keepSpaceList, purgeSpaceLists } from "../src/account/space-lists.js";
+import { LONGEST_OF_DAY, MORE_OF_DAY, SPACE_LISTS_CHARS, SPACE_LISTS_KEPT_MS, SPACE_LISTS_PAGE_CHARS, keepSpaceList, purgeSpaceLists } from "../src/account/space-lists.js";
 import { bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { call } from "./helpers/team.js";
@@ -42,14 +42,14 @@ describe("earlier space lists", () => {
     const { s, u } = await start();
     await put(s, u.auth, "good");
     s.now.t += 5 * 60_000;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < MORE_OF_DAY + 20; i++) {
       await put(s, u.auth, `junk${i}`);
       s.now.t += 1000;
     }
     const { lists, more } = await page(s, u.auth);
     expect(more).toBe(false);
     expect(lists.at(-1)!.enc).toBe(list("good"));
-    expect(lists.length).toBeLessThanOrEqual(FIRST_OF_DAY + LONGEST_OF_DAY);
+    expect(lists.length).toBeLessThanOrEqual(MORE_OF_DAY + LONGEST_OF_DAY);
     expect(lists.map((l) => l.revision)).toEqual(lists.map((l) => l.revision).sort((a, b) => b - a));
   });
 

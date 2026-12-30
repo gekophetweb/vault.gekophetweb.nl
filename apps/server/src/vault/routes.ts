@@ -343,8 +343,8 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
       let room = {};
       if (cur && space.kind === "team") {
         const stored = cur.payloadEnc.length + cur.wrappedItemKey.length;
-        const asks = size < stored && cur.othersSize !== null && recent(cur.updatedAt, now);
-        room = roomAfter(cur, stored, size, me, now, { madeByGone: asks && !(await inTeam(tx, space.teamId, cur.createdBy)) });
+        const asks = size < stored && cur.othersSize !== null && recent(cur.contentAt, now);
+        room = roomAfter(cur, stored, size, me, now, asks && !(await inTeam(tx, space.teamId, cur.createdBy)));
       }
       const values = {
         folderId: b.folderId,
@@ -352,6 +352,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
         payloadEnc: b.payloadEnc,
         revision: rev,
         updatedAt: now,
+        contentAt: now,
         ...keyColumn(space),
         ...room,
       };
@@ -456,6 +457,7 @@ export function vaultRoutes(deps: AppDeps): Hono<AuthEnv> {
           payloadEnc: b.payloadEnc,
           revision: team.rev,
           updatedAt: now,
+          contentAt: now,
         })
         .where(and(eq(items.id, id), itemsOf(mine.space)))
         .returning();

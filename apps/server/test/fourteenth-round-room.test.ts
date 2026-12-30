@@ -1,88 +1,13 @@
-import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
-import { purgeDeleted } from "../src/vault/purge.js";
-import { newUser, setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
-import { call, fullMember, makeTeam, type U } from "./helpers/team.js";
+import { BIG, DAY, GOOD, GROWN, HOUR, JUNK, KEY, LESS_JUNK, enc, roomWorld, sizeOf, type Body } from "./helpers/room.js";
+import type { U } from "./helpers/team.js";
 
 // Security audit 2026-12-28, fourteenth round, findings 9, 10 and 11: the room kept for a good copy went too early (when a member left, or a day
 // after junk was saved), or stayed for nothing (junk of a removed member that someone else's app had repaired).
 const { db } = withTestDb();
-const b64 = (n: number) => randomBytes(n).toString("base64url");
-const enc = (n = 48) => `v1.${b64(12)}.${b64(n)}`;
-const sealed = () => `s1.${b64(32)}.${b64(12)}.${b64(48)}`;
-const DAY = 86_400_000;
-const HOUR = 3_600_000;
-const MIB = 1024 * 1024;
-type Body = { wrappedItemKey: string; payloadEnc: string };
-const KEY = enc();
-const GOOD: Body = { wrappedItemKey: KEY, payloadEnc: enc(6000) };
-/** The same content with a letter more in its name. */
-const GROWN: Body = { wrappedItemKey: KEY, payloadEnc: enc(6003) };
-const BIG: Body = { wrappedItemKey: KEY, payloadEnc: enc(30_000) };
-const JUNK: Body = { wrappedItemKey: KEY, payloadEnc: enc() };
-const LESS_JUNK: Body = { wrappedItemKey: KEY, payloadEnc: enc(30) };
-const sizeOf = (b: Body) => b.payloadEnc.length + b.wrappedItemKey.length;
-
-async function world() {
-  const s = setup(db);
-  const admin = await newUser(s, "admin@example.com");
-  const team = await makeTeam(s, admin);
-  const m1 = await fullMember(s, admin, team, "m1@example.com");
-  const m2 = await fullMember(s, admin, team, "m2@example.com");
-  const emails = new Map([[admin, "admin@example.com"], [m1, "m1@example.com"], [m2, "m2@example.com"]]);
-  let keyVersion = 1;
-  const put = async (u: U, id: string, body: Body) => {
-    const [cur] = await db.sql`select revision::int as revision from items where id = ${id}`;
-    const r = await call(s, "PUT", `/api/items/${id}`, u.auth, { folderId: null, ...body, baseRevision: cur?.revision ?? null, teamId: team.id, keyVersion });
-    return r.status < 300 ? "ok" : ((await r.json()) as { message: string }).message;
-  };
-  const leave = async (u: U) => expect((await call(s, "DELETE", `/api/teams/${team.id}/members/${u.userId}`, u.auth)).status).toBe(204);
-  /** A key change; `bodies` are the items it changes, the others go along as they are. */
-  const rotate = async (remove: U[] = [], bodies: Record<string, Body> = {}) => {
-    const [t] = await db.sql`select revision::int as revision from teams where id = ${team.id}`;
-    const gone = remove.map((u) => u.userId);
-    const members = (await db.sql`select user_id from team_members where team_id = ${team.id}`).map((m) => m.user_id as string).filter((m) => !gone.includes(m));
-    const rows = await db.sql`select id, wrapped_item_key as k, payload_enc as p from items where team_id = ${team.id}`;
-    const r = await call(s, "POST", `/api/teams/${team.id}/rotate`, admin.auth, {
-      baseRevision: t!.revision, keyVersion: keyVersion + 1, nameEnc: enc(), notesEnc: enc(), rosterEnc: enc(), keyLink: enc(), removeUserIds: gone,
-      members: members.map((userId) => ({ userId, wrappedTeamKey: sealed() })), folders: [],
-      items: rows.map((i) => ({ id: i.id, ...(bodies[i.id as string] ?? { wrappedItemKey: i.k, payloadEnc: i.p }) })),
-    });
-    if (r.status !== 200) return ((await r.json()) as { message: string }).message;
-    keyVersion++;
-    return "ok";
-  };
-  const charged = async (u: U) =>
-    Number((await db.sql`select coalesce(sum(greatest(octet_length(payload_enc) + octet_length(wrapped_item_key), coalesce(reserved_size, 0))), 0)::int as n from items where created_by = ${u.userId}`)[0]!.n);
-  /** What an item counts for in the team. */
-  const counted = async (id: string) =>
-    Number((await db.sql`select greatest(octet_length(payload_enc) + octet_length(wrapped_item_key), coalesce(reserved_size, 0))::int as n from items where id = ${id}`)[0]!.n);
-  /** One big row fills the team, up to `left` bytes. It is small in the database, so a key change stays small. */
-  const fill = async (left: number) => {
-    const [used] = await db.sql`select coalesce(sum(greatest(octet_length(payload_enc) + octet_length(wrapped_item_key), coalesce(reserved_size, 0))), 0)::int as n from items where team_id = ${team.id}`;
-    await db.sql`insert into items (id, team_id, key_version, created_by, wrapped_item_key, payload_enc, revision, reserved_size, reserved_at)
-      values (${uuid()}, ${team.id}, ${keyVersion}, null, ${JUNK.wrappedItemKey}, ${JUNK.payloadEnc}, 1, ${64 * MIB - Number(used!.n) - left}::int, '2100-01-01')`;
-  };
-  /** The clock goes on, and with it the sign-ins; the server cleans up every day. */
-  const later = async (ms: number) => {
-    const end = s.now.t + ms;
-    for (let t = s.now.t + DAY; t < end; t += DAY) await purgeDeleted(db, new Date(t));
-    s.now.t = end;
-    await purgeDeleted(db, new Date(end));
-    for (const [u, email] of emails) {
-      const login = await s.post("/api/auth/login", { email, authKey: u.authKey, deviceName: "x", deviceType: "web" });
-      u.auth = { authorization: `Bearer ${((await login.json()) as { accessToken: string }).accessToken}` };
-    }
-  };
-  const has = async (u: U, body: Body) => {
-    const id = uuid();
-    expect(await put(u, id, body)).toBe("ok");
-    return id;
-  };
-  return { s, team, admin, m1, m2, put, leave, rotate, charged, counted, fill, later, has };
-}
+const world = () => roomWorld(db);
 
 describe("a member who saves junk and leaves (finding 9)", () => {
   it("over items of their own: putting the good copies back costs nobody else anything", async () => {
@@ -116,7 +41,8 @@ describe("a member who saves junk and leaves (finding 9)", () => {
     for (const body of [BIG, GOOD, { ...GOOD, payloadEnc: enc(3000) }, { ...GOOD, payloadEnc: enc(1000) }, JUNK]) while ((await w.put(w.m2, uuid(), body)) === "ok");
     // As a save: the row that fills the team is small, and a key change only counts what is really there.
     expect(await w.put(w.admin, id, GOOD)).toBe("ok");
-    expect(await w.counted(id)).toBe(sizeOf(GOOD));
+    // What stood for 30 days is the team's, whoever saved it (fifteenth round).
+    expect(await w.counted(id)).toBe(sizeOf(days >= 30 ? GROWN : GOOD));
   });
 });
 
@@ -193,8 +119,8 @@ describe("a member who made items big, and is removed (finding 11)", () => {
 });
 
 describe("whatever order saves, key changes, leaving and waiting come in", () => {
-  type Copy = { size: number; by: string; own: boolean; replacedAt: number };
-  /** Everything an item ever held. `own`: only the one who made the item had saved it by then. */
+  type Copy = { size: number; by: string; own: boolean; at: number; replacedAt: number };
+  /** Everything an item ever held. `own`: only the one who made the item had saved it by then. What stood for 30 days is the team's. */
   type Model = { maker: string; own: boolean; now: Copy; past: Copy[] };
 
   it.each([1, 2, 3, 4])("each good copy keeps its room for 30 days, and nothing keeps more than it should (seed %i)", { timeout: 120_000 }, async (seed) => {
@@ -205,17 +131,17 @@ describe("whatever order saves, key changes, leaving and waiting come in", () =>
     const gone = new Set<string>();
     const models = new Map<string, Model>();
     const body = (): Body => ({ wrappedItemKey: KEY, payloadEnc: enc([48, 60, 300, 303, 1500, 1503, 4000][rnd(7)]!) });
+    const stood = (c: Copy) => c.replacedAt - c.at >= 30 * DAY;
     const save = (m: Model, by: string, size: number) => {
-      if (size === m.now.size && by === m.now.by) return;
       m.past.push({ ...m.now, replacedAt: w.s.now.t });
       m.own &&= by === m.maker;
-      m.now = { size, by, own: m.own, replacedAt: 0 };
+      m.now = { size, by, own: m.own, at: w.s.now.t, replacedAt: 0 };
     };
     const check = async (step: string) => {
       for (const [id, m] of models) {
         const n = await w.counted(id);
         const age = (c: Copy) => w.s.now.t - c.replacedAt;
-        const must = m.past.filter((c) => age(c) < 30 * DAY - HOUR && (c.own || !gone.has(c.by))).map((c) => c.size);
+        const must = m.past.filter((c) => age(c) < 30 * DAY - HOUR && (c.own || !gone.has(c.by) || stood(c))).map((c) => c.size);
         expect([step, id, n >= Math.max(m.now.size, ...must)]).toEqual([step, id, true]);
         // Twice 30 days at most: a second one waits for the first.
         const may = m.past.filter((c) => age(c) <= 60 * DAY + HOUR).map((c) => c.size);
@@ -225,7 +151,7 @@ describe("whatever order saves, key changes, leaving and waiting come in", () =>
     /** Once `u` is gone, no item keeps more than anyone else ever had in it. */
     const checkGone = async (u: U) => {
       for (const [id, m] of models) {
-        const others = [...m.past, m.now].filter((c) => c.own || c.by !== u.userId).map((c) => c.size);
+        const others = [...m.past, m.now].filter((c) => c.own || c.by !== u.userId || stood(c)).map((c) => c.size);
         expect([id, (await w.counted(id)) <= Math.max(m.now.size, ...others)]).toEqual([id, true]);
       }
     };
@@ -237,7 +163,7 @@ describe("whatever order saves, key changes, leaving and waiting come in", () =>
       if (ids.length < 5) {
         const b = body();
         const id = await w.has(u, b);
-        models.set(id, { maker: u.userId, own: true, now: { size: sizeOf(b), by: u.userId, own: true, replacedAt: 0 }, past: [] });
+        models.set(id, { maker: u.userId, own: true, now: { size: sizeOf(b), by: u.userId, own: true, at: w.s.now.t, replacedAt: 0 }, past: [] });
       } else if (what < 14) {
         const [id, b] = [ids[rnd(ids.length)]!, body()];
         expect(await w.put(u, id, b)).toBe("ok");

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { v7 as uuid } from "uuid";
-import { FIRST_OF_DAY } from "../src/account/space-lists.js";
+import { LONGEST_OF_DAY, MORE_OF_DAY } from "../src/account/space-lists.js";
 import { ACCOUNT_LIMIT_FACTOR } from "../src/security/rate-limit.js";
 import { syncGate } from "../src/security/sync-gate.js";
 import { bearer, loginBody, newUser, setup } from "./helpers/auth.js";
@@ -53,11 +53,11 @@ describe("the newest vault list of a busy day (finding 16)", () => {
     await put(u.auth, "with-the-new-vault");
     later(2000);
     // However many the stolen session writes after it.
-    for (let i = 0; i < FIRST_OF_DAY + 4; i++) await put(thief, `junk${i}`);
+    for (let i = 0; i < MORE_OF_DAY + 10; i++) await put(thief, `junk${i}`);
     const kept = ((await (await call(s, "GET", "/api/account/space-lists", u.auth)).json()) as { lists: { enc: string }[] }).lists.map((l) => l.enc);
     expect(kept).toContain(list("with-the-new-vault"));
     // And it isn't kept by keeping everything.
-    expect(kept.length).toBeLessThanOrEqual(2 * 7);
+    expect(kept.filter((l) => l.includes("junk")).length).toBeLessThanOrEqual(MORE_OF_DAY + LONGEST_OF_DAY + 1);
   });
 });
 

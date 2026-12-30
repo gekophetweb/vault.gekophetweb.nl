@@ -55,7 +55,7 @@ export async function purgeDeleted(db: Db, now: Date): Promise<number> {
       failed ??= e;
     }
   }
-  const shrunk = and(isNotNull(items.reservedSize), lt(sql`coalesce(${items.reservedAt}, ${items.updatedAt})`, cutoff.toISOString()));
+  const shrunk = and(isNotNull(items.reservedSize), lt(sql`coalesce(${items.reservedAt}, ${items.contentAt})`, cutoff.toISOString()));
   for (const { id } of await db.orm.selectDistinct({ id: items.teamId }).from(items).where(and(isNotNull(items.teamId), shrunk))) {
     try {
       // Under the team's lock, as every change to its items. No new revision: no app sees this.

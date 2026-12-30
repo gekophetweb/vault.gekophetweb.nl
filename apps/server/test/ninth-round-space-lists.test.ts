@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FIRST_OF_DAY } from "../src/account/space-lists.js";
+import { MORE_OF_DAY } from "../src/account/space-lists.js";
 import { bearer, loginBody, newUser, setup, type Setup } from "./helpers/auth.js";
 import { withTestDb } from "./helpers/db.js";
 import { call } from "./helpers/team.js";
@@ -36,8 +36,8 @@ describe("space list history", () => {
     await put(u.auth, "teams-of-yesterday");
     s.now.t += 24 * HOUR; // 00:00 UTC the next day
     const t = await fresh(s, u.authKey);
-    // Five quick writes: the real list and three of junk take the FIRST_OF_DAY places. The last one stands for the night.
-    for (let i = 0; i <= FIRST_OF_DAY; i++) {
+    // Many quick writes: the real list and the junk take the MORE_OF_DAY places. The last one stands for the night.
+    for (let i = 0; i <= MORE_OF_DAY; i++) {
       await put(t, `junk${i}`);
       s.now.t += 1000;
     }

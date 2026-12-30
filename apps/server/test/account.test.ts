@@ -12,6 +12,7 @@ import { FAST, EMAIL, PASSWORD, bearer, loginBody, loginOk, refreshed, registerA
 import { withTestDb } from "./helpers/db.js";
 import { users } from "../src/db/schema.js";
 import { AccountChanged, lockUnchanged } from "../src/account/account-key.js";
+import { purgeLoginAttempts } from "../src/security/lockout.js";
 
 const { db } = withTestDb();
 const NEW_PASSWORD = "a brand new passphrase 42";
@@ -193,14 +194,14 @@ describe("recovery", () => {
     expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
   });
 
-  it("is lockout-guarded: 5 bad challenges -> 423; a successful recover clears the lock row", async () => {
+  it("is lockout-guarded: 5 bad challenges -> 423; a successful recover isn't one, and leaves the count as it was", async () => {
     const { s, acct } = await withAccount();
     const recoveryAuth = await deriveRecoveryAuth(acct.secrets.recoveryKey);
     for (let i = 0; i < 4; i++) expect((await challenge(s, WRONG)).status).toBe(401);
     const next = await rewrapForNewPassword(acct.secrets.accountKey, NEW_PASSWORD, FAST);
     expect((await s.post("/api/auth/recover", { email: EMAIL, recoveryAuth, ...next, ...(await keep(acct)) })).status).toBe(204);
-    expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
-    for (let i = 0; i < 5; i++) expect((await challenge(s, WRONG)).status).toBe(401);
+    expect(await db.sql`select failed, locked_until from login_attempts`).toEqual([{ failed: 4, locked_until: null }]);
+    expect((await challenge(s, WRONG)).status).toBe(401);
     expect((await challenge(s, recoveryAuth)).status).toBe(423);
   });
 
@@ -353,6 +354,8 @@ describe("delete account", () => {
     expect(await db.sql`select 1 from users`).toHaveLength(0);
     expect(await db.sql`select 1 from sessions`).toHaveLength(0);
     expect(await db.sql`select 1 from items`).toHaveLength(0);
+    // The wrong try counts for a day, as for an address that never had an account.
+    await purgeLoginAttempts(db, new Date(s.now.t + 25 * 3_600_000));
     expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
     expect(s.mailer.sent).toHaveLength(mails + 1);
     expect(s.mailer.sent.at(-1)!.to).toBe(EMAIL.toLowerCase());

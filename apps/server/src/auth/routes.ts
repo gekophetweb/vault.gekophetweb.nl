@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { and, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { v7 as uuidv7 } from "uuid";
@@ -12,10 +13,11 @@ import { emailTokens, sessions, signupMails, userKeys, users } from "../db/schem
 import { BadBody, fail, lockedResponse, parseBody } from "../http.js";
 import { DEFAULT_RATE_LIMITS, ipNetwork, ipRateLimit, networkRateLimit } from "../security/rate-limit.js";
 import { ACCOUNT_CHANGED, AccountChanged, lockUnchanged } from "../account/account-key.js";
-import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempts, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
+import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempts, mailAgainFor, rememberNetwork, reserveAttempt, reserveAttempts } from "../security/lockout.js";
 import { accountTotpGate, checkNewMaterial, normEmail } from "../account/routes.js";
 import type { Tx } from "../vault/revision.js";
 import { requireAuth, type AuthEnv } from "./middleware.js";
+import { appName } from "../mail/app-name.js";
 import { inChangeTurn, inSignupTurn } from "../security/sync-gate.js";
 import { dummyHash, hashSecret, verifySecret } from "./password.js";
 import { codeMissing } from "./unfinished-sign-in.js";
@@ -57,6 +59,9 @@ export const SIGNUP_MAIL_WINDOW_MS = 24 * 3600 * 1000;
 /** How long prelogin's answer for unknown emails (the most common KDF) is reused. */
 const FAKE_KDF_TTL_MS = 3600 * 1000;
 
+/** How long a sign-in waits for the mail about it. */
+const SIGN_IN_MAIL_WAIT_MS = 3000;
+
 /** A later sign-up's credentials, kept on its verify token (email_tokens.pending) until its link is confirmed. */
 type PendingSignup = {
   kdfParams: unknown;
@@ -86,22 +91,29 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
   });
 
   /** Mail failures must not change the response (that would reveal state); log the error name only. */
-  async function sendMail(to: string, subject: string, text: string): Promise<void> {
+  async function sendMail(to: string, subject: string, text: string): Promise<boolean> {
     try {
       await deps.mailer.send(to, subject, text);
+      return true;
     } catch (err) {
       console.error("mail send failed:", err instanceof Error ? err.name : "unknown");
+      return false;
     }
   }
 
-  /** Tells the owner about a sign-in from a network their account hasn't signed in from lately, or not since devices there were signed out. */
-  async function notifyNewSignIn(to: string, deviceName: string, at: Date, why: "new" | "again"): Promise<void> {
-    const device = deviceName.slice(0, 80);
-    await sendMail(
+  /**
+   * Tells the owner about a sign-in from a network (`pair`) their account hasn't signed in from lately, or not since devices
+   * there were signed out. Nothing in it is the client's own text: the name of the device could hold a link, or words that made
+   * the mail server refuse the mail. One that couldn't be sent goes out at the next sign-in from there: the network had become a
+   * known one, so it never did (security audit 2026-12-29, fifteenth round).
+   */
+  async function notifyNewSignIn(to: string, deviceType: S.DeviceType, at: Date, why: "new" | "again", pair: string): Promise<void> {
+    const sent = await sendMail(
       to,
       "New sign-in to your vault",
-      `Your vault was signed in to from a network ${why === "new" ? "it wasn't used from lately" : "where a device was signed out of it before (one by one, or by a changed password or key)"}, on "${device}" at ${at.toISOString().replace("T", " ").slice(0, 16)} UTC.\n\nIf this was you, you can ignore this message. If it wasn't, someone has your master password: sign in, change it under Settings > Security, sign out the device under Settings > Devices, and turn on two-factor sign-in.`,
+      `Your vault was signed in to from a network ${why === "new" ? "it wasn't used from lately" : "where a device was signed out of it before (one by one, or by a changed password or key), or an earlier message like this couldn't be sent"}, with ${appName(deviceType)} at ${at.toISOString().replace("T", " ").slice(0, 16)} UTC. Settings > Devices shows the name it gave itself.\n\nIf this was you, you can ignore this message. If it wasn't, someone has your master password: sign in, change it under Settings > Security, sign out the device under Settings > Devices, and turn on two-factor sign-in.`,
     );
+    if (!sent) await mailAgainFor(db.orm, [pair], null).catch((err: unknown) => console.error("mail not noted as unsent:", err instanceof Error ? err.name : "unknown"));
   }
 
   /**
@@ -400,7 +412,7 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
         return gate.res;
       }
     }
-    await clearAttempts(db, keys);
+    await clearAttempts(db, reserved.held);
 
     const now = deps.clock();
     const sessionId = uuidv7();
@@ -435,7 +447,8 @@ export function authRoutes(deps: AppDeps): Hono<AuthEnv> {
     // Tenth review: a sign-in from a network this email hasn't signed in from lately is mailed to the owner (not the
     // account's very first sign-in), so a phished password used elsewhere doesn't go unseen. Only reachable with the
     // right password (and code), so it tells nobody else anything.
-    if (news) await notifyNewSignIn(u.email, deviceName, now, news);
+    // Not longer than this: with a mail server that hangs, it goes on after the answer.
+    if (news) await Promise.race([notifyNewSignIn(u.email, b.deviceType, now, news, keys.pair), setTimeout(SIGN_IN_MAIL_WAIT_MS, undefined, { ref: false })]);
     await audit(db, u.id, "login", req);
     const [k] = await db.orm
       .select({
