@@ -5,7 +5,8 @@
 #   backup.sh health  exit 0 when a daily dump is less than 26 h old (or the container is younger than 26 h)
 # Connection comes from the environment (PGHOST, PGUSER, PGPASSWORD, PGDATABASE); nothing is baked in.
 # Layout: $BACKUP_DIR/daily/vault-YYYYMMDD-HHMMSS.dump  (newest 14 kept)
-#         $BACKUP_DIR/weekly/...                          (Sunday's dump copied here, newest 8 kept)
+#         $BACKUP_DIR/weekly/...                          (Sunday's dump copied here, newest 8 kept; when that fails, the
+#                                                          next day's, and the health check says so until then)
 #         $BACKUP_DIR/manual/...                          (`once`, never rotated)
 set -eu
 
@@ -17,6 +18,7 @@ RETRIES="${BACKUP_RETRIES:-5}"
 RETRY_DELAY="${BACKUP_RETRY_DELAY:-300}"
 MAX_AGE="${BACKUP_MAX_AGE:-93600}" # 26 h
 STARTED_FILE="${BACKUP_STARTED_FILE:-/tmp/backup-started}"
+WEEKLY_FAILED="${BACKUP_WEEKLY_FAILED_FILE:-/tmp/backup-weekly-failed}" # not on the disk of the dumps, which may be full
 
 log() { echo "backup: $*"; }
 
@@ -50,17 +52,28 @@ dump_to() {
   log "wrote $final ($(wc -c <"$final") bytes)"
 }
 
+# The newest daily dump, copied to weekly/. Every step is checked by hand: `set -e` does nothing in a function whose result is
+# tested, and a copy cut short on a full disk was kept, and pushed out a good one (security audit 2026-12-29, fifteenth round).
+weekly() {
+  newest=$(ls -1 "$BACKUP_DIR"/daily/*.dump | sort | tail -n 1)
+  tmp="$BACKUP_DIR/weekly/.vault-week.tmp"
+  if mkdir -p "$BACKUP_DIR/weekly" && cp -- "$newest" "$tmp" && cmp -s -- "$newest" "$tmp" &&
+    mv -- "$tmp" "$BACKUP_DIR/weekly/$(basename "$newest")"; then
+    rm -f -- "$WEEKLY_FAILED"
+    log "weekly copy kept"
+    rotate "$BACKUP_DIR/weekly" "$KEEP_WEEKLY"
+    return 0
+  fi
+  rm -f -- "$tmp"
+  touch "$WEEKLY_FAILED"
+  log "weekly copy FAILED: is the disk full? The older ones are kept; tomorrow's dump is tried" >&2
+}
+
 daily() {
   dump_to "$BACKUP_DIR/daily" || return 1
-  if [ "$(date +%u)" = "7" ]; then
-    mkdir -p "$BACKUP_DIR/weekly"
-    newest=$(ls -1 "$BACKUP_DIR"/daily/*.dump | sort | tail -n 1)
-    cp -- "$newest" "$BACKUP_DIR/weekly/.week.tmp"
-    mv -- "$BACKUP_DIR/weekly/.week.tmp" "$BACKUP_DIR/weekly/$(basename "$newest")"
-    log "weekly copy kept"
-  fi
   rotate "$BACKUP_DIR/daily" "$KEEP_DAILY"
-  rotate "$BACKUP_DIR/weekly" "$KEEP_WEEKLY"
+  # The day's dump is there: no reason to make another one when the copy fails.
+  if [ "$(date +%u)" = "7" ] || [ -e "$WEEKLY_FAILED" ]; then weekly || true; fi
 }
 
 # Up to $RETRIES attempts with $RETRY_DELAY seconds between them. A sleep that is interrupted by
@@ -96,6 +109,7 @@ case "${1:-loop}" in
     dump_to "$BACKUP_DIR/manual"
     ;;
   health)
+    [ ! -e "$WEEKLY_FAILED" ] || { echo "the last weekly copy failed"; exit 1; }
     now=$(date +%s)
     started=$(cat "$STARTED_FILE" 2>/dev/null || echo "$now")
     [ $((now - started)) -le "$MAX_AGE" ] && exit 0

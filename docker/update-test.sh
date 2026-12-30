@@ -6,6 +6,7 @@
 #   sh docker/update-test.sh              all of it
 #   sh docker/update-test.sh deploy       only updates that fail or are cut off
 #   sh docker/update-test.sh tags         only tags without a signature
+#   sh docker/update-test.sh gone         only the name that is shown, and releases that are gone
 set -eu
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/update.sh"
@@ -25,7 +26,8 @@ ssh-keygen -q -t ed25519 -N '' -C release -f "$WORK/key"
 export UPDATE_ALLOWED_SIGNERS="$WORK/allowed_signers"
 echo "release@example.test $(cut -d' ' -f1,2 "$WORK/key.pub")" >"$UPDATE_ALLOWED_SIGNERS"
 
-# `compose up` hangs, fails for the releases named in the file `fail`, or "runs" the code that is checked out.
+# `compose up` hangs, fails for the releases named in the file `fail`, or "runs" the code that is checked out. It notes the
+# version it is told to show.
 cat >"$WORK/bin/docker" <<'STUB'
 #!/bin/sh
 case "$*" in
@@ -38,6 +40,7 @@ case "$*" in
     fi
     if [ -f "$STATE/fail" ] && grep -qxF "$(cat app.txt)" "$STATE/fail"; then exit 1; fi
     cat app.txt >"$STATE/running"
+    printf '%s' "${APP_VERSION:-}" >"$STATE/shown"
     ;;
   *backup.sh*) echo backup >>"$STATE/backups" ;;
 esac
@@ -244,15 +247,86 @@ test_tags() {
   says "999999.0.0 was signed under another name"
 }
 
+shows() { [ "$(cat "$STATE/shown")" = "$1" ] || bad "shows '$(cat "$STATE/shown")' instead of '$1'"; }
+# On the origin only: the PC that made the release still has it.
+gone() { dev push -q origin ":refs/tags/$1"; }
+
+# Security audit 2026-12-29, fifteenth round, finding 21: whoever can push could hold back a release by removing its tag, and
+# have the old one shown as the new one.
+test_gone() {
+  title "a release shows its own name, whatever other tags are put on it"
+  server
+  release 1.0.48
+  run 0 1.0.48
+  shows 1.0.48
+  release 1.0.49
+  gone 1.0.49
+  dev tag -a -m x "1.0.4$(printf '\342\200\213')9" "1.0.48^{commit}"
+  dev tag 1.0.48.1 "1.0.48^{commit}"
+  dev push -q origin "refs/tags/1.0.4$(printf '\342\200\213')9" refs/tags/1.0.48.1
+  run 1 1.0.48 --rebuild
+  shows 1.0.48
+  dev push -q origin refs/tags/1.0.0:refs/tags/1.0.48.2
+  run 1 1.0.48 --rebuild
+  shows 1.0.48
+
+  title "without a checked tag the commit is shown"
+  server
+  commit 1.1.0
+  dev tag 1.1.0
+  push
+  run 0 1.1.0 --skip-signature-check
+  shows "$(dev rev-parse --short HEAD)"
+  commit next
+  push
+  run 0 next --branch main
+  shows "$(dev rev-parse --short HEAD)"
+
+  title "a release that was here and is gone is an error, until it is back"
+  server
+  release 1.1.0
+  echo 1.1.0 >"$STATE/fail"
+  run 1 1.0.0
+  rm "$STATE/fail"
+  gone 1.1.0
+  run 1 1.0.0
+  says "1.1.0 was on origin before and is gone"
+  run 1 1.0.0
+  says "1.1.0 was on origin before and is gone"
+  run 1 1.0.0 --rebuild
+  says "up and healthy"
+  says "1.1.0 was on origin before and is gone"
+  push
+  run 0 1.1.0
+  quiet 1.1.0
+
+  title "also when it is the one that runs"
+  gone 1.1.0
+  run 1 1.1.0
+  says "1.1.0 was on origin before and is gone"
+
+  title "a newer release takes its place, and so does an older one when the owner says so"
+  release 1.2.0
+  gone 1.1.0
+  run 0 1.2.0
+  quiet 1.2.0
+  gone 1.2.0
+  run 1 1.2.0
+  rm "$WORK/srv/.git/vault-release"
+  quiet 1.2.0
+}
+
 case "${1:-all}" in
   deploy) test_deploy ;;
   tags) test_tags ;;
+  gone) test_gone ;;
   all)
     test_deploy
     test_tags
+    test_gone
     ;;
   *)
-    echo "usage: sh docker/update-test.sh [deploy|tags]" >&2
+    echo "usage: sh docker/update-test.sh [deploy|tags|gone]" >&2
     exit 2
     ;;
 esac
