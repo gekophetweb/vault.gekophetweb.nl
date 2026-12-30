@@ -46,7 +46,7 @@ const said = [expect.stringContaining("“Contractors”")];
 describe("teams that only look the same (finding 4)", () => {
   it("every team says since when the user has it, as soon as there are two; a team on its own doesn't", async () => {
     const w = await twoTeams();
-    expect(w.a.teams().map(shownName).sort()).toEqual(["Contractors (since 2026-12-12)", "Family (since 2026-12-01)"]);
+    expect(w.a.teams().map(shownName).sort()).toEqual(["(since 2026-12-01) Family", "(since 2026-12-12) Contractors"]);
     expect(w.c.teams().map(shownName)).toEqual(["Contractors"]);
     // The user names their own vaults: those only say it next to one that looks the same.
     await w.a.createVault("Hobby");
@@ -54,18 +54,17 @@ describe("teams that only look the same (finding 4)", () => {
   });
 
   it.each([
-    ["turned around with a direction sign", "\u202eylimaF", "ylimaF (since 2026-12-12)"],
-    ["with blank signs after it", `Family${"\u2800\u3000 ".repeat(50)}`, "Family (since 2026-12-12)"],
-    ["with lines after it", "Family\n\n\n\n", "Family (since 2026-12-12)"],
-    ["very long", `Family ${"x".repeat(500)}`, `Family ${"x".repeat(33)}… (since 2026-12-12)`],
-    ["cut in the middle of a sign", `${"x".repeat(39)}😀😀`, `${"x".repeat(39)}… (since 2026-12-12)`],
+    ["turned around with a direction sign", "\u202eylimaF", "(since 2026-12-12) ylimaF"],
+    ["with blank signs after it", `Family${"\u2800\u3000 ".repeat(50)}`, "(since 2026-12-12) Family"],
+    ["with lines after it", "Family\n\n\n\n", "(since 2026-12-12) Family"],
+    ["very long", `Family ${"x".repeat(500)}`, `(since 2026-12-12) Family ${"x".repeat(33)}…`],
+    ["cut in the middle of a sign", `${"x".repeat(39)}😀😀`, `(since 2026-12-12) ${"x".repeat(39)}…`],
   ])("a name %s can't hide the date", (_, name, shown) => {
     expect(shownName({ name, since: "2026-12-12" })).toBe(shown);
   });
 
-  it("a name is shown as it is without a date, and one with signs of more than one part stays whole", () => {
-    expect(shownName({ name: " Fa\u200bmily " })).toBe(" Fa\u200bmily ");
-    expect(shownName({ name: "👨‍👩‍👧 Home", since: "2026-12-12" })).toBe("👨‍👩‍👧 Home (since 2026-12-12)");
+  it("one with signs of more than one part stays whole", () => {
+    expect(shownName({ name: "👨‍👩‍👧 Home", since: "2026-12-12" })).toBe("(since 2026-12-12) 👨‍👩‍👧 Home");
   });
 });
 

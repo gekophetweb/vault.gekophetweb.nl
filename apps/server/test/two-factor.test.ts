@@ -99,7 +99,8 @@ describe("login with 2FA", () => {
     s.now.t += 30_000;
     const good = await codeAt(secret, s.now.t);
     await loginOk(s, authKey, good);
-    expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
+    // Only the wrong code from before still counts, for this network.
+    expect((await db.sql`select failed from login_attempts`).map((r) => r.failed)).toEqual([1]);
     const again = await s.post("/api/auth/login", loginBody(authKey, EMAIL, good));
     expect(again.status).toBe(401);
     expect((await body(again)).code).toBe("totp_invalid");

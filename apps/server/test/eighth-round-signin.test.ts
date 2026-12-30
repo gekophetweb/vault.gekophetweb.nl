@@ -185,8 +185,9 @@ describe("addresses that go on guessing one account's password", () => {
   /** What a sign-in of the owner from their own known network does to the counters (auth/routes.ts). */
   const ownerSignsIn = async (t: number) => {
     const keys = lockKeys(SECRET, OWNER, HOME, new Date(t));
-    expect("held" in (await reserveAttempts(db, keys, new Date(t)))).toBe(true);
-    await clearAttempts(db, keys);
+    const r = await reserveAttempts(db, keys, new Date(t));
+    if (!("held" in r)) throw new Error("locked");
+    await clearAttempts(db, r.held);
     const [u] = await db.sql`select id from users limit 1`;
     const id = (u?.id as string | undefined) ?? (await newUser(setup(db), "someone@example.com")).userId;
     await db.orm.transaction((tx) => rememberNetwork(tx, id, keys.pair, new Date(t)));

@@ -3,7 +3,7 @@ import * as S from "@vault/api-client";
 import type { z } from "zod";
 import { folders, items, teamKeyLinks, teamMembers, teams, users } from "../db/schema.js";
 import { nextTeamRevision, type Tx } from "../vault/revision.js";
-import { countedSize, freeRoomOf, recent, roomAfter, storedSize, type Room } from "../vault/size.js";
+import { countedSize, freeRoomOf, roomAfter, storedSize, type Room } from "../vault/size.js";
 import { QUOTA_CHARS, TEAM_QUOTA_PER_USER, teamBytesBy } from "../vault/routes.js";
 import { teamAccess } from "./access.js";
 import type { AuditReq } from "../audit.js";
@@ -39,14 +39,6 @@ export async function teamRotateBodyLimit(tx: Tx, teamId: string): Promise<numbe
   return Math.min(rotateBodyLimit(), Math.ceil(rows * 1.25) + S.MAX_NOTES_CHARS + 2 * 1024 * 1024);
 }
 
-/**
- * How much bigger an item may come back from a key change for nothing (ninth review). A key change re-encrypts the very
- * bytes (rekeyTeamItem), so an item keeps its length; a little room for the encoding. The admin's device may also put back its
- * good copy of an item someone saved short junk over: refusing that kept the key from ever changing, and so a member from being
- * removed (security review 2026-12-26, eleventh round). That is within the room the item kept (countedSize) and costs nobody
- * anything. One that grows beyond it is charged to the admin like a save (TEAM_QUOTA_PER_USER).
- */
-export const ROTATE_ITEM_SLACK = 64;
 
 /** True when `got` is exactly the set `want`, each id once. */
 function sameSet(got: readonly string[], want: readonly string[]): boolean {
@@ -101,7 +93,7 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   if (members.some((m) => m.suspendedAt !== null)) return "conflict";
   const itemIds = await tx
     .select({
-      id: items.id, updatedAt: items.updatedAt, stored: storedSize,
+      id: items.id, contentAt: items.contentAt, stored: storedSize,
       createdBy: items.createdBy, othersSize: items.othersSize, reservedSize: items.reservedSize, reservedAt: items.reservedAt, nextSize: items.nextSize, nextAt: items.nextAt,
     })
     .from(items)
@@ -119,7 +111,13 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
   const held = new Map(itemIds.map((r) => [r.id, r]));
   const all = await tx.select({ id: teamMembers.userId }).from(teamMembers).where(eq(teamMembers.teamId, teamId));
   const inTeam = new Set<string | null>(ids(all));
-  /** What an item that comes back at another size keeps from now on, as after a save (roomAfter). */
+  /**
+   * What an item that comes back at another size keeps from now on, as after a save (roomAfter). A key change re-encrypts the
+   * very bytes (rekeyTeamItem), so an item keeps its length. But the admin's device may put back its good copy of one someone
+   * saved short junk over: refusing that kept the key from ever changing, and so a member from being removed (security review
+   * 2026-12-26, eleventh round). That is within the room the item kept (countedSize) and costs nobody anything. One that grows
+   * beyond it, by however little, is charged to the admin like a save (TEAM_QUOTA_PER_USER).
+   */
   const rooms = new Map<string, Room>();
   let adds = 0;
   for (const i of b.items) {
@@ -127,10 +125,9 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     const was = held.get(id)!; // `covers`
     const size = i.payloadEnc.length + i.wrappedItemKey.length;
     if (size === was.stored) continue;
-    const madeByGone = !inTeam.has(was.createdBy) && recent(was.updatedAt, now);
-    rooms.set(id, roomAfter(was, was.stored, size, userId, now, { slack: ROTATE_ITEM_SLACK, madeByGone }));
+    rooms.set(id, roomAfter(was, was.stored, size, userId, now, !inTeam.has(was.createdBy)));
     const counted = Math.max(was.stored, was.reservedSize ?? 0);
-    if (size > counted + ROTATE_ITEM_SLACK) adds += was.createdBy === userId ? size - counted : size;
+    if (size > counted) adds += was.createdBy === userId ? size - counted : size;
   }
   if (adds > 0 && (await teamBytesBy(tx, userId)) + adds > TEAM_QUOTA_PER_USER) return "quota";
 
@@ -158,7 +155,8 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
     if (rooms.size > 0) {
       const kept = JSON.stringify([...rooms].map(([id, r]) => ({ id, r: r.reservedSize, ra: r.reservedAt, n: r.nextSize, na: r.nextAt, o: r.othersSize, c: r.createdBy })));
       await tx.execute(sql`
-        update ${items} set reserved_size = v.r, reserved_at = v.ra, next_size = v.n, next_at = v.na, others_size = v.o, created_by = v.c
+        update ${items} set reserved_size = v.r, reserved_at = v.ra, next_size = v.n, next_at = v.na, others_size = v.o, created_by = v.c,
+          content_at = ${at}::timestamptz
         from jsonb_to_recordset(${kept}::jsonb) as v(id uuid, r integer, ra timestamptz, n integer, na timestamptz, o integer, c uuid)
         where ${items.id} = v.id and ${items.teamId} = ${teamId}`);
     }

@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import type { AppDeps } from "../app.js";
 import { audit, auditReq, auditUnawaited, clientIp } from "../audit.js";
 import { sessions } from "../db/schema.js";
+import { appName } from "../mail/app-name.js";
 import { lockedResponse } from "../http.js";
 import { clearAttempts, clearFailures, emailHash, lockKeys, lockedFor, releaseAttempt, releaseAttempts, reserveAttempt, reserveAttempts } from "./lockout.js";
 
@@ -10,7 +11,7 @@ export type GuardOutcome = {
   res: Response;
   /** A wrong secret: stays counted (and audited as login_failed when `userId` is known). */
   failed: boolean;
-  /** Success that resets the email's failure row (recovery, deletion) instead of just giving the attempt back. */
+  /** Success that starts the email-wide count over (recovery, deletion) instead of just giving the attempt back. */
   clear?: boolean;
 };
 
@@ -58,7 +59,7 @@ export async function guardedByEmail(
   }
   const giveBack = async () => {
     // Given back, never cleared: some of these answers say nothing about the password.
-    if (own !== null && tries) await releaseAttempt(db, own, tries.tookLock);
+    if (own !== null && tries) await releaseAttempt(db, own, tries);
   };
   let out: GuardOutcome;
   try {
@@ -74,7 +75,7 @@ export async function guardedByEmail(
     return out.res;
   }
   if (out.clear) {
-    await clearAttempts(db, keys);
+    await clearAttempts(db, r.held);
     if (own !== null) await clearFailures(db, own);
   } else {
     await releaseAttempts(db, r.held);
@@ -89,14 +90,14 @@ async function endGuessing(deps: AppDeps, c: Context, email: string, userId: str
     .update(sessions)
     .set({ revokedAt: deps.clock() })
     .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId), isNull(sessions.revokedAt)))
-    .returning({ deviceName: sessions.deviceName });
+    .returning({ deviceType: sessions.deviceType });
   if (ended.length === 0) return;
   await audit(deps.db, userId, "session_revoked", auditReq(c, deps.config.preloginSecret));
   try {
     await deps.mailer.send(
       email,
       "A device was signed out of your vault",
-      `"${ended[0]!.deviceName.slice(0, 80)}" was signed in to your vault and sent a wrong master password or code ${SESSION_WRONG_SECRETS} times, so it was signed out.\n\nIf this was you, sign in again. If it wasn't, someone had a copy of that device's session: sign in, sign out every device you don't know under Settings > Devices, and change your master password under Settings > Security.`,
+      `A device that was signed in to your vault with ${appName(ended[0]!.deviceType)} sent a wrong master password or code ${SESSION_WRONG_SECRETS} times, so it was signed out.\n\nIf this was you, sign in again. If it wasn't, someone had a copy of that device's session: sign in, sign out every device you don't know under Settings > Devices, and change your master password under Settings > Security.`,
     );
   } catch (err) {
     console.error("mail send failed:", err instanceof Error ? err.name : "unknown");

@@ -456,8 +456,9 @@ describe("auth: a sign-in from a new network (tenth review)", () => {
     expect((await login("203.0.113.9", "Evil\nSubject: x\u202e")).status).toBe(200);
     expect(mails()).toHaveLength(1);
     expect(mails()[0]!.to.toLowerCase()).toBe(EMAIL.toLowerCase());
-    // The client's device name is one plain line.
-    expect(mails()[0]!.text).toContain('"Evil Subject: x"');
+    // Nothing the client wrote itself (fifteenth round).
+    expect(mails()[0]!.text).toContain("with the web app");
+    expect(mails()[0]!.text).not.toContain("Evil");
     expect((await login("203.0.113.9")).status).toBe(200);
     expect(mails()).toHaveLength(1);
     // A wrong password mails nothing.

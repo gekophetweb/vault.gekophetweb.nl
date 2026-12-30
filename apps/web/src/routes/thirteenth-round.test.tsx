@@ -37,7 +37,7 @@ describe("moving an item to a team (findings 6 and 19)", () => {
     const form = await moveForm();
     const select = within(form).getByLabelText<HTMLSelectElement>("Team");
     const labels = [...select.options].map((o) => o.text);
-    expect(labels).toEqual(["Choose a team…", expect.stringMatching(/^Team: Family \(since /), expect.stringMatching(/^Team: Family \(since /)]);
+    expect(labels).toEqual(["Choose a team…", expect.stringMatching(/^Team: \(since .*\) Family$/), expect.stringMatching(/^Team: \(since .*\) Family$/)]);
     expect(labels[1]).not.toBe(labels[2]);
     expect(select.value).toBe("");
     const move = within(form).getByRole<HTMLButtonElement>("button", { name: "Move to team" });

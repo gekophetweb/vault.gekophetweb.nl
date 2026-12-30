@@ -44,6 +44,19 @@ describe("vault list", () => {
     expect(screen.queryByText("Suggested")).toBeNull();
   });
 
+  // Security audit 2026-12-29, fifteenth round, finding 4: names of tens of thousands of signs, by a member of a team.
+  it("draws and reads out no more than the start of a long name", async () => {
+    const long = "x".repeat(40_000);
+    await setup({ rows: [fakeRow("l", { name: long, username: long, password: "pw" }, { vault: "team1", vaultName: "Crew" })] });
+    const short = `${"x".repeat(150)}…`;
+    expect(rowNames()).toEqual([short]);
+    expect(screen.getByRole("button", { name: `Open ${short}` })).toBeTruthy();
+    expect(screen.getByRole("button", { name: `More for ${short}` })).toBeTruthy();
+    expect([...screen.queryAllByText(/x{151}/), ...screen.queryAllByLabelText(/x{151}/)]).toHaveLength(0);
+    await fireEvent.press(screen.getByRole("button", { name: `More for ${short}` }));
+    expect([...screen.queryAllByText(/x{151}/), ...screen.queryAllByLabelText(/x{151}/)]).toHaveLength(0);
+  });
+
   it("names the vault of each row under All vaults, and not for a single vault", async () => {
     const { fake } = await setup();
     expect(screen.getAllByTestId("item-vault").map((n) => n.props.children)).toEqual(["Crew", "My vault", "My vault"]);

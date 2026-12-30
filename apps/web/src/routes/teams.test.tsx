@@ -55,7 +55,7 @@ describe("teams page", () => {
     expect(mine.getByText("Ops")).toBeTruthy();
     await user.type(screen.getByLabelText("Team name"), "Finance");
     await user.click(screen.getByRole("button", { name: "Create team" }));
-    expect(await screen.findByRole("heading", { name: /^Finance \(since / })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: /^\(since .*\) Finance$/ })).toBeTruthy();
     const created = w.session.account!.teams().find((t) => t.name === "Finance")!;
     expect(created.role).toBe("admin");
     expect(w.world.team(created.id).nameEnc).not.toContain("Finance");

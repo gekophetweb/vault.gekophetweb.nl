@@ -13,7 +13,9 @@
 #      Tags that are gone on origin go here too. It never moves backwards and stops when the
 #      checkout has local changes to tracked files or has diverged from the target. The newest tag
 #      must be signed with a key in /etc/vault/allowed_signers (docs/deploy.md, "Signed releases"),
-#      also when it is on code that is here already: it hides the releases below it. A branch has no
+#      also when it is on code that is here already: it hides the releases below it. It is noted in
+#      .git/vault-release: when a release that was here is gone from origin, and no newer one is there,
+#      that is an error too, as whoever can push could hold it back that way. A branch has no
 #      signature to check. New code is only taken when its tests passed on GitHub (the CI jobs in
 #      CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and waits for the
 #      next run while they are still running.
@@ -104,6 +106,30 @@ ci_result() {
   esac
 }
 
+# Whether the tag $1 has a signature of a key in $ALLOWED_SIGNERS. Prints what git says.
+# Only SSH signatures count: a PGP one would be checked against whatever keys this user happens to have.
+check_signature() {
+  git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
+    -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag "refs/tags/$1" 2>&1
+}
+# The signature covers the name in the tag, not the name it was pushed under.
+signed_as() { git for-each-ref --format='%(tag)' "refs/tags/$1"; }
+
+# What the commit $1 is called here and in the web app: its newest release tag with a valid signature, else the commit itself.
+# Anyone who can push can put another tag on it, and had 1.0.48 shown as "1.0.49" (security audit 2026-12-29, fifteenth round).
+name_of() {
+  found=""
+  if [ -s "$ALLOWED_SIGNERS" ]; then
+    found=$(git tag --points-at "$1" --sort=-v:refname | head -n 20 | while IFS= read -r tag; do
+      if [ "$(signed_as "$tag")" = "$tag" ] && check_signature "$tag" >/dev/null; then
+        printf '%s' "$tag"
+        break
+      fi
+    done)
+  fi
+  if [ -n "$found" ]; then printf '%s' "$found"; else git rev-parse --short "$1"; fi
+}
+
 # --- 1. Lock -------------------------------------------------------------------------------
 # mkdir is atomic; the pid file lets the next run clear a lock left by a killed run.
 LOCK=.git/vault-update.lock
@@ -140,23 +166,31 @@ else
 fi
 
 CURRENT=$(git rev-parse HEAD)
-CURRENT_NAME=$(git describe --tags --always HEAD)
+CURRENT_NAME=$(name_of HEAD)
+
+# The newest signed release that was ever here.
+RELEASE_FILE=.git/vault-release
+SEEN_RELEASE=$(cat "$RELEASE_FILE" 2>/dev/null || true)
 
 # What is wrong with the newest tag, or nothing. Releases are made by the owner of the release key: whoever can push to GitHub
-# can also set a tag there.
+# can also set a tag there, or remove one.
 tag_problem() {
   if [ -n "$BRANCH" ] || [ "$SIGNATURE_CHECK" -eq 0 ]; then return; fi
   if [ ! -s "$ALLOWED_SIGNERS" ]; then
     echo "no release key in $ALLOWED_SIGNERS, so the signature of $TARGET_NAME can't be checked; not updating (docs/deploy.md, \"Signed releases\")"
     return
   fi
-  # Only SSH signatures count: a PGP one would be checked against whatever keys this user happens to have.
-  if ! signature=$(git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
-    -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag "refs/tags/$TARGET_NAME" 2>&1); then
+  if ! signature=$(check_signature "$TARGET_NAME"); then
     echo "$TARGET_NAME has no valid signature of a key in $ALLOWED_SIGNERS; not updating. Git says: $(echo "$signature" | tail -n 1)"
-  # The signature covers the name in the tag, not the name it was pushed under.
-  elif [ "$(git for-each-ref --format='%(tag)' "refs/tags/$TARGET_NAME")" != "$TARGET_NAME" ]; then
+  elif [ "$(signed_as "$TARGET_NAME")" != "$TARGET_NAME" ]; then
     echo "the tag $TARGET_NAME was signed under another name; not updating"
+  elif [ "$SEEN_RELEASE" = "$TARGET_NAME" ]; then
+    return
+  # $TARGET_NAME is the newest one there is, so a newer one that was here is gone.
+  elif [ -n "$SEEN_RELEASE" ] && [ "$(printf '%s\n%s\n' "$SEEN_RELEASE" "$TARGET_NAME" | sort -V | tail -n 1)" = "$SEEN_RELEASE" ]; then
+    echo "the release $SEEN_RELEASE was on origin before and is gone, so $TARGET_NAME is the newest now; not updating. If you didn't remove it, someone else can push to the repository: push that tag again from the PC that made it. If you did, remove $RELEASE_FILE"
+  else
+    echo "$TARGET_NAME" >"$RELEASE_FILE"
   fi
 }
 TAG_PROBLEM=$(tag_problem)
@@ -246,8 +280,8 @@ checkout() {
 }
 
 deploy() {
-  # The web app shows this release tag; .git is not in the Docker build context.
-  APP_VERSION="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true)"
+  # The web app shows this; .git is not in the Docker build context.
+  APP_VERSION=$(name_of HEAD)
   export APP_VERSION
   : >"$DEPLOYING_FILE" || return 1
   docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" || return 1
@@ -259,20 +293,20 @@ if [ "$CODE_CHANGED" -eq 1 ]; then
 fi
 
 if deploy; then
-  log "up and healthy at $(git describe --tags --always HEAD)"
+  log "up and healthy at $APP_VERSION"
 else
   log "the new version did not come up healthy" >&2
   docker compose ps >&2 || true
   docker compose logs --no-color --tail 40 app db >&2 || true
   # --- 5. Roll back ------------------------------------------------------------------------
-  NEW_NAME=$(git describe --tags --always HEAD)
+  NEW_NAME=$APP_VERSION
   if [ -z "$PREVIOUS" ]; then
     fail "rebuild of $NEW_NAME failed (a new PostgreSQL major? see docs/deploy.md)"
   fi
   if [ "$MIGRATION" -eq 1 ]; then
     fail "not rolling back: $NEW_NAME migrated the database. The next run tries it again. Fix forward, or restore the manual backup (docs/deploy.md)"
   fi
-  PREVIOUS_NAME=$(git describe --tags --always "$PREVIOUS")
+  PREVIOUS_NAME=$(name_of "$PREVIOUS")
   log "rolling back to $PREVIOUS_NAME" >&2
   checkout "$PREVIOUS" || fail "rollback checkout failed; the checkout is at $NEW_NAME"
   if deploy; then

@@ -1,5 +1,5 @@
 import { MATCH_RANK, compareNames, matchItem, siteOrigin } from "@vault/core";
-import { filterItems, type DecryptedItem } from "@vault/vault-client";
+import { drawn, filterItems, type DecryptedItem } from "@vault/vault-client";
 import type { ItemRow, ItemsView, ListRow } from "./messages";
 
 const byName = (a: ItemRow, b: ItemRow) => compareNames(a.payload.name, b.payload.name);
@@ -30,22 +30,19 @@ export function buildItemsView(rows: readonly ItemRow[], query: string, tabUrl: 
   return { suggested, items: [...shown].sort(byFavouriteThenName) };
 }
 
-/** Rows in one list, and the characters of a name in it: together they keep it far below 64 MiB, whatever is in the items. */
+/** Rows in one list: with what `drawn` leaves of the names in it, that keeps it far below 64 MiB, whatever is in the items. */
 export const MAX_LIST_ROWS = 10_000;
 const MAX_SUGGESTED = 1_000;
-const MAX_SHOWN_CHARS = 150;
-
-const cut = (s: string): string => (s.length > MAX_SHOWN_CHARS ? `${s.slice(0, MAX_SHOWN_CHARS).replace(/[\ud800-\udbff]$/, "")}…` : s);
 
 const listRow = ({ id, vault, vaultName, team, folderId, match, payload: p }: ItemRow): ListRow => ({
   id,
   vault,
-  vaultName: cut(vaultName),
+  vaultName: drawn(vaultName),
   team,
   folderId,
   match,
-  name: cut(p.name),
-  username: cut(p.username ?? ""),
+  name: drawn(p.name),
+  username: drawn(p.username ?? ""),
   password: !!p.password,
   totp: !!p.totp,
 });

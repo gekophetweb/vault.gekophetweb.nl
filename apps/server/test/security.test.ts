@@ -70,7 +70,7 @@ describe("per-network limits (fifth review)", () => {
 });
 
 describe("lockout", () => {
-  it("5 wrong passwords lock the account: the right password then gets 423 with retryAfter; 61 s later it works and resets", async () => {
+  it("5 wrong passwords lock the account: the right password then gets 423 with retryAfter; 61 s later it works, and the wrong ones still count", async () => {
     const s = setup(db);
     const { authKey } = await registerAndVerify(s);
     for (let i = 0; i < 5; i++) {
@@ -85,9 +85,13 @@ describe("lockout", () => {
 
     s.now.t += 61_000;
     await loginOk(s, authKey);
-    expect(await db.sql`select 1 from login_attempts`).toHaveLength(0);
-    // Counter was reset: four more failures do not lock.
-    s.now.t += 61_000;
+    // A count that started over would tell others on this network of the sign-in (fifteenth round). It locks nobody out by itself.
+    expect(await db.sql`select failed, locked_until from login_attempts`).toEqual([{ failed: 5, locked_until: null }]);
+    await loginOk(s, authKey);
+    expect((await s.post("/api/auth/login", loginBody(WRONG))).status).toBe(401);
+    expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(423);
+    // A day after the last wrong one it starts over: four more failures do not lock.
+    s.now.t += 25 * 3_600_000;
     for (let i = 0; i < 4; i++) await s.post("/api/auth/login", loginBody(WRONG));
     expect((await s.post("/api/auth/login", loginBody(authKey))).status).toBe(200);
   });

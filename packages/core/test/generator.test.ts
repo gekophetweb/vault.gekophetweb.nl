@@ -132,7 +132,7 @@ describe("estimateStrength", () => {
     expect(estimateStrength(generatePassword()).label).toBe("very strong");
   });
   it("computes bits from pool size", () => {
-    expect(estimateStrength("abcd").bits).toBeCloseTo(4 * Math.log2(26), 6);
+    expect(estimateStrength("hxqd").bits).toBeCloseTo(4 * Math.log2(26), 6);
     expect(estimateStrength("aB1!").bits).toBeCloseTo(4 * Math.log2(26 + 26 + 10 + 25), 6);
     expect(estimateStrength("é").bits).toBeCloseTo(Math.log2(33), 6);
   });

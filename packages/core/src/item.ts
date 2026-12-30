@@ -3,6 +3,7 @@ import { decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } fro
 import { DecryptError } from "./crypto/errors.js";
 import { UnsupportedPayloadError, VaultError } from "./errors.js";
 import { fromUtf8, utf8 } from "./crypto/encoding.js";
+import { wrongInList } from "./first-wrong.js";
 import { TotpConfigSchema } from "./totp/schema.js";
 
 export const MAX_PASSWORD_HISTORY = 10;
@@ -264,7 +265,7 @@ export function decodePayload(plaintext: Uint8Array): ItemPayload {
     if (typeof v === "number" && v > 1) throw new UnsupportedPayloadError("item payload version is newer than this client supports");
     if (type !== undefined && type !== "login") throw new UnsupportedPayloadError("unsupported item type");
   }
-  if (nestedTooDeep(json)) throw new DecryptError("invalid payload");
+  if (nestedTooDeep(json) || wrongInList(ItemPayloadSchema, json)) throw new DecryptError("invalid payload");
   const parsed = ItemPayloadSchema.safeParse(json);
   if (!parsed.success) throw new DecryptError("invalid payload");
   return dropLargeUnknown(parsed.data);

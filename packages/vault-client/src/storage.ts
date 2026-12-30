@@ -28,9 +28,11 @@ type StateWrite = {
 /**
  * A local write not yet confirmed by the server. `baseRevision` is the server revision the write
  * was made against (null for a create); deletes and restores carry it for information only.
+ * `repair`: this device puts back a copy it held; the user didn't make it. It never goes over a refused save they did make
+ * (Vault.ownRefused). Absent in caches written before it.
  */
 export type PendingWrite =
-  | { op: "putItem"; id: string; body: PutItemBody; baseRevision: number | null; queuedAt: string }
+  | { op: "putItem"; id: string; body: PutItemBody; baseRevision: number | null; queuedAt: string; repair?: true }
   | { op: "putFolder"; id: string; body: PutFolderBody; baseRevision: number | null; queuedAt: string }
   | StateWrite;
 
@@ -264,9 +266,9 @@ export type CachedTeams = {
   checkLevels?: { teamId: string; userId?: string; misses: number }[];
   /**
    * When this device took each team's first key (the root of the keys it holds now), to tell a key
-   * taken after a reset anchor from one held before it. Absent: before any reset.
+   * taken after a reset anchor from one held before it. Absent: before any reset. `onTrust`: see TeamSpace.takenOnTrust.
    */
-  trustedAt?: { teamId: string; at: string }[];
+  trustedAt?: { teamId: string; at: string; onTrust?: true }[];
   /**
    * The real anchor (`v:h`) each team's held keys were last verified against (TeamSpace.checkedAnchor).
    * Absent in caches written before it: the keys are checked again.

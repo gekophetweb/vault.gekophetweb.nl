@@ -47,7 +47,7 @@ export const KNOWN_NETWORK_DAYS = 90;
 
 /**
  * Failures are tracked per email, not per user, so unknown emails are counted exactly like known ones. Only an HMAC of the
- * email is stored. *Accepted limit:* the email-wide lock can still tell who has an account. A sign-in starts its count over,
+ * email is stored. *Accepted limit:* the email-wide lock can still tell who has an account. A sign-in starts that count over,
  * and never waits for it on a network the owner uses, which only happens where there is an account. Seeing that takes
  * enough wrong tries to lock the address (security review 2026-12-25, ninth round, finding 5).
  */
@@ -65,14 +65,15 @@ export async function lockedFor(db: Db, hash: string, now: Date): Promise<number
   return Math.ceil((row.lockedUntil.getTime() - now.getTime()) / 1000);
 }
 
-export type Reservation = { failed: number; tookLock: boolean };
+/** `at`: when it was counted; `before`: when the one before it was. */
+export type Reservation = { failed: number; tookLock: boolean; at: Date; before: string | null };
 
 /**
  * Atomically checks the lock and counts one attempt, in a single statement before any password
  * work. Returns null when the email is locked (nothing is counted). Otherwise the attempt is
  * counted as a failure up front; the 5th and every later one sets the lock (60 s, doubling, max
- * 1 h) at once, so of many concurrent attempts at most one gets through. A success deletes the row
- * (`clearFailures`); an attempt that is not a failure is given back with `releaseAttempt`.
+ * 1 h) at once, so of many concurrent attempts at most one gets through. An attempt that is not a failure is given back
+ * with `releaseAttempt`; a success does that too, or deletes the row (`clearFailures`, see `clearAttempts`).
  */
 export async function reserveAttempt(db: Db, hash: string, now: Date, lockAfter = LOCK_AFTER): Promise<Reservation | null> {
   const nowTs = sql`${now.toISOString()}::timestamptz`;
@@ -91,23 +92,36 @@ export async function reserveAttempt(db: Db, hash: string, now: Date, lockAfter 
       },
       setWhere: sql`${loginAttempts.lockedUntil} is null or ${loginAttempts.lockedUntil} <= ${nowTs}`,
     })
-    .returning({ failed: loginAttempts.failed, lockedUntil: loginAttempts.lockedUntil });
+    .returning({
+      failed: loginAttempts.failed,
+      lockedUntil: loginAttempts.lockedUntil,
+      // A subquery here still sees the row as it was before this statement.
+      before: sql<string | null>`(select was.last_failed_at::text from login_attempts was where was.email_hash = ${hash})`,
+    });
   const row = rows[0];
   if (!row) return null;
-  return { failed: row.failed, tookLock: row.lockedUntil !== null && row.lockedUntil.getTime() > now.getTime() };
+  return { failed: row.failed, tookLock: row.lockedUntil !== null && row.lockedUntil.getTime() > now.getTime(), at: now, before: row.before };
 }
 
-/** Gives back a reserved attempt that turned out not to be a failure (and the lock it set, if any). */
-export async function releaseAttempt(db: Db, hash: string, tookLock: boolean): Promise<void> {
+/**
+ * Gives back a reserved attempt that turned out not to be a failure (and the lock it set, if any). Also its time: the count
+ * would otherwise start over later than without it, which someone on the same network could see (security audit 2026-12-29,
+ * fifteenth round).
+ */
+export async function releaseAttempt(db: Db, hash: string, r: Reservation): Promise<void> {
   await db.orm
     .update(loginAttempts)
     .set({
       failed: sql`greatest(${loginAttempts.failed} - 1, 0)`,
-      ...(tookLock ? { lockedUntil: null } : {}),
+      ...(r.tookLock ? { lockedUntil: null } : {}),
+      lastFailedAt: sql`case when ${loginAttempts.lastFailedAt} = ${r.at.toISOString()}::timestamptz then coalesce(${r.before}::timestamptz, ${loginAttempts.lastFailedAt}) else ${loginAttempts.lastFailedAt} end`,
     })
     .where(eq(loginAttempts.emailHash, hash));
   await db.orm.delete(loginAttempts).where(and(eq(loginAttempts.emailHash, hash), lte(loginAttempts.failed, 0)));
 }
+
+/** One another counter refused: given back, but not its time. Who goes on trying didn't rest for DECAY_HOURS. */
+const refusedToo = (r: Reservation): Reservation => ({ ...r, before: null });
 
 export async function clearFailures(db: Db, hash: string): Promise<void> {
   await db.orm.delete(loginAttempts).where(eq(loginAttempts.emailHash, hash));
@@ -189,7 +203,7 @@ export async function rememberNetwork(tx: Tx, userId: string, pair: string, now:
  * they never heard of it again (security review 2026-12-25, eighth round). Not `own`, the network of the session that
  * did it. Only the mail: the network stays exempt from the email-wide lock, or this could lock the owner out.
  */
-export async function mailAgainFor(tx: Tx, networks: (string | null)[], own: string | null): Promise<void> {
+export async function mailAgainFor(tx: Tx | Db["orm"], networks: (string | null)[], own: string | null): Promise<void> {
   const hashes = [...new Set(networks)].filter((n): n is string => n !== null && n !== own);
   if (hashes.length > 0) await tx.update(loginKnownNetworks).set({ mailAgain: true }).where(inArray(loginKnownNetworks.pairHash, hashes));
 }
@@ -262,12 +276,12 @@ export async function reserveAttempts(
   if (opts.emailWide === false || (await isKnownNetwork(db, keys.pair, now))) return { held: { keys, pair, site: null, email: null } };
   const site = keys.site ? await reserveAttempt(db, keys.site, now, LOCK_AFTER_SITE) : null;
   if (keys.site && !site) {
-    await releaseAttempt(db, keys.pair, pair.tookLock);
+    await releaseAttempt(db, keys.pair, refusedToo(pair));
     return { locked: (await lockedFor(db, keys.site, now)) ?? 1 };
   }
   const refused = async (locked: number) => {
-    await releaseAttempt(db, keys.pair, pair.tookLock);
-    if (keys.site && site) await releaseAttempt(db, keys.site, site.tookLock);
+    await releaseAttempt(db, keys.pair, refusedToo(pair));
+    if (keys.site && site) await releaseAttempt(db, keys.site, refusedToo(site));
     return { locked };
   };
   // Also one that is over its own lock: it counts again in every new week, or it would go on unseen in all of them.
@@ -286,19 +300,28 @@ export async function reserveAttempts(
   return { held: { keys, pair, site, email } };
 }
 
+/** The counters the owner shares with everyone behind the same address, or in the same IPv6 site. */
+async function releaseShared(db: Db, h: HeldAttempt): Promise<void> {
+  await releaseAttempt(db, h.keys.pair, h.pair);
+  if (h.keys.site && h.site) await releaseAttempt(db, h.keys.site, h.site);
+}
+
 /** Gives back an attempt that was not a failure, on every counter it was counted on. */
 export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
-  await releaseAttempt(db, h.keys.pair, h.pair.tookLock);
-  if (h.keys.site && h.site) await releaseAttempt(db, h.keys.site, h.site.tookLock);
+  await releaseShared(db, h);
   if (h.email) {
-    await releaseAttempt(db, h.keys.email, h.email.tookLock);
+    await releaseAttempt(db, h.keys.email, h.email);
     await returnShare(db, h.keys);
   }
 }
 
-/** A success: the counters start over, but for the week's total (see EMAIL_WEEK_MS). */
-export async function clearAttempts(db: Db, keys: LockKeys): Promise<void> {
-  await clearFailures(db, keys.pair);
-  if (keys.site) await clearFailures(db, keys.site);
-  await clearFailures(db, keys.email);
+/**
+ * A success: the email-wide counter starts over, but not the week's total (see EMAIL_WEEK_MS). The counters shared with others
+ * on this network don't either: with four wrong tries before a sign-in and two after it, one of them saw that the address has
+ * an account and that its owner just signed in (security audit 2026-12-29, fifteenth round). So the owner's own mistakes count
+ * until DECAY_HOURS after the last.
+ */
+export async function clearAttempts(db: Db, h: HeldAttempt): Promise<void> {
+  await releaseShared(db, h);
+  await clearFailures(db, h.keys.email);
 }

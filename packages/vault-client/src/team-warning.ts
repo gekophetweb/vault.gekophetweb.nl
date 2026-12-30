@@ -1,5 +1,6 @@
 import { KEYS_LEFT_BEHIND_MESSAGE, REMOVED_BACK_MESSAGE, REMOVED_MEMBER_BACK } from "./rotation.js";
 import { ROSTER_UNTRUSTED } from "./roster-trust.js";
+import { looksLike, quotedName } from "./shown-name.js";
 import { TEAM_KEY_ANCHOR_MISMATCH, TEAM_KEY_UNTRUSTED, TEAM_TRUST_CONFLICT } from "./team-space.js";
 
 /** What the apps call a team of `VaultAccount.closedWarnings`: its name isn't known here. */
@@ -36,4 +37,4 @@ export function teamWarnings(t: { lastError?: { code: string; message: string } 
 
 /** A team got another name: its admin can take that of another team of the user (security audit 2026-12-28, thirteenth round). */
 const renamedMessage = (from: string): string =>
-  `This team was called “${from.length > 100 ? `${from.slice(0, 100)}…` : from}” until an admin changed its name. Check that it's the team you mean before you save something in it.`;
+  `${looksLike(from) === "" ? "This team had a name that shows nothing until an admin changed it." : `This team was called “${quotedName(from)}” until an admin changed its name.`} Check that it's the team you mean before you save something in it.`;

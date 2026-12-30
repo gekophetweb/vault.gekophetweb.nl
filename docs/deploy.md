@@ -177,6 +177,11 @@ Every run then exits with an error, also when the tag is on a version that is in
 below it. `--rebuild` still rebuilds what is installed, and then exits with that error. If you didn't push the tag
 yourself, someone else can push to the repository.
 
+It is an error too when a release that was here before is gone from GitHub and no newer one is there. Push the tag again from the
+PC that made it, or remove `.git/vault-release` on the server if you withdrew that release yourself. A release that was removed
+before the script ever came by goes unnoticed, so look at the version in the web app the day after each release. The web app
+only shows the name of a tag with a valid signature, and otherwise the commit.
+
 ### PostgreSQL major versions
 
 `db` follows `postgres:latest`. Minor releases just apply on the next `up`. A new **major** release (say 19
@@ -195,7 +200,8 @@ docker compose up -d --build
 password hashes included), and checks that every table has the same row count before it reports success. The
 old data stays on the volume (in `<old major>/docker`) for rollback. Once the upgraded stack works, the script's
 last lines give the command that removes it. On any failure it removes the half-built new cluster and leaves the
-old data as it was, so you can fix the cause and run it again. The same command upgrades a dev volume
+old data as it was, so you can fix the cause and run it again. When it is cut off (a reboot, a dropped connection), just run it
+again: the new data only gets its real name at the very end, and until then `db` refuses to start on the volume. The same command upgrades a dev volume
 (`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
 
 ## Signed member lists (release A, then release B)
@@ -265,8 +271,9 @@ The user reloads the page and unlocks (or signs in again) to see the Admin link.
 14 daily dumps and 8 weekly dumps (Sunday's dump is copied to `weekly/`). A dump is written to a temp file and
 renamed only when it is complete. A failed dump is retried up to 5 times, 5 minutes apart; after that it logs
 `GIVING UP ... NO BACKUP` and tries again the next day. The container's healthcheck turns **unhealthy** when the
-newest daily dump is older than 26 hours, so check `docker compose ps` now and then (or watch it with your
-monitoring).
+newest daily dump is older than 26 hours or the last weekly copy failed (a full disk, mostly; the next day's dump is then
+tried), so check `docker compose ps` now and then (or watch it with your monitoring). `sh docker/backup-test.sh` tests this
+and the restore below on a throwaway database.
 
 They live in the `backups` volume:
 
@@ -303,8 +310,9 @@ sync epoch, so every client that synced before the restore replaces its cache an
 signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
 and are sent after the next sign-in).
 
-Fill in the dump in the second block, in both places. The app only starts again when every step worked; when one fails,
-leave it stopped, fix the cause and run the second block again:
+Fill in the dump in the second block, in both places. It first reads the whole dump, so one that was cut short stops it before
+the database is dropped. The app only starts again when every step worked; when one fails, leave it stopped, fix the cause and
+run the second block again:
 
 ```sh
 docker compose stop app cloudflared
@@ -313,7 +321,7 @@ docker compose exec db sh -c 'ls -l /backups/daily /backups/weekly /backups/manu
 
 ```sh
 docker compose exec db sh -c '
-  test -s /backups/daily/<file>.dump &&
+  pg_restore -f /dev/null /backups/daily/<file>.dump &&
   psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
     -c "drop database if exists \"$POSTGRES_DB\" with (force)" \
     -c "create database \"$POSTGRES_DB\"" &&

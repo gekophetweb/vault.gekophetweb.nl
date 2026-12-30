@@ -335,9 +335,14 @@ export const items = pgTable(
     nextAt: ts("next_at"),
     /**
      * Team items: the size it counted for before `created_by` made it bigger, or the biggest someone else saved since: what
-     * keeps its room when they leave the team. Null when nobody else made it (or that isn't known, from before this column).
+     * keeps its room when they leave the team. Null when nobody else saved it (or that isn't known, from before this column).
      */
     othersSize: integer("others_size"),
+    /**
+     * When its content was last saved. Not `updated_at`, which the trash, a restore, a move of its folder and every key change
+     * set too: that made content of long ago look new (security audit 2026-12-29, fifteenth round).
+     */
+    contentAt: ts("content_at").notNull().defaultNow(),
     wrappedItemKey: text("wrapped_item_key").notNull(),
     payloadEnc: text("payload_enc").notNull(),
     revision: bigint("revision", { mode: "number" }).notNull(),

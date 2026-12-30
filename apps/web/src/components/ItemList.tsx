@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Mous
 import { Link, useNavigate } from "react-router-dom";
 import { compareNames } from "@vault/core";
 import type { DecryptedItem, UnsupportedItem } from "@vault/vault-client";
-import { hidesHost, urlHost } from "@vault/vault-client";
+import { drawn, hidesHost, urlHost } from "@vault/vault-client";
 import { copyWithAutoClear } from "../clipboard";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { endDrag, startDrag } from "./dnd";
@@ -71,8 +71,11 @@ export const itemPath = (id: string) => `/vault/item/${id}`;
 
 function subtitle(i: DecryptedItem): string {
   const host = i.payload.urls[0] ? urlHost(i.payload.urls[0].url) : "";
-  return [i.payload.username, host].filter(Boolean).join(", ");
+  return [drawn(i.payload.username ?? ""), drawn(host)].filter(Boolean).join(", ");
 }
+
+/** An item's name as lists show it. */
+export const itemName = (i: DecryptedItem): string => drawn(i.payload.name) || "Untitled";
 
 /** A stored URL as a link to open, or null when it isn't a web address (no javascript: and the like). */
 export function webHref(url: string): string | null {
@@ -291,7 +294,7 @@ export function ItemList({
     const out: MenuEntry[] = [];
 
     if (m.view === "move" && actions?.onMove) {
-      out.push({ kind: "heading", label: `Move ${many ? plural(targets.length, "item") : `"${targets[0]!.payload.name || "Untitled"}"`} to` });
+      out.push({ kind: "heading", label: `Move ${many ? plural(targets.length, "item") : `"${itemName(targets[0]!)}"`} to` });
       const here = targets.every((t) => t.folderId === targets[0]!.folderId) ? targets[0]!.folderId : undefined;
       out.push({ kind: "item", label: "No folder", disabled: here === null, onSelect: choose(() => actions.onMove!(m.ids, null)) });
       for (const f of actions.moveTargets ?? []) {
@@ -405,7 +408,7 @@ export function ItemList({
                   <span className="item-folder-caret" aria-hidden="true">
                     {r.collapsed ? "▸" : "▾"}
                   </span>
-                  <span className="item-folder-name">{f.name}</span>{" "}
+                  <span className="item-folder-name">{drawn(f.name)}</span>{" "}
                   <span className="count">{r.count}</span>
                 </button>
               </li>
@@ -422,7 +425,7 @@ export function ItemList({
             <input
               type="checkbox"
               className="item-check"
-              aria-label={`Select ${i.payload.name || "Untitled"}`}
+              aria-label={`Select ${itemName(i)}`}
               checked={picked.has(key)}
               onClick={(e) => toggle(key, e.shiftKey)}
               onChange={() => {
@@ -453,7 +456,7 @@ export function ItemList({
               </span>
               <span className="item-text">
                 <span className="item-name">
-                  {i.payload.name || "Untitled"}
+                  {itemName(i)}
                   {i.payload.favorite && (
                     <span className="fav" role="img" aria-label="Favourite">
                       ★

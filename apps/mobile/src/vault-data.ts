@@ -1,5 +1,5 @@
 import { VaultError, compareNames, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, drawn, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -225,7 +225,7 @@ export class VaultData {
   folders(choice: VaultChoice): FolderRow[] {
     const out: FolderRow[] = [];
     for (const [id, s] of this.chosen(choice)) {
-      for (const f of s.vault.folders()) if (f.deletedAt === null) out.push({ id: f.id, name: f.name, parentId: f.parentId, vault: id });
+      for (const f of s.vault.folders()) if (f.deletedAt === null) out.push({ id: f.id, name: drawn(f.name), parentId: f.parentId, vault: id });
     }
     return out;
   }

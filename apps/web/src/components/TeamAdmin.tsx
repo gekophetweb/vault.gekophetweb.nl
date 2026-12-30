@@ -4,6 +4,7 @@ import type { TeamView, VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { Block } from "../routes/settings-security";
 import { useVaultView } from "../session-context";
+import { itemName } from "./ItemList";
 
 type Members = Awaited<ReturnType<VaultAccount["members"]>>;
 
@@ -153,7 +154,7 @@ export function PasswordsToChange({ account, team, pending }: { account: VaultAc
           <p className="notice notice-warn">{removalNotice(r.email)}</p>
           <ul className="device-list">
             {r.todo.map((itemId) => {
-              const name = live.get(itemId)!.payload.name || "Untitled";
+              const name = itemName(live.get(itemId)!);
               return (
                 <li key={itemId}>
                   <span>{name}</span>

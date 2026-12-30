@@ -1,6 +1,7 @@
 import { ApiError, type FolderDto, type ItemDto } from "@vault/api-client";
 import { VaultError, assertKdfParams, countOf, deriveLoginKeys, latestCount, openAccountKey, openUserKeys, rekeyFolderName, rekeyItem, toB64url, utf8, type KdfParams } from "@vault/core";
 import type { AccountApi } from "./account.js";
+import { losesSave } from "./saves.js";
 import { personalCrypto } from "./space.js";
 import { PERSONAL_SPACE, type CachedVault, type DroppedRow, type PendingWrite, type VaultStorage } from "./storage.js";
 
@@ -85,20 +86,38 @@ export async function moveCacheToNewKey(
 
 /**
  * The items of `cache` (and those of a key change before this one) that either key opens, sealed under `newKey`; `closed`:
- * how many neither does.
+ * how many neither does. Of an item in both, the one from before stays, unless what came since is a later save built on it:
+ * the vault can have locked before it was compared, and then the last good copy went for junk (security audit 2026-12-29,
+ * fifteenth round).
  */
 async function formerItems(cache: CachedVault, oldKey: Uint8Array | null, newKey: Uint8Array): Promise<{ former: ItemDto[]; closed: number }> {
-  const out: ItemDto[] = [];
-  const held = new Map([...(cache.former ?? []), ...cache.items].map((r) => [r.id, r]));
-  for (const i of held.values()) {
+  const move = async (i: ItemDto): Promise<ItemDto | null> => {
     for (const key of [oldKey, newKey]) {
       const enc = key && (await rekeyItem(key, newKey, i.id, i.wrappedItemKey, i.payloadEnc).catch(() => null));
-      if (!enc) continue;
-      out.push(key === newKey ? i : { ...i, ...enc });
-      break;
+      if (enc) return key === newKey ? i : { ...i, ...enc };
     }
+    return null;
+  };
+  const out = new Map<string, ItemDto>();
+  for (const i of cache.former ?? []) {
+    const moved = await move(i);
+    if (moved) out.set(i.id, moved);
   }
-  return { former: out, closed: held.size - out.length };
+  const crypto = personalCrypto(newKey);
+  try {
+    const read = (i: ItemDto) => crypto.decryptItem(i.id, i.wrappedItemKey, i.payloadEnc).catch(() => null);
+    for (const i of cache.items) {
+      const moved = await move(i);
+      if (!moved) continue;
+      const before = out.get(i.id);
+      const [was, now] = before ? [await read(before), await read(moved)] : [null, null];
+      if (!was || (now && !losesSave(was, now))) out.set(i.id, moved);
+    }
+  } finally {
+    crypto.wipe();
+  }
+  const ids = new Set([...(cache.former ?? []), ...cache.items].map((i) => i.id));
+  return { former: [...out.values()], closed: ids.size - out.size };
 }
 
 /** The save counts of every server row in `cache`, and of those it dropped before; `unread`: some row opened under neither key. */

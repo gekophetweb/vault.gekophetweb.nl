@@ -132,7 +132,7 @@ describe("VaultData", () => {
 
   it("tells two of the same name apart, and keeps the vault's own name for a rename", () => {
     const d = setup(new FakeAccount(new FakeVault([]), [{ id: "p", name: "Hobby", since: "2026-12-12", unverified: false, kind: "personal", vault: new FakeVault([]) }]));
-    expect(d.vaultOptions()[1]).toEqual({ id: "p", name: "Hobby (since 2026-12-12)", ownName: "Hobby", kind: "vault" });
+    expect(d.vaultOptions()[1]).toEqual({ id: "p", name: "(since 2026-12-12) Hobby", ownName: "Hobby", kind: "vault" });
   });
 
   it("a team to confirm or to check says since when the user has it, like everywhere (security audit 2026-12-28, fourteenth round)", () => {
@@ -141,10 +141,10 @@ describe("VaultData", () => {
     acc.signedRosters = true;
     acc.teamsAwaitingReconfirm = () => ["2"];
     const d = setup(acc);
-    expect(d.teamsToConfirm()).toEqual([{ id: "1", name: "Family (since 2026-12-11)", rejoined: false }]);
-    expect(d.teamsToCheck().map((t) => t.name)).toEqual(["Family (since 2026-12-12)"]);
-    expect(d.teamsAwaitingReconfirm()).toEqual([{ id: "2", name: "Family (since 2026-12-12)" }]);
-    expect(d.syncStatus().error).toContain("Removing someone from Family (since 2026-12-13) isn't finished");
+    expect(d.teamsToConfirm()).toEqual([{ id: "1", name: "(since 2026-12-11) Family", rejoined: false }]);
+    expect(d.teamsToCheck().map((t) => t.name)).toEqual(["(since 2026-12-12) Family"]);
+    expect(d.teamsAwaitingReconfirm()).toEqual([{ id: "2", name: "(since 2026-12-12) Family" }]);
+    expect(d.syncStatus().error).toContain("Removing someone from (since 2026-12-13) Family isn't finished");
   });
 
   it("orders My vault, personal vaults by name, then teams by name", () => {
@@ -215,6 +215,12 @@ describe("VaultData", () => {
   it("folders of the choice, without deleted ones, each with its vault", () => {
     expect(data.folders("personal")).toEqual([{ id: "f1", name: "Work", parentId: null, vault: "personal" }]);
     expect(data.folders("all").map((f) => f.id)).toEqual(["f1", "tf"]);
+  });
+
+  // Security audit 2026-12-29, fifteenth round, finding 4.
+  it("folders have no more of their name than a list draws", () => {
+    const vault = new FakeVault([], [{ id: "f", name: "x".repeat(40_000), parentId: null, deletedAt: null }]);
+    expect(setup(new FakeAccount(vault)).folders("personal").map((x) => x.name)).toEqual([`${"x".repeat(150)}…`]);
   });
 
   it("item looks one up by vault and id", () => {

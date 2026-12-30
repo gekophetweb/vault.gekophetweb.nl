@@ -12,7 +12,7 @@ beforeEach(() => {
 });
 
 const day = new Date().toISOString().slice(0, 10);
-const dated = (name: string) => expect.stringMatching(new RegExp(`${name} \\(since ${day}, [0-9a-f]{4}\\)$`, "u"));
+const dated = (name: string, before = "") => expect.stringMatching(new RegExp(`^${before}\\(since ${day}, [0-9a-f]{4}\\) ${name}$`, "u"));
 
 describe("teams whose names look the same", () => {
   it.each([
@@ -30,7 +30,7 @@ describe("teams whose names look the same", () => {
     await userEvent.click(screen.getByRole("button", { name: "Move to team…" }));
     const form = (await screen.findByRole("heading", { name: /^Move to a/ })).closest("form")!;
     const labels = [...within(form).getByLabelText<HTMLSelectElement>("Team").options].slice(1).map((o) => o.text);
-    expect(labels.sort()).toEqual([dated("^Team: Family"), dated(`^Team: ${seen}`)].sort((a, b) => String(a).localeCompare(String(b))));
+    expect(labels).toEqual(expect.arrayContaining([dated("Family", "Team: "), dated(seen, "Team: ")]));
     expect(new Set(labels).size).toBe(2);
     w.session.dispose();
   });
@@ -43,15 +43,15 @@ describe("teams whose names look the same", () => {
     const list = (await screen.findByRole("heading", { name: "Your teams" })).parentElement!;
     const names = within(list).getAllByRole("listitem").map((li) => li.querySelector("strong")!.textContent);
     expect(names).toHaveLength(2);
-    for (const n of names) expect(n).toEqual(dated("^F.mily"));
+    for (const n of names) expect(n).toEqual(dated("F.mily"));
     view.unmount();
     renderAt(w.session, `/teams/${other}/settings`);
     const title = await screen.findByRole("heading", { level: 1 });
-    expect(title.textContent).toEqual(dated("^F\u0430mily"));
+    expect(title.textContent).toEqual(dated("F\u0430mily"));
     expect(screen.getByDisplayValue("F\u0430mily")).toBeTruthy();
     const asked = vi.spyOn(window, "confirm").mockReturnValue(false);
     await userEvent.click(screen.getByRole("button", { name: /^Leave/ }));
-    expect(asked.mock.calls[0]![0]).toMatch(/^Leave F\u0430mily \(since /);
+    expect(asked.mock.calls[0]![0]).toMatch(/^Leave \(since .*\) F\u0430mily\?/);
     w.session.dispose();
   });
 });

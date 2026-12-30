@@ -680,7 +680,7 @@ async function countedTotpGate(
   if (!gate) {
     // The owner's correct code starts the count over only while no lock was reached: guesses that already reached it
     // (someone else's) keep their doubling, and only this attempt is given back.
-    if (r.failed > LOCK_AFTER) await releaseAttempt(deps.db, key, r.tookLock);
+    if (r.failed > LOCK_AFTER) await releaseAttempt(deps.db, key, r);
     else await clearFailures(deps.db, key);
     return null;
   }
