@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Modal, Pressable, Text, View } from "react-native";
-import type { ItemRow } from "../views";
+import { drawn, type ItemRow } from "../views";
 import { useClipboard } from "./clipboard-context";
 import { useSession } from "./session-context";
 import { SIZES, useTheme } from "./theme";
@@ -12,7 +12,8 @@ type Action = { label: string; run: () => void };
  * button for a menu that says exactly what each copy copies.
  */
 export function ItemRowView({ row, showVault, onOpen }: { row: ItemRow; showVault: boolean; onOpen: () => void }) {
-  const { name, username, password, totp } = row.payload;
+  const { username, password, totp } = row.payload;
+  const name = drawn(row.payload.name);
   const { session } = useSession();
   const guard = useClipboard();
   const t = useTheme();
@@ -48,7 +49,7 @@ export function ItemRowView({ row, showVault, onOpen }: { row: ItemRow; showVaul
           <View style={{ flexDirection: "row", gap: 4 }}>
             {username ? (
               <Text numberOfLines={1} style={{ flexShrink: 1, color: t.ink2, fontSize: SIZES.small }}>
-                {username}
+                {drawn(username)}
               </Text>
             ) : null}
             {username && showVault ? (

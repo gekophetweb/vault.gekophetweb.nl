@@ -344,6 +344,11 @@ export class SpaceListSync {
     return this.vouch === "unvouched";
   }
 
+  /** True while this device, or the one that confirmed it, only took itself for the account's first one (`endSelfVouch`). */
+  selfVouched(): boolean {
+    return this.selfVouchedAt !== null;
+  }
+
   /** The device vouching state (see `VouchState`). */
   vouchState(): VouchState {
     return this.vouch;
@@ -797,6 +802,23 @@ export class SpaceListSync {
     if (seq <= this.teamListFloor(id)) return;
     const mark = TEAM_LIST_FLOOR_PREFIX + id;
     this.addOpaque(mark, nextVaultRekey(this.list.opaque?.[mark], seq, this.now()));
+  }
+
+  /**
+   * This device held key `v` of `id` under the account key that was replaced elsewhere, so whoever had that one may know it.
+   * The change says so too, but only as far as the device that made it was shown the vault: a server can show a new device
+   * an older list, or none (security audit 2026-12-29, fifteenth round). Nothing goes up for it here: the list waits for
+   * the account's own (`outdate`), and goes up after the merge if that one says less. Hence the entry's own time, which is
+   * older than the change's.
+   */
+  noteHeldBefore(id: string, v: number): void {
+    const entry = this.list.entries[id];
+    if (!entry || (entry.kind !== "personal" && entry.state !== "known")) return;
+    const mark = (entry.kind === "personal" ? VAULT_REKEY_PREFIX : TEAM_REKEY_PREFIX) + id;
+    const there = this.list.opaque?.[mark];
+    if (v <= vaultRekeyVersion(there)) return;
+    const raw = vaultRekeyVersion(there) > 0 ? { ...(there as object), v } : { v, at: entry.at };
+    this.list = { ...this.list, opaque: { ...this.list.opaque, [mark]: raw } };
   }
 
   /** Records that the keys of the personal vault `id` up to version `v` may be known to someone else. */

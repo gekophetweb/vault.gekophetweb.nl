@@ -1,14 +1,15 @@
 import { useMemo, useState } from "react";
 import { compareNames } from "@vault/core";
-import type { DecryptedItem } from "@vault/vault-client";
+import { drawn, type DecryptedItem } from "@vault/vault-client";
+import { itemName } from "./ItemList";
 import { linkableItems, rowProblems, sameService, type LinkChoice, type LinkRow } from "../totp-link";
 
 const OTHER = "other";
 
 const itemLabel = (i: DecryptedItem) =>
-  `${i.payload.name || "Untitled"}${i.payload.username ? ` (${i.payload.username})` : ""}${i.payload.totp ? " · has a code" : ""}`;
+  `${itemName(i)}${i.payload.username ? ` (${drawn(i.payload.username)})` : ""}${i.payload.totp ? " · has a code" : ""}`;
 
-const accountLabel = (r: LinkRow) => `${r.payload.name}${r.payload.username ? ` (${r.payload.username})` : ""}`;
+const accountLabel = (r: LinkRow) => `${drawn(r.payload.name)}${r.payload.username ? ` (${drawn(r.payload.username)})` : ""}`;
 
 const toValue = (c: LinkChoice) => (c.kind === "link" ? `item:${c.itemId}` : c.kind);
 
@@ -55,8 +56,8 @@ export function LinkAccounts({
         return (
           <li key={n}>
             <div className="link-account">
-              <strong>{r.payload.name}</strong>
-              {r.payload.username && <span className="hint">{r.payload.username}</span>}
+              <strong>{drawn(r.payload.name)}</strong>
+              {r.payload.username && <span className="hint">{drawn(r.payload.username)}</span>}
             </div>
             <div className="link-choice">
               <select

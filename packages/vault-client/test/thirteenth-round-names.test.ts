@@ -42,7 +42,7 @@ describe("a team that gets the name of another one", () => {
     for (const [name, seen] of [["Family", "Family"], [" fam\u200bily", "family"], ["F\u00adamily\u2060", "Family"]] as const) {
       await w.b.rename(w.contractors, name);
       await w.a.sync();
-      expect(w.shown(w.a)).toEqual({ [w.family]: "Family (since 2026-12-01)", [w.contractors]: `${seen} (since 2026-12-12)` });
+      expect(w.shown(w.a)).toEqual({ [w.family]: "(since 2026-12-01) Family", [w.contractors]: `(since 2026-12-12) ${seen}` });
       expect(w.a.team(w.contractors)!.name).toBe(name);
     }
   });
@@ -50,10 +50,10 @@ describe("a team that gets the name of another one", () => {
   it("two the user has since the same day are still told apart", async () => {
     const w = await twoTeams();
     const other = await w.a.createTeam("Contractors");
-    const names = Object.values(w.shown(w.a)).filter((n) => n.startsWith("Contractors"));
+    const names = Object.values(w.shown(w.a)).filter((n) => n.endsWith("Contractors"));
     expect(names).toHaveLength(2);
     expect(new Set(names).size).toBe(2);
-    for (const n of names) expect(n).toMatch(/^Contractors \(since 2026-12-12, [0-9a-f]{4}\)$/);
+    for (const n of names) expect(n).toMatch(/^\(since 2026-12-12, [0-9a-f]{4}\) Contractors$/);
     void other;
   });
 

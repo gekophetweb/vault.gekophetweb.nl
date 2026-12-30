@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
-import type { DecryptedFolder } from "@vault/vault-client";
+import { drawn, type DecryptedFolder } from "@vault/vault-client";
 import { compareFolderNames } from "@vault/core";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { canDrop, canMoveFolders, currentDrag, endDrag, startDrag, topFolders, type Drag } from "./dnd";
@@ -73,7 +73,7 @@ export function subtreeIds(node: FolderNode): string[] {
 
 /** Flattened, indented options for a "Move to" select. */
 export function folderOptions(folders: readonly DecryptedFolder[]): { id: string; label: string }[] {
-  return flatten(buildTree(folders)).map((n) => ({ id: n.id, label: `${"  ".repeat(Math.min(n.depth, MAX_NESTING))}${n.name}` }));
+  return flatten(buildTree(folders)).map((n) => ({ id: n.id, label: `${"  ".repeat(Math.min(n.depth, MAX_NESTING))}${drawn(n.name)}` }));
 }
 
 export const COLLAPSED_FOLDERS_KEY = "vault.collapsedFolders";
@@ -302,7 +302,7 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
     const ids = m.ids.filter((id) => folders.some((f) => f.id === id));
     if (ids.length === 0) return [];
     const many = ids.length > 1;
-    const what = many ? plural(ids.length, "folder") : `"${nameOf(ids[0]!)}"`;
+    const what = many ? plural(ids.length, "folder") : `"${drawn(nameOf(ids[0]!))}"`;
 
     if (m.view === "move" && onMoveFolders) {
       out.push({ kind: "heading", label: `Move ${what} to` });
@@ -394,7 +394,7 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
                 <button
                   type="button"
                   className="folder-toggle"
-                  aria-label={`${collapsed.has(n.id) ? "Expand" : "Collapse"} ${n.name}`}
+                  aria-label={`${collapsed.has(n.id) ? "Expand" : "Collapse"} ${drawn(n.name)}`}
                   aria-expanded={!collapsed.has(n.id)}
                   onClick={() => toggleCollapsed(n.id)}
                 >
@@ -421,13 +421,13 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
                   setOver(null);
                 }}
               >
-                {n.name}
+                {drawn(n.name)}
                 {n.localOnly && <span className="badge badge-danger">Not synced</span>}
               </button>
               <button
                 type="button"
                 className="btn btn-icon btn-quiet"
-                aria-label={`Actions for ${n.name}`}
+                aria-label={`Actions for ${drawn(n.name)}`}
                 aria-haspopup="menu"
                 aria-expanded={!!menu && menu.ids.includes(n.id)}
                 onClick={(e) => {

@@ -935,6 +935,42 @@ describe("rotateAccountKey with rotateSignKey: a new signing key, and hand-overs
       b.close();
     });
 
+    // Security audit 2026-12-29, fifteenth round, finding 2: the change itself then can't note which key the team was on.
+    it("a team the server hid from the new device that made the change: a device from before it still tells", async () => {
+      const { w, a, b, theirs } = await teams();
+      a.close();
+      const storage = new MemoryStorage();
+      const d = await openR(w, A, storage);
+      await d.sync();
+      expect(d.team(theirs)!.keyVersion).toBe(1);
+      d.close();
+      const [oldKey, old] = [w.keys[A]!, await openUserKeys(w.keys[A]!, w.server.user(A).keys!)];
+      const hidden = [...w.server.teams];
+      w.server.teams.clear();
+      w.server.user(A).spaceList = null;
+      const x = await openR(w, A);
+      await x.sync();
+      // Its list gets ahead of the other device's.
+      for (let i = 0; i < 20; i++) await x.addFormerSignKey(toB64url(generateKey()));
+      const { before } = await change(w, x);
+      x.close();
+      for (const [id, t] of hidden) w.server.teams.set(id, t);
+
+      w.server.memberKeyOverride.set(A, before.publicKey);
+      w.server.signKeyOverride.set(A, { signPublicKey: before.signPublicKey!, keySig: before.keySig! });
+      w.server.team(theirs).rotationPending = true;
+      await b.sync();
+      expect(w.server.team(theirs).space.keyVersion).toBe(2);
+      await passOn(w, theirs, A, old, 2);
+      await moveCacheToNewKey(storage, A, oldKey, w.keys[A]!);
+      const d2 = await openR(w, A, storage);
+      for (let i = 0; i < 2; i++) await d2.sync();
+      expect(d2.spaceListError()).toBeNull();
+      expect(d2.team(theirs)!.lastError).toMatchObject({ code: TEAM_KEY_UNTRUSTED, message: SENT_TO_OLD_KEY });
+      d2.close();
+      b.close();
+    });
+
     it.each(["none", "withheld"] as const)("a device from before the change, with teams only, waits for the list that says so (list %s)", async (list) => {
       const { w, a, b, theirs } = await teams();
       const storage = new MemoryStorage();

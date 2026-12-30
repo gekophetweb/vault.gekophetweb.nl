@@ -55,7 +55,7 @@ import {
 } from "@vault/core";
 import { v7 as uuidv7 } from "uuid";
 import { FIRST_LIST_BLOCKED, draftFirstList, type FirstListDraft } from "./first-list.js";
-import { looksLike } from "./shown-name.js";
+import { looksLike, shownName } from "./shown-name.js";
 import { RosterTrust, listedEntry, nextRoster, noteKeys, type KeyNotes, type RosterListDto } from "./roster-trust.js";
 import type { HandoverDto, HeldVault, NextAccountKeys } from "./account-rekey.js";
 import { withAccountKeyVersion } from "./key-change.js";
@@ -627,12 +627,13 @@ export class VaultAccount {
    * This device took itself for the account's first one at `since`, and the server had hidden something older of `hidden`
    * (SpaceListSync.endSelfVouch). The team keys it took since then rest on what the server chose to show, such as a team from
    * before someone was removed: they go, and those teams wait until this device is confirmed. Teams made here stay, and so do
-   * those joined here, unless the account had them before (security audit 2026-12-28, fourteenth round).
+   * those joined here, unless the account had them before (security audit 2026-12-28, fourteenth round). The time says it for
+   * keys taken by an app from before that was noted with the key (fifteenth round: the clock can be put back meanwhile).
    */
   private forgetTakenOnTrust(since: string, hidden: ReadonlySet<string>): void {
     for (const s of this.spaces.values()) {
       if (hidden.has(s.id)) this.witnessed.delete(s.id);
-      if (!this.witnessed.has(s.id) && s.trustedAt !== null && s.trustedAt >= since) s.forgetKeys();
+      if (!this.witnessed.has(s.id) && (s.takenOnTrust || (s.trustedAt !== null && s.trustedAt >= since))) s.forgetKeys();
     }
   }
 
@@ -808,7 +809,7 @@ export class VaultAccount {
   mismatchedTeamDetails(): MismatchedTeam[] {
     return this.mismatched().map((s) => ({
       id: s.id,
-      name: s.currentKey() && s.name ? s.name : null,
+      name: s.currentKey() ? shownName({ name: s.name }) || null : null,
       role: s.dto.role,
       memberCount: s.dto.memberCount ?? null,
       canCheckAgain: this.canCheckAgain(s),
@@ -1032,6 +1033,7 @@ export class VaultAccount {
       spaceListVersion: this.lists.acceptedVersion(),
       teamKeys: [...this.spaces.values()].flatMap((s) => s.cachedKeys()),
       droppedTeams: [...this.tombstones].map(([teamId, keyVersion]) => ({ teamId, keyVersion })),
+      unconfirmed: this.lists.unvouched(),
     };
   }
 
@@ -1373,6 +1375,7 @@ export class VaultAccount {
       listKnown: () => this.lists.received(),
       // A fresh device takes no first team key until another device (or the user) vouched for its view.
       unvouched: () => this.lists.unvouched(),
+      selfVouched: () => this.lists.selfVouched(),
       vaultRekey: (id) => this.lists.vaultRekey(id),
       removing: (id, u) => this.removedMembers.get(id)?.has(u.toLowerCase()) ?? false,
       droppedCounts: (id) => this.droppedCounts.get(id),
@@ -1531,6 +1534,7 @@ export class VaultAccount {
       const removed = new Set([...(removing ?? []), ...(this.removedMembers.get(teamId)?.keys() ?? [])]);
       let outcome: RotateOutcome;
       const ready = this.unlockedSince();
+      const { forgets } = s;
       try {
         const teamKey = s.currentKey();
         const personal = this.isPersonal(teamId);
@@ -1566,7 +1570,7 @@ export class VaultAccount {
             : {}),
           ...(personal ? { personal: { record: (key: Uint8Array, ref: TeamRef) => this.recordVaultKey(teamId, key, ref) } } : {}),
           ready,
-          apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed)),
+          apply: (r) => this.exclusive(() => this.applyRotation(s, r, removed, forgets)),
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "unauthorized") throw err;
@@ -1583,8 +1587,11 @@ export class VaultAccount {
       }
       if (outcome === "done") {
         this.keysInDoubt.delete(teamId);
+        // Closed meanwhile (`forgetKeys`): it says itself what it waits for.
+        const vault = this.spaces.get(teamId)?.vault;
+        if (!vault) return null;
         this.setError(s, null);
-        await s.vault.sync();
+        await vault.sync();
         return null;
       }
       if (attempt >= MAX_ROTATE_ATTEMPTS) {
@@ -1615,13 +1622,18 @@ export class VaultAccount {
     });
   }
 
-  /** A rotation the server accepted: keep the new key (and its sealed copy) and hand it over. */
+  /**
+   * A rotation the server accepted: keep the new key (and its sealed copy) and hand it over. Not when the team's keys were
+   * dropped here since it started (`forgets`): the server could hold back its answer until then, and the team would open
+   * again (security audit 2026-12-29, fifteenth round). The new key then comes the way any key does, once it may.
+   */
   private async applyRotation(
     s: TeamSpace,
     r: { dto: TeamDto; teamKey: Uint8Array; sealed: string },
-    covered: ReadonlySet<string> = new Set(),
+    covered: ReadonlySet<string>,
+    forgets: number,
   ): Promise<void> {
-    if (this.spaces.get(r.dto.id) !== s) {
+    if (this.spaces.get(r.dto.id) !== s || s.forgets !== forgets) {
       r.teamKey.fill(0);
       return;
     }
@@ -2634,7 +2646,7 @@ export class VaultAccount {
       this.requireList(s.id, this.currentKey(s.id).ref);
     } catch (e) {
       if (e instanceof VaultLockedError) throw e;
-      throw new HandoverRefusedError(s.id, s.name);
+      throw new HandoverRefusedError(s.id, shownName({ name: s.name }));
     }
     const me = this.userId.toLowerCase();
     return this.withKey(s.id, async (key, ref, ready) => {
@@ -4004,7 +4016,7 @@ export class VaultAccount {
       for (const d of cached.droppedCounts ?? []) this.droppedCounts.set(d.teamId, d.rows);
       for (const r of cached.pendingResets ?? []) this.pendingResets.set(r.teamId, r.replaces);
       const mismatched = new Set(cached.anchorMismatch ?? []);
-      const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t.at]));
+      const trustedAt = new Map((cached.trustedAt ?? []).map((t) => [t.teamId, t]));
       const checkedAnchor = new Map((cached.checkedAnchor ?? []).map((c) => [c.teamId, c.anchor]));
       const seenSigned = new Set(cached.signedTeams ?? []);
       const held = new Set(cached.teams.map((t) => t.id));
@@ -4028,7 +4040,8 @@ export class VaultAccount {
         const keys = sealedKeys.filter((k) => k.teamId === d.id);
         const s = new TeamSpace(d, new Map(keys.map((k) => [k.keyVersion, k.wrappedTeamKey])), this.floors.get(d.id) ?? 0);
         s.rejoin = this.tombstones.has(d.id);
-        s.trustedAt = trustedAt.get(d.id) ?? null;
+        s.trustedAt = trustedAt.get(d.id)?.at ?? null;
+        s.takenOnTrust = trustedAt.get(d.id)?.onTrust ?? false;
         s.checkedAnchor = checkedAnchor.get(d.id) ?? null;
         s.seenSigned = seenSigned.has(d.id);
         s.handover = handovers.get(d.id) ?? null;
@@ -4079,12 +4092,13 @@ export class VaultAccount {
   /**
    * Drops the held sealed keys, so each team takes its key as a new device does (checked against the space list's
    * anchor). The highest version held stays the lowest one taken (the team's floor): the server can't use the drop
-   * to bring back an older key.
+   * to bring back an older key. All of them count as known to whoever had the old account key (`noteHeldBefore`).
    */
   private forgetHeldKeys(cached: CachedTeams): CachedTeams["sealedKeys"] {
     for (const k of cached.sealedKeys) {
       this.floors.set(k.teamId, Math.max(this.floors.get(k.teamId) ?? 0, k.keyVersion));
     }
+    for (const [id, v] of [...this.tombstones, ...this.floors]) this.lists.noteHeldBefore(id, v);
     this.lists.outdate();
     return [];
   }
@@ -4137,7 +4151,7 @@ export class VaultAccount {
         ...[...this.spaces.values()].flatMap((s) => (s.named ? [{ teamId: s.id, ...s.named }] : [])),
       ],
       checkLevels: this.checkLevels.entries(),
-      trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt }] : [])),
+      trustedAt: [...this.spaces.values()].flatMap((s) => (s.trustedAt !== null ? [{ teamId: s.id, at: s.trustedAt, ...(s.takenOnTrust ? { onTrust: true as const } : {}) }] : [])),
       checkedAnchor: [...this.spaces.values()].flatMap((s) => (s.checkedAnchor !== null ? [{ teamId: s.id, anchor: s.checkedAnchor }] : [])),
       pendingResets: [...this.pendingResets].map(([teamId, replaces]) => ({ teamId, replaces })),
     };

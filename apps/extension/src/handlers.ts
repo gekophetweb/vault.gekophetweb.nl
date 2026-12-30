@@ -1,7 +1,7 @@
 import { browser } from "wxt/browser";
 import { ApiError, plainServerMessage } from "@vault/api-client";
 import { VaultError, compareNames } from "@vault/core";
-import { CLOSED_TEAM_NAME, REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, REFUSED_SHOWN, SIGN_KEY_NOT_OURS_WARNING, drawn, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, vaultLabel, type DecryptedItem, type RefusedRow, type Vault } from "@vault/vault-client";
 import { broadcastChanged } from "./changes";
 import { scheduleClipboardClear } from "./clipboard";
 import { fillTab } from "./fill-handler";
@@ -200,7 +200,8 @@ function folders(session: ExtensionSession, vault: string): FolderRow[] {
   return vaultOf(session, vault)
     .folders()
     .filter((f) => f.deletedAt === null)
-    .map((f) => ({ id: f.id, name: f.name, parentId: f.parentId }));
+    // Only to draw and to choose from: the popup renames no folders.
+    .map((f) => ({ id: f.id, name: drawn(f.name), parentId: f.parentId }));
 }
 
 async function run(session: ExtensionSession, req: Request): Promise<unknown> {

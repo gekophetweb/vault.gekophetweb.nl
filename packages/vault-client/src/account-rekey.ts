@@ -28,6 +28,7 @@ import { materialApplied, replyLost } from "./key-change.js";
 import { namesTwice } from "./repeated.js";
 import { personalCrypto } from "./space.js";
 import { FORMER_SIGN_KEY_PREFIX } from "./space-list-sync.js";
+import { DEVICE_UNVOUCHED } from "./team-space.js";
 
 /** The part of the api client an account-key rotation needs. */
 export type KeyRotationApi = Pick<ApiClient, "prelogin" | "sync" | "startKeyRotation" | "putKeyRotationRows" | "commitKeyRotation">;
@@ -74,6 +75,8 @@ export type HeldVault = {
    * after the change, and its next key then go to the keys replaced now.
    */
   droppedTeams?: readonly { teamId: string; keyVersion: number }[];
+  /** This device waits for another one to confirm it (VaultAccount.deviceUnvouched): refused, see `refuseUnconfirmed`. */
+  unconfirmed?: boolean;
 };
 
 export type RotateAccountKeyInput = {
@@ -182,6 +185,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
     // Kept, the signing key is only re-wrapped; replaced, each try makes a new one with the new keypair.
     const keptSignEnc = rotateSign ? null : await rekeySignPrivateKey(i.accountKey, newKey, sign.signPrivateKeyEnc);
     // On the server before the space list is synced and re-keyed below, so the re-keyed list holds it.
+    refuseUnconfirmed(i.held?.());
     if (rotateSign) await i.recordFormerSignKey!(sign.signPublicKey);
     const attempts = i.attempts ?? 3;
     for (let attempt = 1; ; attempt++) {
@@ -189,6 +193,7 @@ export async function rotateAccountKey(i: RotateAccountKeyInput): Promise<Rotate
       const s = await i.api.sync();
       if (namesTwice(s)) throw new VaultError(ROTATION_REFUSED, "The server's copy of your vault has an item twice. Nothing was changed. Sync this device and try again.");
       const held = i.held?.();
+      refuseUnconfirmed(held);
       if (held) await checkHeld(i, held, s);
       if (s.spaceList) await checkPersonalVaults(i, s.spaceList.enc, s.teams ?? []);
       if (rotateSign) await checkFormerSignKey(i, sign.signPublicKey, s);
@@ -350,6 +355,19 @@ async function checkFormerSignKey(i: RotateAccountKeyInput, signPublicKey: strin
       "The server's list of your teams doesn't hold your current signing key yet. Nothing was changed. Sync this device and try again.",
     );
   }
+}
+
+/**
+ * The server can show a device that no other one has confirmed an older list of the account's vaults, and the change records
+ * which vault keys the old account key opened by that list (security audit 2026-12-29, fifteenth round). A user without
+ * another device confirms this one first (`VaultAccount.vouchThisDevice`).
+ */
+function refuseUnconfirmed(held: HeldVault | undefined): void {
+  if (!held?.unconfirmed) return;
+  throw new VaultError(
+    DEVICE_UNVOUCHED,
+    "This device hasn't been confirmed by another of your devices yet, so nothing was changed. Do this on a device you used before, or confirm this one first on the Teams page.",
+  );
 }
 
 /** Ends the rotation whose commit got no answer. False when the server can't be reached. */

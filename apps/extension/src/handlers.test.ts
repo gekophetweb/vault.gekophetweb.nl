@@ -269,9 +269,9 @@ describe("handle", () => {
     vi.spyOn(a, "teams").mockReturnValue([team("1", { unverified: true }), team("2", { trustState: "waiting_check" }), team("3", { rotationPending: true })] as never);
     Object.defineProperty(a, "signedRosters", { value: true });
     const st = await ask<PopupState>(s, { type: "state" });
-    expect(st.teamsToConfirm).toEqual([{ id: "1", name: "Family (since 2026-12-11)" }]);
-    expect(st.teamsAwaitingCheck).toEqual([{ id: "2", name: "Family (since 2026-12-12)", trustState: "waiting_check", admin: "an admin of Family (since 2026-12-12)" }]);
-    expect(st.status.lastError).toContain("Removing someone from Family (since 2026-12-13) isn't finished");
+    expect(st.teamsToConfirm).toEqual([{ id: "1", name: "(since 2026-12-11) Family" }]);
+    expect(st.teamsAwaitingCheck).toEqual([{ id: "2", name: "(since 2026-12-12) Family", trustState: "waiting_check", admin: "an admin of (since 2026-12-12) Family" }]);
+    expect(st.status.lastError).toContain("Removing someone from (since 2026-12-13) Family isn't finished");
   });
 
   it("a failing sync doesn't hide what is wrong with a team or the list of teams (security review 2026-12-23)", async () => {
@@ -621,4 +621,12 @@ describe("popup state: teams waiting for a re-confirm", () => {
       { id: "t7", name: null },
     ]);
   });
+});
+
+// Security audit 2026-12-29, fifteenth round, finding 4: a team member's folder names of tens of thousands of signs froze the popup.
+it("folders go to the popup with no more of their name than it draws", async () => {
+  const s = await signedIn(await fakeServer());
+  await s.account()!.personal.saveFolder(null, "😀".repeat(900), null);
+  const folders = await ask<{ name: string }[]>(s, { type: "folders", vault: "personal" });
+  expect(folders.map((x) => x.name)).toEqual([`${"😀".repeat(75)}…`]);
 });

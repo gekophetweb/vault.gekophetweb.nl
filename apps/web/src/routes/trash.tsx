@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { filterItems } from "@vault/vault-client";
+import { drawn, filterItems } from "@vault/vault-client";
+import { itemName } from "../components/ItemList";
 import { ReauthForm } from "../components/ReauthForm";
 import { describeError } from "../errors";
 import { useAccount, useCurrentSpace, useSession, type SpaceView } from "../session-context";
@@ -13,7 +14,7 @@ export function TrashPage() {
   const [error, setError] = useState<string | null>(null);
   if (!view) return null;
   const deleted = [
-    ...filterItems(view.items, "", { includeDeleted: true }).map((i) => ({ id: i.id, deletedAt: i.deletedAt, name: i.payload.name || "Untitled", username: i.payload.username })),
+    ...filterItems(view.items, "", { includeDeleted: true }).map((i) => ({ id: i.id, deletedAt: i.deletedAt, name: itemName(i), username: drawn(i.payload.username ?? "") })),
     ...view.unsupported.map((u) => ({ id: u.id, deletedAt: u.deletedAt, name: "An item that can't be opened here", username: "" })),
   ]
     .filter((i) => i.deletedAt !== null)

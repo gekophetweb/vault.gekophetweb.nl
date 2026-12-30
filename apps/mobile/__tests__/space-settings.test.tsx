@@ -26,7 +26,7 @@ beforeEach(() => jest.clearAllMocks());
 describe("space settings", () => {
   // Security audit 2026-12-28, thirteenth round: "(since …)" tells two of the same name apart, and isn't part of the name.
   it("the name to change is the vault's own, not the one that tells it apart", async () => {
-    await setup("vault", { name: "Hobby (since 2026-12-12)", ownName: "Hobby" });
+    await setup("vault", { name: "(since 2026-12-12) Hobby", ownName: "Hobby" });
     expect(screen.getByLabelText("Name").props.value).toBe("Hobby");
     expect(screen.getByRole("button", { name: "Save name" }).props.accessibilityState.disabled).toBe(true);
   });

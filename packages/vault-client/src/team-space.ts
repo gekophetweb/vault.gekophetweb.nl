@@ -108,6 +108,8 @@ export type ActivateContext = {
    * Absent: never (a caller that doesn't vouch).
    */
   unvouched?(): boolean;
+  /** True while it only trusts itself because the server said the account had nothing (SpaceListSync.selfVouched). */
+  selfVouched?(): boolean;
   /**
    * For a personal vault whose key may be known to someone else since an account-key change (SpaceListSync.vaultRekey):
    * a key above version `v` is taken only when it is in `keys`. Its key links prove nothing, nor does a member list.
@@ -305,6 +307,13 @@ export class TeamSpace {
    * from it through the chain); null: unknown, before any reset. Persisted (CachedTeams.trustedAt).
    */
   trustedAt: string | null = null;
+  /**
+   * That key was taken while this device trusted itself because the server said the account had nothing (SpaceListSync.
+   * selfVouched). Not told from the times: the clock can be put back in between. Persisted (CachedTeams.trustedAt).
+   */
+  takenOnTrust = false;
+  /** How often the keys were dropped here (`forgetKeys`): what was started before that puts none back. */
+  forgets = 0;
   /**
    * The real anchor the keys held were last found to match (`v:h`). Persisted (CachedTeams.checkedAnchor),
    * so a key verified against the anchor through links that are withheld later stays trusted.
@@ -585,7 +594,8 @@ export class TeamSpace {
           this.formerName = last;
         } else this.renamed = { ...this.renamed, at: now.toISOString() };
       }
-      if (looksLike(name) !== "") {
+      // The very first one is noted whatever it is: from one that shows nothing to the name of another team is a change too.
+      if (looksLike(name) !== "" || this.named === null) {
         this.named = { nameEnc: enc, keyVersion };
         this.lastName = name;
       }
@@ -1616,6 +1626,7 @@ export class TeamSpace {
     const now = ctx.clock().toISOString();
     const a = ctx.anchor(this.id);
     this.trustedAt = a && "reset" in a && a.at > now ? a.at : now;
+    this.takenOnTrust = ctx.selfVouched?.() ?? false;
     let key: Uint8Array;
     try {
       key = await openTeamKey(ctx.me, d.wrappedTeamKey!, { teamId: this.id, keyVersion: target }, ctx.userId);
@@ -1702,6 +1713,7 @@ export class TeamSpace {
     this.dto = d;
     this.anchorMismatch = false;
     this.trustedAt = at();
+    this.takenOnTrust = ctx.selfVouched?.() ?? false;
     this.checkedAnchor = `${anchor.v}:${anchor.h}`;
     this.lastError = null;
   }
@@ -1844,12 +1856,14 @@ export class TeamSpace {
    * first key. The cached rows stay, with the changes that weren't sent yet.
    */
   forgetKeys(): void {
+    this.forgets++;
     this.closeVault();
     for (const k of this.keys.values()) k.fill(0);
     this.keys.clear();
     this.sealed.clear();
     this.pending = this.dto.wrappedTeamKey ? this.dto : null;
     this.trustedAt = null;
+    this.takenOnTrust = false;
     this.checkedAnchor = null;
     this.links = null;
     this.partner = null;
@@ -1882,6 +1896,7 @@ export class TeamSpace {
     this.sealed.clear();
     this.pending = null;
     this.trustedAt = null;
+    this.takenOnTrust = false;
     this.checkedAnchor = null;
     this.seenSigned = false;
     this.handover = null;

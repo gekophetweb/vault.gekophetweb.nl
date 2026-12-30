@@ -9,6 +9,9 @@ export const PERSONAL = "personal";
 /** A copy of `vaultLabel` of @vault/vault-client (see the note above): a team can have any name, "My vault" too. */
 export const vaultLabel = (name: string, team: boolean): string => (team ? `Team: ${name}` : name);
 
+/** A copy of `drawn` of @vault/vault-client (see the note above): a name in a list, however long someone made it. */
+export const drawn = (name: string): string => (name.length > 150 ? `${name.slice(0, 150).replace(/[\ud800-\udbff]$/, "").trimEnd()}…` : name);
+
 /** Copies of `REFUSED_SHOWN` and `discardQuestion` of @vault/vault-client (see the note above). */
 export const REFUSED_SHOWN = 20;
 export const discardQuestion = (r: { name: string | null }): string =>

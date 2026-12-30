@@ -3,7 +3,7 @@ import * as core from "@vault/core";
 import { newItemPayload } from "@vault/core";
 import * as shared from "@vault/vault-client";
 import { filterItems, type DecryptedItem } from "@vault/vault-client";
-import { REFUSED_SHOWN, buildList, compareNames, discardQuestion, folderOutline, type ItemRow } from "./views";
+import { REFUSED_SHOWN, buildList, compareNames, discardQuestion, drawn, folderOutline, type ItemRow } from "./views";
 
 let n = 0;
 function row(over: Partial<{ name: string; favorite: boolean; username: string; urls: string[]; folderId: string | null }> = {}): ItemRow {
@@ -162,6 +162,10 @@ describe("search by URL host", () => {
 it("the texts and limit for refused changes are those of the other apps", () => {
   expect(REFUSED_SHOWN).toBe(shared.REFUSED_SHOWN);
   for (const name of [null, "", "Bank"]) expect(discardQuestion({ name })).toBe(shared.discardQuestion({ name }));
+});
+
+it("a name is drawn as in the other apps", () => {
+  for (const name of ["Bank", "x".repeat(150), "x".repeat(151), `${"x".repeat(149)}😀😀`]) expect(drawn(name)).toBe(shared.drawn(name));
 });
 
 // Security audit 2026-12-28, thirteenth round, finding 7: a team member's names of very many combining signs froze the list.
