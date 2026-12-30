@@ -1,3 +1,4 @@
+import { wrongInList } from "@vault/core/first-wrong";
 import { z } from "zod";
 import * as S from "./schemas.js";
 import type { FeedbackStatus, FeedbackType } from "./feedback.js";
@@ -211,8 +212,9 @@ export function createApiClient(opts: ApiClientOptions) {
         throw new ApiError("validation", "Invalid response body", response.status);
       }
     }
-    const parsed = res.safeParse(json);
-    if (!parsed.success)
+    // First the lists, up to the first entry that is wrong: the schema would describe every one (wrongInList).
+    const parsed = wrongInList(res, json) ? null : res.safeParse(json);
+    if (!parsed?.success)
       throw new ApiError("validation", "Unexpected response shape", response.status, json);
     return parsed.data;
   }

@@ -47,7 +47,7 @@ export function str(v: unknown): string | undefined {
   return typeof v === "string" && v !== "" ? v : undefined;
 }
 
-/** Accumulates folders, items and warnings and enforces the item cap. */
+/** Accumulates folders, items and warnings and enforces their caps. */
 export class ResultBuilder {
   readonly result: ImportResult = { folders: [], items: [], warnings: [] };
   private readonly folderKeys = new Map<string, string>();
@@ -55,7 +55,11 @@ export class ResultBuilder {
 
   constructor(private readonly limits: ImportLimits) {}
 
+  /** Not without end: a small file of only such entries kept the page busy for half a minute (security audit 2026-12-29, fifteenth round). */
   warn(message: string): void {
+    if (this.result.warnings.length >= this.limits.maxWarnings) {
+      throw new ImportError(`Too many entries in this file can't be imported (over ${this.limits.maxWarnings})`);
+    }
     this.result.warnings.push(message);
   }
 
