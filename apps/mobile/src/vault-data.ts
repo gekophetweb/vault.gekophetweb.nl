@@ -1,5 +1,5 @@
 import { VaultError, compareNames, generateTotp, secondsRemaining, type TotpConfig } from "@vault/core";
-import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, drawn, isTeamWarning, shownName, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
+import { CLOSED_TEAM_NAME, SIGN_KEY_NOT_OURS_WARNING, drawn, isTeamWarning, quotedName, shownName, teamWarnings, unfinishedRemoval, type RefusedChange, type RefusedRow } from "@vault/vault-client";
 import type { VaultChoice } from "./platform/settings";
 import { payloadFromValues, type ItemFormValues } from "./item-form";
 import { PERSONAL, awaitingCheckRows, checkAdminLabel, type EditStart, type FolderRow, type ItemRow, type TeamToCheck, vaultLabel } from "./views";
@@ -300,11 +300,17 @@ export class VaultData {
     return account.teamsAwaitingReconfirm().map((id) => ({ id, name: names.get(id) ?? "A team" }));
   }
 
+  /** A team's name inside a sentence: an admin chose it, and can put more in it than a name (security audit 2026-12-31, sixteenth round). */
+  private teamName(teamId: string): string | null {
+    const name = this.account()?.teams().find((t) => t.id === teamId)?.name;
+    return name === undefined ? null : quotedName(name);
+  }
+
   /** The admins of a team `teamsAwaitingReconfirm` lists who can check the user's new key, labelled as `checkAdminLabel`. */
   async reconfirmAdmins(teamId: string): Promise<{ userId: string; label: string }[]> {
     const account = this.account();
     if (!account?.signedRosters) return [];
-    const name = account.teams().find((t) => t.id === teamId)?.name ?? null;
+    const name = this.teamName(teamId);
     return (await account.reconfirmAdmins(teamId)).map((a) => ({ userId: a.userId, label: checkAdminLabel(a.email, name) }));
   }
 
@@ -317,7 +323,7 @@ export class VaultData {
     }
     const s = await account.showCodeForReconfirm(teamId, adminUserId);
     return {
-      adminLabel: checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null),
+      adminLabel: checkAdminLabel(s.admin.email, this.teamName(teamId)),
       warning: null,
       reconfirm: true,
       groups: s.groups,
@@ -355,7 +361,7 @@ export class VaultData {
       throw new VaultError("unknown_team", "That team is not waiting for a check");
     }
     const s = await account.checkWithAdmin(teamId);
-    const adminLabel = checkAdminLabel(s.admin.email, account.teams().find((t) => t.id === teamId)?.name ?? null);
+    const adminLabel = checkAdminLabel(s.admin.email, this.teamName(teamId));
     return {
       adminLabel,
       warning: s.warning ? `${adminLabel} ${CHECK_WARNINGS[s.warning]}` : null,
@@ -378,7 +384,7 @@ export class VaultData {
   mismatchedTeams(): MismatchedTeamRow[] {
     return (this.account()?.mismatchedTeamDetails() ?? []).map((t) => {
       const { canCheckAgain, heldKeyMismatch } = t;
-      if (t.name !== null) return { id: t.id, name: t.name, hint: null, canCheckAgain, heldKeyMismatch };
+      if (t.name !== null) return { id: t.id, name: shownName({ name: t.name }), hint: null, canCheckAgain, heldKeyMismatch };
       const role = t.role === "admin" ? "Admin" : "Member";
       const count = t.memberCount !== null ? ` · ${t.memberCount} ${t.memberCount === 1 ? "member" : "members"}` : "";
       return { id: t.id, name: NAMELESS_MISMATCHED_TEAM, hint: role + count, canCheckAgain, heldKeyMismatch };

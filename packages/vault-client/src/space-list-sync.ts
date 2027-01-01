@@ -2,7 +2,9 @@ import { ApiError, SpaceListConflictBody, type SpaceListDto, type SpaceListsResp
 import {
   VAULT_KEY_PREFIX,
   TEAM_KEY_KNOWN_PREFIX,
+  TEAM_INVITED_PREFIX,
   TEAM_LIST_FLOOR_PREFIX,
+  recordedVaultKey,
   TEAM_REKEY_PREFIX,
   VAULT_REKEY_PREFIX,
   VaultError,
@@ -819,6 +821,28 @@ export class SpaceListSync {
     if (v <= vaultRekeyVersion(there)) return;
     const raw = vaultRekeyVersion(there) > 0 ? { ...(there as object), v } : { v, at: entry.at };
     this.list = { ...this.list, opaque: { ...this.list.opaque, [mark]: raw } };
+  }
+
+  /**
+   * The same for every key this device's list names, also one it never got: whoever had the old account key could open it,
+   * and the server could bring it back once the change was made on a device it had shown nothing (security
+   * audit 2026-12-31, sixteenth round).
+   */
+  noteListedBefore(): void {
+    for (const [id, e] of Object.entries(this.list.entries)) {
+      const anchored = e.anchor && "v" in e.anchor ? e.anchor.v : 0;
+      const v = e.kind === "personal" ? Math.max(1, anchored, recordedVaultKey(this.list.opaque ?? {}, id)) : anchored;
+      if (v > 0) this.noteHeldBefore(id, v);
+    }
+  }
+
+  /** Records that the account comes into the team `id` by an invite (`TEAM_INVITED_PREFIX`). */
+  noteInvited(id: string): void {
+    if (!this.invited(id)) this.addOpaque(TEAM_INVITED_PREFIX + id, { at: this.now() });
+  }
+
+  invited(id: string): boolean {
+    return this.list.opaque?.[TEAM_INVITED_PREFIX + id] !== undefined;
   }
 
   /** Records that the keys of the personal vault `id` up to version `v` may be known to someone else. */

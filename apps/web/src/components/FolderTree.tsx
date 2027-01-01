@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from "react";
-import { drawn, type DecryptedFolder } from "@vault/vault-client";
+import { drawn, quotedName, type DecryptedFolder } from "@vault/vault-client";
 import { compareFolderNames } from "@vault/core";
 import { ContextMenu, type MenuEntry } from "./ContextMenu";
 import { canDrop, canMoveFolders, currentDrag, endDrag, startDrag, topFolders, type Drag } from "./dnd";
@@ -352,7 +352,7 @@ export function FolderTree({ folders, selected, onSelect, onCreate, onRename, on
         onSelect: choose(async () => {
           const question = many
             ? `Delete ${plural(ids.length, "folder")}? Their items and subfolders move up one level.`
-            : `Delete the folder ${what}? Its items and subfolders move up one level.`;
+            : `Delete the folder "${quotedName(nameOf(ids[0]!)) || "Untitled"}"? Its items and subfolders move up one level.`;
           if (!window.confirm(question)) return;
           for (const id of ids) await onDelete(id);
           setPicked((p) => new Set([...p].filter((x) => !ids.includes(x))));

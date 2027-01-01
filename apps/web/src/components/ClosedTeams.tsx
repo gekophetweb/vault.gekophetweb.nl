@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { OwnVaultToAccept, TeamThatDoesntOpen, VaultAccount } from "@vault/vault-client";
+import { shownName, type OwnVaultToAccept, type TeamThatDoesntOpen, type VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
 import { Block } from "../routes/settings-security";
 import { ReauthForm } from "./ReauthForm";
@@ -144,7 +144,7 @@ export function OwnVaultsToAccept({ account, vaults, onDone }: { account: VaultA
         {vaults.map((v) => (
           <li key={v.id}>
             <div>
-              <strong>{v.name || "Untitled"}</strong>
+              <strong>{shownName({ name: v.name }) || "Untitled"}</strong>
               {v.createdAt && <span className="hint">{made(v.createdAt)}</span>}
               {asking === v.id && (
                 <div role="alertdialog" aria-labelledby={`own-${v.id}`}>
@@ -165,7 +165,7 @@ export function OwnVaultsToAccept({ account, vaults, onDone }: { account: VaultA
             </div>
             {asking !== v.id && (
               <div className="actions actions-tight">
-                <button type="button" className="btn btn-small" aria-label={`This is my vault: ${v.name}`} onClick={() => setAsking(v.id)}>
+                <button type="button" className="btn btn-small" aria-label={`This is my vault: ${shownName({ name: v.name }) || "Untitled"}`} onClick={() => setAsking(v.id)}>
                   This is my vault
                 </button>
               </div>

@@ -40,8 +40,10 @@ export type PendingWrite =
  * A write the server refused for good (validation: quota, limits ...), or a folder rename that lost
  * to a remote delete. It is no longer pushed but still applied locally (the row shows `localOnly`)
  * until the user saves that row again or calls `discardRejected(id)`. `message` is the server's.
+ * `trashed`: a save of an item the server never had, which the user put in the trash since. `copyOf`: a conflict copy this
+ * device made of that item and stopped sending (Vault.queueCopy); `own`: of a save the user made here.
  */
-export type RejectedEntry = { id: string; op: PendingOp; message: string; at: string; write: PendingWrite };
+export type RejectedEntry = { id: string; op: PendingOp; message: string; at: string; write: PendingWrite; trashed?: true; copyOf?: string; own?: true };
 
 /** The space id of the personal vault; a team's space id is its team id. */
 export const PERSONAL_SPACE = "personal";
@@ -73,6 +75,8 @@ export type CachedVault = {
   rejected: RejectedEntry[];
   /** Rows the server took away, by `i:id` / `f:id` (see Vault.dropped). Absent when there are none, and in older caches. */
   dropped?: [string, DroppedRow][];
+  /** Teams: the items whose copy held here the user saved on this device, with the end of its ciphertext (Vault.ownSaves). */
+  ownSaves?: [string, string][];
   /** Refused saves the user discarded, likewise (see Vault.discarded). */
   discarded?: [string, DroppedRow][];
   /** My vault: written by an app that keeps `strays` (see Vault.knowsMoved). Absent in older caches. */

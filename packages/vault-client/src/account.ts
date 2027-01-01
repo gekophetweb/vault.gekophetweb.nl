@@ -1388,6 +1388,7 @@ export class VaultAccount {
               rosters: async (id: string, since: number) => (await this.api.teamRosters(id, since)).rosters,
               trust: (id: string) => this.teamTrust(id),
               listFloor: (id: string) => this.lists.teamListFloor(id),
+              invited: (id: string) => this.lists.invited(id),
               conflict: (id: string) => this.lists.trustConflicts().includes(id),
               noteConflict: (id: string) => this.lists.noteTrustConflict(id),
               clearConflict: (id: string) => this.lists.clearTrustConflict(id),
@@ -3612,6 +3613,8 @@ export class VaultAccount {
       throw new VaultError(INVITE_REFUSED, "This invite names one of your own vaults, so it isn't a real one. Nothing was changed.");
     }
     await this.api.acceptInvite(inviteId);
+    // Before the team is opened below.
+    if (teamId !== undefined) await this.exclusive(async () => this.lists.noteInvited(teamId));
     await this.refreshTeams();
     if (teamId === undefined) return;
     await this.exclusive(async () => {
@@ -4099,6 +4102,7 @@ export class VaultAccount {
       this.floors.set(k.teamId, Math.max(this.floors.get(k.teamId) ?? 0, k.keyVersion));
     }
     for (const [id, v] of [...this.tombstones, ...this.floors]) this.lists.noteHeldBefore(id, v);
+    this.lists.noteListedBefore();
     this.lists.outdate();
     return [];
   }
