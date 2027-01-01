@@ -3,7 +3,7 @@
 - **Date:** 2026-12-31 and 2027-01-01 (sixteenth round)
 - **Code:** `develop` at `2afc2ed`, with all fixes of round fifteen (not released yet)
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again, with a control, and read the code behind it
-- **Status:** all findings are fixed on `feature/security-round-sixteen`, except one half of finding 13, which is an accepted-risk question for the owner. Nothing is pushed or released. This repository is public: don't push this file before the fixes are released.
+- **Status:** all findings are fixed on `feature/security-round-sixteen`, except one half of finding 13, which the owner accepted on 2027-01-01 ([AR-2](accepted-risks.md)). Nothing is pushed or released. This repository is public: don't push this file before the fixes are released.
 
 ## Summary
 
@@ -237,7 +237,7 @@ Each finding got a test that fails without the fix. The ones for the scripts are
 | 10 | The device notes which teams it joined by invite, and never opens those on a list the user signed themselves. |
 | 11 | The names are cleaned and cut in all the places the finding names, and in two messages of the Google Authenticator import. |
 | 12 | Lists are counted by size class, so a large list only takes room from other large ones. |
-| 13 | On a network the owner uses the server now does the same writes, on counters that nothing reads. **Not changed:** the part about the lock of an IPv6 site (below). |
+| 13 | On a network the owner uses the server now does the same writes, on counters that nothing reads. **Accepted, not changed:** the part about the lock of an IPv6 site (AR-2). |
 | 14 | Rows further down are only laid out once they come near (`content-visibility`), in the web app and the extension. |
 | 15 | What is searched or compared of an item is worked out once. Of the addresses only the first 500 count, and for the import from Google Authenticator only the first 200 signs of a name. |
 | 16 | The importer gets the bytes. UTF-8 and UTF-16 are read, anything else is refused with what to do. |
@@ -256,7 +256,7 @@ Each finding got a test that fails without the fix. The ones for the scripts are
 - **9:** older versions in between are dropped. They were saved by someone else, and aren't the user's own.
 - **10:** on a new device, a founder who accepts an invite for their own old team has to be checked by an admin before it opens.
 - **12:** lists over about 8 KB keep fewer places a day, 4 to 32 by size. An ordinary list is far smaller.
-- **13, the lock of an IPv6 site:** someone who locks the owner's whole site first can still see that the owner's own network isn't locked. Changing that would lock the owner out of their own network. Suggested: accept it with AR-1. It isn't on that list yet, as that is for the owner to decide.
+- **13, the lock of an IPv6 site:** someone who locks the owner's whole site first can still see that the owner's own network isn't locked. Changing that would lock the owner out of their own network. The owner accepted this on 2027-01-01, as AR-2 in [accepted-risks.md](accepted-risks.md).
 - **13, by time:** a difference of about half a millisecond is left between addresses with and without an account. On a quiet test machine, four tries picked the right one of two in 56 to 68% of the comparisons (98% before the fix, 50% is a guess). Over the internet it is much harder to see.
 - **15:** a search doesn't find an item by its 501st address or a later one.
 - **21:** it only knows this for upgrades made with the new script. Starting the old version and stopping it again counts as used, also when nothing was saved.
@@ -295,4 +295,4 @@ Each finding got a test that fails without the fix. The ones for the scripts are
 
 ## Accepted risks, not checked again
 
-AR-1, the email-wide lock: see [accepted-risks.md](accepted-risks.md). Finding 13 is close to it, and says why it is counted.
+AR-1, the email-wide lock: see [accepted-risks.md](accepted-risks.md). Finding 13 is close to it, and says why it is counted. Its part about the lock of an IPv6 site was accepted after this round, as AR-2.
