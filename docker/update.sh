@@ -20,9 +20,11 @@
 #      CI_JOBS): it stops when they failed or can't be looked up (this needs curl), and waits for the
 #      next run while they are still running.
 #   3. Takes a manual backup (`backup.sh once`) when the update contains a database migration.
-#   4. Checks out the target and runs `docker compose up -d --build --wait`. Once that is healthy it
-#      notes the commit in .git/vault-deployed. A run that finds another commit there than the one
-#      that is checked out, or a deploy that wasn't finished, deploys what is checked out again.
+#   4. Checks out the target and runs `docker compose up -d --build --wait` for the app, the database
+#      and the tunnel. Once those are healthy it notes the commit in .git/vault-deployed. A run that
+#      finds another commit there than the one that is checked out, or a deploy that wasn't finished,
+#      deploys what is checked out again. The backup comes after that: when something is wrong with it
+#      the release stays, and the run ends with an error that says so.
 #   5. On failure without a migration, goes back to the commit that was healthy last and rebuilds
 #      that. With a migration it does not roll back (the old code may not run on the migrated
 #      schema): it exits with an error and leaves the backup from step 3 for a restore
@@ -279,12 +281,23 @@ checkout() {
   fi
 }
 
+# What is wrong with the backups, or nothing. A weekly copy that didn't fit on the disk made the container unhealthy, and then the
+# next release was rolled back for it (security audit 2026-12-31, sixteenth round).
+backup_problem() {
+  if ! docker compose up -d --build backup >&2; then
+    echo "the backup container did not start"
+  elif ! health=$(docker compose exec -T backup backup.sh health 2>&1); then
+    echo "the backups need a look: $(echo "$health" | tail -n 1)"
+  fi
+}
+
 deploy() {
   # The web app shows this; .git is not in the Docker build context.
   APP_VERSION=$(name_of HEAD)
   export APP_VERSION
   : >"$DEPLOYING_FILE" || return 1
-  docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" || return 1
+  docker compose up -d --build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" app db cloudflared || return 1
+  BACKUP_PROBLEM=$(backup_problem)
   git rev-parse HEAD >"$DEPLOYED_FILE" && rm -f "$DEPLOYING_FILE"
 }
 
@@ -310,6 +323,7 @@ else
   log "rolling back to $PREVIOUS_NAME" >&2
   checkout "$PREVIOUS" || fail "rollback checkout failed; the checkout is at $NEW_NAME"
   if deploy; then
+    [ -z "$BACKUP_PROBLEM" ] || log "$BACKUP_PROBLEM" >&2
     fail "rolled back to $PREVIOUS_NAME, which is up again; $NEW_NAME needs a look"
   fi
   fail "rollback to $PREVIOUS_NAME did not come up healthy either"
@@ -318,5 +332,9 @@ fi
 # --- 6. Clean up ---------------------------------------------------------------------------
 docker image prune -f >/dev/null || log "image prune failed (ignored)"
 
+if [ -n "$BACKUP_PROBLEM" ]; then
+  [ -z "$TAG_PROBLEM" ] || log "$TAG_PROBLEM" >&2
+  fail "$APP_VERSION runs, but $BACKUP_PROBLEM (docker compose logs backup)"
+fi
 # What was here is deployed again, but no release will come through until this is solved.
 [ -z "$TAG_PROBLEM" ] || fail "$TAG_PROBLEM"

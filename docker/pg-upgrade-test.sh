@@ -1,9 +1,9 @@
 #!/bin/sh
 # Test of docker/pg-upgrade.sh with real databases: upgrades of throwaway volumes that go well, and that are cut off halfway
-# as a reboot does. Needs Docker, and pulls postgres:17 and postgres:latest. Takes about two minutes.
+# as a reboot does. Needs Docker, and pulls postgres:17 and postgres:latest. Takes about four minutes.
 #
 #   sh docker/pg-upgrade-test.sh              all of it
-#   sh docker/pg-upgrade-test.sh restore      one case: well, restore, move, stopped or unsure
+#   sh docker/pg-upgrade-test.sh restore      one case: well, restore, move, stopped, unsure, twice, busy or back
 set -eu
 export MSYS_NO_PATHCONV=1
 
@@ -23,7 +23,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-# The script's own `docker`: the real one, but the command that has the text of the file `hang` in it never comes back.
+# The script's own `docker`: the real one, but the command that has the text of the file `hang` in it never comes back, or only
+# once there is a file `go`.
 mkdir -p "$WORK/bin" "$WORK/state"
 export REAL STATE="$WORK/state"
 cat >"$WORK/bin/docker" <<'STUB'
@@ -34,6 +35,7 @@ if [ -s "$STATE/hang" ]; then
     touch "$STATE/hanging"
     i=0
     while [ -f "$STATE/hang" ] && [ "$i" -lt 600 ]; do sleep 0.2; i=$((i + 1)); done
+    [ -f "$STATE/go" ] && exec "$REAL" "$@"
     exit 1
     ;;
   esac
@@ -92,7 +94,7 @@ start_until() {
   while [ ! -f "$STATE/hanging" ] && [ "$tries" -lt 900 ]; do sleep 0.1; tries=$((tries + 1)); done
   [ -f "$STATE/hanging" ] || bad "never got to: $2"
 }
-no_hang() { rm -f "${STATE:?}/hang" "${STATE:?}/hanging" "${STATE:?}/first"; }
+no_hang() { rm -f "${STATE:?}/hang" "${STATE:?}/hanging" "${STATE:?}/first" "${STATE:?}/go"; }
 # The script and its databases are gone at once, as with a reboot.
 cut_off() {
   start_until "$@"
@@ -170,18 +172,74 @@ test_unsure() {
   run unsure 1
   says "can't tell"
 }
+# Security audit 2026-12-31, sixteenth round, finding 5: both ran the old database on the same data, and destroyed it.
+test_twice() {
+  title "a second run while the first is busy: it stops, and the first one goes on"
+  volume twice dir
+  start_until twice "pull -q postgres:17"
+  first=$pid
+  mv "$WORK/out" "$WORK/first"
+  (STATE="$WORK/second" && export STATE && mkdir -p "$STATE" && upgrade twice) >"$WORK/out" 2>&1 && bad "no error"
+  says "another run is busy"
+  says "docker rm -f pgup-lock-$T-twice"
+  touch "$STATE/go"
+  rm -f "$STATE/hang"
+  got=0
+  wait "$first" || got=$?
+  mv "$WORK/first" "$WORK/out"
+  no_hang
+  [ "$got" = 0 ] || bad "the first run: exit status $got"
+  says "every table matches"
+  stack twice "200 3"
+  [ -z "$(d ps -aq --filter "name=pgup-lock-$T-twice")" ] || bad "the lock is still there"
+}
+test_busy() {
+  title "the old database is started while the images are pulled: an error, and its data is as it was"
+  volume busy dir
+  echo "\"$REAL\" run -d --name $T-old --network none -v $T-busy:/var/lib/postgresql -e PGDATA=/var/lib/postgresql/17/docker postgres:17; touch \"$STATE/go\"" >"$STATE/first"
+  start_until busy "pull -q postgres:17"
+  ready "$T-old" || bad "the old database didn't start"
+  rm -f "$STATE/hang"
+  if wait "$pid"; then bad "no error"; fi
+  says "stop what uses $T-busy first"
+  [ "$(sql "$T-old" "select count(*) from users")" = 200 ] || bad "the old database has $(sql "$T-old" "select count(*) from users") users"
+  d stop -t 60 "$T-old" >/dev/null
+  d rm -v "$T-old" >/dev/null
+  no_hang
+  run busy 0
+  stack busy "200 3"
+}
+# The same round, finding 21: it said "nothing to do", and the vault started without what was saved since.
+test_back() {
+  title "the old version was used again after the upgrade: an error that says what to do, and no data is lost"
+  volume back dir
+  run back 0
+  d run -d --name "$T-old" --network none -v "$T-back":/var/lib/postgresql -e PGDATA="/var/lib/postgresql/17/docker" postgres:17 >/dev/null
+  ready "$T-old" || bad "postgres:17 didn't start"
+  sql "$T-old" "insert into users select generate_series(201,250)" >/dev/null
+  d stop -t 60 "$T-old" >/dev/null
+  d rm -v "$T-old" >/dev/null
+  run back 1
+  says "PostgreSQL 17 ran again"
+  d run --rm --name "$T-sh" -v "$T-back":/v --entrypoint rm postgres:latest -rf "/v/$NEW_MAJOR"
+  run back 0
+  stack back "250 3"
+}
 
 case "${1:-all}" in
-  well | restore | move | stopped | unsure) "test_$1" ;;
+  well | restore | move | stopped | unsure | twice | busy | back) "test_$1" ;;
   all)
     test_well
     test_restore
     test_move
     test_stopped
     test_unsure
+    test_twice
+    test_busy
+    test_back
     ;;
   *)
-    echo "usage: sh docker/pg-upgrade-test.sh [well|restore|move|stopped|unsure]" >&2
+    echo "usage: sh docker/pg-upgrade-test.sh [well|restore|move|stopped|unsure|twice|busy|back]" >&2
     exit 2
     ;;
 esac
