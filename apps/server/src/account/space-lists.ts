@@ -22,12 +22,16 @@ export const SPACE_LISTS_KEPT_MS = 35 * 86_400_000;
  *
  * A copy of the owner's own session shares these places, and pushed that last list out with junk of its own (security audit
  * 2026-12-29, fifteenth round). So of the first ones it keeps MORE_OF_DAY, more than a day of changes makes, as long as those
- * are at most FIRST_CHARS_OF_DAY together: lists are small, and what a session may keep in all (SPACE_LISTS_CHARS) still
- * holds every day of them.
+ * are at most FIRST_CHARS_OF_DAY together: lists are small, and what a session may keep in all (SPACE_LISTS_CHARS) holds
+ * weeks of them. Those of about the same size share that room (up to SMALL_LIST characters, and then each time twice as much),
+ * so large ones never take the place of small ones, nor the other way around: one very large list took all of it at once, and
+ * three more were enough to push the last one out again (security audit 2026-12-31, sixteenth round).
  */
 export const FIRST_OF_DAY = 4;
 export const MORE_OF_DAY = 60;
 export const FIRST_CHARS_OF_DAY = 128 * 1024;
+/** A list of about five teams. MORE_OF_DAY of these always fit. */
+export const SMALL_LIST = 2048;
 export const LONGEST_OF_DAY = 2;
 /** Most characters kept of what one session wrote. Over it the largest go first: a list of up to 33 KB (about 90 teams) never does. */
 export const SPACE_LISTS_CHARS = 8 * 1024 * 1024;
@@ -55,15 +59,16 @@ export async function keepSpaceList(tx: Tx, userId: string, now: Date): Promise<
         coalesce(replaced_at - lag(replaced_at) OVER (ORDER BY revision), interval '100 years') AS current_for
       FROM ${spaceListHistory} WHERE user_id = ${userId}
     ), ranked AS (
-      SELECT revision, written_by, n,
+      SELECT revision, written_by, n, day,
         row_number() OVER (PARTITION BY day, written_by ORDER BY revision) AS nth,
-        sum(n) OVER (PARTITION BY day, written_by ORDER BY revision) AS so_far,
         row_number() OVER (PARTITION BY day, written_by ORDER BY current_for DESC, revision) AS longest,
         row_number() OVER (PARTITION BY day, written_by ORDER BY revision DESC) AS from_last
       FROM stood
+    ), summed AS (
+      SELECT *, sum(n) OVER (PARTITION BY day, written_by, floor(log(2, greatest(n - 1, ${SMALL_LIST} - 1)::numeric)) ORDER BY revision) AS so_far FROM ranked
     ), sized AS (
       SELECT revision, sum(n) OVER (PARTITION BY written_by ORDER BY n, revision) AS total, sum(n) OVER (ORDER BY n, revision) AS of_account
-      FROM ranked WHERE nth <= ${FIRST_OF_DAY} OR (nth <= ${MORE_OF_DAY} AND so_far <= ${FIRST_CHARS_OF_DAY}) OR longest <= ${LONGEST_OF_DAY} OR from_last = 1
+      FROM summed WHERE nth <= ${FIRST_OF_DAY} OR (nth <= ${MORE_OF_DAY} AND so_far <= ${FIRST_CHARS_OF_DAY}) OR longest <= ${LONGEST_OF_DAY} OR from_last = 1
     )
     DELETE FROM ${spaceListHistory} WHERE user_id = ${userId}
       AND revision NOT IN (SELECT revision FROM sized WHERE total <= ${SPACE_LISTS_CHARS} AND of_account <= ${SPACE_LISTS_ACCOUNT_CHARS})`);

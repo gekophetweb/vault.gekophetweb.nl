@@ -165,7 +165,8 @@ export function lockKeys(secret: string, normalizedEmail: string, ip: string | u
   };
 }
 
-export type HeldAttempt = { keys: LockKeys; pair: Reservation; site: Reservation | null; email: Reservation | null };
+/** `nothing`: what countNothing counted, to be given back just like the rest. */
+export type HeldAttempt = { keys: LockKeys; pair: Reservation; site: Reservation | null; email: Reservation | null; nothing?: Pick<HeldAttempt, "keys" | "site" | "email"> };
 
 const isRecent = (lastOkAt: Date, now: Date): boolean => lastOkAt.getTime() > now.getTime() - KNOWN_NETWORK_DAYS * 86_400_000;
 
@@ -239,6 +240,26 @@ async function takeShare(db: Db, keys: LockKeys): Promise<boolean> {
   return true;
 }
 
+/** More tries than one count ever holds: a counter that never locks. */
+const NEVER = 1_000_000_000;
+
+/**
+ * The work of the shared counters for a network where they don't count (isKnownNetwork), on counters of its own that nothing
+ * reads. Skipped, a wrong try there was answered a quarter sooner than one for any other address: four of them told that
+ * someone signed in with it on that network (security audit 2026-12-31, sixteenth round).
+ */
+async function countNothing(db: Db, keys: LockKeys, pair: Reservation, now: Date): Promise<HeldAttempt["nothing"]> {
+  const of = (what: string) => createHmac("sha256", keys.pair).update(`${what}\n${keys.total}`).digest("hex");
+  const own: LockKeys = { ...keys, site: keys.site && of("site"), email: of("email"), share: of("share"), total: of("total") };
+  const site = own.site ? await reserveAttempt(db, own.site, now, NEVER) : null;
+  if (await takeShare(db, own)) {
+    return { keys: own, site, email: await reserveAttempt(db, own.email, now, NEVER) };
+  }
+  await lockedFor(db, own.email, now);
+  if ((site ?? pair).failed > 1) await weekUsedUp(db, own);
+  return { keys: own, site, email: null };
+}
+
 /** True once all networks together counted LOCK_AFTER_EMAIL tries this week, however often the owner signed in since. */
 async function weekUsedUp(db: Db, keys: LockKeys): Promise<boolean> {
   const [row] = await db.orm.select({ counted: loginEmailShares.counted }).from(loginEmailShares).where(eq(loginEmailShares.shareHash, keys.total));
@@ -263,7 +284,9 @@ async function returnShare(db: Db, keys: LockKeys): Promise<void> {
  *
  * The site and email-wide counters are skipped for a network where the email signed in lately (`isKnownNetwork`), and with
  * `emailWide: false` (recovery: a 256-bit secret nobody guesses): spread over many networks, someone who only knows
- * the address could otherwise keep its owner locked out everywhere. The per-network counter always applies.
+ * the address could otherwise keep its owner locked out everywhere. The per-network counter always applies. On a known
+ * network the same work is done for nothing (countNothing). *Accepted limit:* that it isn't held by the lock of its IPv6 site
+ * still shows there, to who locked that site first.
  */
 export async function reserveAttempts(
   db: Db,
@@ -273,7 +296,10 @@ export async function reserveAttempts(
 ): Promise<{ held: HeldAttempt } | { locked: number }> {
   const pair = await reserveAttempt(db, keys.pair, now, LOCK_AFTER);
   if (!pair) return { locked: (await lockedFor(db, keys.pair, now)) ?? 1 };
-  if (opts.emailWide === false || (await isKnownNetwork(db, keys.pair, now))) return { held: { keys, pair, site: null, email: null } };
+  if (opts.emailWide === false) return { held: { keys, pair, site: null, email: null } };
+  if (await isKnownNetwork(db, keys.pair, now)) {
+    return { held: { keys, pair, site: null, email: null, nothing: await countNothing(db, keys, pair, now) } };
+  }
   const site = keys.site ? await reserveAttempt(db, keys.site, now, LOCK_AFTER_SITE) : null;
   if (keys.site && !site) {
     await releaseAttempt(db, keys.pair, refusedToo(pair));
@@ -303,15 +329,16 @@ export async function reserveAttempts(
 /** The counters the owner shares with everyone behind the same address, or in the same IPv6 site. */
 async function releaseShared(db: Db, h: HeldAttempt): Promise<void> {
   await releaseAttempt(db, h.keys.pair, h.pair);
-  if (h.keys.site && h.site) await releaseAttempt(db, h.keys.site, h.site);
+  for (const c of [h, h.nothing]) if (c?.keys.site && c.site) await releaseAttempt(db, c.keys.site, c.site);
 }
 
 /** Gives back an attempt that was not a failure, on every counter it was counted on. */
 export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
   await releaseShared(db, h);
-  if (h.email) {
-    await releaseAttempt(db, h.keys.email, h.email);
-    await returnShare(db, h.keys);
+  for (const c of [h, h.nothing]) {
+    if (!c?.email) continue;
+    await releaseAttempt(db, c.keys.email, c.email);
+    await returnShare(db, c.keys);
   }
 }
 
@@ -324,4 +351,5 @@ export async function releaseAttempts(db: Db, h: HeldAttempt): Promise<void> {
 export async function clearAttempts(db: Db, h: HeldAttempt): Promise<void> {
   await releaseShared(db, h);
   await clearFailures(db, h.keys.email);
+  if (h.nothing) await clearFailures(db, h.nothing.keys.email);
 }
