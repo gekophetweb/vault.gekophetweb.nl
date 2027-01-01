@@ -385,6 +385,16 @@ select {
   padding: 0.5rem 0;
   border-bottom: 1px solid var(--line);
 }
+/* Rows are only laid out once they come near (security audit 2026-12-31, sixteenth round): also the first ones, as a search can open
+   thousands of folders with a few rows each. Nothing is drawn outside such a row, so not while its menu is open. */
+.row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 3.7rem;
+  overflow-clip-margin: 4px; /* the outline of what has the focus */
+}
+.row:has([aria-expanded="true"]) {
+  content-visibility: visible;
+}
 .row-text {
   display: flex;
   flex-direction: column;

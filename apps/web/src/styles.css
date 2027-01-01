@@ -648,6 +648,12 @@ span.folder-toggle {
   border-radius: var(--r);
   transition: background-color 0.12s ease;
 }
+/* Rows further down are only laid out once they come near: a full team whose names mix several scripts froze the list for
+   41 seconds (security audit 2026-12-31, sixteenth round). Not the first ones, which are always on the screen. */
+.item-list li:nth-child(n + 31) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 3.7rem;
+}
 /* A folder shown with its subfolders: rows indent one step per level, with a guide line. */
 .item-list li[style*="--depth"] {
   margin-left: calc(var(--depth) * 1.1rem);

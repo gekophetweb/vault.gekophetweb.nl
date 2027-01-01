@@ -2,6 +2,7 @@ import { z } from "zod";
 import { assertNotWiped, decrypt, encrypt, generateKey, unwrapKey, wrapKey, type EncString } from "./crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "./crypto/encoding.js";
 import { DecryptError } from "./crypto/errors.js";
+import { wrongInList } from "./first-wrong.js";
 import { openSealed, seal, type SealedString } from "./crypto/seal.js";
 import { decodePayload, itemAad, parsePayload, type EncryptedItem, type ItemPayload } from "./item.js";
 import type { UserKeys } from "./user-keys.js";
@@ -225,9 +226,12 @@ export async function decryptTeamNotes(teamKey: Uint8Array, ref: TeamRef, notesE
   } catch {
     throw new DecryptError("invalid notes");
   }
-  const parsed = TeamNotesSchema.safeParse(json);
-  if (!parsed.success) throw new DecryptError("invalid notes");
-  return parsed.data;
+  const parsed = wrongInList(TeamNotesSchema, json) ? null : TeamNotesSchema.safeParse(json);
+  if (!parsed?.success) throw new DecryptError("invalid notes");
+  // Any admin can write them, with a few characters for each of half a million entries: each item only once (security audit
+  // 2026-12-31, sixteenth round).
+  const ids = (list: string[]) => [...new Set(list)];
+  return { removals: parsed.data.removals.map((r) => ({ ...r, itemIds: ids(r.itemIds), done: ids(r.done) })) };
 }
 
 export function encryptTeamRoster(teamKey: Uint8Array, ref: TeamRef, roster: TeamRoster): Promise<EncString> {
