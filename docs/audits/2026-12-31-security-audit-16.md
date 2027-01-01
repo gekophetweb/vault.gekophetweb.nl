@@ -3,7 +3,7 @@
 - **Date:** 2026-12-31 and 2027-01-01 (sixteenth round)
 - **Code:** `develop` at `2afc2ed`, with all fixes of round fifteen (not released yet)
 - **Method:** eight agents audited separate areas in parallel; the main session ran the reproduction of every finding again, with a control, and read the code behind it
-- **Status:** all findings are fixed on `feature/security-round-sixteen`, except one half of finding 13, which the owner accepted on 2027-01-01 ([AR-2](accepted-risks.md)). Nothing is pushed or released. This repository is public: don't push this file before the fixes are released.
+- **Status:** all findings are fixed in `develop`, which isn't released yet, except one half of finding 13, which the owner accepted on 2027-01-01 ([AR-2](accepted-risks.md)). A server or app that runs 0.1.48 or older has these problems until it is updated. This repository is public: anyone can read this file once it is pushed.
 
 ## Summary
 
