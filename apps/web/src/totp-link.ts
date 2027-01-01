@@ -1,5 +1,5 @@
 import { VaultError, type ItemPayload, type TotpConfig } from "@vault/core";
-import { ITEM_TOO_LARGE, type DecryptedItem, type Vault } from "@vault/vault-client";
+import { ITEM_TOO_LARGE, quotedName, type DecryptedItem, type Vault } from "@vault/vault-client";
 
 /** Where one imported authenticator account goes: a new item, nowhere, or onto an item that exists. */
 export type LinkChoice = { kind: "new" } | { kind: "skip" } | { kind: "link"; itemId: string };
@@ -24,17 +24,32 @@ const hostLabels = (url: string): string[] => {
   return host.length > 253 ? [] : host.toLowerCase().split(".").map(norm);
 };
 
+/**
+ * What of an item is compared, worked out once: of a name the start, and of the addresses the first 500. Someone in a team
+ * can make a name very long, or an item with thousands of addresses, and then each choice took seconds (security audit 2026-12-31, sixteenth round).
+ */
+type Compared = { name: string; labels: ReadonlySet<string> };
+const compared = new WeakMap<ItemPayload, Compared>();
+function comparedOf(p: ItemPayload): Compared {
+  let c = compared.get(p);
+  if (!c) {
+    c = { name: norm(p.name.slice(0, 200)), labels: new Set(p.urls.slice(0, 500).flatMap((u) => hostLabels(u.url.slice(0, 2_000)))) };
+    compared.set(p, c);
+  }
+  return c;
+}
+
 /** Items the user can pick: not in the trash, not a conflict copy. */
 export const linkableItems = (items: readonly DecryptedItem[]) => items.filter((i) => i.deletedAt === null && !i.conflictOf);
 
 /** True when the item looks like it is for the account's service: by name, or by a label of one of its URLs' hosts. */
 export function sameService(account: ItemPayload, item: DecryptedItem): boolean {
-  const service = norm(account.totp?.issuer ?? account.name);
+  const service = norm((account.totp?.issuer ?? account.name).slice(0, 200));
   if (service.length < 2) return false;
-  const name = norm(item.payload.name);
+  const { name, labels } = comparedOf(item.payload);
   if (name === service) return true;
   if (service.length >= 4 && name.length >= 4 && (name.includes(service) || service.includes(name))) return true;
-  return item.payload.urls.some((u) => hostLabels(u.url).includes(service));
+  return labels.has(service);
 }
 
 const sameSecret = (a: TotpConfig | undefined, b: TotpConfig | undefined) =>
@@ -80,10 +95,10 @@ export function rowProblems(rows: LinkRow[], items: readonly DecryptedItem[]): (
     const item = byId.get(r.choice.itemId);
     if (!item) return "That item is no longer in the vault. Choose another.";
     const earlier = firstUse.get(item.id);
-    if (earlier !== undefined) return `"${item.payload.name}" is already chosen for "${rows[earlier]!.payload.name}". Choose another item.`;
+    if (earlier !== undefined) return `"${quotedName(item.payload.name)}" is already chosen for "${quotedName(rows[earlier]!.payload.name)}". Choose another item.`;
     firstUse.set(item.id, n);
     if (item.payload.totp && !sameSecret(item.payload.totp, r.payload.totp) && !r.replace) {
-      return `"${item.payload.name}" already has a two-factor code. Tick the box to replace it, or choose another item.`;
+      return `"${quotedName(item.payload.name)}" already has a two-factor code. Tick the box to replace it, or choose another item.`;
     }
     return null;
   });

@@ -170,6 +170,12 @@ export const TEAM_KEY_KNOWN_PREFIX = "team-key-known:";
  * back on the team as it was before they left (security review 2026-12-23). Same shape as `team-rekey:`.
  */
 export const TEAM_LIST_FLOOR_PREFIX = "team-list-floor:";
+/**
+ * `team-invited:<id>` = `{"at":…}`: the account came into the team by an invite, so a member list it signed itself is from
+ * before, and says nothing about who is in the team now: no device trusts the team by one. A server could say that an
+ * invite was for a team the user made, and show it as it was before someone was removed (security audit 2026-12-31, sixteenth round).
+ */
+export const TEAM_INVITED_PREFIX = "team-invited:";
 
 /** The `v` of a `vault-rekey:` (or `team-rekey:`) entry; 0 when it isn't one. */
 export function vaultRekeyVersion(raw: unknown): number {
@@ -185,7 +191,7 @@ export function nextVaultRekey(prev: unknown, version: number, now: string): { v
 }
 
 /** The newest key version of vault `id` with a `vault-key:` entry in `entries`; 0 when it has none. */
-function recordedVaultKey(entries: Record<string, unknown>, id: string): number {
+export function recordedVaultKey(entries: Record<string, unknown>, id: string): number {
   const prefix = `${VAULT_KEY_PREFIX}${id}:`;
   let newest = 0;
   for (const k of Object.keys(entries)) {

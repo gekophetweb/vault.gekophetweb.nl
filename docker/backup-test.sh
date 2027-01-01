@@ -73,6 +73,9 @@ day 20270110 7
 grep -q "weekly copy FAILED" /tmp/out || bad "nothing said"
 if healthy; then bad "healthy"; fi
 whole
+# Security audit 2026-12-31, sixteenth round, finding 20: an update makes the container anew, and it forgot this.
+rm -f /tmp/backup-*
+if healthy; then bad "healthy in a new container"; fi
 
 echo "the next day there is room: that day's dump becomes the weekly one"
 rm -f /backups/filler
@@ -92,6 +95,13 @@ echo "and a good one is restored"
 psql -qX -c "drop table if exists items; create table items(g int)"
 restore /backups/daily/vault-20270112-030000.dump || bad "an error"
 [ "$(rows)" = 4500 ] || bad "$(rows) rows instead of 4500"
+
+echo "no room for the note either: it is kept in the container"
+ln -s /nowhere/note /backups/.weekly-failed
+mv /backups/weekly /backups/weekly-away && touch /backups/weekly
+day 20270117 7
+[ -e /tmp/backup-weekly-failed ] || bad "no note"
+if healthy; then bad "healthy"; fi
 [ "$FAILED" -eq 0 ]
 IN
 [ "$status" -eq 0 ] || { echo "backup.sh: FAILED"; exit 1; }

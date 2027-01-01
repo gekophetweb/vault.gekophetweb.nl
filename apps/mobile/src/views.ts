@@ -12,10 +12,20 @@ export const vaultLabel = (name: string, team: boolean): string => (team ? `Team
 /** A copy of `drawn` of @vault/vault-client (see the note above): a name in a list, however long someone made it. */
 export const drawn = (name: string): string => (name.length > 150 ? `${name.slice(0, 150).replace(/[\ud800-\udbff]$/, "").trimEnd()}…` : name);
 
+// A copy of `quotedName` of @vault/vault-client (see the note above), and what it needs.
+const UNSEEN = /[\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]+/g;
+const BLANK = /[\s\u115f\u1160\u2800\u3164\uffa0]+/g;
+const STACKED = /^\p{M}+|(?<=\p{M}{4})\p{M}+/gu;
+const QUOTES = /["\u00ab\u00bb\u02ba\u02dd\u02ee\u05f4\u201c-\u201f\u2033\u2034\u2036\u2037\u2057\u275d\u275e\u2760\u2e42\u3003\u301d-\u301f\uff02\u{1f676}-\u{1f678}]|['`\u00b4\u2018-\u201b\u2032\u2035\uff07]{2,}/gu;
+const quotedName = (name: string): string => {
+  const plain = name.slice(0, 2_000).replace(QUOTES, "'").replace(UNSEEN, "").replace(BLANK, " ").trim().replace(STACKED, "");
+  return plain.length > 40 ? `${plain.slice(0, 40).replace(/[\ud800-\udbff]$/, "").trimEnd()}…` : plain;
+};
+
 /** Copies of `REFUSED_SHOWN` and `discardQuestion` of @vault/vault-client (see the note above). */
 export const REFUSED_SHOWN = 20;
 export const discardQuestion = (r: { name: string | null }): string =>
-  `Discard your version of ${r.name === null ? "this" : `"${r.name || "Untitled"}"`}? This device may have the only good copy of it. It can't be undone.`;
+  `Discard your version of ${r.name === null ? "this" : `"${quotedName(r.name) || "Untitled"}"`}? This device may have the only good copy of it. It can't be undone.`;
 
 /** One live item of one vault, as the screens use it. */
 export type ItemRow = {
@@ -61,10 +71,21 @@ export function urlHost(url: string): string {
   return s.replace(/:\d*$/, "");
 }
 
+/** What a search looks through of an item, worked out once: a copy of `searchText` of @vault/vault-client. */
+const searched = new WeakMap<ItemRow["payload"], string>();
+function searchText(p: ItemRow["payload"]): string {
+  let text = searched.get(p);
+  if (text === undefined) {
+    const hosts = p.urls.slice(0, 500).map((u) => urlHost(u.url.slice(0, 2_000)).slice(0, 253));
+    text = [p.name, p.username ?? "", ...new Set(hosts)].join("\n").toLowerCase();
+    searched.set(p, text);
+  }
+  return text;
+}
+
 function matches(r: ItemRow, q: string): boolean {
   if (q === "") return true;
-  const p = r.payload;
-  return p.name.toLowerCase().includes(q) || (p.username?.toLowerCase().includes(q) ?? false) || p.urls.some((u) => urlHost(u.url).includes(q));
+  return searchText(r.payload).includes(q);
 }
 
 /** `folder` and every folder below it. A parent chain that loops back ends where it repeats. */

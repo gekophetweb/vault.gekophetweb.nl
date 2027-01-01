@@ -7,6 +7,7 @@
 #   sh docker/update-test.sh deploy       only updates that fail or are cut off
 #   sh docker/update-test.sh tags         only tags without a signature
 #   sh docker/update-test.sh gone         only the name that is shown, and releases that are gone
+#   sh docker/update-test.sh backup       only an update while something is wrong with the backups
 set -eu
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/update.sh"
@@ -31,6 +32,8 @@ echo "release@example.test $(cut -d' ' -f1,2 "$WORK/key.pub")" >"$UPDATE_ALLOWED
 cat >"$WORK/bin/docker" <<'STUB'
 #!/bin/sh
 case "$*" in
+  "compose up"*" backup") echo backup-up >>"$STATE/backup-ups" ;;
+  *"backup.sh health") [ ! -f "$STATE/unhealthy" ] || { echo "the last weekly copy failed"; exit 1; } ;;
   "compose up"*)
     echo up >>"$STATE/ups"
     if [ -f "$STATE/hang" ]; then
@@ -316,17 +319,37 @@ test_gone() {
   quiet 1.2.0
 }
 
+# Security audit 2026-12-31, sixteenth round, finding 20: the new release was rolled back for it.
+test_backup() {
+  title "something is wrong with the backups: the release stays, and the run says what it is"
+  server
+  release 1.1.0
+  touch "$STATE/unhealthy"
+  run 1 1.1.0
+  says "1.1.0 runs, but the backups need a look: the last weekly copy failed"
+  if grep -q "rolling back" "$STATE/out"; then bad "rolled back"; fi
+  count ups 1
+  quiet 1.1.0
+  title "and when the release itself fails, it is still rolled back"
+  release 1.2.0
+  echo 1.2.0 >"$STATE/fail"
+  run 1 1.1.0
+  says "rolled back to 1.1.0"
+}
+
 case "${1:-all}" in
   deploy) test_deploy ;;
   tags) test_tags ;;
   gone) test_gone ;;
+  backup) test_backup ;;
   all)
     test_deploy
     test_tags
     test_gone
+    test_backup
     ;;
   *)
-    echo "usage: sh docker/update-test.sh [deploy|tags|gone]" >&2
+    echo "usage: sh docker/update-test.sh [deploy|tags|gone|backup]" >&2
     exit 2
     ;;
 esac

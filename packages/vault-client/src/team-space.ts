@@ -148,6 +148,8 @@ export type SignedContext = {
   clearConflict(teamId: string): void;
   /** The newest list now trusted here, to record in the space list (`trust.s`/`h`). */
   verified(teamId: string, roster: SignedRoster): Promise<void>;
+  /** The account came in by an invite: no list it signed itself counts without a check (SpaceListSync.invited). */
+  invited?: (teamId: string) => boolean;
   /** After every walk over the lists, however it ended; `since` gives the trusted list and those before it, back to a number. */
   walked?(teamId: string, since: (seq: number) => Promise<SignedRoster[]>): Promise<void>;
   /**
@@ -870,7 +872,7 @@ export class TeamSpace {
       if (!ctx.stillUnlocked()) throw new VaultLockedError();
       if (lists && (await this.opensUnderHeldKey(lists))) this.seenSigned = true;
       if (lists) await this.warnIfListedWithOtherKeys(lists, sc.me, sc.replacedSignKeys?.() ?? new Set(), ctx.clock().toISOString());
-      const self = lists ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
+      const self = lists && !sc.invited?.(this.id) ? await this.selfRoot(ctx, sc, lists, keyFor) : null;
       if (self) {
         const trust: TeamTrust = { a: ctx.userId, k: self.k, s: self.list.body.seq, h: await rosterHash(self.list), at: SELF_ROOT_AT };
         sc.selfRooted(this.id, trust);
@@ -890,7 +892,7 @@ export class TeamSpace {
    * eighth round). Worked out again when the server names a newer list; `signer` while that can't be read.
    */
   private async firstPartner(ctx: ActivateContext, sc: SignedContext, signer: string | undefined, fetched: RosterListDto[] | null): Promise<string | undefined> {
-    if (signer === undefined || signer === ctx.userId) return signer;
+    if (signer === undefined || (signer === ctx.userId && !sc.invited?.(this.id))) return signer;
     const of = `${this.dto.rosterSeq ?? 0}:${this.pending?.keyVersion ?? 0}`;
     if (this.partner?.of === of) return this.partner.admin;
     const lists = fetched ?? (await sc.rosters(this.id, 0).catch(() => null));

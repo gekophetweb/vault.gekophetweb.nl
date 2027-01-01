@@ -108,6 +108,8 @@ export { readMigrationBatch, type MigrationBatch } from "./import/formats/google
 export type { GenericColumns, ImportFormatId, ImportResult, Importer, ParseOptions } from "./import/index.js";
 export {
   EXPORT_KDF_MAX,
+  EXPORT_TOO_LARGE,
+  MAX_EXPORT_CHARS,
   assertExportKdf,
   exportEncrypted,
   importEncrypted,
@@ -163,6 +165,8 @@ export {
   TEAM_REKEY_PREFIX,
   TEAM_KEY_KNOWN_PREFIX,
   TEAM_LIST_FLOOR_PREFIX,
+  TEAM_INVITED_PREFIX,
+  recordedVaultKey,
   nextVaultRekey,
   vaultRekeyVersion,
 } from "./space-list.js";

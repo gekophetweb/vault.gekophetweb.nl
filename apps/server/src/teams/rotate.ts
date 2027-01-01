@@ -120,15 +120,28 @@ export async function rotateTeamIn(tx: Tx, userId: string, teamId: string, req: 
    */
   const rooms = new Map<string, Room>();
   let adds = 0;
+  // What the team counts for (countedSize), until now and after this.
+  let countedNow = 0;
+  let countedAfter = 0;
   for (const i of b.items) {
     const id = i.id.toLowerCase();
     const was = held.get(id)!; // `covers`
     const size = i.payloadEnc.length + i.wrappedItemKey.length;
-    if (size === was.stored) continue;
-    rooms.set(id, roomAfter(was, was.stored, size, userId, now, !inTeam.has(was.createdBy)));
     const counted = Math.max(was.stored, was.reservedSize ?? 0);
+    countedNow += counted;
+    if (size === was.stored) {
+      countedAfter += counted;
+      continue;
+    }
+    const room = roomAfter(was, was.stored, size, userId, now, !inTeam.has(was.createdBy));
+    rooms.set(id, room);
+    countedAfter += Math.max(size, room.reservedSize ?? 0);
     if (size > counted) adds += was.createdBy === userId ? size - counted : size;
   }
+  // As for a save. By the bytes sent alone, one key change could make the big items small and the small ones big; the first then
+  // came back for free, and the team was so large that its key couldn't change any more, nor anyone be removed (security audit
+  // 2026-12-31, sixteenth round). A change that makes it no larger always goes on, also in a team that is over the limit.
+  if (countedAfter > QUOTA_CHARS && countedAfter > countedNow) return "quota";
   if (adds > 0 && (await teamBytesBy(tx, userId)) + adds > TEAM_QUOTA_PER_USER) return "quota";
 
   const rev = await nextTeamRevision(tx, teamId);

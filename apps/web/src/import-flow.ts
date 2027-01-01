@@ -1,4 +1,4 @@
-import { VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
+import { ImportError, VaultError, type ExportData, type GenericColumns, type ImportFormatId, type ImportResult } from "@vault/core";
 import { ITEM_TOO_LARGE, type Vault } from "@vault/vault-client";
 // The server's per-user caps (rows that are not purged yet, trash included).
 import { MAX_FOLDERS_PER_USER, MAX_ITEMS_PER_USER } from "@vault/api-client";
@@ -8,20 +8,36 @@ const BINARY_FORMATS: ReadonlySet<string> = new Set<ImportFormatId>(["1password-
 
 export const isBinaryFormat = (id: string): boolean => BINARY_FORMATS.has(id);
 
-/** FileReader instead of Blob.text(): it exists in every browser and in the jsdom test environment. */
-function read<T extends string | ArrayBuffer>(file: Blob, how: "readAsText" | "readAsArrayBuffer"): Promise<T> {
+/** FileReader instead of Blob.arrayBuffer(): it exists in every browser and in the jsdom test environment. */
+function read(file: Blob): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
-    r.onload = () => resolve(r.result as T);
+    r.onload = () => resolve(new Uint8Array(r.result as ArrayBuffer));
     r.onerror = () => reject(new Error("Could not read that file."));
-    r[how](file);
+    r.readAsArrayBuffer(file);
   });
+}
+
+/**
+ * The text of a file in UTF-8, or in UTF-16 with its mark at the start. Anything else is refused: read as text, every letter
+ * such as é became "\ufffd", also in passwords, without a word (security audit 2026-12-31, sixteenth round).
+ */
+function textOf(bytes: Uint8Array): string {
+  const [a, b] = bytes;
+  const encoding = a === 0xff && b === 0xfe ? "utf-16le" : a === 0xfe && b === 0xff ? "utf-16be" : "utf-8";
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    throw new ImportError(
+      'This file isn\'t saved as UTF-8, so letters such as é would change, also in passwords. Nothing was imported. Save it as UTF-8 first (in Excel: "CSV UTF-8"), and choose that file.',
+    );
+  }
 }
 
 /** The file's contents in the shape the format's parser wants: bytes for binary formats, text otherwise. */
 export async function readImportFile(formatId: string, file: Blob): Promise<string | Uint8Array> {
-  if (isBinaryFormat(formatId)) return new Uint8Array(await read<ArrayBuffer>(file, "readAsArrayBuffer"));
-  return read<string>(file, "readAsText");
+  const bytes = await read(file);
+  return isBinaryFormat(formatId) ? bytes : textOf(bytes);
 }
 
 /** True when the text is a vault encrypted export (its envelope says so). */

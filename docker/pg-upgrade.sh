@@ -8,7 +8,8 @@
 #   [env-file]  where POSTGRES_USER is set (production: .env). Without it, POSTGRES_USER from the
 #               environment is used, else "postgres".
 #
-# Stop the stack first (`docker compose down`; volumes are kept). Then:
+# Make a backup first (docs/deploy.md, "PostgreSQL major versions"), and stop the stack
+# (`docker compose down`; volumes are kept). Then:
 #   1. finds the newest older cluster in the volume. Its version comes from the data itself, so no
 #      version is pinned here: it runs that postgres:<old major> next to postgres:latest;
 #   2. moves a pre-18 cluster (at the volume root) to <old major>/docker, the layout since 18;
@@ -16,7 +17,8 @@
 #      into a fresh cluster of the new major, in .pgup-new on the same volume;
 #   4. compares the row count of every table in every database, old against new;
 #   5. shuts the new cluster down and only then gives it its real name, <new major>/docker.
-# The old cluster is left untouched in <old major>/docker, for rollback; remove it once the upgraded
+# Two runs on one volume never overlap: a container named pgup-lock-<volume> is there while one runs.
+# The old cluster is left untouched in <old major>/docker, for rollback (docs/deploy.md); remove it once the upgraded
 # stack works (the script prints the command). On any failure the new cluster is removed again and
 # the old one stays as it was, so the script can simply be run again. Also when it was cut off (a
 # reboot, a dropped connection): what it left is cleared first. `sh docker/pg-upgrade-test.sh` tests it.
@@ -37,14 +39,55 @@ fi
 case "$user" in *[!A-Za-z0-9_]*|"") fail "unexpected POSTGRES_USER: $user" ;; esac
 
 docker volume inspect "$vol" >/dev/null 2>&1 || fail "no such volume: $vol"
-running=$(docker ps --filter "volume=$vol" --format '{{.Names}}')
-[ -z "$running" ] || fail "stop what uses $vol first (docker compose down): $running"
+# Two PostgreSQL servers on the same data destroy it, and from two containers they don't see each other.
+nothing_uses_it() {
+  running=$(docker ps --filter "volume=$vol" --format '{{.Names}}') || fail "could not ask Docker what uses $vol"
+  [ -z "$running" ] || fail "stop what uses $vol first (docker compose down): $running"
+}
+nothing_uses_it
 
 NEW=postgres:latest
 say "pulling $NEW"
 docker pull -q "$NEW" >/dev/null
 new_major=$(docker run --rm --entrypoint postgres "$NEW" -V | sed -n 's/^postgres (PostgreSQL) \([0-9][0-9]*\).*/\1/p')
 [ -n "$new_major" ] || fail "could not read the version of $NEW"
+
+# One run at a time: a second one took the first one's files away, or ran a database on the same data next to it (security audit
+# 2026-12-31, sixteenth round). Only one container can have a name, for everyone on this Docker.
+lock="pgup-lock-$vol"
+locked=""
+tag=$$
+old_c="pgup-old-$tag"
+new_c="pgup-new-$tag"
+# What this script leaves on the volume while it runs. The postgres:<18 images declare a volume at .../data, which leaves an
+# empty dir behind.
+clear_volume() {
+  docker run --rm -v "$vol":/v --entrypoint sh "$NEW" -c 'rm -rf /v/.pgup-new /v/.pgup-dump-*.sql; rmdir /v/data 2>/dev/null; true'
+}
+cleanup() {
+  [ -n "$locked" ] || return 0
+  docker rm -f -v "$old_c" "$new_c" >/dev/null 2>&1 || true
+  clear_volume >/dev/null 2>&1 || true
+  docker rm -f "$locked" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+tries=0
+until locked=$(docker run -d --rm --name "$lock" --network none --entrypoint sleep "$NEW" infinity 2>/dev/null); do
+  locked="" # Docker can give the id of a container that didn't start
+  # Of a run that a reboot ended.
+  docker ps -aq --filter "name=^$lock$" --filter status=exited --filter status=dead | while read -r c; do docker rm "$c" </dev/null >/dev/null 2>&1 || true; done
+  tries=$((tries + 1))
+  [ "$tries" -lt 5 ] || fail "another run is busy with $vol. Wait for it; if you are sure there is none: docker rm -f $lock"
+  sleep 1
+done
+# Killed without a chance to clean up, this run must not hold the next one back.
+(
+  trap '' HUP INT TERM
+  while kill -0 "$tag" 2>/dev/null; do sleep 1; done
+  docker rm -f "$locked" # by its id: another run can have the name by now
+) </dev/null >/dev/null 2>&1 &
+nothing_uses_it
 
 # In the volume: "root <ver>" for a pre-18 cluster at the root, or partly moved from there (step 2 was cut off), "dir <major>
 # <ver>" for <major>/docker, "made <major>" for one that this script finished, "other <major>" for a folder without a cluster.
@@ -59,6 +102,12 @@ inv() {
       [ -d "$d" ] || continue
       if [ -s "$d/docker/PG_VERSION" ]; then echo "dir ${d#/v/} $(cat "$d/docker/PG_VERSION")"; else echo "other ${d#/v/}"; fi
       [ ! -e "$d/.pgup-made" ] || echo "made ${d#/v/}"
+      if [ -s "$d/.pgup-made" ]; then
+        # The old data as it was when this script was done with it: a server that starts on it, or stops, writes this file.
+        read -r old was <"$d/.pgup-made"
+        now=$(cksum <"/v/$old/docker/global/pg_control" 2>/dev/null) || now=""
+        [ -z "$was" ] || [ -z "$now" ] || [ "$was" = "$now" ] || echo "used ${d#/v/} $old"
+      fi
     done; true'
 }
 listing=$(inv) || fail "could not look in $vol"
@@ -72,6 +121,17 @@ pg-upgrade: upgrade was finished. If the vault has all its users and items, remo
 pg-upgrade:   docker run --rm -v $vol:/v --entrypoint rm $NEW -rf /v/$older
 pg-upgrade: If users or items are missing, remove the new data, and run this script again. What was saved since goes with it:
 pg-upgrade:   docker run --rm -v $vol:/v --entrypoint rm $NEW -rf /v/$new_major" >&2
+    exit 1
+  fi
+  # Someone went back to the old version, and its data has what was saved since (security audit 2026-12-31, sixteenth round).
+  used=$(echo "$listing" | sed -n "s/^used $new_major //p")
+  if [ -n "$used" ]; then
+    echo "pg-upgrade: PostgreSQL $used ran again on its data after $vol was upgraded to $new_major, so the two are no longer the same.
+pg-upgrade: If you went back to $used and the vault ran on that, remove the $new_major data, and run this script again. What was saved
+pg-upgrade: with $new_major goes with it:
+pg-upgrade:   docker run --rm -v $vol:/v --entrypoint rm $NEW -rf /v/$new_major
+pg-upgrade: If the vault ran on $new_major, and everything is in it, remove the $used data:
+pg-upgrade:   docker run --rm -v $vol:/v --entrypoint rm $NEW -rf /v/$used" >&2
     exit 1
   fi
   say "$vol already has PostgreSQL $new_major data; nothing to do"
@@ -94,26 +154,15 @@ fi
 OLD="postgres:$old_major"
 say "$vol: PostgreSQL $old_major -> $new_major (user $user)"
 
-tag=$$
-old_c="pgup-old-$tag"
-new_c="pgup-new-$tag"
 dump=".pgup-dump-$tag.sql" # at the volume root, which both containers mount
-# What this script leaves on the volume while it runs. The postgres:<18 images declare a volume at .../data, which leaves an
-# empty dir behind.
-clear_volume() {
-  docker run --rm -v "$vol":/v --entrypoint sh "$NEW" -c 'rm -rf /v/.pgup-new /v/.pgup-dump-*.sql; rmdir /v/data 2>/dev/null; true'
-}
-cleanup() {
-  docker rm -f -v "$old_c" "$new_c" >/dev/null 2>&1 || true
-  clear_volume >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-trap 'exit 1' INT TERM HUP
 
 # A run that was cut off could not clean up. Nothing uses the volume now (above), so these are its stopped containers.
 for c in $(docker ps -aq --filter "volume=$vol" --filter "name=^pgup-(old|new)-"); do docker rm -v "$c" >/dev/null || true; done
 clear_volume || fail "could not clear what an earlier run left on $vol"
 
+say "pulling $OLD"
+docker pull -q "$OLD" >/dev/null
+nothing_uses_it
 if [ "$layout" = root ]; then
   say "moving the $old_major cluster from the volume root to $old_major/docker"
   docker run --rm -v "$vol":/v --entrypoint sh "$NEW" -c "
@@ -143,7 +192,7 @@ counts() { # container
 }
 
 say "starting $OLD on the old data"
-docker pull -q "$OLD" >/dev/null
+nothing_uses_it
 # Neither database is on a network: this script reaches them with `docker exec` only.
 docker run -d --name "$old_c" --network none -v "$vol":/var/lib/postgresql \
   -e PGDATA="/var/lib/postgresql/$old_major/docker" "$OLD" >/dev/null
@@ -177,12 +226,16 @@ if [ "$before" != "$after" ]; then
 fi
 say "every table matches ($(echo "$after" | wc -l | tr -d ' ') tables)"
 
+# The old one too, so nothing changes in it after this.
+docker stop -t 300 "$old_c" >/dev/null && [ "$(docker inspect -f '{{.State.ExitCode}}' "$old_c" | tr -d '\r')" = 0 ] ||
+  fail "the old cluster did not shut down properly"
 # On the disk before it gets the name that counts as done.
 docker stop -t 300 "$new_c" >/dev/null && [ "$(docker inspect -f '{{.State.ExitCode}}' "$new_c" | tr -d '\r')" = 0 ] ||
   fail "the new cluster did not shut down properly"
 docker run --rm -v "$vol":/v --entrypoint sh "$NEW" -c "
   set -e
-  echo $old_major >/v/.pgup-new/.pgup-made
+  echo \"$old_major \$(cksum </v/$old_major/docker/global/pg_control)\" >/v/.pgup-new/.pgup-made
+  rm -f /v/.pgup-dump-*.sql # it has the password hashes in it
   sync
   mv -T /v/.pgup-new /v/$new_major
   sync" || fail "could not put the new cluster in place"

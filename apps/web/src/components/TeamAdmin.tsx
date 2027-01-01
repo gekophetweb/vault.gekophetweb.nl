@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import type { TeamNotes } from "@vault/core";
 import type { TeamView, VaultAccount } from "@vault/vault-client";
 import { describeError } from "../errors";
@@ -112,11 +112,21 @@ export function PasswordsToChange({ account, team, pending }: { account: VaultAc
       live = false;
     };
   }, [account, team.id, team.keyVersion]);
+  const items = view?.items;
+  const live = useMemo(() => new Map((items ?? []).filter((i) => i.deletedAt === null).map((i) => [i.id, i])), [items]);
+  // Any admin writes this list. Comparing each entry with every other one, at each change in the team, kept the other admins
+  // from the page where they would remove them (security audit 2026-12-31, sixteenth round).
+  const removals = useMemo(
+    () =>
+      (notes?.removals ?? [])
+        .map((r) => {
+          const done = new Set(r.done);
+          return { ...r, todo: r.itemIds.filter((x) => live.has(x) && !done.has(x)) };
+        })
+        .filter((r) => r.todo.length > 0),
+    [notes, live],
+  );
   if (!notes || !view) return error ? <Alert error={error} /> : null;
-  const live = new Map(view.items.filter((i) => i.deletedAt === null).map((i) => [i.id, i]));
-  const removals = notes.removals
-    .map((r) => ({ ...r, todo: r.itemIds.filter((x) => !r.done.includes(x) && live.has(x)) }))
-    .filter((r) => r.todo.length > 0);
   const waiting = pending.filter((p) => !notes.removals.some((r) => r.email === p.email));
   if (removals.length === 0 && waiting.length === 0) return null;
 

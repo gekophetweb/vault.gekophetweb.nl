@@ -3,11 +3,20 @@ import { decrypt, encrypt, randomBytes } from "../crypto/aead.js";
 import { fromB64url, fromUtf8, toB64url, utf8 } from "../crypto/encoding.js";
 import { DEFAULT_KDF, assertKdfParams, deriveMasterKey, type KdfParams } from "../crypto/kdf.js";
 import { ImportError, KdfParamsError, VaultError } from "../errors.js";
+import { wrongInList } from "../first-wrong.js";
 import { ItemPayloadSchema, nestedTooDeep, type ItemPayload } from "../item.js";
 import { DEFAULT_IMPORT_LIMITS } from "../import/types.js";
 
 const AAD = utf8("vault-export");
 const SALT_BYTES = 16;
+
+/**
+ * The longest export file, for both directions: what we write can always be opened again. A full vault makes about 150 million
+ * characters: what the server stores of a team's items can get twice as long when it is read. With the 50 MB of other
+ * files, a vault at 79% of its room made an export nobody could open (security audit 2026-12-31, sixteenth round).
+ */
+export const MAX_EXPORT_CHARS = 256 * 1024 * 1024;
+export const EXPORT_TOO_LARGE = "export_too_large";
 
 /** Ceilings for the KDF in an export file: a hostile file can't make the client allocate gigabytes or spin for hours. */
 export const EXPORT_KDF_MAX: Readonly<{ memoryKiB: number; iterations: number; parallelism: number }> = Object.freeze({
@@ -62,16 +71,27 @@ export function assertExportKdf(kdf: KdfParams): void {
 /**
  * Password-encrypted export: JSON envelope `{ format, version, kdf, salt, data }`.
  * The Argon2id output (via deriveMasterKey, so setArgon2id is honoured) is the AES-256-GCM key directly; AAD "vault-export".
- * Throws KdfParamsError for params import would refuse, and VaultError "export_password" for an empty password.
+ * Throws KdfParamsError for params import would refuse, VaultError "export_password" for an empty password, and
+ * EXPORT_TOO_LARGE for more than import would read.
  */
 export async function exportEncrypted(data: ExportData, password: string, kdf: KdfParams = DEFAULT_KDF): Promise<string> {
   if (password === "") throw new VaultError("export_password", "An export needs a password");
   assertExportKdf(kdf);
+  const tooLarge = () => new VaultError(EXPORT_TOO_LARGE, "This vault is too large for one export file, so none was made: it couldn't be opened again");
+  let plain: Uint8Array;
+  try {
+    plain = utf8(JSON.stringify(data));
+  } catch (e) {
+    if (e instanceof RangeError) throw tooLarge(); // longer than a text can be
+    throw e;
+  }
+  // Base64 makes it a third longer; the rest of the file is a few hundred characters.
+  if ((plain.length * 4) / 3 + 1024 > MAX_EXPORT_CHARS) throw tooLarge();
   const salt = randomBytes(SALT_BYTES);
   const key = await deriveMasterKey(password, salt, kdf);
   let enc: string;
   try {
-    enc = await encrypt(key, utf8(JSON.stringify(data)), AAD);
+    enc = await encrypt(key, plain, AAD);
   } finally {
     key.fill(0);
   }
@@ -79,7 +99,7 @@ export async function exportEncrypted(data: ExportData, password: string, kdf: K
 }
 
 function parseEnvelope(json: string): z.infer<typeof EnvelopeSchema> {
-  if (json.length > DEFAULT_IMPORT_LIMITS.maxInputBytes) throw new ImportError("The file is too large to import (over 50 MB)");
+  if (json.length > MAX_EXPORT_CHARS) throw new ImportError("The file is too large to import (over 256 MB)");
   let raw: unknown;
   try {
     raw = JSON.parse(json);
@@ -121,6 +141,15 @@ export async function importEncrypted(json: string, password: string): Promise<E
   try {
     parsed = JSON.parse(fromUtf8(plain));
   } catch {
+    throw new ImportError("The export file's contents are corrupt");
+  }
+  // More than twice what a vault holds is no export of one. Nothing may be described for each of a million wrong entries either
+  // (wrongInList; security audit 2026-12-31, sixteenth round).
+  const over = (key: "items" | "folders", max: number) => {
+    const list = (parsed as Record<string, unknown> | null)?.[key];
+    return Array.isArray(list) && list.length > 2 * max;
+  };
+  if (over("items", DEFAULT_IMPORT_LIMITS.maxItems) || over("folders", DEFAULT_IMPORT_LIMITS.maxFolders) || wrongInList(ExportDataSchema, parsed)) {
     throw new ImportError("The export file's contents are corrupt");
   }
   const data = ExportDataSchema.safeParse(parsed);

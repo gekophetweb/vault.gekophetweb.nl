@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DecryptError,
   EXPORT_KDF_MAX,
+  MAX_EXPORT_CHARS,
   VaultError,
   inspectEncryptedExport,
   DEFAULT_KDF,
@@ -238,7 +239,7 @@ describe("export hardening", () => {
     expect(EXPORT_KDF_MAX).toEqual({ memoryKiB: 524_288, iterations: 10, parallelism: 16 });
   }, 30_000);
 
-  it("importEncrypted enforces the 50 MB input cap", async () => {
-    await expect(importEncrypted("x".repeat(50 * 1024 * 1024 + 1), "x")).rejects.toThrow(/too large/);
+  it("importEncrypted enforces the 256 MB input cap", async () => {
+    await expect(importEncrypted("x".repeat(MAX_EXPORT_CHARS + 1), "x")).rejects.toThrow(/too large/);
   });
 });

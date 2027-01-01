@@ -164,3 +164,6 @@ another device or the user confirms it. A device that has a list never asks for 
 *(Ninth round, 2026-12-25)* The places of a day are counted for each session that wrote a list (`written_by`). They were shared, so
 one stolen session could take them all and push the user's own lists out. One session keeps at most 8 MiB, an account 64 MiB.
 *Accepted:* a list replaced more than 35 days ago is gone, also when only junk followed it.
+
+*(Sixteenth round, 2026-12-31)* A device that trusts itself doesn't open a team it joined by invite on a list the user signed themselves
+(`team-invited:`): the server could name the founder's own old team in an invite.

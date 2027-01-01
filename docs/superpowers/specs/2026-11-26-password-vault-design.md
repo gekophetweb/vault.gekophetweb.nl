@@ -1261,3 +1261,20 @@ Report: `docs/audits/2026-12-29-security-audit-15.md`. Migration `0035` (`items.
 - **Imports:** a CSV with more rows than fit is refused, and more than `maxWarnings` entries that can't be used end an import. **Master passwords:** `estimateStrength` counts common words, keyboard rows, repeats and years for next to nothing.
 - **`docker/update.sh`** only shows the name of a tag with a valid signature (`name_of`), and notes the newest signed release it saw (`.git/vault-release`): when that one is gone, it is an error. **`docker/pg-upgrade.sh`** makes the new cluster in `.pgup-new` and
   renames it at the very end. **`docker/backup/backup.sh`** compares the weekly copy with the dump, and tries again the next day. `docker/pg-upgrade-test.sh` and `docker/backup-test.sh` test the last two in CI.
+
+## Security audit changes, 2026-12-31, sixteenth round: Vault and Teams
+
+Report: `docs/audits/2026-12-31-security-audit-16.md`. No migration.
+
+- **After a real restore the devices also send back trashed items** (`requeueAfterRollback`), and put them in the trash again.
+- **A key change counts the kept room of all items** (`countedNow`, `countedAfter` in `teams/rotate.ts`), and is refused when it makes the team larger and takes it over `QUOTA_CHARS`.
+- **Keys a device only knows from its list are marked as known to someone else too** (`noteListedBefore`, `recordedVaultKey`): up to the newest `vault-key:` entry of a vault, and up to the anchor of a team.
+- **New entry in the space list, `team-invited:<id>`** (`TEAM_INVITED_PREFIX`): this account joined that team by invite. Such a team is never opened on a list the user signed themselves (`SignedContext.invited`).
+- **Saves:** a save that is accepted settles the older refused one (`settleOlder`). `RejectedEntry.trashed` keeps a refused item in the trash. A team item whose id the server no longer knows in the team is saved under a new one that follows from the old (`moveItem`). At most
+  `COPIES_WAITING` copies of one item wait for the user, and the user's own saves (`CachedVault.ownSaves`) are never dropped.
+- **Names** in questions go through `quotedName`, also in the phone's copy of `discardQuestion`.
+- **Earlier space lists** (changes the fifteenth round's rule): the characters of a day are counted per size class above `SMALL_LIST`, not over all lists.
+- **Sign-in counters:** `countNothing` does the writes of the shared counters for a known network, on counters of its own. They are given back like the others, and never lock.
+- **Exports and imports:** `MAX_EXPORT_CHARS` is for making and for reading an encrypted export. `assertFewParts` counts the entries of a file before it is parsed. A CSV is decoded by the importer's rules, never with replacement signs.
+- **Lists in the apps:** rows use `content-visibility: auto`. What a search compares is kept per item (`searchText`, a copy in the phone's `views.ts`).
+- **`docker/pg-upgrade.sh`** holds a lock per volume, and `.pgup-made` has a checksum of the old cluster's `pg_control`. **`docker/update.sh`** deploys the backup after the rest (`backup_problem`). **`docker/backup/backup.sh`** keeps `.weekly-failed` on the backup volume.

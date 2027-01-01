@@ -108,12 +108,13 @@ contains a migration (see below). Old images can be removed with `docker image p
 ### Automatic updates
 
 `docker/update.sh` does the same from cron. It moves the checkout to the newest release tag, takes a manual
-backup first when the release contains a migration, rebuilds, and waits until every container is healthy. When
+backup first when the release contains a migration, rebuilds, and waits until the app, the database and the tunnel are healthy. When
 it does not get there it rolls back to the previous release, unless that release migrated the database: then it
 leaves it as it is and exits with an error, so you can fix forward or restore the backup. It never moves
 backwards, and stops when the checkout has local changes. After a healthy deploy it notes the commit in
 `.git/vault-deployed`. When that isn't the commit that is checked out, because an update failed or was cut off, the next
-run deploys it again. The same happens once after an update by hand, and once on a server that had no such note yet.
+run deploys it again. When only the backups have a problem (a full disk, mostly) the release stays, and the run ends with an error that
+names it. The same happens once after an update by hand, and once on a server that had no such note yet.
 Git tags that were removed on GitHub are removed from the checkout too. New code is only installed when its tests passed on GitHub:
 it asks GitHub for the results of the CI jobs `check` and `e2e` (this needs `curl` on the server), waits for the next run while they are
 still running, and exits with an error when they failed or can't be looked up. `--skip-ci-check` installs it anyway. A release tag must also be signed (see "Signed releases"). It prints nothing when there is nothing new, so cron
@@ -192,17 +193,38 @@ a healthy `db`, so nothing is lost or overwritten. Upgrade the volume and start 
 ```sh
 docker compose down                                  # keeps the volumes
 docker volume ls                                     # the data volume, e.g. vault_pgdata
+docker run --rm -v vault_pgdata:/v:ro -v "$HOME":/out --entrypoint tar postgres:latest -C /v -czf /out/pgdata-before.tgz .   # a backup first
 sh docker/pg-upgrade.sh vault_pgdata .env
 docker compose up -d --build
 ```
+
+The backup is a copy of the whole volume, as `db` may not start any more to make a dump. It has everything the server stores in it, so it goes
+outside the checkout: remove `~/pgdata-before.tgz` once the upgraded stack works. To put it back, unpack it into an empty volume.
 
 `pg-upgrade.sh` runs the old version next to the new one, copies everything over (`pg_dumpall`, roles and
 password hashes included), and checks that every table has the same row count before it reports success. The
 old data stays on the volume (in `<old major>/docker`) for rollback. Once the upgraded stack works, the script's
 last lines give the command that removes it. On any failure it removes the half-built new cluster and leaves the
 old data as it was, so you can fix the cause and run it again. When it is cut off (a reboot, a dropped connection), just run it
-again: the new data only gets its real name at the very end, and until then `db` refuses to start on the volume. The same command upgrades a dev volume
+again: the new data only gets its real name at the very end, and until then `db` refuses to start on the volume. Only one run at a time
+can work on a volume. A second one stops, and names the container that holds the lock (`pgup-lock-<volume>`). The same command upgrades a dev volume
 (`POSTGRES_USER=vault sh docker/pg-upgrade.sh docker_pgdata-dev`).
+
+**Going back to the old version.** The old data is as it was at the upgrade: what was saved since is only in the new data, so take a
+backup of that first. Put this in `compose.override.yaml` next to `compose.yaml` (here for 18), and run
+`docker compose up -d`:
+
+```yaml
+services:
+  db:
+    image: postgres:18
+    environment:
+      PGDATA: /var/lib/postgresql/18/docker
+```
+
+To upgrade again later, run `docker compose down`, remove that file, and run `pg-upgrade.sh`. It sees that the old version was used again,
+and stops: the new data on the volume is from the first upgrade. It prints the command that removes it. Run that only when the vault
+really ran on the old version since, and then run the script again.
 
 ## Signed member lists (release A, then release B)
 
@@ -272,7 +294,7 @@ The user reloads the page and unlocks (or signs in again) to see the Admin link.
 renamed only when it is complete. A failed dump is retried up to 5 times, 5 minutes apart; after that it logs
 `GIVING UP ... NO BACKUP` and tries again the next day. The container's healthcheck turns **unhealthy** when the
 newest daily dump is older than 26 hours or the last weekly copy failed (a full disk, mostly; the next day's dump is then
-tried), so check `docker compose ps` now and then (or watch it with your monitoring). `sh docker/backup-test.sh` tests this
+tried, also when the container was made anew meanwhile), so check `docker compose ps` now and then (or watch it with your monitoring). `sh docker/backup-test.sh` tests this
 and the restore below on a throwaway database.
 
 They live in the `backups` volume:
@@ -306,8 +328,8 @@ at rest when you store them offsite.
 A restore goes into a **fresh** database, so it also works when a bad migration or corrupt data broke the current one.
 Stop the app first so nothing is connected, then drop and recreate the database inside the `db` container and
 restore the dump from the mounted backups (`/backups` is mounted read-only in `db`). The last step starts a new
-sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost, and
-signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
+sync epoch, so every client that synced before the restore replaces its cache and re-sends what the backup lost (what was in the
+trash goes back into the trash), and signs out every device (a session signed out after the dump would work again; changes waiting on a device stay there
 and are sent after the next sign-in).
 
 Fill in the dump in the second block, in both places. It first reads the whole dump, so one that was cut short stops it before

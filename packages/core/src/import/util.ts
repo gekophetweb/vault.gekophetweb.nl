@@ -26,7 +26,24 @@ export function toText(input: string | Uint8Array, limits: ImportLimits): string
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+/** Most objects and lists in a JSON file: 200 for each item that fits. */
+const MAX_PARTS = 2_000_000;
+
+/**
+ * Refuses a JSON file with more objects and lists than any real one. A 1Password file of 0.09 MB unpacks to 30 million empty
+ * ones, which took the page 41 seconds (security audit 2026-12-31, sixteenth round).
+ */
+export function assertFewParts(json: string | Uint8Array): void {
+  const text = typeof json === "string";
+  let n = 0;
+  for (let i = 0; i < json.length; i++) {
+    const c = text ? json.charCodeAt(i) : json[i]!;
+    if ((c === 0x7b || c === 0x5b) && ++n > MAX_PARTS) throw new ImportError("This file has too many entries to import");
+  }
+}
+
 export function parseJson(text: string): unknown {
+  assertFewParts(text);
   try {
     return JSON.parse(text);
   } catch {

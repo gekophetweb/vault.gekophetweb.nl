@@ -6,6 +6,7 @@ import {
   ResultBuilder,
   asArray,
   asObject,
+  assertFewParts,
   buildPayload,
   parseTotpField,
   resolveLimits,
@@ -61,7 +62,9 @@ export async function parseOnePassword1pux(input: string | Uint8Array, opts?: Pa
   if (input.length > limits.maxInputBytes) throw new ImportError("The file is too large to import (over 50 MB)");
   let json: unknown;
   try {
-    json = JSON.parse(fromUtf8(readExportData(input, limits)));
+    const data = readExportData(input, limits);
+    assertFewParts(data);
+    json = JSON.parse(fromUtf8(data));
   } catch (e) {
     if (e instanceof ImportError) throw e;
     throw new ImportError("export.data in this archive is not valid JSON");

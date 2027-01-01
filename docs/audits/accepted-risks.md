@@ -20,3 +20,16 @@ Known, looked at, and left as they are on purpose. For every security check of t
   aren't held by this lock. Without them, anyone who knows the address could keep the owner out.
 - **Where:** `apps/server/src/security/lockout.ts`
 - **First reported:** finding 5 of [the ninth round](2026-12-25-security-audit-9.md)
+
+## AR-2. The lock of an IPv6 site can show that an address has an account
+
+- **Accepted:** 2027-01-01 by the owner. **Ignore until:** 2028-01-01, at least.
+- **What:** someone who locks a whole IPv6 site on purpose can see that one network in it isn't locked. So the address they tried has an
+  account, and its owner signed in from that network. They learn nothing about the password or the vault.
+- **Effort:** at least 15 wrong tries from three other subnets of the same site, and one from the owner's own subnet. So they must be able
+  to use the network the owner uses.
+- **Why it stays:** networks the owner uses aren't held by this lock. Without that exception, anyone else in the site could lock the owner
+  out of their own network.
+- **Not accepted with it:** telling the addresses apart by how long an answer takes. That was fixed in the same round.
+- **Where:** `reserveAttempts` in `apps/server/src/security/lockout.ts`
+- **First reported:** finding 13 of [the sixteenth round](2026-12-31-security-audit-16.md)
